@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"os"
 	"reflect"
@@ -223,6 +224,22 @@ func TestGroupRankingsIncrementalMySQL(t *testing.T) {
 	}
 	if _, err := s.listGroupRankings(t.Context(), start, "", false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGroupRankingsMissingSummaryFallbackMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	saveCodexFixtureGroup(t, s, "fallback", "gpt-5")
+	s.rankingDB, s.rankingSummary = db, true
+	var logs strings.Builder
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	if result, err := s.listGroupRankings(t.Context(), time.Time{}, "", false); err != nil || len(result.Groups) != 1 {
+		t.Fatalf("缺少辅助表时排名不可用: %v", err)
+	}
+	if !strings.Contains(logs.String(), `"event":"ranking.summary_fallback"`) || strings.Contains(logs.String(), "group_ranking_meta") {
+		t.Fatal("缺少脱敏的排名回退事件")
 	}
 }
 

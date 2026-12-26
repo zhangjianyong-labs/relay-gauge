@@ -32,7 +32,7 @@ func (s *store) schedulePrices() {
 		next, err := s.priceTick()
 		if err != nil && s.ctx.Err() == nil {
 			// A duplicate-key message can contain the request ID.
-			slog.Error("official_price.task_failed", logging.ErrorMetadata(err)...)
+			slog.Error("official_price.task_failed", append([]any{"event", "official_price.task_failed"}, logging.ErrorMetadata(err)...)...)
 		}
 		return next, err
 	})
@@ -155,7 +155,7 @@ func (s *store) finishPriceCheck(owner string, rates map[string]priceRate, fetch
 		if fetchErr != nil {
 			failures++
 			message = fetchErr.Error()
-			slog.Warn("official_price.check_failed", "reason", message)
+			slog.Warn("official_price.check_failed", append([]any{"event", "official_price.check_failed"}, logging.ErrorMetadata(fetchErr)...)...)
 		} else {
 			failures = 0
 			prices, err := readPrices(ctx, tx)

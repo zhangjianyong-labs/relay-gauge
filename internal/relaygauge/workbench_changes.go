@@ -213,7 +213,7 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 	case "/api/workbench/summary":
 		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
 	case "/api/workbench/filter":
-		single = func(db workbenchReader) (any, error) { return workFilter(ctx, db) }
+		single = func(db workbenchReader) (any, error) { return workFilter(ctx, db, u.Query().Get("history_group")) }
 	}
 	var settings workbenchSettings
 	err := s.checkWorkbenchSession(ctx, conn, &settings)

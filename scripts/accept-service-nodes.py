@@ -1,6 +1,7 @@
 """Two local HTTPS workbenches, a shared disposable database and real SSE."""
 import asyncio
 import math
+import os
 import sys
 import traceback
 from time import monotonic
@@ -65,21 +66,26 @@ async def displayed(page, event):
     await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
 
 
-async def measure(viewers):
+async def check_events(viewers):
+    measure = os.environ.get("RELAYGAUGE_TEST_SSE_TIMINGS") == "1"
     # One monotonic clock: include the trigger and wait for BOTH viewers to paint.
     pages = [page for page, _ in viewers]
     samples = {event: [] for event in ("start", "progress", "finish")}
-    for _ in range(20):
+    for _ in range(20 if measure else 1):
         for event, values in samples.items():
-            start = monotonic()
+            if measure:
+                start = monotonic()
             status = await pages[0].evaluate("""async event =>
                 (await fetch('/fixture/event?' + event, {method: 'POST'})).status""", event)
             assert status == 204
             rendered = asyncio.gather(*(displayed(page, event) for page in pages))
             await asyncio.wait_for(rendered, timeout=8)
-            values.append((monotonic() - start) * 1000)
+            if measure:
+                values.append((monotonic() - start) * 1000)
     for _, reads in viewers:
         assert reads == [(ACTIVE + "/events", "eventsource")]  # no reconnect or HTTP fallback
+    if not measure:
+        return
     for event, values in samples.items():
         p95 = sorted(values)[math.ceil(len(values) * 0.95) - 1]
         print(f"双观看者 SSE {event} P95: {p95:.1f} ms (n={len(values)})", flush=True)
@@ -124,7 +130,7 @@ async def main():
         try:
             first = await viewer(browser)
             second = await viewer(browser)
-            await measure([first, second])
+            await check_events([first, second])
             await second[0].close()
             await switch_nodes(first[0])
         finally:

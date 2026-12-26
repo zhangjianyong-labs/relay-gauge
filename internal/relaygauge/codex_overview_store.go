@@ -132,44 +132,61 @@ func readCodexTrend(ctx context.Context, tx codexRequestQueryer, result *codexOv
 }
 
 type codexMinuteRequestPage struct {
+	Snapshot string                  `json:"snapshot"`
 	Requests []codexRelayRequestView `json:"requests"`
 	Total    int64                   `json:"total"`
 	Page     int                     `json:"page"`
 	PageSize int                     `json:"page_size"`
 }
 
-func (s *store) codexMinuteRequestsPage(ctx context.Context, node string, minute, asOf time.Time, sortByTokens bool, page, pageSize, offset int) (codexMinuteRequestPage, error) {
+type codexMinutePageQuery struct {
+	node                   string
+	minute, asOf           time.Time
+	sortByTokens           bool
+	page, pageSize, offset int
+	snapshot               string
+}
+
+func (s *store) codexMinuteRequestsPage(ctx context.Context, q codexMinutePageQuery) (codexMinuteRequestPage, error) {
 	return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (codexMinuteRequestPage, error) {
-		return queryCodexMinuteRequestsPage(ctx, conn, node, minute, asOf, sortByTokens, page, pageSize, offset)
+		return queryCodexMinuteRequestsPage(ctx, conn, q)
 	})
 }
 
-func queryCodexMinuteRequestsPage(ctx context.Context, conn *sql.Conn, node string, minute, asOf time.Time, sortByTokens bool, page, pageSize, offset int) (codexMinuteRequestPage, error) {
+func queryCodexMinuteRequestsPage(ctx context.Context, conn *sql.Conn, q codexMinutePageQuery) (codexMinuteRequestPage, error) {
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return codexMinuteRequestPage{}, err
 	}
 	defer tx.Rollback()
 	query := " WHERE r.status = 'success' AND r.finished_at >= ? AND r.finished_at < ?"
-	args := []any{minute, minute.Add(time.Minute)}
-	if !asOf.IsZero() {
+	args := []any{q.minute, q.minute.Add(time.Minute)}
+	if !q.asOf.IsZero() {
 		query += " AND r.finished_at <= ?"
-		args = append(args, asOf.UTC().Truncate(time.Microsecond))
+		args = append(args, q.asOf.UTC().Truncate(time.Microsecond))
 	}
-	if node != "" {
+	if q.node != "" {
 		query += " AND " + codexNodeScopeSQL
-		args = append(args, node)
+		args = append(args, q.node)
 	}
-	result := codexMinuteRequestPage{Requests: []codexRelayRequestView{}, Page: page, PageSize: pageSize}
-	countQuery := "SELECT COUNT(*) FROM codex_relay_requests r" + codexRequestDetailsJoin + query
-	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&result.Total); err != nil {
+	result := codexMinuteRequestPage{Requests: []codexRelayRequestView{}, Page: q.page, PageSize: q.pageSize}
+	// A late commit can precede asOf. Check membership and both sort keys
+	// in the existing count query, within the same snapshot as the page.
+	countQuery := `SELECT COUNT(*), HEX(BIT_XOR(UNHEX(SHA2(CONCAT(HEX(r.id), ':', r.finished_at, ':', IFNULL(d.total_tokens, '-')), 256))))
+		FROM codex_relay_requests r` + codexRequestDetailsJoin + query
+	var stamp string
+	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&result.Total, &stamp); err != nil {
 		return result, err
 	}
+	result.Snapshot = historySnapshot(q.minute, "minute", q.node, q.asOf.UTC().Truncate(time.Microsecond), q.sortByTokens, result.Total, stamp)
+	if q.snapshot != "" && result.Snapshot != q.snapshot {
+		return result, errHistoryChanged
+	}
 	query += " ORDER BY "
-	if sortByTokens {
+	if q.sortByTokens {
 		query += "d.total_tokens DESC, "
 	}
-	items, err := queryCodexRequests(ctx, tx, query+"r.finished_at DESC, r.id DESC LIMIT ? OFFSET ?", append(args, pageSize, offset)...)
+	items, err := queryCodexRequests(ctx, tx, query+"r.finished_at DESC, r.id DESC LIMIT ? OFFSET ?", append(args, q.pageSize, q.offset)...)
 	result.Requests = items
 	if err != nil {
 		return result, err

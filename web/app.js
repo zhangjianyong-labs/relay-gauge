@@ -2,6 +2,7 @@
 
 const byId = (id) => document.getElementById(id);
 const historyList = byId("history");
+const notificationHistory = byId("notification-history");
 const rankingPeriod = byId("history-ranking-period");
 const rankingModel = byId("history-ranking-model");
 const rankingRetry = byId("history-ranking-retry");
@@ -77,6 +78,8 @@ let stateReadPromise;
 let statePage, stateController, workbenchEvents, eventTimer;
 let configVersion, workVersions, historyVersion = 0;
 let summaryKey, summaryRequest, detailRequest;
+let retrySummary = false;
+let groupHistoryVersions = new Map();
 let resumeGroups = false;
 let groupConclusions = new Map();
 let workFilter = { failed: [], models: [], archived: [] };
@@ -392,6 +395,7 @@ function setWorkspaceDataPage(page) {
   const leftGroups = workspaceDataPage === "groups" && page !== "groups";
   if (leftGroups) {
     linkedGroupKey = undefined;
+    clearNotificationHistory();
     pauseWorkbench();
   }
   workspaceDataPage = page;
@@ -813,18 +817,22 @@ function cancelHistory(row) {
 }
 
 function readHistory(row, { more = false, retry = true, refresh = false } = {}) {
-  const key = `${historyVersion}:${row.anchor || ""}`;
-  if (row.read?.key === key) return row.read.promise;
+  const group = row.details.group_id;
+  const stamp = groupHistoryVersions.get(group);
+  const pageKey = version => JSON.stringify([version, row.anchor]);
+  const key = pageKey(stamp ?? historyVersion);
+  // A first summary may arrive while the history request is still pending.
+  if (row.read?.key === key || row.read?.key === pageKey(historyVersion)) return row.read.promise;
   cancelHistory(row);
   if (!more && row.loaded === key) return;
   const read = { key, controller: new AbortController() };
   row.read = read;
   row.more.disabled = true;
-  const group = row.details.group_id;
   const path = `/api/workbench/history?group_id=${group}`;
   const { signal } = read.controller;
   read.promise = (async () => {
     try {
+      let version;
       let cursor = more ? row.cursor : "";
       const items = more ? [...row.history] : [];
       // Refresh only the portion already displayed; never splice two revisions.
@@ -833,12 +841,20 @@ function readHistory(row, { more = false, retry = true, refresh = false } = {}) 
         const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : row.anchor ? `&anchor=${row.anchor}` : "";
         const page = await request(path + suffix, undefined, { signal, refresh });
         if (signal?.aborted || row.read !== read) return;
+        version = page.history_version;
         items.push(...page.runs);
         cursor = page.cursor;
       } while (cursor && items.length < count);
+      const latest = groupHistoryVersions.get(group);
+      if (version && latest && latest !== stamp && latest !== version) {
+        cancelHistory(row);
+        return readHistory(row, { refresh });
+      }
+      // Only the history response knows which snapshot supplied these cards.
+      if (version) groupHistoryVersions.set(group, version);
       row.history = items;
       row.cursor = cursor;
-      row.loaded = key;
+      row.loaded = version ? pageKey(version) : key;
       renderHistoryRow(row, row.details, row.configured);
       if (row.expanded) renderHistoryCards(row);
     } catch (error) {
@@ -1223,7 +1239,8 @@ function loadGroupRankings({ page, locate, refresh = false, size = rankingPageSi
   const selection = groupDetectionFilter ? `&group_ids=${[...groupDetectionFilter].map(key => JSON.parse(key)[1]).join(",")}` : "";
   const query = `period=${period}${model}${excludeFailed}${selection}`;
   const filtersChanged = rankingQuery !== query;
-  const requestedPage = filtersChanged ? 1 : page ?? rankingPage;
+  if (filtersChanged || refresh || page || locate) clearNotificationHistory();
+  const requestedPage = filtersChanged || refresh ? 1 : page ?? rankingPage;
   let path = `${query}&page=${requestedPage}&page_size=${size}`;
   if (page && rankingSnapshot && !filtersChanged && !refresh) path += `&snapshot=${encodeURIComponent(rankingSnapshot)}`;
   if (locate) path += `&locate_group=${encodeURIComponent(locate)}`;
@@ -1231,7 +1248,7 @@ function loadGroupRankings({ page, locate, refresh = false, size = rankingPageSi
   rankingCompleted = undefined;
   if (rankingController?.path === path && (!refresh || rankingController.refresh)) return rankingRead;
   rankingController?.abort();
-  const changingPage = serverRankings && (resumeGroups || filtersChanged || page !== undefined || locate !== undefined || rankingGroups === null);
+  const changingPage = serverRankings && (resumeGroups || filtersChanged || requestedPage !== rankingPage || page !== undefined || locate !== undefined || rankingGroups === null);
   if (changingPage) cancelPageWorks();
   const controller = Object.assign(new AbortController(), { path, refresh, size, changingPage });
   rankingController = controller;
@@ -1257,7 +1274,19 @@ function loadGroupRankings({ page, locate, refresh = false, size = rankingPageSi
   return rankingRead;
 }
 
-let originalGroupSelections, linkedGroupKey;
+let originalGroupSelections, linkedGroupKey, notificationGroup;
+
+function clearNotificationHistory() {
+  if (!notificationGroup) return;
+  const key = historyGroupKey(notificationGroup);
+  cancelHistory(historyGroups.get(key)?.row);
+  historyGroups.delete(key);
+  groupHistoryVersions.delete(notificationGroup.group_id);
+  notificationGroup = undefined;
+  notificationHistory.replaceChildren();
+  notificationHistory.hidden = true;
+  byId("groups-detection-context").hidden = true;
+}
 
 function selectRankingModel(model) {
   // Assigning a value not yet in a native select silently clears it.
@@ -1303,6 +1332,16 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
   if (rankingRead && !await rankingRead) return false;
   if (!watchingGroups()) return false;
   const key = historyGroupKey(target);
+  if (notificationGroup && historyGroupKey(notificationGroup) !== key) clearNotificationHistory();
+  if (target.run_id && serverRankings && !historyGroupPage.has(key)) {
+    const station = stations.find(item => item.id === target.station_id);
+    const configured = station && stationGroups(station).find(item => item.id === target.group_id);
+    const archived = workFilter.archived.find(item => historyGroupKey(item) === key);
+    if (configured?.relay_unavailable || archived) {
+      notificationGroup = archived || { station_id: station.id, station_name: station.name, group_id: configured.id, group_name: configured.name };
+      renderHistory();
+    }
+  }
   if (!historyGroupPage.has(key) && target.group_id) {
     if (target.run_id && groupDetectionFilter && !groupDetectionFilter.has(key)) {
       if (!await setGroupDetectionScope({ model: target.model, targets: [target], context: "正在定位通知中的作品。" })) return false;
@@ -1352,7 +1391,7 @@ async function focusGroupDetectionTarget(target, focusModel = true) {
     return false;
   }
   group.node.scrollIntoView?.({ block: "center" });
-  if (group.row.relayUnavailable) {
+  if (group.row.relayUnavailable || notificationGroup) {
     const note = byId("groups-detection-context");
     note.textContent = "此分组暂不可用，仍可查看历史作品。";
     note.hidden = false;
@@ -1418,6 +1457,7 @@ async function readGroupRankings(query, controller, requestedPage) {
 }
 
 function loadPageSummary(ids, refresh) {
+  retrySummary = false;
   if (!watchingGroups() || !workVersions || !ids.length || rankingController && rankingGroups === null) {
     summaryRequest?.abort();
     summaryRequest = undefined;
@@ -1436,13 +1476,21 @@ function loadPageSummary(ids, refresh) {
   request(path, undefined, { signal: controller.signal, refresh }).then(data => {
     if (controller.signal.aborted) return;
     summaryKey = key;
+    // Older servers omit the map and fall back to the global revision.
+    const versions = new Map(data.history_versions ? ids.map(id => [id, data.history_versions[id] ?? "empty"]) : []);
+    // The notification is outside the ranked page. Its version travels with filter.
+    const linked = notificationGroup?.group_id;
+    if (linked && groupHistoryVersions.has(linked)) versions.set(linked, groupHistoryVersions.get(linked));
+    groupHistoryVersions = versions;
     runs = [...workVersions.runs, ...data.runs].sort(compareRunsNewestFirst);
     groupConclusions = new Map((data.groups || []).map(item => [item.group_id, item]));
     detectionConclusions = new Map((data.detection_conclusions || []).map(item => [historyRowKey(item.station_id, item.group_id, item.model), item]));
     renderHistory();
     byId("history-updated").textContent = `更新于 ${dateLabel(Date.now())}`;
   }).catch(error => {
-    if (!controller.signal.aborted) showActionMessage(`读取作品摘要失败。${error.message} 请刷新分组。`, true);
+    if (controller.signal.aborted) return;
+    retrySummary = true;
+    byId("history-updated").textContent = `读取作品摘要失败。${error.message} 将在下次检查时重试。`;
   }).finally(() => {
     if (summaryRequest === controller) summaryRequest = undefined;
   });
@@ -1499,6 +1547,13 @@ function renderHistory(refresh = false) {
       group.runs.unshift(run);
     }
   }
+  // A notification can point to a retained work outside the ranked directory.
+  // Keep it out of page counts, summaries and routing candidates.
+  if (paged && notificationGroup) {
+    const key = historyGroupKey(notificationGroup);
+    if (directory.has(key)) clearNotificationHistory();
+    else directory.set(key, { ...notificationGroup, archived: true, notificationOnly: true, runs: [] });
+  }
   for (const [key, group] of historyGroups) {
     if (directory.has(key)) continue;
     cancelHistory(group.row);
@@ -1514,7 +1569,7 @@ function renderHistory(refresh = false) {
   historyGroupPage.clear();
   for (const [key, group] of historyGroups) {
     group.node.hidden = true;
-    if (configuredGroups.get(key)?.relay_unavailable && key !== linkedGroupKey && !groupDetectionFilter?.has(key)) cancelHistory(group.row);
+    if (!directory.get(key)?.notificationOnly && configuredGroups.get(key)?.relay_unavailable && key !== linkedGroupKey && !groupDetectionFilter?.has(key)) cancelHistory(group.row);
   }
   let cursor = historyList.firstElementChild;
   const visibleGroups = [];
@@ -1525,6 +1580,15 @@ function renderHistory(refresh = false) {
   const lastVisible = rankingPage * rankingPageSize;
   for (const [key, details] of groups) {
     const configured = configuredGroups.get(key);
+    if (details.notificationOnly) {
+      const group = historyGroups.get(key) ?? createHistoryGroup();
+      historyGroups.set(key, group);
+      historyGroupPage.set(key, rankingPage);
+      group.node.hidden = notificationHistory.hidden = false;
+      if (notificationHistory.firstElementChild !== group.node) notificationHistory.replaceChildren(group.node);
+      renderHistoryGroup(group, details, undefined, model, "", refresh);
+      continue;
+    }
     const inScope = configured || details.archived || details.total !== undefined || (!model && !rankingExcludeFailed.checked);
     const hideFailed = rankingExcludeFailed.checked && failed.has(details.group_id);
     const eligible = paged || (inScope && !hideFailed && (!groupDetectionFilter || groupDetectionFilter.has(key)));
@@ -1549,7 +1613,7 @@ function renderHistory(refresh = false) {
   const placeholder = byId("history-placeholder");
   placeholder.textContent = rankingExcludeFailed.checked ? "此范围内没有未判定或判定过关的分组。" :
     model ? "暂无对应分组。" : "导入中转站的 GPT 分组后，即可在对应行生成动画。";
-  placeholder.hidden = visibleCount > 0;
+  placeholder.hidden = visibleCount > 0 || Boolean(notificationGroup);
 
   rankingVisibleCount = visibleCount;
   const pageCount = Math.max(1, Math.ceil(visibleCount / rankingPageSize));
@@ -1743,6 +1807,13 @@ function renderHistoryRow(row, details, configured) {
   // Keep the cards already shown when newer entries arrive.
   const pending = pendingGenerations.get(details.group_id);
   const current = details.runs.filter(run => activeRunStatuses.has(run.status) || run === pending?.run);
+  // The progress snapshot may drop a completed job just before its history
+  // arrives. Keep that card mounted until the terminal page replaces it.
+  for (const run of current) {
+    if (row.expanded && activeRunStatuses.has(run.status) && !row.history?.some(item => item.id === run.id)) {
+      row.history = [run, ...(row.history || [])];
+    }
+  }
   const history = (row.history || []).filter(run => !current.some(item => item.id === run.id));
   row.runs = pending?.run?.status === "submitting" ? [pending.run, ...pending.previousRuns] : [...current, ...history];
   const lastVisible = row.runs.findLastIndex(run => row.cards.has(run.id));
@@ -2317,15 +2388,22 @@ async function loadStateOnce(signal, force) {
       const reviewChanged = force || data.reviews !== previous?.reviews;
       const worksChanged = force || data.works !== previous?.works;
       const refresh = configChanged || reviewChanged || worksChanged;
+      const linked = !force && notificationGroup?.group_id;
+      const filterPath = linked ? `/api/workbench/filter?history_group=${linked}` : "/api/workbench/filter";
       const [config, filter] = await Promise.all([
         force || !hasLoaded || configVersion !== data.config ? request("/api/workbench/config", undefined, { signal, refresh: force }) : null,
-        refresh ? request("/api/workbench/filter", undefined, { signal, refresh: force }) : null,
+        refresh ? request(filterPath, undefined, { signal, refresh: force }) : null,
       ]);
       if (signal.aborted || !watchingGroups()) return;
       if (config) renderState(config);
       if (filter) workFilter = {failed: filter.failed, models: filter.models || [], archived: filter.archived || []};
       workVersions = data;
       if (refresh) historyVersion++;
+      if (force) groupHistoryVersions.clear();
+      if (filter && linked && linked === notificationGroup?.group_id) {
+        if (filter.history_version) groupHistoryVersions.set(linked, filter.history_version);
+        else groupHistoryVersions.delete(linked);
+      }
       if (rankingQuery && (force || rankingRound !== requestNumber && previous && (configChanged || reviewChanged && rankingExcludeFailed.checked))) {
         invalidateGroupRankings();
         void loadGroupRankings({ refresh: force });
@@ -2339,7 +2417,7 @@ async function loadStateOnce(signal, force) {
       runs = [...data.runs, ...runs.filter(run => !activeRunStatuses.has(run.status))].sort(compareRunsNewestFirst);
       activeGenerationGroups = new Set(data.runs.map(run => run.group_id));
       pelicanDemands = data.pelican_demands ?? [];
-      if (resumeGroups || refresh || submitted || JSON.stringify(previous) !== JSON.stringify(data)) {
+      if (resumeGroups || refresh || submitted || retrySummary || JSON.stringify(previous) !== JSON.stringify(data)) {
         resumeGroups = false;
         renderHistory(force);
       }

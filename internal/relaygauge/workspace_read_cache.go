@@ -77,14 +77,17 @@ func (c *workspaceReadCache) lookup(key workspaceReadKey, refresh bool, now time
 	return nil
 }
 
-func workspaceReadTTL(path string) time.Duration {
+// A zero TTL with sharing enabled permits only in-flight reuse.
+func workspaceReadPolicy(path string) (ttl time.Duration, share bool) {
 	switch path {
 	case "/api/codex/requests", "/api/codex/overview/live", "/api/codex/overview/latency":
-		return 5 * time.Second
+		return 5 * time.Second, true
 	case "/api/codex/channel-stats", "/api/codex/overview/trend", "/api/codex/overview/period", "/api/codex/overview/cache":
-		return 15 * time.Second
+		return 15 * time.Second, true
+	case "/api/codex/channel-requests", "/api/group-rankings/requests", "/api/codex/overview/period/requests", "/api/codex/overview/minute":
+		return 0, true
 	}
-	return 0
+	return 0, false
 }
 
 const workspaceJSON = "application/json; charset=utf-8"
@@ -102,17 +105,23 @@ func workspaceRefresh(r *http.Request) bool {
 
 // Allow only non-streaming writeJSON handlers whose result depends solely
 // on this node, the shared admin permission and the full parsed query.
-// Do not opt in credentials, work bodies, routing decisions or details.
+// Snapshot checks and drill-downs may only share concurrent reads. Never
+// retain their responses, credentials, work bodies or routing decisions.
 func (c *workspaceReadCache) serve(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
 	path := r.URL.EscapedPath()
-	ttl := workspaceReadTTL(path)
-	if r.Method != http.MethodGet || ttl == 0 {
+	ttl, share := workspaceReadPolicy(path)
+	if r.Method != http.MethodGet || !share {
 		next(w, r)
 		return
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || query.Has("snapshot") ||
-		path == "/api/codex/requests" && (query.Get("summary") != "1" || query.Has("id")) ||
+	if err != nil || path == "/api/codex/requests" && query.Has("id") {
+		next(w, r)
+		return
+	}
+	if query.Has("snapshot") {
+		ttl = 0
+	} else if path == "/api/codex/requests" && query.Get("summary") != "1" ||
 		path == "/api/codex/channel-stats" && !query.Has("page") && !query.Has("page_size") && !query.Has("minutes") {
 		next(w, r)
 		return
@@ -131,7 +140,7 @@ func (c *workspaceReadCache) serve(w http.ResponseWriter, r *http.Request, next 
 	}
 	flight := c.flights[key]
 	// A manual refresh can join another refresh, not an older ordinary read.
-	if flight == nil || !now.Before(flight.expires) || refresh && !flight.refresh {
+	if flight == nil || ttl > 0 && !now.Before(flight.expires) || refresh && !flight.refresh {
 		if c.flights == nil {
 			c.flights = make(map[workspaceReadKey]*workspaceReadFlight)
 		}
@@ -139,8 +148,11 @@ func (c *workspaceReadCache) serve(w http.ResponseWriter, r *http.Request, next 
 		// stops the shared query; the store still enforces its own timeout.
 		ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 		flight = &workspaceReadFlight{
-			done: make(chan struct{}), cancel: cancel, refresh: refresh, expires: now.Add(ttl),
+			done: make(chan struct{}), cancel: cancel, refresh: refresh,
 			result: workspaceReadResponse{header: make(http.Header), requestID: logging.RequestIDFromWriter(w)},
+		}
+		if ttl > 0 {
+			flight.expires = now.Add(ttl)
 		}
 		c.flights[key] = flight
 		// The shared reader doesn't need the first caller's cookies or body.
@@ -198,7 +210,7 @@ func (c *workspaceReadCache) load(key workspaceReadKey, flight *workspaceReadFli
 	defer close(flight.done)
 	result := &flight.result
 	flight.run(r, next)
-	cacheable := flight.panicValue == nil && result.status == http.StatusOK && result.header.Get("Content-Type") == workspaceJSON &&
+	cacheable := !flight.expires.IsZero() && flight.panicValue == nil && result.status == http.StatusOK && result.header.Get("Content-Type") == workspaceJSON &&
 		len(result.body) <= workspaceReadMaxItem && json.Valid(result.body)
 	c.mu.Lock()
 	defer c.mu.Unlock()

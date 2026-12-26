@@ -2869,22 +2869,30 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     void readMinute(view);
   }
 
-  async function readMinute(view) {
+  async function readMinute(view, refresh = false) {
     view.read?.abort();
     const read = new AbortController();
     view.read = read;
     view.error = null;
+    view.changed = false;
     view.records = undefined;
     renderMinute(view);
     try {
-      const url = `/api/codex/overview/minute?scope=${view.scope}&minute=${encodeURIComponent(view.point.minute)}&metric=${view.metric}&as_of=${encodeURIComponent(view.asOf)}&page=${view.pageNumber}&page_size=${view.pageSize}`;
-      const data = await request(url, undefined, { signal: read.signal });
+      const snapshot = view.snapshot ? `&snapshot=${encodeURIComponent(view.snapshot)}` : "";
+      const url = `/api/codex/overview/minute?scope=${view.scope}&minute=${encodeURIComponent(view.point.minute)}&metric=${view.metric}&as_of=${encodeURIComponent(view.asOf)}&page=${view.pageNumber}&page_size=${view.pageSize}${snapshot}`;
+      const data = await request(url, undefined, { signal: read.signal, refresh });
       if (view.read !== read || read.signal.aborted) return;
       if (!Array.isArray(data?.requests)) throw new Error("工作台返回的分钟请求无法识别。");
+      view.snapshot = data.snapshot;
       view.records = data.requests;
       view.total = Number(data.total) || 0;
     } catch (error) {
       if (view.read !== read || read.signal.aborted) return;
+      if (error.status === 409) {
+        view.changed = true;
+        view.snapshot = undefined;
+        view.pageNumber = 1;
+      }
       view.error = error.message || String(error);
     } finally {
       if (view.read === read) {
@@ -2951,9 +2959,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         parts.push(note("这一分钟没有成功完成的请求。"));
       }
     } else if (view.error) {
-      parts.push(note(`读取分钟请求失败。 ${view.error}`, true), button("重试", () => {
+      const message = view.changed ? "该分钟的请求记录已变化，请从第一页重新查看。" : `读取分钟请求失败。 ${view.error}`;
+      parts.push(note(message, true), button(view.changed ? "刷新第一页" : "重试", () => {
         dialogClose.focus({ preventScroll: true });
-        void readMinute(view);
+        void readMinute(view, view.changed);
       }));
     } else {
       parts.push(note("正在读取分钟请求…"));
@@ -3087,7 +3096,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         return;
       }
       // Interrupted reads keep their paging flags, window and cursor until resumed.
-      if (currentPage === "requests") void refreshRequests(requestRecords.read ?? {});
+      if (currentPage === "requests" && requestRecords.read?.signal.aborted) void refreshRequests(requestRecords.read);
       if (currentPage === "channels" && channelReads.pending?.signal.aborted) {
         const { renew, paging, refresh } = channelReads.pending;
         void readChannelStats(renew, paging, refresh);

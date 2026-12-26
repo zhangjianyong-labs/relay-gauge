@@ -18,6 +18,85 @@ import (
 	"relaygauge/internal/dbtraffic"
 )
 
+func TestWorkbenchGroupHistoryVersionsMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	saved, err := s.saveStation(StationInput{Name: "演示", BaseURL: "https://fixture.example/v1", Groups: []GroupInput{
+		{Name: "甲", Model: "gpt-5", APIKey: "synthetic"}, {Name: "乙", Model: "gpt-5", APIKey: "synthetic"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	a, b := station.Groups[0].ID, station.Groups[1].ID
+	for i, group := range []int64{a, a, b, a, a, a} {
+		if _, err := db.Exec(`INSERT INTO runs(id,station_id,station_name,base_url,model,created_at,status,html)
+			VALUES(?,?,'演示','','gpt-5','2026-01-01T00:00:00Z','success','synthetic')`, i+1, station.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO run_groups(run_id,group_id,group_name) VALUES(?,?,'组')`, i+1, group); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO run_detection(run_id,judgment) VALUES (1,'pass'),(2,'pass')`); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	read := func() map[int64]string {
+		t.Helper()
+		path := fmt.Sprintf("/api/workbench/summary?groups=%d,%d", a, b)
+		resp := callWeb(h, httptest.NewRequest(http.MethodGet, path, nil), cookie)
+		var page struct {
+			Versions map[int64]string `json:"history_versions"`
+		}
+		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &page) != nil || page.Versions[a] == "" || page.Versions[b] == "" {
+			t.Fatalf("缺少分组历史版本，状态 %d", resp.Code)
+		}
+		return page.Versions
+	}
+	before := read()
+	path := fmt.Sprintf("/api/workbench/history?group_id=%d", a)
+	var first, next struct {
+		Cursor  string    `json:"cursor"`
+		Runs    []runView `json:"runs"`
+		Version string    `json:"history_version"`
+	}
+	get := func(url string, status int, out any) {
+		t.Helper()
+		resp := callWeb(h, httptest.NewRequest(http.MethodGet, url, nil), cookie)
+		if resp.Code != status || out != nil && json.Unmarshal(resp.Body.Bytes(), out) != nil {
+			t.Fatalf("读取分组历史得到 %d，预期 %d", resp.Code, status)
+		}
+	}
+	get(path, 200, &first)
+	if first.Cursor == "" {
+		t.Fatal("缺少下一页")
+	}
+	if err := s.saveDetectionJudgment(3, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	get(path+"&cursor="+first.Cursor, 200, &next)
+	if len(next.Runs) != 1 || next.Runs[0].ID != 1 || next.Version != before[a] || first.Version != before[a] {
+		t.Fatal("其他组改判后应能沿用本组版本和游标读到更早作品")
+	}
+	var filter struct {
+		Version string `json:"history_version"`
+	}
+	get(fmt.Sprintf("/api/workbench/filter?history_group=%d", a), 200, &filter)
+	if filter.Version != first.Version {
+		t.Fatal("通知关联组版本应与历史一致")
+	}
+	before = read()
+	if err := s.saveDetectionJudgment(1, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	get(path+"&cursor="+first.Cursor, 409, nil)
+	after := read()
+	if before[a] == after[a] || before[b] != after[b] {
+		t.Fatal("修改旧作评审应只改变所属组的历史版本")
+	}
+}
+
 func TestWorkbenchMySQL(t *testing.T) {
 	s, db := openRelayTestStore(t)
 	var inputs []GroupInput

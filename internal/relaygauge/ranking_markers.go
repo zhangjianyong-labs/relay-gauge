@@ -31,6 +31,11 @@ func rankingMarkers(terminalOnly bool) string {
 			// queueing them at admission, routing or remote discovery.
 			filter = " AND NOT EXISTS (SELECT 1 FROM codex_relay_requests r WHERE r.id=s." + source.key + " AND r.status='running')"
 		}
+		if terminalOnly {
+			// The consumer clears all six sources for each covered event.
+			// Exclude these before LIMIT so marker-only peers still get a turn.
+			filter += " AND NOT EXISTS (SELECT 1 FROM queued q WHERE q.request_id=s." + source.key + ")"
+		}
 		parts = append(parts, "(SELECT "+strconv.Itoa(i)+" AS src,"+source.key+" AS request_id FROM "+source.table+" s WHERE ranking_changed IS NOT NULL"+filter+" LIMIT 501)")
 	}
 	return strings.Join(parts, " UNION ALL ")
@@ -43,7 +48,10 @@ const rankingIncrementalSQL = `EXISTS(SELECT 1 FROM group_ranking_meta
 
 // An empty result rules out queue work and rebuilds in the same snapshot
 // as the marker check. The -1 hint does not consume a marker slot.
-var rankingDiscoverySQL = `SELECT -1 AS src,'' AS request_id FROM group_ranking_meta
+// The queue is indexed by sequence only. Materialize the distinct IDs once
+// in the same statement snapshot, without changing event consumption order.
+var rankingDiscoverySQL = `WITH queued AS (SELECT DISTINCT request_id FROM group_ranking_dirty)
+	SELECT -1 AS src,'' AS request_id FROM group_ranking_meta
 	WHERE id=1 AND version=2 AND enabled
 	AND (NOT ready OR price_epoch<>built_epoch OR EXISTS(SELECT 1 FROM group_ranking_dirty))
 	UNION ALL (SELECT src,request_id FROM (` + rankingMarkers(true) + `) markers

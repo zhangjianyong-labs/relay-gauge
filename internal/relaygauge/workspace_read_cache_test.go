@@ -137,6 +137,32 @@ func pendingOverviewRead(cache *workspaceReadCache, r *http.Request, next http.H
 	return result
 }
 
+func TestWorkspaceHistoryOnlySharesPendingReads(t *testing.T) {
+	for _, path := range []string{
+		"/api/codex/requests?summary=1&page=2&snapshot=a", "/api/codex/channel-stats?page=2&snapshot=a",
+		"/api/codex/requests?page=2&snapshot=a", "/api/codex/channel-stats?snapshot=a",
+		"/api/codex/channel-requests?group_id=1&snapshot=a", "/api/group-rankings/requests?group_id=1&snapshot=a",
+		"/api/codex/overview/period/requests?period=1d&snapshot=a", "/api/codex/overview/minute?metric=rpm&page=2&snapshot=a",
+	} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var cache workspaceReadCache
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				release := make(chan struct{})
+				first := pendingOverviewRead(&cache, r, func(w http.ResponseWriter, req *http.Request) {
+					<-release
+					overviewSample(1)(w, req)
+				})
+				second := pendingOverviewRead(&cache, r, overviewSample(2))
+				close(release)
+				requireSample(t, <-first, 1)
+				requireSample(t, <-second, 1)
+				requireSample(t, overviewRead(&cache, r, overviewSample(3)), 3)
+			})
+		})
+	}
+}
+
 func TestWorkspaceReadSharedDespiteFirstCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var cache workspaceReadCache

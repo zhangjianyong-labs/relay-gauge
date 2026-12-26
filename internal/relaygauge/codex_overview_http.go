@@ -50,7 +50,10 @@ func (h *benchmarkHandler) getCodexOverview(w http.ResponseWriter, r *http.Reque
 			writeStoreResult(w, http.StatusOK, nil, err)
 			return
 		}
-		result, err := h.workspace.codexMinuteRequestsPage(r.Context(), node, minute, asOf, metric == "tpm", page, pageSize, offset)
+		result, err := h.workspace.codexMinuteRequestsPage(r.Context(), codexMinutePageQuery{
+			node: node, minute: minute, asOf: asOf, sortByTokens: metric == "tpm",
+			page: page, pageSize: pageSize, offset: offset, snapshot: query.Get("snapshot"),
+		})
 		writeStoreResult(w, http.StatusOK, result, err)
 		return
 	}

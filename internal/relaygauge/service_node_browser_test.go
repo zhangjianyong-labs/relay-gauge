@@ -79,6 +79,9 @@ func checkServiceNodeBrowser(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), os.Getenv("RELAYGAUGE_TEST_PYTHON"), "-B", "scripts/accept-service-nodes.py", entries[0].URL, entries[1].URL)
 	cmd.Dir = "../.."
 	cmd.Env = append(workbenchEnvironment(), "DEBUG=", "PWDEBUG=", "PYTHONOPTIMIZE=")
+	if os.Getenv("RELAYGAUGE_TEST_SSE_TIMINGS") == "1" {
+		cmd.Env = append(cmd.Env, "RELAYGAUGE_TEST_SSE_TIMINGS=1")
+	}
 	cmd.Stdin = strings.NewReader(password)
 	cmd.Stdout = os.Stdout // only sanitized summaries; never forward browser diagnostics
 	if err := cmd.Run(); err != nil {

@@ -26,7 +26,7 @@
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
 | 磁盘持久化专项 | `./scripts/test.sh disk` | 与 `full` 相同的 Node/Go 集合，强制私有磁盘临时 MySQL；仅在需要验证落盘语义或介质对照时运行 |
 | 并发竞态专项 | `./scripts/test.sh race` | `internal/relaygauge` 整包启用 Go Race Detector，并使用私有临时 MySQL；不替代全仓回归 |
-| 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理 |
+| 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理。双窗口 SSE 默认核对一轮开始、进度和结束事件及节点切换。只有显式设置 `RELAYGAUGE_TEST_SSE_TIMINGS=1` 时才追加延迟采样和判断，共 20 轮 |
 | 手动检查或调试 | `./scripts/test.sh serve` | 保持临时工作台运行，手动打开页面，不算自动验收通过 |
 
 普通需求本机以 `affected` 为默认；选测通过且覆盖改动风险时，通常无需再运行 `full`。测试编排或基础设施、跨领域大改、数据库或并发核心逻辑，以及选测范围无法确认时，本机再运行 `full`。推送到 `reg` 后由 [CI](test-framework.md#持续集成) 异步执行完整 Node、Go、MySQL 回归和浏览器验收；失败时按失败项本机复现。合入 `main` 前须包含最新基线并通过当前提交的必需检查。

@@ -3,8 +3,12 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"net"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -152,6 +156,32 @@ func TestConnectionIdentityStopsMySQL(t *testing.T) {
 	}
 	if err := main.Ping(); err == nil {
 		t.Fatal("main pool continued after identity failure")
+	}
+}
+
+type timeoutConnector struct {
+	driver.Connector
+	calls atomic.Int32
+}
+
+func (c *timeoutConnector) Connect(context.Context) (driver.Conn, error) {
+	c.calls.Add(1)
+	return nil, &net.OpError{Op: "dial", Net: "test-socket", Err: os.ErrDeadlineExceeded}
+}
+
+func TestRankingDialTimeoutDoesNotFallback(t *testing.T) {
+	main, ranking := new(timeoutConnector), new(timeoutConnector)
+	guard := &databaseGuard{ctx: t.Context()}
+	s := &store{db: sql.OpenDB(main), allowPoolFallback: true, guard: guard,
+		rankingDB: sql.OpenDB(&guardedConnector{Connector: ranking, guard: guard, slots: make(chan struct{}, 1)})}
+	defer s.db.Close()
+	defer s.rankingDB.Close()
+	_, err := s.listGroupRankings(t.Context(), time.Time{}, "", false)
+	if main.calls.Load() != 0 || ranking.calls.Load() != 1 {
+		t.Fatalf("拨号超时后重复请求，主池 %d 次，排名池 %d 次", main.calls.Load(), ranking.calls.Load())
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "test-socket") {
+		t.Fatal("应返回脱敏的超时错误")
 	}
 }
 

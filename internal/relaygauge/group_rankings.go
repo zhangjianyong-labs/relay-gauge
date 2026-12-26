@@ -148,7 +148,7 @@ func (s *store) rankings(parent context.Context, filter rankingFilter) (groupRan
 			}
 			parent = dbtraffic.SummaryFallback.Context(parent)
 			if !errors.Is(err, errRankingPending) {
-				slog.Warn("ranking.summary_fallback", "error_type", fmt.Sprintf("%T", err))
+				slog.Warn("ranking.summary_fallback", "event", "ranking.summary_fallback", "error_type", fmt.Sprintf("%T", err))
 			}
 		}
 		return queryRankings(parent, db, filter, false)

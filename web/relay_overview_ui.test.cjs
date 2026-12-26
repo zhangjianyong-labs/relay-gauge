@@ -1505,6 +1505,30 @@ test("a minute keeps its chart snapshot when later refreshes roll it out of the 
   assert.equal(page.requested.at(-1).url.searchParams.get("as_of"), laterOverview.as_of);
 });
 
+test("分钟明细翻页沿用快照，迟到记录导致冲突后可从第一页重读", async () => {
+  const page = fixture();
+  page.setOverview(liveOverview);
+  page.setMinute({ requests: [recordedRequest], total: 11, snapshot: "original" });
+  page.showPage("overview");
+  await settle();
+  chartPoint(await openMetricAnalysis(page, "RPM"), 1).click();
+  await settle();
+  page.setMinute(Object.assign(new Error("历史数据已变化"), { status: 409 }));
+  click(page.dialog, "下一页");
+  await settle();
+  const next = page.requested.at(-1).url.searchParams;
+  assert.deepEqual([next.get("snapshot"), next.get("page")], ["original", "2"]);
+  assert.match(text(page.dialog), /记录已变化/);
+  assert.equal(requestButtons(page.dialog).length, 0);
+  page.setMinute({ requests: [recordedRequest], total: 12, snapshot: "fresh" });
+  click(page.dialog, "刷新第一页");
+  await settle();
+  assert.equal(page.requested.at(-1).refresh, true);
+  const fresh = page.requested.at(-1).url.searchParams;
+  assert.deepEqual([fresh.get("snapshot"), fresh.get("page")], [null, "1"]);
+  assert.match(text(page.dialog), /共 12 笔成功请求/);
+});
+
 test("a minute reports records committed after the chart fetched its counts", async () => {
   const page = fixture();
   page.setOverview(liveOverview);
@@ -2058,6 +2082,23 @@ test("same-turn history reads reuse a completed list but not manual refresh", as
   await settle();
   await page.controller.refreshRequests();
   assert.equal(page.reads, 3);
+});
+
+test("已完成的请求历史切回前台保留当前页，继续翻页仍沿用原快照", async () => {
+  const page = fixture();
+  page.setResponse(() => ({ requests: [knownFailure], total: 21, snapshot: "fixed" }));
+  page.showPage("requests");
+  await settle();
+  click(page.list, "下一页");
+  await settle();
+  page.background();
+  page.foreground();
+  await settle();
+  assert.equal(page.reads, 2);
+  click(page.list, "下一页");
+  await settle();
+  const q = page.requested.at(-1).url.searchParams;
+  assert.deepEqual([q.get("page"), q.get("snapshot")], ["3", "fixed"]);
 });
 
 test("隐藏时取消历史翻页，恢复时沿用原页和快照，迟到结果不覆盖新页", async () => {

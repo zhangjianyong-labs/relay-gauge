@@ -256,7 +256,7 @@ func (s *store) scheduleProbes() {
 			if probeErr != nil {
 				if probeErr != sql.ErrNoRows {
 					err = errors.Join(err, probeErr)
-					slog.Warn("egress.schedule_failed", "station", id)
+					slog.Warn("egress.schedule_failed", "event", "egress.schedule_failed", "station", id)
 				}
 				continue
 			}
@@ -271,7 +271,7 @@ func (s *store) scheduleProbes() {
 				result := p.measure(j)
 				if j.ctx.Err() == nil {
 					if err := s.finishProbe(j, result, time.Now()); err != nil {
-						slog.Warn("egress.publish_failed", "station", id)
+						slog.Warn("egress.publish_failed", "event", "egress.publish_failed", "station", id)
 						_ = s.markProbeStatus(j, "failed", "保存探测结果失败")
 					}
 				} else {

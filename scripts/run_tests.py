@@ -604,6 +604,8 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
 
 def test_environment(source, mode):
     allowed = set()
+    if mode == "accept" and source.get("RELAYGAUGE_TEST_SSE_TIMINGS") == "1":
+        allowed.add("RELAYGAUGE_TEST_SSE_TIMINGS")
     if mode not in ('quick', 'delivery'):
         allowed.update({"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES"})
     if mode == "full":

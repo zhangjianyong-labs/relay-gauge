@@ -52,6 +52,13 @@ const workScopeSQL = workGroupSQL + `
  LEFT JOIN run_detection d ON d.run_id=r.id `
 const visibleWorkSQL = `(g.active=1 OR EXISTS(SELECT 1 FROM relay_group_bindings b WHERE b.group_id=g.id))`
 
+// Summary and history must identify the same terminal works, including old
+// judgments. The changes endpoint supplies active jobs independently.
+const workHistoryHashSQL = `UNHEX(SHA2(CONCAT(r.id,':',r.status,':',IFNULL(d.judgment,'-'),':',COALESCE(d.timed_out,0)),256))`
+
+const workHistoryVersionSQL = `IF(COUNT(IF(r.status IN ('success','error'),1,NULL))=0,'empty',
+ HEX(BIT_XOR(IF(r.status IN ('success','error'),` + workHistoryHashSQL + `,NULL))))`
+
 func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, error) {
 	ids := strings.Split(q.Get("groups"), ",")
 	if len(ids) > 200 {
@@ -68,14 +75,16 @@ func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, er
 	model := q.Get("model")
 
 	// Reduce to the last success and last manual judgment per model in MySQL.
-	// A group only needs a single thumbnail, even if many models have evidence.
+	// Include older judgments in the group version before limiting the rows:
+	// a changed card need not affect the thumbnail or latest conclusion.
 	data, _ := json.Marshal(groups)
 	rows, err := db.QueryContext(ctx, `WITH ranked AS (
  SELECT r.id,r.station_id,rg.group_id,r.model,r.created_at,r.status,d.judgment,d.timed_out,
+ HEX(BIT_XOR(`+workHistoryHashSQL+`) OVER (PARTITION BY g.id)) AS history_version,
  ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model,r.status ORDER BY `+workTimeSQL+` DESC,r.id DESC) AS latest,
  ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model,r.status ORDER BY d.judgment IS NULL,`+workTimeSQL+` DESC,r.id DESC) AS judged
  `+workScopeSQL+`WHERE r.status IN ('success','error') AND `+visibleWorkSQL+` AND g.id IN (SELECT id FROM JSON_TABLE(?,'$[*]' COLUMNS(id BIGINT PATH '$')) ids))
- SELECT w.id,w.station_id,w.group_id,w.model,w.created_at,w.status,w.judgment,COALESCE(w.timed_out,0),r.station_name,rg.group_name,rg.multiplier
+ SELECT w.id,w.station_id,w.group_id,w.model,w.created_at,w.status,w.judgment,COALESCE(w.timed_out,0),r.station_name,rg.group_name,rg.multiplier,w.history_version
  FROM ranked w JOIN runs r ON r.id=w.id JOIN run_groups rg ON rg.run_id=w.id
  WHERE w.latest=1 OR (w.status='success' AND w.judgment IS NOT NULL AND w.judged=1)
  ORDER BY `+workTimeSQL+` DESC,r.id DESC`, string(data))
@@ -84,16 +93,19 @@ func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, er
 	}
 	defer rows.Close()
 	var evidence, combined []runView
+	versions := map[int64]string{}
 	seen := map[int64]bool{}
 	fallback := map[int64]runView{}
 	works := []runView{}
 	for rows.Next() {
 		var w runView
 		var timeout bool
-		if err := rows.Scan(&w.ID, &w.StationID, &w.GroupID, &w.Model, &w.CreatedAt, &w.Status, &w.Judgment, &timeout, &w.StationName, &w.GroupName, &w.Multiplier); err != nil {
+		var version string
+		if err := rows.Scan(&w.ID, &w.StationID, &w.GroupID, &w.Model, &w.CreatedAt, &w.Status, &w.Judgment, &timeout, &w.StationName, &w.GroupName, &w.Multiplier, &version); err != nil {
 			return nil, err
 		}
 		id := *w.GroupID
+		versions[id] = version
 		if w.Status == "success" {
 			evidence = append(evidence, w)
 			group := w
@@ -119,15 +131,15 @@ func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, er
 			seen[id] = true
 		}
 	}
-	return map[string]any{"runs": works, "detection_conclusions": detectionConclusions(evidence), "groups": detectionConclusions(combined)}, rows.Err()
+	return map[string]any{"runs": works, "history_versions": versions, "detection_conclusions": detectionConclusions(evidence), "groups": detectionConclusions(combined)}, rows.Err()
 }
 
 var errWorkHistoryChanged = errors.New("作品历史已变化，请重新加载。")
 
 type historyCursor struct {
-	Config, Works, Reviews int64
-	Group, ID, Ceiling     int64
-	Created                string
+	Version            string
+	Group, ID, Ceiling int64
+	Created            string
 }
 
 const cardColumns = `r.id,r.station_id,rg.group_id,r.station_name,rg.group_name,rg.multiplier,r.model,r.created_at,
@@ -159,7 +171,12 @@ func workHistory(ctx context.Context, tx *sql.Tx, q url.Values) (any, error) {
 		return nil, validationError("分组编号无效。")
 	}
 	c := historyCursor{Group: group}
-	if err := tx.QueryRowContext(ctx, `SELECT config,works,reviews FROM workbench_versions WHERE id=1`).Scan(&c.Config, &c.Works, &c.Reviews); err != nil {
+	// Read the group ceiling and version together in the page's snapshot.
+	// New active jobs cannot move into a continuation, and another group's
+	// writes cannot invalidate this cursor.
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(r.id),0),
+ `+workHistoryVersionSQL+`
+ `+workScopeSQL+` WHERE g.id=? AND `+visibleWorkSQL, group).Scan(&c.Ceiling, &c.Version); err != nil {
 		return nil, err
 	}
 	bound := ""
@@ -171,25 +188,18 @@ func workHistory(ctx context.Context, tx *sql.Tx, q url.Values) (any, error) {
 		if err != nil || q.Has("anchor") || json.Unmarshal(data, &c) != nil || c.Group != group || c.ID <= 0 || c.Ceiling < c.ID || len(c.Created) != 29 {
 			return nil, validationError("作品游标无效。")
 		}
-		if c.Config != current.Config || c.Works != current.Works || c.Reviews != current.Reviews {
+		if c.Version != current.Version {
 			return nil, errWorkHistoryChanged
 		}
 		bound = ` AND (` + workTimeSQL + `,r.id)<(?,?)`
 		args = append(args, c.Created, c.ID)
-	} else {
-		// The scheduler serializes ID allocation and commit; newer submissions
-		// cannot move into a continuation even if a node clock lags behind.
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM runs`).Scan(&c.Ceiling); err != nil {
-			return nil, err
+	} else if q.Has("anchor") {
+		anchor, err := strconv.ParseInt(q.Get("anchor"), 10, 64)
+		if err != nil || anchor <= 0 {
+			return nil, validationError("作品编号无效。")
 		}
-		if q.Has("anchor") {
-			anchor, err := strconv.ParseInt(q.Get("anchor"), 10, 64)
-			if err != nil || anchor <= 0 {
-				return nil, validationError("作品编号无效。")
-			}
-			bound = ` AND (` + workTimeSQL + `,r.id)<=(SELECT ` + workTimeSQL + `,r.id` + workScopeSQL + `WHERE r.id=? AND g.id=?)`
-			args = append(args, anchor, group)
-		}
+		bound = ` AND (` + workTimeSQL + `,r.id)<=(SELECT ` + workTimeSQL + `,r.id` + workScopeSQL + `WHERE r.id=? AND g.id=?)`
+		args = append(args, anchor, group)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+cardColumns+`,`+workTimeSQL+workScopeSQL+cardJoins+`WHERE g.id=? AND `+visibleWorkSQL+bound+` AND r.id<=? ORDER BY `+workTimeSQL+` DESC,r.id DESC LIMIT 5`, append(args, c.Ceiling)...)
 	if err != nil {
@@ -214,7 +224,7 @@ func workHistory(ctx context.Context, tx *sql.Tx, q url.Values) (any, error) {
 	if q.Has("anchor") && len(works) == 0 && rows.Err() == nil {
 		return nil, sql.ErrNoRows
 	}
-	return map[string]any{"runs": works, "cursor": cursor}, rows.Err()
+	return map[string]any{"runs": works, "cursor": cursor, "history_version": c.Version}, rows.Err()
 }
 
 func workReview(ctx context.Context, tx *sql.Tx, raw string) (any, error) {
@@ -260,13 +270,23 @@ func workReview(ctx context.Context, tx *sql.Tx, raw string) (any, error) {
 }
 
 // Membership and selector options must not depend on thumbnails from another page.
-func workFilter(ctx context.Context, db workbenchReader) (any, error) {
-	// The IDs distinguish the three result sets: no ID for models, group
-	// alone for failures, both group and station for archived entries.
-	rows, err := db.QueryContext(ctx, `SELECT group_id,NULL,'',''`+latestFailedGroupSQL+`
- UNION ALL SELECT DISTINCT NULL,NULL,r.model COLLATE utf8mb4_bin,''`+workGroupSQL+` WHERE `+visibleWorkSQL+`
+func workFilter(ctx context.Context, db workbenchReader, historyGroup string) (any, error) {
+	// The two ID columns distinguish models, failures, archived groups
+	// and the optional version of an open notification outside the rankings.
+	query := `SELECT group_id,NULL,'',''` + latestFailedGroupSQL + `
+ UNION ALL SELECT DISTINCT NULL,NULL,r.model COLLATE utf8mb4_bin,''` + workGroupSQL + ` WHERE ` + visibleWorkSQL + `
  UNION ALL SELECT g.id,g.station_id,s.name,g.name FROM station_groups g JOIN stations s ON s.id=g.station_id
- JOIN relay_group_bindings b ON b.group_id=g.id WHERE g.active=0 AND EXISTS(SELECT 1 FROM run_groups rg WHERE rg.group_id=g.id)`)
+ JOIN relay_group_bindings b ON b.group_id=g.id WHERE g.active=0 AND EXISTS(SELECT 1 FROM run_groups rg WHERE rg.group_id=g.id)`
+	var args []any
+	if historyGroup != "" {
+		id, err := strconv.ParseInt(historyGroup, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, validationError("分组编号无效。")
+		}
+		query += ` UNION ALL SELECT NULL,0,` + workHistoryVersionSQL + `,''` + workScopeSQL + ` WHERE g.id=? AND ` + visibleWorkSQL
+		args = append(args, id)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -274,6 +294,7 @@ func workFilter(ctx context.Context, db workbenchReader) (any, error) {
 	failed := []int64{}
 	models := []string{}
 	groups := []map[string]any{}
+	result := map[string]any{}
 	for rows.Next() {
 		var group, station sql.NullInt64
 		var name, label string
@@ -281,6 +302,8 @@ func workFilter(ctx context.Context, db workbenchReader) (any, error) {
 			return nil, err
 		}
 		switch {
+		case !group.Valid && station.Valid:
+			result["history_version"] = name
 		case !group.Valid:
 			models = append(models, name)
 		case !station.Valid:
@@ -290,5 +313,6 @@ func workFilter(ctx context.Context, db workbenchReader) (any, error) {
 		}
 	}
 	slices.Sort(failed)
-	return map[string]any{"failed": failed, "models": models, "archived": groups}, rows.Err()
+	result["failed"], result["models"], result["archived"] = failed, models, groups
+	return result, rows.Err()
 }

@@ -238,6 +238,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     const { pathname, searchParams: q } = new URL(path, window.location.origin);
     const ids = [...new Set(runs.map(w => w.group_id))];
     const history = id => ordered().filter(w => w.group_id === id);
+    const historyVersion = id => JSON.stringify(history(id).filter(w => !active(w)).map(w => [w.id, w.status, w.judgment]));
     const judgments = ids.map(group_id => {
       const success = history(group_id).filter(w => w.status === "success");
       return {group_id, judgment: success.find(w => w.judgment)?.judgment, pending: !success[0]?.judgment};
@@ -250,6 +251,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         return read?.promise ?? state();
       }
       case "/api/workbench/filter": return Response.json({
+        history_version: q.has("history_group") ? historyVersion(Number(q.get("history_group"))) : undefined,
         failed: judgments.filter(w => w.judgment === "fail").map(w => w.group_id), models: runs.map(w => w.model),
         archived: ids.filter(id => !groups.some(g => g.id === id)).map(id => history(id)[0]),
       });
@@ -260,12 +262,13 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
           return works.find(w => w.status === "success") || works[0];
         });
         return Response.json({runs: selected.filter(Boolean), groups: judgments.filter(w => targets.includes(w.group_id)),
+          history_versions: Object.fromEntries(targets.map(id => [id, historyVersion(id)])),
           detection_conclusions: conclusions.filter(w => targets.includes(w.group_id))});
       }
       case "/api/workbench/history": {
         const items = history(Number(q.get("group_id")));
         const offset = q.has("anchor") ? items.findIndex(w => w.id === Number(q.get("anchor"))) : Number(q.get("cursor"));
-        return Response.json({runs: items.slice(offset, offset + 4), cursor: offset + 4 < items.length ? String(offset + 4) : ""});
+        return Response.json({runs: items.slice(offset, offset + 4), history_version: historyVersion(Number(q.get("group_id"))), cursor: offset + 4 < items.length ? String(offset + 4) : ""});
       }
       case "/api/workbench/review": {
         const current = runs.find(w => w.id === Number(q.get("id")));
@@ -2488,6 +2491,84 @@ test("分组只读取当前页，游标和跨页评审不依赖全量状态，�
   page.hide();
 });
 
+test("其他组生成或评审不重读已展开的多页历史，本组旧作改判仍更新", async () => {
+  const works = Array.from({ length: 8 }, (_, i) => run(i + 1, primary));
+  const page = await openRankedGroups(works, [primary, secondary], () => rankedPage([primary, secondary]));
+  page.openRow(primary);
+  await settle();
+  const row = page.historyRow(primary);
+  row.more.click();
+  await settle();
+  assert.equal(row.cards.size, 8);
+  const start = page.requests.length;
+  const other = run(9, secondary);
+  await page.poll([...works, other]);
+  const reviewed = { ...other, judgment: "pass" };
+  await page.poll([...works, reviewed]);
+  assert.deepEqual(page.requests.slice(start).filter(path => path.startsWith("/api/workbench/history?")), []);
+  await page.poll([{ ...works[0], judgment: "fail" }, ...works.slice(1), reviewed]);
+  assert.equal(row.cards.get(1).run.judgment, "fail");
+  assert.equal(row.cards.size, 8);
+});
+
+test("刷新分组遇到新作品时，展开组只重读一次并显示新作品", async () => {
+  const page = await openRankedGroups([run(1, primary)], [primary], () => rankedPage([primary]));
+  page.openRow(primary);
+  await settle();
+  const start = page.requests.length;
+  page.updateState([run(2, primary), run(1, primary)]);
+  page.node("history-refresh").click();
+  await settle();
+  assert.ok(page.historyRow(primary).cards.has(2));
+  assert.deepEqual(page.requests.slice(start).filter(path => path.startsWith("/api/workbench/history?")),
+    ["/api/workbench/history?group_id=9"]);
+});
+
+test("刷新时历史先读到旧评审，随后返回的新摘要不能把旧作品标为已更新", async () => {
+  const work = { ...run(1, primary), judgment: "pass" };
+  const page = await openRankedGroups([work], [primary], () => rankedPage([primary]));
+  page.openRow(primary);
+  await settle();
+  const original = page.context.fetch;
+  const held = deferred();
+  page.context.fetch = async (path, options) => {
+    if (path.startsWith("/api/workbench/summary?")) await held.promise;
+    return original(path, options);
+  };
+  page.node("history-refresh").click();
+  await settle();
+  const updated = [{ ...work, judgment: "fail" }];
+  page.updateState(updated);
+  held.resolve();
+  await settle();
+  await page.poll(updated);
+  assert.equal(page.historyRow(primary).cards.get(1).run.judgment, "fail");
+});
+
+test("生成完成后摘要暂时失败，下一轮例行检查恢复终态并停止重读", async () => {
+  const page = await openRankedGroups([run(1, primary, "running")], [primary], () => rankedPage([primary]));
+  page.openRow(primary);
+  await settle();
+  const original = page.context.fetch;
+  let fail = true;
+  page.context.fetch = (path, options) => {
+    if (fail && path.startsWith("/api/workbench/summary?")) {
+      fail = false;
+      return Response.json({ error: "暂时不可用" }, { status: 503 });
+    }
+    return original(path, options);
+  };
+  const completed = [run(1, primary)];
+  await page.poll(completed, 2000);
+  assert.match(page.node("history-updated").textContent, /下次检查时重试/);
+  await page.poll(completed, 30000);
+  assert.match(page.node("history-updated").textContent, /^更新于/);
+  assert.equal(page.historyRow(primary).cards.get(1).run.status, "success");
+  const start = page.requests.length;
+  await page.poll(completed, 30000);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
 test("隐藏中止在途历史，恢复后补读；游标过期不拼接旧页", async () => {
   const history = Array.from({ length: 9 }, (_, i) => run(i + 1, primary));
   const page = await generationPage(history, [primary]);
@@ -2647,7 +2728,32 @@ test("异常通知解除不过关筛选时一次定位服务端目标页，只�
   assert.equal(page.document.activeElement.textContent, "重试");
 });
 
-test("刷新分组保持服务端页码，绕过旧缓存，不读取旧页或本地目录的作品", async () => {
+test("异常通知单独展示下架分组的历史，不能重试或改变排名", async () => {
+  const older = run(1, primary);
+  const timeout = run(2, primary, "timeout");
+  const page = await openRankedGroups([timeout, older], [{ ...primary, relay_unavailable: true }, secondary], () => rankedPage([secondary]));
+  const start = page.requests.length;
+  assert.equal(await page.context.focusGroupDetectionTarget({ ...timeout, run_id: 2 }), true);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/history?group_id=9&anchor=2"]);
+  assert.equal(page.node("history-count").textContent, "1");
+  assert.ok(!page.node("history").textContent.includes(primary.name));
+  const linked = page.node("notification-history");
+  assert.equal(linked.hidden, false);
+  assert.match(linked.textContent, /超时/);
+  assert.equal(page.historyRow(primary).cards.get(2).retry.disabled, true);
+  assert.equal(page.historyRow(primary).generate.disabled, true);
+  const beforeUpdate = page.requests.length;
+  await page.poll([timeout, older, run(3, secondary)]);
+  assert.deepEqual(page.requests.slice(beforeUpdate).filter(path => path.startsWith("/api/workbench/history?")), []);
+  assert.ok(page.historyRow(primary).cards.has(2));
+  await page.poll([timeout, { ...older, judgment: "pass" }, run(3, secondary)]);
+  assert.equal(page.historyRow(primary).cards.get(1).run.judgment, "pass");
+  page.node("history-ranking-retry").click();
+  await settle();
+  assert.equal(linked.hidden, true);
+});
+
+test("刷新分组回到第一页，绕过旧缓存，不读取旧页或本地目录的作品", async () => {
   const first = Array.from({ length: 10 }, (_, i) => ({ ...secondary, id: 100 + i }));
   const next = deferred();
   let refreshing = false;
@@ -2669,13 +2775,13 @@ test("刷新分组保持服务端页码，绕过旧缓存，不读取旧页或�
   page.node("history-refresh").click();
   await settle();
   assert.deepEqual(reads.filter(r => r.path.startsWith("/api/group-rankings?")), [
-    {path: "/api/group-rankings?period=7d&page=2&page_size=10", cache: "no-cache"},
+    {path: "/api/group-rankings?period=7d&page=1&page_size=10", cache: "no-cache"},
   ]);
   assert.ok(!reads.some(r => /summary|history/.test(r.path)));
-  next.resolve(rankedPage([secondary], 2, 11));
+  next.resolve(rankedPage(first, 1, 11));
   await settle();
-  assert.equal(page.node("history-pagination-page").textContent, "第 2 / 2 页");
-  assert.deepEqual(reads.filter(r => /summary|history/.test(r.path)).map(r => r.path), ["/api/workbench/summary?groups=10"]);
+  assert.equal(page.node("history-pagination-page").textContent, "第 1 / 2 页");
+  assert.deepEqual(reads.filter(r => /summary|history/.test(r.path)).map(r => r.path), [`/api/workbench/summary?groups=${first.map(group => group.id).join(",")}`]);
   assert.ok(reads.every(r => r.cache === "no-cache"));
 });
 

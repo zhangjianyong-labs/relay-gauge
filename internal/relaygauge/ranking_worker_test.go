@@ -16,6 +16,32 @@ import (
 	"relaygauge/internal/responses"
 )
 
+func TestGroupRankingsPublishAlreadyQueuedMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	rankingMigration(t, db, "install")
+	drainRanking(t, db)
+	s.rankingDB, s.rankingSummary = db, true
+	start := time.Now().UTC()
+	r := responses.RequestRecord{ID: "queued", GroupID: 1, GroupName: "fixture", Model: "gpt-5", Protocol: "responses",
+		Status: "success", StartedAt: start, FinishedAt: start.Add(time.Second)}
+	if err := s.recordCodexRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	// An existing event must still publish if the optional queue can no
+	// longer accept new events. Its own source markers need no second INSERT.
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("ALTER TABLE group_ranking_dirty ADD required_value INT NOT NULL"); err != nil {
+		t.Fatal(err)
+	}
+	drainRanking(t, db)
+	var published bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM group_ranking_facts WHERE request_id=?)
+		AND NOT EXISTS(SELECT 1 FROM group_ranking_dirty)`, r.ID).Scan(&published); err != nil || !published {
+		t.Fatalf("已排队终态没有完成发布: %v", err)
+	}
+}
+
 func TestGroupRankingsQueueOutageMySQL(t *testing.T) {
 	for _, fault := range []struct{ name, inject, restore string }{
 		{"missing", "RENAME TABLE group_ranking_dirty TO offline_queue", "RENAME TABLE offline_queue TO group_ranking_dirty"},

@@ -70,7 +70,17 @@ func (c *guardedConn) ResetSession(ctx context.Context) error {
 
 var errReconnectLimited = errors.New("MySQL 重连冷却中")
 
+// A driver deadline can expire before the caller's context. Retrying the
+// same read on another pool would add load and hide the timeout.
+func databaseTimeout(err error) bool {
+	var network net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout()
+}
+
 func disconnected(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || databaseTimeout(err) {
+		return false
+	}
 	var netErr *net.OpError
 	return errors.Is(err, mysql.ErrInvalidConn) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &netErr) || errors.Is(err, errReconnectLimited)
 }
@@ -103,6 +113,10 @@ func (c *guardedConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, cause
 	} else if ctx.Err() != nil {
 		return nil, ctx.Err()
+	} else if errors.Is(err, context.Canceled) {
+		return nil, context.Canceled
+	} else if databaseTimeout(err) {
+		return nil, context.DeadlineExceeded
 	} else if disconnected(err) {
 		if !time.Now().Before(c.next) {
 			c.backoff = min(8*time.Second, max(250*time.Millisecond, 2*c.backoff))

@@ -219,6 +219,25 @@ func TestCodexOverviewMinuteRequestsMySQL(t *testing.T) {
 			response.Code, len(drilldown.Requests), drilldown.Total, drilldown.Page, drilldown.PageSize, err)
 	}
 
+	t.Run("迟到的成功请求不能挤进旧快照的下一页", func(t *testing.T) {
+		path := "/api/codex/overview/minute?scope=current&minute=2026-12-10T09:15:00Z&metric=rpm&as_of=2026-12-10T09:16:00Z"
+		first := callWeb(h, httptest.NewRequest(http.MethodGet, path, nil), cookie)
+		var page struct {
+			Snapshot string `json:"snapshot"`
+		}
+		if err := json.Unmarshal(first.Body.Bytes(), &page); err != nil || first.Code != 200 {
+			t.Fatalf("首页状态 %d，错误 %v", first.Code, err)
+		}
+		next := path + "&page=2&snapshot=" + url.QueryEscape(page.Snapshot)
+		if got := callWeb(h, httptest.NewRequest(http.MethodGet, next, nil), cookie); got.Code != http.StatusOK {
+			t.Fatalf("正常翻页状态 %d", got.Code)
+		}
+		codexOverviewFixture(t, s, "late", minute, minute.Add(55*time.Second), "success", nil)
+		if got := callWeb(h, httptest.NewRequest(http.MethodGet, next, nil), cookie); got.Code != http.StatusConflict {
+			t.Fatalf("迟到记录写入后翻页状态 %d，期望 409", got.Code)
+		}
+	})
+
 	t.Run("snapshot", func(t *testing.T) {
 		minute := minute.Add(time.Hour)
 		cutoff := minute.Add(30*time.Second + 123456*time.Microsecond)
