@@ -42,6 +42,8 @@ python3 -I scripts/test_issue_check.py
 
 ## 集成基线检查
 
+已计划从 `reg` 发布到 `main` 时，先做[发布前的基线预查](#发布前的基线预查)，再冻结最后一次功能集成的提交。普通功能合入沿用下面的检查。
+
 功能 PR 不触发完整 CI。以下检查的是**已经推送到 `reg` 的基线**，不是候选提交的 CI、合并授权或分支保护。先核对仓库，将已同步的比较基线和干净候选提交分别固定为完整 SHA；保留这两个值，不在合并前重新取值覆盖原记录。
 
 ```bash
@@ -61,6 +63,26 @@ python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" -
 - PR 数据滞后、版本变化或无法核实时暂停，核对同步状态和原证据适用性后再查。只读检查不能原子锁定远端；紧接着按已授权流程合并并限制 head，分支再变须重查。合并后另用 `--ci-only` 核对实际合并提交。
 - 只有 `0` 可继续常规交付。失败时先读对应轮次、任务和失败用例，对齐相关条件做最小复现。例如升级历史测试涉及时间边界时，先运行 `./scripts/test.sh mysql-repeat TestPelicanUpgradeHistoryOnlyMySQL`，核对[环境一致性](mysql-test-environment.md#环境一致性)，不要全局改时区或反复重跑整仓。缺失、取消、跳过和无法核实都不算成功。
 - 若当前 PR 专门修复已定位的红基线，检查仍如实阻塞。由人确认失败归属、修复范围、复现和修复后证据，明确批准单次例外后才可继续；没有自动绕过选项，不适用于 `main` 分支保护。
+
+### 发布前的基线预查
+
+在最后一次功能集成前核对目标仓库和远端分支，在完整克隆中依次执行。获取失败时先解决同步问题，避免用旧快照判断。
+
+```bash
+(
+  test "$(git rev-parse --is-shallow-repository)" = false || exit 2
+  git fetch --no-tags origin \
+    refs/heads/main:refs/remotes/origin/main \
+    refs/heads/reg:refs/remotes/origin/reg || exit 2
+  git merge-base --is-ancestor origin/main origin/reg
+)
+```
+
+- 退出 `0` 表示 `reg` 已包含本次获取的 `main`。继续正常集成。
+- 退出 `1` 表示尚未包含。用 `git log --oneline origin/reg..origin/main` 核对缺少的提交。若已获授权且范围相符，可在最后一次功能集成中带入缺少的基线，重新冻结实际候选并核验。存在额外业务变化时先核对影响和授权范围。
+- 其他退出码或历史不完整时，先查明原因，再判断祖先关系。
+
+创建发布 PR 前和合并前都要复核最新两端的提交。若 `main` 再次前进，重新判断是否需要同步。即使文件树相同，新 `reg` 提交也须使用自身的 CI。按[持续集成](test-framework.md#持续集成)核对五项必需检查。预查不授予推送、合并或部署权限。
 
 ## 单次例外记录
 

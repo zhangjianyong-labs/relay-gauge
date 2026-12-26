@@ -1,9 +1,10 @@
 # 项目知识索引
 
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
-- docs/test-environment.md — 选择本机回归、浏览器验收和临时工作台调试入口，核对外部访问与在线价格授权边界。
+- CODING_STANDARDS.md — 审查数据库读写、异常回退和后台任务时，对照交互变化与业务一致性。
+- docs/test-environment.md — 选择本机回归、浏览器验收和临时工作台调试入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
-- docs/test-framework.md — 核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
+- docs/test-framework.md — 区分业务回归与性能实验，核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
 - .trellis/spec/guides/delivery-assurance.md — 核对工程交付保障（二）B1–B4 的预检、验收证据、重型回归协调与隔离诊断范围、职责和交付门禁。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
 - docs/pelican-acceptance.md — 复核按组合自动检测、评审、质量选路与恢复的 26 项验收证据及外部送达边界。
@@ -22,13 +23,13 @@
 - .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
 - docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
 - docs/mysql-test-environment.md — 查询隔离 MySQL 的时区与绑定模式、介质、故障码、单用例复跑和清理规则。
-- .trellis/research/db-traffic-baseline.md — 核对数据库流量测量与归因、实施顺序与总体验收、后台调度时限、工作台读路径验收和连接层优化边界。
+- .trellis/research/db-traffic-baseline.md — 核对个人使用规模、数据库优化验收范围、历史流量测量与归因、后台调度时限、工作台读路径验收和连接层优化边界。
 - docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
 - docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态及升级目标。
 - docs/billing-upgrade.md — 仅估算安全版本的留存、逐节点部署与回滚。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
-- docs/issue-check.md — 核对父子工单清单、关单前后联合检查、独立合并后 CI 验收，以及批量交付的预览、授权与中断恢复。
+- docs/issue-check.md — 预查发布基线，核对父子工单清单、关单前后联合检查、独立合并后 CI 验收，以及批量交付的预览、授权与中断恢复。
 - docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
 - .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
 - .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。

@@ -41,6 +41,21 @@
 
 临时 MySQL 优先使用 tmpfs，不可用时自动选择本轮私有磁盘临时目录；`disk` 强制私有磁盘。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
 
+### 业务回归与性能实验
+
+制定优化规格时，先写清业务结果、不能破坏的行为和可通过调用路径核对的变化。按[个人使用规模](../.trellis/research/db-traffic-baseline.md#当前结论)选择场景。默认按上面的分工做相关业务回归，数据库优化再按[数据库交互](../CODING_STANDARDS.md#数据库交互)对照读写。结果正确、路径变化有证据且相关风险已覆盖，就结束该项验证。需求收缩时同步[调整后台任务](test-environment.md#需求变化时调整任务)。
+
+性能实验单列。用户明确要求量化，或有具体问题需要定位时，先写明要回答的问题和停止条件，再选能回答它的最小实验。原规格中的数字不会自动成为新任务的验收条件。
+
+| 需要回答的问题 | 按需选择 |
+| --- | --- |
+| 历史数据增多后哪条查询变慢 | 复现相关分页或统计，按需扩大数据量 |
+| 负载增长或尾延迟异常出现在哪个环节 | 对相关路径做并发或 P95 对照 |
+| 是否调整连接池、压缩配置 | 只对照准备改变的策略，核对收益和故障回退 |
+| 需要量化 SQL 频率或流量降幅 | 用[隔离流量对照](db-traffic.md)核对等价工作量与采样覆盖 |
+
+保留 `full` 中的计量校准和 [CI](#持续集成) 按改动触发的流量短窗。短窗核对采集与报告流程，业务通过或短窗成功都不能证明性能达标。线上采集需另行授权。
+
 ## 单一入口的职责
 
 `scripts/test.sh` 是统一入口，`scripts/run_tests.py` 负责范围选择、隔离环境、子进程编排、结果汇总和退出状态。Node 测试由 `node --test` 执行，Go 测试以 JSON 流读取状态和耗时。Go 测试通过 `newTestDatabase` 管理随机库、账号和清理。
@@ -180,7 +195,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 `reg` 先集成、后验证，`main` 合并前必须通过验证。区分 GitHub 实际触发条件与本机交付检查：
 
 - **功能 PR → `reg`**：GitHub 不在功能 PR 上运行完整测试，合并或直接推送更新 `reg` 后才触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。红色结果不会自动阻止 GitHub 接受后续合入。代理交付时，正式验收前及合并前按[集成基线检查](issue-check.md#集成基线检查)核对现有 `reg`，非绿先暂停定位；修复红基线需要单次人工确认。基线通过不证明候选提交通过。
-- **`reg` → `main`**：PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
+- **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
 `Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
 
