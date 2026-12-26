@@ -17,13 +17,16 @@
 | 仅检查本轮依赖 | `./scripts/test.sh affected --preflight` | 命中浏览器时启动 Chromium 空白页后关闭；不运行测试或启动数据库 |
 | [真实 CLI 窄测](codex-cli.md#开发复验) | `./scripts/test.sh cli-smoke` | 指定 `RELAYGAUGE_TEST_CODEX`，只用本机模拟上游，不启动数据库或浏览器 |
 | 复现 CI 的全部 Python 交付保障专项 | `./scripts/test.sh delivery` | 不启动数据库或浏览器，不执行 CI 的提交范围扫描 |
-| [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic --smoke` | 工作区短窗只检查流程；另见[失败诊断与低资源复现](db-traffic.md#失败诊断与低资源复现)。去掉 `--smoke` 从冻结提交回放，支持[断点恢复与报告核验](db-traffic.md#中断恢复与核验)；正式验收须加 `--formal` 并从头执行 |
+| [数据库流量](db-traffic.md) | `./scripts/test.sh db-traffic --smoke` | 工作区短窗只检查流程；另见[失败诊断与低资源复现](db-traffic.md#失败诊断与低资源复现)。去掉 `--smoke` 从冻结提交回放，支持[断点恢复与报告核验](db-traffic.md#中断恢复与核验)；正式总体验收须加 `--formal` 并从头执行 |
+| [页面专项](db-traffic.md#页面专项) | `./scripts/test.sh db-traffic --views --smoke --report "$OUT/views-smoke.json"` | 单独配对四个页面场景，按 `--views` 核验，不计入整体加权。`OUT` 指向仓库外私有目录 |
+| [单次读取矩阵](db-traffic-reads.md) | `./scripts/test.sh db-traffic --reads --smoke --report "$OUT/reads-smoke.json"` | 当前构建，按 `--reads` 核验，不接受基线或断点。使用新报告名，不替代正式验收 |
+| [连接策略对照](db-traffic-pools.md) | `./scripts/test.sh db-traffic --pools --smoke --report "$OUT/pools-smoke.json"` | 当前构建，按 `--pools` 核验；证据完整不等于放行新策略 |
 | [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断) | `./scripts/test.sh mysql-repeat TestDBTrafficMySQL --count 5` | 单包精确名称，默认首次失败即停，`--statistics` 仅在普通失败且隔离完好时继续；不接受 `--formal` |
 | 快速反馈 | `./scripts/test.sh quick` | Node 和无需测试库的 Go 用例，不启动浏览器 |
 | 本机高风险全量回归 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
 | 磁盘持久化专项 | `./scripts/test.sh disk` | 与 `full` 相同的 Node/Go 集合，强制私有磁盘临时 MySQL；仅在需要验证落盘语义或介质对照时运行 |
 | 并发竞态专项 | `./scripts/test.sh race` | `internal/relaygauge` 整包启用 Go Race Detector，并使用私有临时 MySQL；不替代全仓回归 |
-| 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理 |
+| 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理。双窗口 SSE 默认核对一轮开始、进度和结束事件及节点切换。只有显式设置 `RELAYGAUGE_TEST_SSE_TIMINGS=1` 时才追加延迟采样和判断，共 20 轮 |
 | 手动检查或调试 | `./scripts/test.sh serve` | 保持临时工作台运行，手动打开页面，不算自动验收通过 |
 
 普通需求本机以 `affected` 为默认；选测通过且覆盖改动风险时，通常无需再运行 `full`。测试编排或基础设施、跨领域大改、数据库或并发核心逻辑，以及选测范围无法确认时，本机再运行 `full`。推送到 `reg` 后由 [CI](test-framework.md#持续集成) 异步执行完整 Node、Go、MySQL 回归和浏览器验收；失败时按失败项本机复现。合入 `main` 前须包含最新基线并通过当前提交的必需检查。
