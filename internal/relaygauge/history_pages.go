@@ -52,6 +52,7 @@ type HistoryPage struct {
 // Deliberately separate wire projection: never cache diagnostics, upstream
 // identifiers, price provenance or other single-request details.
 type requestSummary struct {
+	endpointHistory
 	ID                      string             `json:"id"`
 	Protocol                *string            `json:"protocol"`
 	Model                   string             `json:"model"`
@@ -87,8 +88,8 @@ func queryRequestSummaries(ctx context.Context, tx *sql.Tx, ids string, args ...
  e.mode,e.proxy_name,DATE_FORMAT(r.started_at,'%Y-%m-%dT%H:%i:%s.%fZ'),(`+codexRequestFirstByte+`)/1000e0,(`+codexRequestDuration+`)/1000e0,
  d.input_tokens,d.output_tokens,d.cached_tokens,
  COALESCE(u.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END),
- COALESCE(u.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END),`+historyAmountSQL+`,fees.currency,fees.estimate_reason,`+codexRequestStatus+historyJoins+`
- JOIN (`+ids+`) page ON page.id=r.id`+codexInterruptionJoin+historyCostsSQL+`
+ COALESCE(u.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END),`+historyAmountSQL+`,fees.currency,fees.estimate_reason,`+codexRequestStatus+`,`+requestEndpointFields+historyJoins+`
+ JOIN (`+ids+`) page ON page.id=r.id`+codexInterruptionJoin+historyCostsSQL+requestEndpointJoins+`
  LEFT JOIN codex_relay_request_reasoning x ON x.request_id=r.id
  LEFT JOIN codex_relay_request_egress e ON e.request_id=r.id
  LEFT JOIN codex_relay_request_usage u ON u.request_id=r.id`+codexRequestOrder, args...)
@@ -100,7 +101,7 @@ func queryRequestSummaries(ctx context.Context, tx *sql.Tx, ids string, args ...
 	for rows.Next() {
 		item := requestSummary{Summary: true}
 		var money codexRequestMoney
-		if err := rows.Scan(&item.ID, &item.Protocol, &item.Model, &item.ReasoningEffort, &item.ReasoningEffortRecorded, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.EgressMode, &item.ProxyName, &item.StartedAt, &item.FirstByteMS, &item.DurationMS, &item.InputTokens, &item.OutputTokens, &item.CachedTokens, &item.InputStatus, &item.CachedStatus, &money.Amount, &money.Currency, &money.Reason, &item.Status); err != nil {
+		if err := item.scanRequest(rows, &item.ID, &item.Protocol, &item.Model, &item.ReasoningEffort, &item.ReasoningEffortRecorded, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.EgressMode, &item.ProxyName, &item.StartedAt, &item.FirstByteMS, &item.DurationMS, &item.InputTokens, &item.OutputTokens, &item.CachedTokens, &item.InputStatus, &item.CachedStatus, &money.Amount, &money.Currency, &money.Reason, &item.Status); err != nil {
 			return nil, err
 		}
 		if money.Amount != nil || money.Currency != nil || money.Reason != nil {

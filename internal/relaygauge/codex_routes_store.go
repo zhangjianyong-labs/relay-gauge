@@ -95,7 +95,7 @@ func (s *store) deleteResponsesRoute(model string) error {
 	if err := validateGPTModel(model); err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		data, err := lockCodexModelRoutes(ctx, tx)
 		if err != nil || data == nil {
 			return err
@@ -104,11 +104,19 @@ func (s *store) deleteResponsesRoute(model string) error {
 		if err != nil {
 			return err
 		}
+		previous := channels[model]
 		delete(channels, model)
 		if err := writeCodexRouteChannels(ctx, tx, channels); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "DELETE FROM codex_model_route_health WHERE model = ?", model)
-		return err
+		if err != nil {
+			return err
+		}
+		return invalidateProbeDemand(ctx, tx, previous, nil)
 	})
+	if err == nil {
+		s.probes.invalidate(false)
+	}
+	return err
 }

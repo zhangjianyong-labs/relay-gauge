@@ -210,6 +210,7 @@ func (s *relayService) claimBrowserSync(input relaySyncBrowserClaim) (map[string
 		return nil, validationError("浏览器更新限流状态无效。")
 	}
 	var task any
+	var first relayConnection
 	var cooldown *relaySyncCooldown
 	err := s.changeBrowserSyncJob(input.JobID, input.Owner, func(job *relaySyncJob) error {
 		job.expireBrowserWork(job.now())
@@ -246,6 +247,9 @@ func (s *relayService) claimBrowserSync(input relaySyncBrowserClaim) (map[string
 				cooldown = nil
 			}
 			job.startBrowserWork(work, relaySyncBrowserLease)
+			if work.owner == "" {
+				first = work.connection
+			}
 			work.owner = input.Owner
 			task = work.task
 			return nil
@@ -270,6 +274,11 @@ func (s *relayService) claimBrowserSync(input relaySyncBrowserClaim) (map[string
 		}
 		return nil
 	})
+	if err == nil && first.StationID != 0 && s.db != nil {
+		if active, _ := s.db.discoveryActive(s.db.ctx); active {
+			s.syncDiscovery(s.db.ctx, first, nil)
+		}
+	}
 	result := map[string]any{"task": task}
 	if cooldown != nil {
 		result["cooldown"] = cooldown

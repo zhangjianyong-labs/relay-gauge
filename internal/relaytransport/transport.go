@@ -179,19 +179,9 @@ func dialPublicRelay(ctx context.Context, network, address string, resolve func(
 		return nil, ErrAddress
 	}
 	// The same addresses that pass the check are passed as literals to the dialer.
-	addresses := []netip.Addr{}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		addresses = append(addresses, ip)
-	} else {
-		addresses, err = resolve(ctx, "ip", strings.TrimSuffix(host, ".")+".")
-		if err != nil || len(addresses) == 0 {
-			return nil, ErrUnavailable
-		}
-	}
-	for _, ip := range addresses {
-		if !publicIP(ip) {
-			return nil, ErrAddress
-		}
+	addresses, err := resolvePublicTarget(ctx, host, resolve, net.InterfaceAddrs)
+	if err != nil {
+		return nil, err
 	}
 	for _, ip := range addresses {
 		conn, err := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
@@ -200,6 +190,61 @@ func dialPublicRelay(ctx context.Context, network, address string, resolve func(
 		}
 	}
 	return nil, ErrUnavailable
+}
+
+// CheckPublicTarget checks the host of a syntactically valid public URL without dialing it.
+func CheckPublicTarget(ctx context.Context, host string) error {
+	_, err := resolvePublicTarget(ctx, host, net.DefaultResolver.LookupNetIP, net.InterfaceAddrs)
+	return err
+}
+
+func resolvePublicTarget(ctx context.Context, host string,
+	lookup func(context.Context, string, string) ([]netip.Addr, error),
+	interfaceAddrs func() ([]net.Addr, error),
+) ([]netip.Addr, error) {
+	host = strings.TrimSuffix(host, ".")
+	ip, err := netip.ParseAddr(host)
+	addresses := []netip.Addr{ip}
+	if err != nil {
+		addresses, err = lookup(ctx, "ip", host+".")
+		if err != nil || len(addresses) == 0 {
+			return nil, ErrUnavailable
+		}
+	}
+	targets := make(map[netip.Addr]struct{}, len(addresses))
+	for _, ip := range addresses {
+		if !ip.IsValid() {
+			return nil, ErrUnavailable
+		}
+		if !publicIP(ip) {
+			return nil, ErrAddress
+		}
+		targets[ip.Unmap()] = struct{}{}
+	}
+	local, err := interfaceAddrs()
+	if err != nil || len(local) == 0 {
+		return nil, ErrUnavailable
+	}
+	for _, addr := range local {
+		// Compare the assigned address, not its entire subnet.
+		var ip net.IP
+		switch a := addr.(type) {
+		case *net.IPNet:
+			ip = a.IP
+		case *net.IPAddr:
+			ip = a.IP
+		default:
+			return nil, ErrUnavailable
+		}
+		assigned, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			return nil, ErrUnavailable
+		}
+		if _, found := targets[assigned.Unmap()]; found {
+			return nil, ErrAddress
+		}
+	}
+	return addresses, nil
 }
 
 var ipv6Global = netip.MustParsePrefix("2000::/3")

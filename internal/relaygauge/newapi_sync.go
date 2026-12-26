@@ -99,6 +99,20 @@ func (r *accessRun) execute() error {
 	if current.Revision != r.conn.Revision || current.Provider != r.conn.Provider || !supportsAccess(current.Provider) {
 		return relayConnectionChanged
 	}
+	active, err := r.db.discoveryActive(ctx)
+	if err != nil {
+		return err
+	}
+	if active {
+		r.syncDiscovery(ctx, current, nil)
+		review, err := r.db.reviewImport(ctx, current, r.conn.EndpointApproval)
+		if err != nil {
+			return err
+		}
+		if review != nil {
+			return pausedEndpointImport
+		}
+	}
 	issue := ""
 	r.session, issue, err = r.db.personalSession(ctx, current)
 	if err != nil {
@@ -188,7 +202,7 @@ func (r *accessRun) sync(ctx context.Context) error {
 	if !ok {
 		return relayConnectionChanged
 	}
-	r.input = browserRelayRequest{site: site, SiteID: site.id, StationOwner: "server", Mode: "work", personal: true, AccountID: c.AccountID, OfficialAccountID: uid, StationName: c.Name, Groups: []browserRelayGroup{}}
+	r.input = browserRelayRequest{EndpointApproval: c.EndpointApproval, site: site, SiteID: site.id, StationOwner: "server", Mode: "work", personal: true, AccountID: c.AccountID, OfficialAccountID: uid, StationName: c.Name, Groups: []browserRelayGroup{}}
 	groups, err := r.api.Groups(ctx, r.session)
 	if err != nil {
 		return err
@@ -509,6 +523,9 @@ func (r *accessRun) saveGroup(ctx context.Context, g browserRelayGroup, key *bro
 			return err
 		}
 		r.conn.StationID = current.StationID
+		if active, _ := r.db.discoveryActive(ctx); active {
+			r.syncDiscovery(ctx, current, nil)
+		}
 	}
 	result.Models = nil
 	result.Key = nil

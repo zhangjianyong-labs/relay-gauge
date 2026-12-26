@@ -73,6 +73,7 @@ function browser({ extension, backend = async () => ({ results: [] }), resumed, 
     }),
     syncStation: (stationID, force) => window.relaygaugeSyncRelayStation(stationID, force),
     readQuotes: window.relaygaugeReadQuotes,
+    discovery: window.relaygaugeEndpointDiscovery,
     detectVersion: window.relaygaugeDetectExtension,
     supportsParallel: window.relaygaugeSupportsParallelBatch,
     authorize: window.relaygaugeOpenAuthorization, extensionCalls, backendCalls, stationCalls, progressCalls, nodes,
@@ -2049,4 +2050,108 @@ test("current group is one-based and paused row resumes only its station", async
   assert.equal(cells()[0].children[0].textContent, "同步中 4/21");
   assert.equal(button().textContent, "同步中");
   assert.equal(button().disabled, true);
+});
+
+test("manual endpoint discovery uses public data first and does not sync or request keys", async () => {
+  const app = browser({ extension: () => assert.fail("no extension required"), backend(path, data) {
+    assert.equal(path, "/api/endpoint-discovery");
+    assert.equal(data.station_id, 8);
+    return data.action === "status" ? { status: "unknown" } : { status: "single", pending: 1, source: "public:api_base_url" };
+  } });
+  const box = node();
+  let refreshed = 0;
+  await app.discovery(box, { id: 8 }, () => refreshed++, []);
+  const find = (el, text) => el.textContent === text ? el : el.children?.map(c => find(c, text)).find(Boolean);
+  await find(box, "发现端点").listeners.click();
+  assert.deepEqual(app.backendCalls.map(c => c.data.action), ["status", "discover"]);
+  assert.equal(refreshed, 1);
+});
+
+test("Sub2API sync negotiates endpoint evidence without treating old extensions as empty inventories", async () => {
+  const site = { ...task, site_id: "sub2api" };
+  for (const capable of [false, true]) {
+    const app = browser({ extension(m) {
+      if (m.action === "hello") return { ...extension(m), endpoint_discovery: capable };
+      if (m.action === "batch_open") return { ...extension(m), site_id: site.site_id };
+      if (m.action === "list") return listing({ site_id: site.site_id,
+        endpoint_discovery: { source: "api_base_url", gateway: "https://other.example", complete: true } });
+      return extension(m);
+    }, backend: () => ({ results: [{ group_id: group.id, ok: true }] }) });
+    await app.run(undefined, site);
+    assert.equal(app.extensionCalls.find(m => m.action === "list").endpoint_discovery, capable || undefined);
+    const evidence = app.backendCalls.find(c => c.path.endsWith("prepare")).data.endpoint_discovery;
+    assert.equal(evidence?.gateway, capable ? "https://other.example" : undefined);
+    assert.equal(evidence?.complete, undefined);
+  }
+});
+
+test("first token import waits for explicit approval of the concrete gateway", async () => {
+  const review = { name: "合成站", origin, connection_id: 9, revision: 1, base_url: "https://gateway.example/v1" };
+  const app = browser({ extension, backend: (_, data) => data.endpoint_approval ? {} : { endpoint_review: review } });
+  const method = app.nodes.get("relay-import-method");
+  method.value = "personal";
+  method.listeners.change();
+  app.nodes.get("browser-relay-address").value = origin;
+  app.nodes.get("relay-access-token").value = "nap_fixture";
+  const pending = app.nodes.get("browser-relay-address-form").listeners.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
+  const dialog = app.nodes.get("relay-endpoint-review");
+  assert.equal(dialog.open, true);
+  assert.equal(app.nodes.get("relay-endpoint-address").textContent, review.base_url);
+  const check = app.nodes.get("relay-endpoint-agree");
+  assert.equal(check.checked, false);
+  assert.equal(app.backendCalls.length, 1);
+  check.checked = true;
+  dialog.returnValue = "approve";
+  dialog.close();
+  await pending;
+  assert.equal(app.backendCalls[1].data.endpoint_approval, review);
+});
+
+test("declining approval with a legacy extension pauses the whole import before any Key is prepared", async () => {
+  const app = browser({ extension(message) {
+    if (message.action === "open") return { ok: true, site_id: task.site_id, origin, session: "new-session" };
+    if (message.action === "list") return listing({ groups: [group, { ...group, id: "second", name: "第二组" }] });
+    if (message.action === "close") return { ok: true };
+    return extension(message);
+  }, backend(path) {
+    if (path.endsWith("/discover")) return { status: "supported", site_id: task.site_id, origin, gateway: origin, proof: "fixture-proof" };
+    assert.ok(path.endsWith("/prepare"));
+    return { endpoint_review: { origin, name: "合成站", base_url: origin + "/v1" } };
+  } });
+  app.nodes.get("browser-relay-address").value = origin;
+  app.nodes.get("browser-relay-address-form").listeners.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
+  const dialog = app.nodes.get("relay-endpoint-review");
+  assert.equal(dialog.open, true);
+  dialog.close();
+  await new Promise(setImmediate);
+  assert.equal(app.backendCalls.filter(c => c.path.endsWith("prepare")).length, 1);
+  assert.equal(app.extensionCalls.some(c => c.action === "prepare"), false);
+  assert.match(app.nodes.get("browser-relay-message").textContent, /导入已暂停/);
+});
+
+test("manual discovery tells older extension users how to proceed without requesting a session", async () => {
+  const app = browser({ extension, backend: () => ({ status: "unsupported", origin }) });
+  const box = node();
+  await app.discovery(box, { id: 7 }, () => assert.fail("no evidence to save"));
+  const [, controls, note] = box.children[0].children;
+  await controls.children[1].listeners.click();
+  assert.match(note.textContent, /升级.*公开配置/);
+  assert.deepEqual(app.extensionCalls.map(m => m.action), ["hello"]);
+});
+
+test("retrying an unfinished token import rechecks the gateway before queueing", async () => {
+  const calls = [];
+  const review = { name: "合成站", origin, base_url: origin + "/v1" };
+  const app = controller({ initial: { status: "idle" }, request: async (path, data) => {
+    if (!path.endsWith("/sync")) return { status: "idle" };
+    calls.push(data);
+    return data.endpoint_approval ? {} : { endpoint_review: review };
+  } });
+  vm.runInContext(appSource.slice(appSource.indexOf("async function changePersonalAccess"), appSource.indexOf("function openStationForm(")), app.context);
+  app.window.relaygaugeApproveEndpoint = async item => item;
+  await app.context.changePersonalAccess("sync", { connection_id: 42 });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].endpoint_approval, review);
 });

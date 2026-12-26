@@ -277,6 +277,15 @@
     return revealSub2APIKey(token, groups, userID, recovered[0].id, message);
   }
 
+  function endpointEvidence(settings) {
+    const source = "api_base_url";
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return { source, failed: true };
+    const gateway = settings.api_base_url;
+    if (gateway == null || gateway === "") return { source };
+    if (!siteText(gateway, 2048) || !/^https:\/\/[^?#@\\\s]+$/i.test(gateway)) return { source, failed: true };
+    return { source, gateway };
+  }
+
   async function operateSub2API(message) {
     operationID = message.operation_id;
     globalThis.relaygaugeRequestControl?.begin(operationID,
@@ -289,6 +298,11 @@
       if (!officialID(user.id)) fail("site_incompatible");
       const account = await accountIdentity("sub2api", String(user.id), user.id);
       globalThis.relaygaugeRequestControl?.bindAccount(String(user.id));
+      if (message.action === "discover_endpoints") {
+        const settings = await request("/api/v1/settings/public").catch(() => null);
+        assertSub2APISession(token);
+        return { ok: true, ...account, endpoint_discovery: endpointEvidence(settings) };
+      }
       const listing = message.action === "list" || message.quote_only;
       if (!listing && (account.account_id !== message.account_id || account.official_account_id !== message.official_account_id)) {
         fail("account_changed");
@@ -309,6 +323,7 @@
       assertSub2APISession(token);
       const stationName = typeof settings?.site_name === "string" ? settings.site_name.trim() : "";
       return { ok: true, ...account, station_name: stationName, groups: [...groups.values()], keys, blocked_groups: blocked,
+        ...(message.endpoint_discovery === true && !message.quote_only ? { endpoint_discovery: endpointEvidence(settings) } : {}),
         ...(message.batch ? { catalog_complete: true, present_groups: present } : {}) };
     } catch (error) {
       fail(error?.message, error?.stage || stage);
@@ -383,7 +398,8 @@
         (message.recovery_only === undefined || typeof message.recovery_only === "boolean") && message.secret === undefined
       : accountPattern.test(message.account_id) && typeof message.group_id === "string" && message.group_id &&
         message.group_id.length <= 200 && typeof message.secret === "string" && /^sk-[0-9a-f]{64}$/.test(message.secret);
-    if (message.origin !== origin || !validSite || !["list", "prepare"].includes(message.action) ||
+    if (message.origin !== origin || !validSite ||
+        (!["list", "prepare"].includes(message.action) && !(generic && message.action === "discover_endpoints")) ||
         (message.action === "prepare" && (typeof message.account_id !== "string" || !validPrepare() ||
           typeof message.name !== "string" || message.name.length > 110 || !keyName.test(message.name)))) {
       respond({ ok: false, code: "invalid_request" });

@@ -25,20 +25,21 @@ type relaySelection struct {
 }
 
 type relayRequest struct {
-	State        string           `json:"state"`
-	ConnectionID int64            `json:"connection_id"`
-	StationID    int64            `json:"station_id"`
-	StationName  string           `json:"station_name"`
-	Platform     string           `json:"platform"`
-	BaseURL      string           `json:"base_url"`
-	Username     string           `json:"username"`
-	Password     string           `json:"password"`
-	ChallengeID  string           `json:"challenge_id"`
-	Code         string           `json:"code"`
-	Refresh      bool             `json:"refresh"`
-	GroupID      string           `json:"group_id"`
-	KeyID        string           `json:"key_id"`
-	Groups       []relaySelection `json:"groups"`
+	EndpointApproval *endpointApproval `json:"endpoint_approval,omitempty"`
+	State            string            `json:"state"`
+	ConnectionID     int64             `json:"connection_id"`
+	StationID        int64             `json:"station_id"`
+	StationName      string            `json:"station_name"`
+	Platform         string            `json:"platform"`
+	BaseURL          string            `json:"base_url"`
+	Username         string            `json:"username"`
+	Password         string            `json:"password"`
+	ChallengeID      string            `json:"challenge_id"`
+	Code             string            `json:"code"`
+	Refresh          bool              `json:"refresh"`
+	GroupID          string            `json:"group_id"`
+	KeyID            string            `json:"key_id"`
+	Groups           []relaySelection  `json:"groups"`
 }
 
 type relayChallenge struct {
@@ -49,6 +50,7 @@ type relayChallenge struct {
 }
 
 type relayService struct {
+	inventory        func(context.Context, string) gatewayInventory
 	browserStationMu sync.Mutex
 	browserStations  map[browserStationKey]*browserStationLease
 	oauth            *relayOAuth
@@ -108,9 +110,7 @@ func (s *relayService) protocolFor(platform, gateway string, stationID int64) (r
 	return relayprotocol.New(platform, gateway, transport)
 }
 
-// Protocol and station synchronization have no selected-model context, so
-// they deliberately use direct egress. Explicit model-list refreshes enter
-// through /api/models and resolve the station route separately.
+// Panel management is direct. Group catalogs resolve their own route.
 func (s *relayService) relayTransport(int64) (http.RoundTripper, error) {
 	return safeRelayTransport, nil
 }

@@ -169,6 +169,9 @@ func (s *store) prepareAutoPelicanRetry(task runTask) bool {
 			allowed = false
 			return nil
 		}
+		if err := s.recheckPelican(ctx, tx, task); err != nil {
+			return err
+		}
 		return clearGenerationProgress(ctx, tx, task.id)
 	})
 	return err == nil && allowed && s.ctx.Err() == nil

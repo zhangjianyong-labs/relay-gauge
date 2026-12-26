@@ -2,11 +2,15 @@ package relaygauge
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"time"
+
+	"relaygauge/internal/relaytransport"
 )
 
 const (
@@ -63,8 +67,10 @@ func routeJudgments(ctx context.Context, tx *sql.Tx, model string) (map[detectio
 const unavailableEgressSQL = `COALESCE(e.blocked,0) OR (COALESCE(e.current_proxy_node_id,'')<>'' AND COALESCE(n.available,0)=0)`
 
 type routeAccess struct {
-	models []string
-	apiKey string
+	models     []string
+	apiKey     string
+	credential [sha256.Size]byte
+	egress     egressSnapshot
 }
 
 func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, groups []int64, judgments map[detectionTarget]detectionConclusion) ([]responsesRouteGroup, error) {
@@ -78,7 +84,7 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT saved.group_id, COALESCE(s.id,0), COALESCE(s.name,''),
 		COALESCE(g.name,''), h.frozen_until, COALESCE(h.freeze_reason,''), o.expires_at, k.ciphertext, m.models_json,
-		`+unavailableEgressSQL+`
+		`+unavailableEgressSQL+`, (SELECT phase IN ('active','frozen') FROM endpoint_migration WHERE id=1)
 		FROM JSON_TABLE(?, '$[*]' COLUMNS (pos FOR ORDINALITY, group_id BIGINT PATH '$')) saved
 		LEFT JOIN station_groups g ON g.id=saved.group_id
 		LEFT JOIN stations s ON s.id=g.station_id
@@ -95,6 +101,7 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 	}
 	defer rows.Close()
 	channels := make([]responsesRouteGroup, 0, len(groups))
+	var active bool
 	now := time.Now()
 	for rows.Next() {
 		channel := responsesRouteGroup{Position: len(channels) + 1, Status: "unavailable"}
@@ -102,7 +109,7 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 		var blocked bool
 		var sealed, cached []byte
 		if err := rows.Scan(&channel.GroupID, &channel.StationID, &channel.StationName, &channel.GroupName,
-			&frozen, &channel.FreezeReason, &override, &sealed, &cached, &blocked); err != nil {
+			&frozen, &channel.FreezeReason, &override, &sealed, &cached, &blocked, &active); err != nil {
 			return nil, err
 		}
 		if override.Valid {
@@ -124,14 +131,43 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 					if blocked {
 						channel.Status = "egress_unavailable"
 					} else if access != nil {
-						access[channel.GroupID] = routeAccess{models: models, apiKey: key}
+						access[channel.GroupID] = routeAccess{models: models, apiKey: key, credential: sha256.Sum256(sealed)}
 					}
 				}
 			}
 		}
 		channels = append(channels, channel)
 	}
-	return channels, rows.Err()
+	if err := rows.Err(); err != nil || !active {
+		return channels, err
+	}
+	// Authorization is station-wide. Resolve once per station after closing
+	// the result set, before applying cross-station quality or priority rules.
+	checked := make(map[int64]egressSnapshot)
+	for i, c := range channels {
+		if c.Status != "available" {
+			continue
+		}
+		snap, ok := checked[c.StationID]
+		if !ok {
+			snap, err = s.siteEgressNode(ctx, tx, c.StationID)
+			if errors.Is(err, relaytransport.ErrNoRoute) {
+				snap = egressSnapshot{}
+			} else if err != nil {
+				return nil, err
+			}
+			checked[c.StationID] = snap
+		}
+		if snap.endpointID == 0 || !snap.allowsModel(c.GroupID, model) {
+			channels[i].Status = "egress_unavailable"
+			delete(access, c.GroupID)
+		} else if access != nil {
+			entry := access[c.GroupID]
+			entry.egress = snap
+			access[c.GroupID] = entry
+		}
+	}
+	return channels, nil
 }
 
 func chooseCodexRoute(channels []responsesRouteGroup, policy string) (responsesRouteGroup, string) {

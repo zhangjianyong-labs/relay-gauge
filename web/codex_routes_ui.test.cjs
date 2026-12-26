@@ -129,7 +129,7 @@ class Option extends Element {
 
 async function routePage({
   initialRoutes = {}, initialKeyID = "key-id", failRead = false, rankingOverrides = {},
-  quality, recovery,
+  quality, recovery, jointSite,
   sidebarStorage = new Map(), sidebarMobile = false,
 } = {}) {
   const document = new Element("document");
@@ -245,7 +245,7 @@ async function routePage({
             outletMode = input.mode === "stop" ? "direct" : input.mode;
           }
           return Response.json({node:"fixture", nodes:[], sites:state.stations.map(s => ({station_id:s.id,
-            station_name:s.name, mode:s.id === 2 ? outletMode : "direct", current:"direct",config_version:0,routes:{}}))});
+            station_name:s.name, mode:s.id === 2 ? outletMode : "direct", current:"direct",config_version:0,routes:{}, ...(s.id === 2 && jointSite)}))});
         }
         case "/api/workbench/config": return Response.json({stations: state.stations, config: JSON.stringify(state.stations)});
         case "/api/workbench/changes": return Response.json({config: JSON.stringify(state.stations), reviews: JSON.stringify(state.detection_conclusions), works: 0, runs: []});
@@ -1048,4 +1048,85 @@ test("same-site model rows share one egress switch and one inline detail", async
   page.row(primaryModel).outlet.querySelector(".eg-switch").click();
   await settle();
   assert.equal(page.row(primaryModel).outlet.querySelector(".eg-switch").getAttribute("aria-checked"), "false");
+});
+
+test("joint route details separate current, default and fastest; matrix only inspects coverage", async () => {
+  const routes = {};
+  for (let i = 1; i <= 12; i++) {
+    routes[`direct@${i}`] = {name:"直连", endpoint_name:`线路${i}`, endpoint_id:i, tested:Date.now(),
+      eligible:i < 12, score:i < 12 ? (100 + i) * 1e6 : 0, missing:i === 12,
+      groups:[{name:"主组", required:true, common:true, successes:2, score:1e8, missing:i === 12 ? [primaryModel] : []}]};
+  }
+  const page = await routePage({initialRoutes:{[primaryModel]:20}, sidebarMobile:true, jointSite:{mode:"auto", current:"direct",
+    endpoint_id:2, endpoint_name:"线路2",default_endpoint_id:3,default_endpoint_name:"线路3",routes,backup_count:10,
+    comparison:{comparable:true,best:"direct@1",best_score:101e6,current:"direct@2",current_score:102e6,tested_at:Date.now(),decision:"未达切换条件"}}});
+  await page.open();
+  page.row(primaryModel).outlet.querySelector(".button-text").click();
+  const detail = page.node("codex-relay-models").querySelector(".eg-detail");
+  assert.match(detail.textContent,/实际组合：直连 × 线路2/);
+  assert.match(detail.textContent,/默认端点：线路3/);
+  assert.match(detail.textContent,/本轮最快：直连 × 线路1/);
+  const click = label => detail.querySelectorAll("button").find(b => b.textContent === label).click();
+  click("下一页");
+  assert.match(detail.querySelector(".eg-rank").textContent,/线路11/);
+  const filter = detail.querySelector("select");
+  filter.value = "missing";
+  filter.dispatchEvent(new Event("change"));
+  assert.equal(detail.querySelectorAll(".eg-rank").length,1);
+  assert.match(detail.querySelector(".eg-rank").textContent,/缺模型.*gpt-5/);
+  click("出口 × 端点矩阵");
+  const cells = detail.querySelector(".eg-matrix").querySelectorAll("button");
+  assert.equal(cells.length,12);
+  cells[0].click();
+  assert.match(detail.textContent,/必要分组.*2\/3 成功.*共同分组/);
+  page.answerConfirmation(false);
+  page.row(primaryModel).outlet.querySelector(".eg-switch").click();
+  await settle();
+  assert.deepEqual(page.mutations,[]);
+});
+
+test("invalid locked routes remain inspectable without suggesting a fallback on any row", async () => {
+  const page = await routePage({initialRoutes:{[primaryModel]:20,[secondaryModel]:20}, jointSite:{mode:"fixed",locked:true,blocked:true,
+    current:"gateway",endpoint_id:1,endpoint_name:"原端点",default_endpoint_name:"默认线",paused_count:1,
+    history:[{at:Date.now(),message:"站点异常 · 保留当前组合"}],
+    routes:{"gateway@1":{name:"出口甲",endpoint_name:"原端点",endpoint_id:1,until:Date.now()+60000}}}});
+  await page.open();
+  const other = page.row(secondaryModel).outlet;
+  assert.match(other.textContent,/不可用/);
+  other.querySelector(".button-text").click();
+  const detail = page.node("codex-relay-models").querySelector(".eg-detail");
+  assert.match(detail.textContent,/锁定组合已失效/);
+  assert.match(detail.textContent,/近期事件：站点异常/);
+  assert.match(detail.querySelector(".eg-rank").textContent,/出口甲 × 原端点.*暂停/);
+  assert.doesNotMatch(detail.textContent,/当前出口|下轮：/);
+  assert.deepEqual(page.mutations,[]);
+});
+
+test("joint details distinguish rotation, failed screening, waived groups and immutable event targets", async () => {
+  const pair = id => ({key:`direct@${id}`, name:"直连", endpoint_id:id, endpoint_name:"同名", endpoint_url:`https://e${id}.example/v1`});
+  const page = await routePage({initialRoutes:{[primaryModel]:20}, jointSite:{mode:"auto",current:"direct",endpoint_id:2,
+    routes:{
+      "direct@1":{...pair(1), screened:Date.now()-60000, reason:"待轮换"},
+      "direct@2":{...pair(2), tested:Date.now(), eligible:true, score:1e8, groups:[{name:"排除组", required:true, successes:0, reason:"全部端点凭据错误，本轮排除"}]},
+      "direct@3":{...pair(3), screen_attempted:true, screened:Date.now()},
+    },history:[{at:Date.now(),message:"保留当前组合",from:pair(2),to:pair(2),candidate:pair(4)}, {at:Date.now(),message:"历史事件"}]}});
+  await page.open();
+  page.row(primaryModel).outlet.querySelector(".button-text").click();
+  const detail = page.node("codex-relay-models").querySelector(".eg-detail");
+  const ranks = [...detail.querySelectorAll(".eg-rank")];
+  assert.equal(ranks.filter(r => r.textContent.includes("初筛失败")).length, 1);
+  assert.ok(ranks.some(r => r.textContent.includes("待轮换")));
+  assert.match(detail.textContent,/0\/3 成功.*未验证.*凭据错误/);
+  assert.doesNotMatch(detail.textContent,/在用模型已覆盖/);
+  assert.match(detail.textContent,/保留当前组合.*e2\.example.*e4\.example.*历史事件.*未采集/);
+});
+
+test("legacy probe details keep five-minute expiry and original switching rules", async () => {
+  const page = await routePage({initialRoutes:{[primaryModel]:20}, jointSite:{mode:"auto",current:"direct",
+    routes:{direct:{name:"直连",score:1e8,tested:Date.now()-360000}}}});
+  await page.open();
+  page.row(primaryModel).outlet.querySelector(".button-text").click();
+  const detail = page.node("codex-relay-models").querySelector(".eg-detail");
+  assert.match(detail.querySelector(".eg-rank").textContent,/已过期/);
+  assert.doesNotMatch(detail.textContent,/20 ms|10%|间隔至少一周期/);
 });

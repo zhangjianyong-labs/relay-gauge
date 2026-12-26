@@ -585,9 +585,18 @@ async function performSiteOperation(tab, site, message, current) {
   return result;
 }
 
+function endpointEvidence(result) {
+  const evidence = result.endpoint_discovery;
+  if (evidence?.source !== "api_base_url") return {};
+  const { source, gateway, failed } = evidence;
+  if (failed || (gateway !== undefined && (typeof gateway !== "string" || gateway.length > 2048 ||
+      !/^https:\/\/[^?#@\\\s]+$/i.test(gateway)))) return { endpoint_discovery: { source, failed: true } };
+  return { endpoint_discovery: { source, gateway } };
+}
+
 async function operate(message, sender) {
   if (message.action === "hello") {
-    return { ok: true, version: bridgeVersion, extension_version: chrome.runtime.getManifest().version, quote_check: true, batch: true, batch_sync_parallel: true,
+    return { ok: true, version: bridgeVersion, extension_version: chrome.runtime.getManifest().version, quote_check: true, endpoint_discovery: true, batch: true, batch_sync_parallel: true,
       authorization_recovery: true, rate_limit_recovery: true, proactive_sync: true, newapi_retry_missing: true, shuai_retry_missing: true };
   }
   const deadline = Date.now() + 89000;
@@ -640,7 +649,7 @@ async function operate(message, sender) {
     }
     const quoteOnly = message.action === "quote_check";
     if (quoteOnly && !batch) return problem("invalid_request");
-    if (batch && !["list", "quote_check", "prepare", "model_start", "model_finish"].includes(message.action)) return problem("invalid_request");
+    if (batch && !["list", "discover_endpoints", "quote_check", "prepare", "model_start", "model_finish"].includes(message.action)) return problem("invalid_request");
     if (message.action === "resume") {
       if (!session || (session.workspaceURL || productionWorkspace) !== sender.url ||
           session.expires <= Date.now() || message.session !== session.token || !savedSite || !matchesSite(message, savedSite)) {
@@ -704,13 +713,29 @@ async function operate(message, sender) {
     }
     const issuedBySite = site.id !== "neko";
     const operationID = session.operationID ?? crypto.randomUUID();
+    if (message.action === "discover_endpoints") {
+      if (site.id !== "sub2api" || !batch) return problem("invalid_request");
+      const result = await siteOperation(official, site, {
+        action: message.action, batch, deadline, operation_id: operationID,
+      }, storageKey, session);
+      const ended = await batchPageProblem(storageKey, session, sender);
+      if (ended) return ended;
+      if (!result?.ok) return siteProblem(result, "not_ready", "account");
+      if (!await matchesAccount(site, result) || (session.accountID && session.accountID !== result.account_id)) {
+        return problem("account_changed");
+      }
+      return { ok: true, ...siteResponse(site), account_id: result.account_id,
+        official_account_id: result.official_account_id, ...endpointEvidence(result) };
+    }
     if (message.action === "list" || quoteOnly) {
+      const discover = !quoteOnly && site.id === "sub2api" && message.endpoint_discovery === true;
       const verifyCatalog = batch || (site.id === "nexotoken" && message.model_evidence === true);
       logOperation(operationID, site, "start", "list");
       let result;
       try {
         result = await siteOperation(official, site, {
           action: "list", batch, deadline, ...(quoteOnly ? { quote_only: true } : {}), refresh_groups: message.refresh_groups !== false, operation_id: operationID,
+          ...(discover ? { endpoint_discovery: true } : {}),
           ...(site.id === "nexotoken" ? { model_evidence: verifyCatalog } : {}),
         }, storageKey, session);
       } catch (error) {
@@ -775,6 +800,7 @@ async function operate(message, sender) {
         ...siteResponse(site),
         account_id: result.account_id,
         official_account_id: result.official_account_id,
+        ...(discover ? endpointEvidence(result) : {}),
         ...(siteText(result.station_name) ? { station_name: result.station_name } : {}),
         groups: result.groups.map(({ id, name, multiplier, official_id, models }) => ({ id, name, multiplier, official_id,
           ...(site.id === "nexotoken" ? { models } : {}) })),

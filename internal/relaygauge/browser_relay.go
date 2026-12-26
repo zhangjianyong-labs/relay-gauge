@@ -67,6 +67,8 @@ func browserRelaySiteByID(id string) (browserRelaySite, bool) {
 }
 
 type browserRelayRequest struct {
+	EndpointApproval    *endpointApproval          `json:"endpoint_approval,omitempty"`
+	Extension           *extensionGateway          `json:"endpoint_discovery,omitempty"`
 	Mode                string                     `json:"sync_mode"`
 	Run                 string                     `json:"sync_run"`
 	ResumeRun           string                     `json:"resume_run"`
@@ -147,14 +149,15 @@ type browserRelayGroupResult struct {
 }
 
 type browserRelayResponse struct {
-	Run          string                    `json:"sync_run,omitempty"`
-	Order        []string                  `json:"order,omitempty"`
-	WaitUntil    int64                     `json:"wait_until,omitempty"`
-	Limited      bool                      `json:"limited,omitempty"`
-	ConnectionID int64                     `json:"connection_id"`
-	StationID    int64                     `json:"station_id"`
-	Results      []browserRelayGroupResult `json:"results"`
-	Create       []browserRelayCreate      `json:"create"`
+	EndpointReview *endpointApproval         `json:"endpoint_review,omitempty"`
+	Run            string                    `json:"sync_run,omitempty"`
+	Order          []string                  `json:"order,omitempty"`
+	WaitUntil      int64                     `json:"wait_until,omitempty"`
+	Limited        bool                      `json:"limited,omitempty"`
+	ConnectionID   int64                     `json:"connection_id"`
+	StationID      int64                     `json:"station_id"`
+	Results        []browserRelayGroupResult `json:"results"`
+	Create         []browserRelayCreate      `json:"create"`
 }
 
 func isBrowserRelayConnection(connection relayConnection) bool {
@@ -373,6 +376,24 @@ func (s *store) browserRelayConnection(input browserRelayRequest) (relayConnecti
 		}
 		connection = previous
 		connection.Connected = connected
+		active, err := s.endpointsActive(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if generic && active && connection.BaseURL != site.gateway {
+			if connection.StationID != 0 {
+				// A fresh declaration never replaces a bound destination.
+				site.gateway = connection.BaseURL
+			} else {
+				// An unbound draft may follow a new signed declaration, but
+				// earlier approvals must no longer match it, even after A→B→A.
+				if _, err := tx.ExecContext(ctx, `UPDATE relay_connections SET base_url=?,revision=revision+1 WHERE id=?`, site.gateway, connection.ID); err != nil {
+					return err
+				}
+				connection.BaseURL = site.gateway
+				connection.Revision++
+			}
+		}
 		if generic {
 			if err := checkGenericStationOwner(ctx, tx, site, connection.ID); err != nil {
 				return err
@@ -387,6 +408,9 @@ func (s *store) browserRelayConnection(input browserRelayRequest) (relayConnecti
 		stationID, gateway, err := findBrowserRelayStation(ctx, tx, site, input.StationID)
 		if err != nil || stationID == 0 {
 			return err
+		}
+		if active {
+			return browserRelayStationConflict
 		}
 		connection.StationID = stationID
 		connection.BaseURL = gateway
@@ -556,12 +580,35 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 		return s.reconcileBrowserRelayGroups(ctx, connection, input)
 	}
 
+	active, err := s.db.discoveryActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		if action == "prepare" && (input.Mode == "plan" || input.Mode == "") && (input.Extension != nil || !batch && input.StationOwner == "") {
+			s.syncDiscovery(ctx, connection, input.Extension)
+		}
+		review, err := s.db.reviewImport(ctx, connection, input.EndpointApproval)
+		if err != nil {
+			return nil, err
+		}
+		if review != nil {
+			return browserRelayResponse{ConnectionID: connection.ID, EndpointReview: review}, nil
+		}
+		site.gateway = connection.BaseURL
+		input.site = site
+	}
 	var protocol relayprotocol.Protocol
 	var defaultModel string
 	if action == "sync" {
 		gateway := connection.BaseURL
 		if genericBrowserProvider(connection.Provider) {
 			gateway = site.gateway
+		}
+		if active {
+			// The legacy protocol accepts panel origins only. importModels
+			// uses the approved base (including its path), not this origin.
+			gateway = site.origin
 		}
 		protocol, err = s.protocolFor(site.platform, gateway, connection.StationID)
 		if err != nil {
@@ -672,6 +719,9 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 			return nil, err
 		}
 		response.StationID = connection.StationID
+		if active {
+			s.syncDiscovery(ctx, connection, input.Extension)
+		}
 	}
 	return response, nil
 }
@@ -691,6 +741,7 @@ func (s *relayService) browserRelayGroup(ctx context.Context, connection relayCo
 		ConnectionID: connection.ID, Revision: connection.Revision,
 		RemoteID: remoteID, Name: group.Name, StableID: true, Browser: true, BrowserBatch: batch,
 		BrowserConfirmLocalGroupID: request.ConfirmLocalGroupID,
+		initial:                    request.EndpointApproval,
 		BrowserStationName:         request.StationName,
 	}
 	if batch {
@@ -860,7 +911,7 @@ func (s *relayService) browserRelayGroup(ctx context.Context, connection relayCo
 		}
 		return validationError(message)
 	}
-	models, err := protocol.Models(ctx, secret)
+	models, err := s.importModels(ctx, protocol, &input, secret)
 	if err != nil {
 		if request.Mode == "work" && revealable && request.PreparedKey == nil && errors.Is(err, relayprotocol.ErrModelKeyRejected) {
 			result.Code = "refresh_key"

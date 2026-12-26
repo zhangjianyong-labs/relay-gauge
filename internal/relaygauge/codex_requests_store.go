@@ -17,6 +17,7 @@ import (
 )
 
 type codexRelayRequestView struct {
+	endpointHistory
 	ID                      string                     `json:"id"`
 	Protocol                *string                    `json:"protocol"`
 	Node                    *string                    `json:"node"`
@@ -235,6 +236,11 @@ func (s *store) writeRequestSnapshot(ctx context.Context, tx *sql.Tx, record res
 			mode = IF(mode = 'pending', VALUES(mode), mode)`,
 			record.ID, record.EgressMode, record.ProxyNodeID, record.ProxyName); err != nil {
 			return false, fmt.Errorf("phase=write_egress_snapshot: %w", err)
+		}
+	}
+	if !routeCommitted && !wasFinished && record.EndpointURL != "" && (record.EgressMode == "direct" || record.EgressMode == "proxy") {
+		if err := saveRequestEndpoint(ctx, tx, record); err != nil {
+			return false, fmt.Errorf("phase=write_endpoint_snapshot: %w", err)
 		}
 	}
 	if !routeCommitted && record.ReasoningCaptured {
@@ -605,7 +611,7 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 			price_fill.version, price_fill.kind, DATE_FORMAT(price_fill.at, '%Y-%m-%dT%H:%i:%s.%fZ'),
 			price_fill.observed_at, price_fill.input_price, price_fill.output_price,
 			`+codexRequestStatus+`, COALESCE(r.error, ''), upstreams.upstream_id, upstreams.id_source, upstreams.id_status, upstreams.forwarding, upstreams.http_status,
-			attempt.retry_group, COALESCE(attempt.retry_attempt, 0), COALESCE(attempt.tool_call_count, 0), COALESCE(attempt.tool_result_count, 0), COALESCE(attempt.continuity_status, ''), COALESCE(attempt.failure_kind, '')`+codexRequestJoins+codexInterruptionJoin+`
+			attempt.retry_group, COALESCE(attempt.retry_attempt, 0), COALESCE(attempt.tool_call_count, 0), COALESCE(attempt.tool_result_count, 0), COALESCE(attempt.continuity_status, ''), COALESCE(attempt.failure_kind, ''),`+requestEndpointFields+codexRequestJoins+codexInterruptionJoin+requestEndpointJoins+`
 		LEFT JOIN codex_relay_request_egress e ON e.request_id = r.id
 		LEFT JOIN codex_cache_estimates ce ON ce.request_id=r.id
  LEFT JOIN official_price_backfills price_fill ON price_fill.request_id = r.id
@@ -628,7 +634,7 @@ func queryCodexRequests(ctx context.Context, db codexRequestQueryer, suffix stri
 		var routePosition sql.NullInt64
 		var routeSwitched sql.NullBool
 		var routeReason sql.NullString
-		if err := rows.Scan(&item.ID, &item.Protocol, &item.Node, &item.Model,
+		if err := item.scanRequest(rows, &item.ID, &item.Protocol, &item.Node, &item.Model,
 			&item.ReasoningEffort, &item.ReasoningEffortRecorded,
 			&item.StationID, &item.StationName, &item.GroupID, &item.GroupName,
 			&routePosition, &routeSwitched, &routeReason,

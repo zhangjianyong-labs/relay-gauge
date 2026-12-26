@@ -497,3 +497,20 @@ test("a 401 during the site's login redirect still asks for login", async () => 
   assert.deepEqual(await app.send({ quote_only: true }), { ok: false, code: "login_required", stage: "account" });
   assert.equal(app.calls.length, 1);
 });
+
+test("negotiated endpoint discovery reads only identity and explicit public gateway", async () => {
+  const settings = "GET /api/v1/settings/public";
+  const gateway = "https://gateway.example/prefix";
+  const { send, calls } = harness({ [settings]: { api_base_url: gateway, server_address: origin } });
+  const result = await send({ action: "discover_endpoints" });
+  assert.deepEqual(result, { ok: true, account_id: account, official_account_id: "42",
+    endpoint_discovery: { source: "api_base_url", gateway } });
+  assert.deepEqual(calls.map(c => c.route).sort(), [settings, "GET /api/v1/auth/me"].sort());
+  assert.equal((await send()).endpoint_discovery, undefined);
+  assert.deepEqual((await send({ endpoint_discovery: true })).endpoint_discovery, result.endpoint_discovery);
+  assert.equal((await send({ endpoint_discovery: true, quote_only: true })).endpoint_discovery, undefined);
+  for (const [data, evidence] of [[{ server_address: origin }, { source: "api_base_url" }],
+    [response(503), { source: "api_base_url", failed: true }]]) {
+    assert.deepEqual((await harness({ [settings]: data }).send({ action: "discover_endpoints" })).endpoint_discovery, evidence);
+  }
+});

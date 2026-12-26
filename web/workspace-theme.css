@@ -2077,3 +2077,13 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
   .eg-detail { grid-template-columns: minmax(0,1fr); padding: 12px; gap: 12px; }
   .eg-footer > details { flex-basis: 100%; }
 }
+.eg-matrix { overflow-x: auto; max-width: 100%; margin: 10px 0; }
+.eg-matrix-row { display: grid; grid-auto-flow: column; grid-auto-columns: 108px; width: max-content; background: white; }
+.eg-matrix-row > * { padding: 8px; border: 1px solid var(--line); white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+.eg-matrix-row > :first-child { position: sticky; left: 0; background: #edf4eb; }
+.eg-detail .eg-controls select { width: auto; max-width: 100%; font-size: 13px; }
+.eg-detail .eg-controls { margin-block: 8px; }
+.eg-event { border-inline-start: 3px solid #81a98b; }
+@media (max-width: 950px) {
+  .eg-detail > div:first-child { max-height: none; overflow: visible; }
+}

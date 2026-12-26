@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"mime"
@@ -138,12 +139,19 @@ func (s *stubHTTPStore) saveGroupGPTModel(stationID, groupID int64, model string
 	return groupView{ID: groupID, Model: model}, nil
 }
 
-func (s *stubHTTPStore) saveGroupModels(stationID, groupID int64, baseURL, queriedKey string, models []string) error {
-	s.cachedStationID = stationID
-	s.cachedGroupID = groupID
-	s.cachedBaseURL = baseURL
+func (s *stubHTTPStore) refreshGroupModels(ctx context.Context, input modelsRequest) ([]string, error) {
+	if input.StationID != 7 || input.GroupID != 9 || input.BaseURL == "" {
+		return nil, validationError("指定分组不存在。")
+	}
+	models, err := fetchModels(ctx, input.BaseURL, "stored-key")
+	if err != nil {
+		return nil, catalogFetchError{err}
+	}
+	s.cachedStationID = input.StationID
+	s.cachedGroupID = input.GroupID
+	s.cachedBaseURL = input.BaseURL
 	s.cachedModels = slices.Clone(models)
-	return s.modelCacheErr
+	return models, s.modelCacheErr
 }
 
 func (s *stubHTTPStore) startRuns(stations []int64) ([]int64, error) {
@@ -154,13 +162,6 @@ func (s *stubHTTPStore) startRuns(stations []int64) ([]int64, error) {
 func (s *stubHTTPStore) startGroupRuns(targets []RunTarget) ([]int64, error) {
 	s.targets = targets
 	return []int64{24}, nil
-}
-
-func (s *stubHTTPStore) lookupGroupCredentials(stationID, groupID int64, baseURL string) (string, bool, error) {
-	if stationID != 7 || groupID != 9 || baseURL == "" {
-		return "", false, validationError("指定分组不存在。")
-	}
-	return "stored-key", false, nil
 }
 
 const stubPreview = `<!doctype html><html><body><svg></svg><script>requestAnimationFrame(() => {})</script></body></html>`

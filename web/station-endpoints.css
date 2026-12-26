@@ -1,0 +1,40 @@
+#station-endpoints {
+  margin-block: 16px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.endpoint-stack, .endpoint-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.endpoint-stack > :empty:not(button, textarea, input) { display: none; }
+.endpoint-stack > button { justify-self: start; }
+.endpoint-stack textarea, .endpoint-stack input:not([type=checkbox]) {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  resize: vertical;
+}
+.endpoint-card {
+  padding: 14px;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.endpoint-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.endpoint-row h4 { margin-right: auto; }
+.endpoint-stack .field-note { margin: 0; }
+.endpoint-card > .endpoint-stack:empty { display: none; }
+.endpoint-badge { border-radius: 6px; padding: 2px 7px; font-size: 12px; background: #eaf2ed; color: var(--green); }
+.endpoint-address { font-family: ui-monospace, monospace; color: var(--muted); }
+.endpoint-current { color: var(--green); }
+.endpoint-result { white-space: pre-line; }
+.endpoint-cross { color: var(--orange); }
+.endpoint-review { display: flex; align-items: start; gap: 8px; cursor: pointer; }
+.endpoint-review input { flex: none; width: 16px; height: 16px; accent-color: var(--green); }

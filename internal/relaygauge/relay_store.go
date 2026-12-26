@@ -17,9 +17,10 @@ import (
 )
 
 type relayConnection struct {
-	Personal   bool  `json:"personal,omitempty"`
-	ResumeAt   int64 `json:"resume_at,omitempty"`
-	Recoveries int   `json:"recoveries,omitempty"`
+	EndpointApproval *endpointApproval `json:"endpoint_approval,omitempty"`
+	Personal         bool              `json:"personal,omitempty"`
+	ResumeAt         int64             `json:"resume_at,omitempty"`
+	Recoveries       int               `json:"recoveries,omitempty"`
 
 	ID        int64  `json:"id"`
 	StationID int64  `json:"station_id"`
@@ -44,6 +45,7 @@ type relayBinding struct {
 }
 
 type relayGroupInput struct {
+	catalog                    *catalogSnapshot
 	ConnectionID               int64
 	Revision                   int64
 	LocalGroupID               int64
@@ -72,6 +74,7 @@ type relayGroupInput struct {
 	BrowserGateway             string
 	BrowserVersion             string
 	BrowserGatewayChecks       map[int64]browserGatewayCheck
+	initial                    *endpointApproval
 }
 
 type relayKeyOperation struct {
@@ -350,6 +353,15 @@ func (s *store) saveRelayConnection(input relayConnection) (relayConnection, err
 		}
 		var stationID sql.NullInt64
 		if connection.StationID != 0 {
+			if previous.StationID == 0 {
+				active, err := s.endpointsActive(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if active {
+					return browserRelayStationConflict
+				}
+			}
 			if _, err := relayStationURL(ctx, tx, connection); err != nil {
 				return err
 			}
@@ -763,6 +775,14 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 		if err != nil {
 			return err
 		}
+		if input.catalog != nil {
+			if connection.StationID != input.catalog.station || connection.ID != input.catalog.connection || input.LocalGroupID != input.catalog.group {
+				return relayConnectionChanged
+			}
+			if err := s.recheckCatalog(ctx, tx, *input.catalog); err != nil {
+				return err
+			}
+		}
 		if input.BrowserBatch && (connection.StationID == 0 || connection.StationID != input.BrowserStationID || connection.BaseURL != input.BrowserGateway) {
 			return relayConnectionChanged
 		}
@@ -795,7 +815,11 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			connection.StationID, connection.BaseURL = stationID, gateway
 		}
 		baseURL := connection.BaseURL
-		if connection.StationID != 0 {
+		initialStation := connection.StationID == 0
+		if !initialStation {
+			if input.initial != nil {
+				return endpointChanged
+			}
 			baseURL, err = relayStationURL(ctx, tx, connection)
 			if err != nil {
 				return err
@@ -815,6 +839,9 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			return err
 		}
 
+		if input.catalog != nil && group.ID != input.catalog.group {
+			return relayConnectionChanged
+		}
 		position := 0
 		if group.ID != 0 {
 			var currentModel string
@@ -948,11 +975,7 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			group.ID, connection.ID, input.RemoteID, remoteHash[:], input.RemoteKeyID, input.StableID); err != nil {
 			return err
 		}
-		sealed, err := s.encryptGroupKey(group.ID, input.APIKey)
-		if err != nil {
-			return err
-		}
-		if err := saveGroupSecret(ctx, tx, group.ID, sealed); err != nil {
+		if err := s.saveSyncedKey(ctx, tx, group.ID, input.APIKey); err != nil {
 			return err
 		}
 		operationHash := remoteHash
@@ -964,7 +987,11 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			connection.ID, operationHash[:], input.RemoteKeyID); err != nil {
 			return err
 		}
-		if group.Models != nil {
+		if input.catalog != nil {
+			if err := s.saveEndpointCatalog(ctx, tx, connection.StationID, input.catalog.route.endpointID, group.ID, group.Models); err != nil {
+				return err
+			}
+		} else if group.Models != nil {
 			if err := saveGroupModelCache(ctx, tx, group.ID, baseURL, group.Models); err != nil {
 				return err
 			}
@@ -978,6 +1005,11 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			group.Models = []string{}
 		}
 
+		if initialStation {
+			if err := s.saveInitialEndpoint(ctx, tx, connection, baseURL, input, group); err != nil {
+				return err
+			}
+		}
 		var firstGroupID int64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM station_groups WHERE station_id = ? AND active = 1 ORDER BY position, id LIMIT 1`,
 			connection.StationID).Scan(&firstGroupID); err != nil {

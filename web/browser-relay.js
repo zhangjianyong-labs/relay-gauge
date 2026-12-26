@@ -251,6 +251,29 @@
     token.focus();
   };
 
+  window.relaygaugeApproveEndpoint = approveEndpoint;
+
+  // Approval never comes from the extension or from the earlier panel check.
+  // Do not persist it in browser storage, even for a resumable import.
+  async function approveEndpoint(review) {
+    const dialog = byId("relay-endpoint-review");
+    if (dialog.open) throw new Error("请先完成当前端点审核。");
+    const check = byId("relay-endpoint-agree");
+    check.checked = false;
+    const cross = new URL(review.base_url).origin !== review.origin;
+    byId("relay-endpoint-station").textContent = `${review.name} · ${review.origin} · ${cross ? "跨域，请核对官网声明" : "同域"}`;
+    byId("relay-endpoint-address").textContent = review.base_url;
+    dialog.returnValue = "";
+    await new Promise(resolve => {
+      dialog.addEventListener("close", resolve, { once: true });
+      dialog.showModal();
+    });
+    if (!check.checked || dialog.returnValue !== "approve") {
+      throw Object.assign(new Error("导入已暂停，未授权向此地址发送分组凭据。"), { code: "gateway_confirmation_required" });
+    }
+    return review;
+  }
+
   async function importAccess() {
     if (submitAccess.disabled || method.disabled) return;
     const nexo = method.value === "nexotoken";
@@ -259,7 +282,12 @@
     submitAccess.disabled = method.disabled = true;
     feedback.textContent = "正在验证账号和读取权限…";
     try {
-      const result = await request("/api/relay/access/save", { ...target, access_token: token.value.trim() });
+      const data = { ...target, access_token: token.value.trim() };
+      let result = await request("/api/relay/access/save", data);
+      if (result.endpoint_review) {
+        result = await request("/api/relay/access/save", { ...data, endpoint_approval: await approveEndpoint(result.endpoint_review) });
+        if (result.endpoint_review) throw new Error("连接发生变化，请重新核对端点。");
+      }
       token.value = "";
       closePanel();
       await readRelaySync();
@@ -385,8 +413,8 @@
         reject(bridgeError("unavailable"));
         return;
       }
-      const timeoutCode = action === "prepare" ? "create_uncertain" : ["list", "quote_check"].includes(action) ? "site_timeout" : "unavailable";
-      const timeoutMS = ["prepare", "list", "quote_check", "model_start"].includes(action) ? 90000 : 8000;
+      const timeoutCode = action === "prepare" ? "create_uncertain" : ["list", "quote_check", "discover_endpoints"].includes(action) ? "site_timeout" : "unavailable";
+      const timeoutMS = ["prepare", "list", "quote_check", "discover_endpoints", "model_start"].includes(action) ? 90000 : 8000;
       const timeout = window.setTimeout(() => reject(bridgeError(timeoutCode)), timeoutMS);
       try {
         chrome.runtime.sendMessage(extension, { type: "relaygauge-browser-relay", action, session, ...data }, (response) => {
@@ -567,7 +595,14 @@
   }
 
   function retryCapabilities(hello) {
-    return { retryMissing: { newapi: hello.newapi_retry_missing === true, shuai: hello.shuai_retry_missing === true } };
+    return { discovery: hello.endpoint_discovery === true, retryMissing: { newapi: hello.newapi_retry_missing === true, shuai: hello.shuai_retry_missing === true } };
+  }
+
+  function discoveryEvidence(run, data) {
+    const item = data?.endpoint_discovery;
+    if (!run?.discovery || data?.site_id !== "sub2api" || item?.source !== "api_base_url") return {};
+    const { source, gateway, failed } = item;
+    return { endpoint_discovery: { origin: data.origin, official_account_id: data.official_account_id, source, gateway, failed } };
   }
 
   async function prepareRelayKey(site, account, row, draft, run, sendPrepare, readKeys) {
@@ -671,6 +706,7 @@
     async function readBatchSnapshot(refreshGroups) {
       const result = await batchSend("list", { refresh_groups: refreshGroups, model_evidence: true,
         ...(task.site_id === "sub2api" ? { sub2api_model_evidence: true } : {}),
+        ...(task.site_id === "sub2api" && run.discovery ? { endpoint_discovery: true } : {}),
       });
       if (result.site_id !== task.site_id || result.origin !== task.origin) throw bridgeError("session_expired");
       requireCompleteCatalog(result);
@@ -693,6 +729,7 @@
         station_name: currentSnapshot.station_name || task.station_name,
         groups: currentSnapshot.groups, keys: currentSnapshot.keys,
         ...catalogPayload(currentSnapshot),
+        ...discoveryEvidence(run, currentSnapshot),
         ...(row ? { group_ids: [row.id] } : {}),
         ...(preparedKey ? { prepared_key: preparedKey } : {}),
       }, { signal });
@@ -835,7 +872,7 @@
     const hello = await send("hello");
     return hello.version === bridgeVersion && hello.quote_check === true && hello.batch_sync_parallel === true;
   };
-  window.relaygaugeReadQuotes = async ({ site_id, origin }) => {
+  async function readOnlyPanel({ site_id, origin }, action) {
     const worker = { site_id, origin, batch: true, batch_sync_parallel: true };
     const opened = await send("batch_open", worker);
     worker.session = opened.session;
@@ -843,7 +880,14 @@
       if (!opened.session || opened.site_id !== site_id || opened.origin !== origin) throw bridgeError("session_expired");
       for (let attempt = 0; ; attempt++) {
         try {
-          const { account_id, official_account_id, groups } = await send("quote_check", worker);
+          const response = await send(action, worker);
+          if (action === "discover_endpoints") {
+            if (response.origin !== origin || response.site_id !== site_id) throw bridgeError("session_expired");
+            const evidence = discoveryEvidence({ discovery: true }, response).endpoint_discovery;
+            if (!evidence) throw new Error("扩展未报告来源，请升级并重新加载扩展。");
+            return evidence;
+          }
+          const { account_id, official_account_id, groups } = response;
           return { account_id, official_account_id, groups };
         } catch (error) {
           if (error.code !== "not_ready" || attempt >= 20) throw error;
@@ -852,6 +896,69 @@
       }
     } finally {
       await send("batch_close", worker).catch(() => {});
+    }
+  }
+  window.relaygaugeReadQuotes = site => readOnlyPanel(site, "quote_check");
+
+  window.relaygaugeEndpointDiscovery = async (container, station, refresh, endpoints = []) => {
+    const box = element("div", "relay-stack");
+    const summary = element("p", "field-note", "正在读取端点发现记录…");
+    const controls = element("div", "modal-actions");
+    const note = element("p", "field-note");
+    note.setAttribute("role", "status");
+    box.append(summary, controls, note);
+    container.append(box);
+    const call = (action, extra) => request("/api/endpoint-discovery", { station_id: station.id, action, ...extra });
+    const button = (parent, label, perform) => {
+      const btn = element("button", "button button-outline button-small", label);
+      btn.type = "button";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        note.textContent = "正在处理端点…";
+        try {
+          await perform();
+          await refresh();
+        } catch (error) {
+          note.textContent = error.message;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      parent.append(btn);
+    };
+    button(controls, "发现端点", () => call("discover"));
+    const labels = { complete: "完整清单", single: "单网关补充", partial: "部分清单", unsupported: "暂无自动发现，可手动添加",
+      failed: "暂时读取失败，请重试或手动添加", unknown: "尚未发现" };
+    try {
+      const view = await call("status");
+      const source = (view.source || "暂无").replace("public:", "公开配置 · ").replace("extension:", "登录扩展 · ");
+      const last = view.last_valid ? new Date(view.last_valid).toLocaleString() : "暂无";
+      summary.textContent = `端点发现：${labels[view.status]}。来源：${source}。最近有效：${last}。待确认 ${view.pending || 0} 项。` +
+        (view.conflict ? "来源或站点归属存在冲突，请核对地址。" : "") + (view.pending ? "请逐址审核后验证。" : "") +
+        "发现不触发分组同步，也不代表同步成功。";
+      if (view.origin) button(controls, "通过已登录扩展发现", async () => {
+        const hello = await send("hello");
+        if (hello.version !== bridgeVersion || !hello.endpoint_discovery || !hello.batch_sync_parallel) {
+          throw new Error("请升级并重新加载扩展后重连，或直接使用公开配置发现。");
+        }
+        const site = { site_id: "sub2api", origin: view.origin };
+        try {
+          const extension = await readOnlyPanel(site, "discover_endpoints");
+          await call("discover", { extension });
+        } catch (error) {
+          if (error.code === "permission_required") button(controls, "授权访问官网", () => window.relaygaugeOpenAuthorization(site));
+          throw error;
+        }
+      });
+    } catch (error) {
+      summary.textContent = error.message;
+    }
+    for (const e of endpoints) {
+      if (!["ignored", "pending"].includes(e.status) || e.authorized || e.enabled || e.default || e.legacy_generation) continue;
+      const ignored = e.status === "ignored";
+      const row = element("div", "field-note", `${ignored ? "已忽略" : "待确认"} · ${e.base_url} `);
+      button(row, ignored ? "取消忽略" : "忽略", () => call(ignored ? "unignore" : "ignore", { id: e.id, version: e.version }));
+      box.append(row);
     }
   };
 
@@ -964,6 +1071,7 @@
   async function readSnapshot(refreshGroups = true, resetRows = false) {
     const result = await send("list", { ...workerSite(), refresh_groups: refreshGroups,
       ...(siteID === "sub2api" ? { sub2api_model_evidence: true } : {}),
+      ...(siteID === "sub2api" && manualRecovery?.discovery ? { endpoint_discovery: true } : {}),
       ...(nexoShortcut ? { model_evidence: true, expected_account_id: expectedAccountID } : {}),
     });
     checkWorkerSite(result);
@@ -1177,6 +1285,8 @@
     return {
       site_id: siteID,
       account_id: snapshot.account_id,
+      ...discoveryEvidence(manualRecovery, snapshot),
+      ...(manualRecovery?.approval ? { endpoint_approval: manualRecovery.approval } : {}),
       official_account_id: snapshot.official_account_id,
       ...(connectionID ? { connection_id: connectionID } : {}),
       ...(stationLease ? { station_owner: stationLease.owner } : {}),
@@ -1218,6 +1328,12 @@
       if (row && !snapshot.groups.some((item) => item.id === row.id)) throw bridgeError("group_unavailable");
       result = await submit();
     }
+    if (result.endpoint_review) {
+      manualRecovery.approval = await approveEndpoint(result.endpoint_review);
+      result = await submit();
+      if (result.endpoint_review) throw new Error("连接发生变化，请重新核对端点。");
+    }
+    if (result.station_id && manualRecovery) delete manualRecovery.approval;
     if (!nexoShortcut) {
       connectionID = result.connection_id || connectionID;
       if (result.station_id && result.station_id !== targetStationID) {

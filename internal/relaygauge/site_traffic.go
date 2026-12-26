@@ -82,10 +82,14 @@ func (s *store) observeTrip(key trafficKey, snap egressSnapshot, t *routeTrip, s
 	if success && d > 0 {
 		p := &s.probes
 		p.mu.Lock()
-		w := p.traffic[key]
+		// Configuration revisions fence writes, but may not reset the
+		// 10-minute station/model/protocol/stream cooldown.
+		window := key
+		window.version = 0
+		w := p.traffic[window]
 		if w == nil {
 			w = &trafficWindow{}
-			p.traffic[key] = w
+			p.traffic[window] = w
 		}
 		early = w.add(now, d)
 		p.mu.Unlock()
@@ -99,13 +103,16 @@ func (s *store) observeTrip(key trafficKey, snap egressSnapshot, t *routeTrip, s
 			}
 			fault = sampleFailure(t.err).fault
 			early = !fault
-		case t.status >= 500 || t.status >= 200 && t.status < 300:
+		case t.status == http.StatusRequestTimeout || t.status >= 500 || t.status >= 200 && t.status < 300:
 			early = true
 		default:
 			return
 		}
 	}
-	id := snap.id
+	id := snap.routeKey
+	if id == "" {
+		id = snap.id
+	}
 	if id == "" {
 		id = routeprobe.Direct
 	}
@@ -121,14 +128,36 @@ func (s *store) observeTrip(key trafficKey, snap egressSnapshot, t *routeTrip, s
 		if r == nil || r.Until != 0 {
 			return nil
 		}
-		if !early && success && len(r.Failures) == 0 {
-			return nil
-		}
-		if success || fault {
-			e.Observe(id, success, now)
-		}
-		if early {
-			e.Next = 0
+		if snap.endpointID != 0 {
+			if e.CurrentKey() != id || e.SelectionVersion != snap.selectionVersion || e.Blocked {
+				return nil
+			}
+			// An in-flight request cannot authorize failover to a stale pool.
+			in, err := s.probeInputs(ctx, tx, key.station, false)
+			if err != nil {
+				return err
+			}
+			if in.frozen || in.fingerprint != e.fingerprint || in.endpoints[snap.endpointID].Version != snap.endpointVersion {
+				return nil
+			}
+			if !success && !fault {
+				e.Contrast(id, now)
+			} else {
+				e.Observe(id, success, now)
+				if early && !s.probes.running(key.station, e.Version) {
+					e.Early, e.inputsChanged = true, true
+				}
+			}
+		} else {
+			if !early && success && len(r.Failures) == 0 {
+				return nil
+			}
+			if success || fault {
+				e.Observe(id, success, now)
+			}
+			if early {
+				e.Next = 0
+			}
 		}
 		return s.writeEgress(ctx, tx, e)
 	})

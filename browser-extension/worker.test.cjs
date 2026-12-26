@@ -100,7 +100,7 @@ function browser(workspaceURL = workspace, matches = defaultMatches) {
           if (message.type === "relaygauge-site" && siteOperationFailure === "dispatch") {
             throw new Error("Could not establish connection. Receiving end does not exist.");
           }
-          if (message.action === "list") return typeof list === "function" ? list(id, message) : list;
+          if (["list", "discover_endpoints"].includes(message.action)) return typeof list === "function" ? list(id, message) : list;
           if (prepare) return prepare(id, message);
           return { ok: true, key: { id: "6", name: message.name, group_id: message.group_id, usable: true } };
         },
@@ -304,7 +304,7 @@ test("the same import ID is used after the service worker restarts and across Ke
 test("batch requires existing authorization and never starts the interactive grant flow", async () => {
   const app = browser();
   assert.deepEqual(await app.send("hello"), {
-    ok: true, version: 9, extension_version: require("./manifest.json").version, quote_check: true, batch: true, batch_sync_parallel: true, authorization_recovery: true,
+    ok: true, version: 9, extension_version: require("./manifest.json").version, quote_check: true, endpoint_discovery: true, batch: true, batch_sync_parallel: true, authorization_recovery: true,
     rate_limit_recovery: true, proactive_sync: true, newapi_retry_missing: true, shuai_retry_missing: true,
   });
   for (const grant of [undefined, false]) {
@@ -896,4 +896,26 @@ test("NexoToken marketplace skip is scoped and never authorizes Key preparation"
   const prepared = await app.send("prepare", { ...request, ...account, group_id: "marketplace",
     official_id: "marketplace", name: "relaygauge-" + "a".repeat(24) });
   assert.equal(prepared.code, "invalid_request");
+});
+
+test("negotiated endpoint discovery only returns account-bound Sub2API evidence", async () => {
+  const app = browser();
+  app.grant(true);
+  assert.equal((await app.send("hello")).endpoint_discovery, true);
+  const site = { ...generic, site_id: "sub2api" };
+  const opened = await app.send("batch_open", site);
+  app.openedTabs[0].status = "complete";
+  const request = { ...site, session: opened.session, batch: true };
+  const identity = { account_id: "browser:sub2api:" + createHash("sha256").update("42").digest("hex"), official_account_id: "42" };
+  const evidence = { source: "api_base_url", gateway: "https://gateway.example" };
+  app.setList({ ...listing(identity, { id: "2", official_id: "2", name: "Group" }),
+    endpoint_discovery: { ...evidence, complete: true } });
+  const discovered = await app.send("discover_endpoints", request);
+  assert.deepEqual(discovered.endpoint_discovery, evidence);
+  assert.equal(discovered.account_id, identity.account_id);
+  assert.equal(discovered.keys, undefined);
+  assert.equal((await app.send("list", request)).endpoint_discovery, undefined);
+  assert.deepEqual((await app.send("list", { ...request, endpoint_discovery: true })).endpoint_discovery, evidence);
+  app.setList({ ok: true, ...identity, official_account_id: "43", endpoint_discovery: evidence });
+  assert.equal((await app.send("discover_endpoints", request)).code, "account_changed");
 });

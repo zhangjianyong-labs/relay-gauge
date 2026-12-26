@@ -12,7 +12,7 @@ import (
 
 // Keep DB latency off the SSE read path. A quiet stream still publishes its
 // last delta on the next tick. The final write always uses the full snapshot.
-func (s *store) generateWithProgress(task runTask) (string, openai.Metrics, error) {
+func (s *store) generateWithProgress(ctx context.Context, task runTask) (string, openai.Metrics, error) {
 	var mu sync.Mutex
 	var latest openai.Metrics
 	stop := make(chan struct{})
@@ -47,7 +47,7 @@ func (s *store) generateWithProgress(task runTask) (string, openai.Metrics, erro
 		close(stop)
 		<-done
 	}()
-	return generate(s.ctx, task, func(metrics openai.Metrics) {
+	return generate(ctx, task, func(metrics openai.Metrics) {
 		mu.Lock()
 		latest = metrics
 		mu.Unlock()
