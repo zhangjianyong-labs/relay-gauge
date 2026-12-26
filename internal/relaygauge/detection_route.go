@@ -15,14 +15,16 @@ import (
 // a former key must not revive a queued task. Never put it into history.
 func credentialVersion(sealed []byte) [32]byte { return sha256.Sum256(sealed) }
 
+// Lock the station before the group, as enqueueGenerationRuns does. Another
+// instance may still be checking a duplicate submission for this same group.
 func (s *store) recheckPelican(ctx context.Context, tx *sql.Tx, task runTask) error {
 	var sealed []byte
 	var base string
 	var relay, unavailable bool
 	err := tx.QueryRowContext(ctx, `SELECT k.ciphertext,COALESCE(d.base_url,s.base_url),b.group_id IS NOT NULL OR d.base_url IS NOT NULL,COALESCE(b.unavailable,0)
- FROM station_groups g JOIN stations s ON s.id=g.station_id JOIN station_group_secrets k ON k.group_id=g.id
- LEFT JOIN relay_group_bindings b ON b.group_id=g.id LEFT JOIN station_generation_settings d ON d.station_id=s.id
- WHERE g.station_id=? AND g.id=? AND g.active=1 FOR UPDATE`, task.stationID, task.groupID).Scan(&sealed, &base, &relay, &unavailable)
+ FROM stations s JOIN station_groups g ON s.id=g.station_id JOIN station_group_secrets k ON k.group_id=g.id
+ LEFT JOIN station_generation_settings d ON d.station_id=s.id LEFT JOIN relay_group_bindings b ON b.group_id=g.id
+ WHERE s.id=? AND g.id=? AND g.active=1 FOR UPDATE`, task.stationID, task.groupID).Scan(&sealed, &base, &relay, &unavailable)
 	if err != nil {
 		return err
 	}
