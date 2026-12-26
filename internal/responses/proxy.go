@@ -33,10 +33,11 @@ const (
 )
 
 var (
-	ErrServiceStopping = errors.New("中转服务停止，请求已中断。")
-	ErrUnauthorized    = errors.New("RelayGauge 客户端 Key 无效。")
-	ErrUnavailable     = errors.New("当前中转分组不可用或不支持该模型。")
-	ErrUnconfigured    = errors.New("模型未配置中转分组。")
+	ErrServiceStopping    = errors.New("中转服务停止，请求已中断。")
+	ErrUnauthorized       = errors.New("RelayGauge 客户端 Key 无效。")
+	ErrUnavailable        = errors.New("当前中转分组不可用或不支持该模型。")
+	ErrQualityUnavailable = errors.New("无过关渠道，严格模式已暂停转发。请联系管理员在「模型与接入」复测、修改路由或临时放行。")
+	ErrUnconfigured       = errors.New("模型未配置中转分组。")
 )
 
 type Upstream struct {
@@ -58,6 +59,7 @@ type Upstream struct {
 	RequestIDHeader string
 	CostSnapshot    CostSnapshot
 	Transport       http.RoundTripper `json:"-"`
+	NotificationErr error             `json:"-"`
 }
 
 // HealthResult is emitted after a request has finished using one selected
@@ -92,6 +94,20 @@ type CostSnapshot struct {
 	LongContextInputMultiplier                   string
 	LongContextOutputMultiplier                  string
 }
+
+// QuoteEvidence is only for a protocol adapter that authenticated the billing
+// identity and the meaning of a response multiplier. Neither ordinary New API
+// nor Sub2API responses currently qualify. Never infer this from usage.cost.
+type QuoteEvidence struct {
+	Verified                               bool
+	StationID, ConnectionID                int64
+	Provider, AccountIDHash, RemoteGroupID string
+	Basis, Multiplier                      string
+}
+
+// AccountGroupRate is the account override (otherwise the base group rate),
+// excluding transient surcharges and model-specific price adjustments.
+const AccountGroupRate = "account_group_rate"
 
 type RequestRecord struct {
 	CodexCLI          bool
@@ -134,6 +150,29 @@ type RequestRecord struct {
 	CostUnit          string
 	UpstreamRequest   UpstreamRequest
 	CostSnapshot      CostSnapshot
+	QuoteEvidence     *QuoteEvidence `json:"-"`
+
+	snapshotID string
+	writeStep  RequestWriteStep
+}
+
+// RequestWriteStep identifies proxy writes with a known starting state.
+// Only a successful, synchronous recorder call acknowledges a prior commit.
+// Standalone records (including copies with a new ID) must be self-contained.
+type RequestWriteStep uint8
+
+const (
+	StandaloneSnapshot RequestWriteStep = iota
+	AcceptRequest
+	RouteAfterAcceptance
+	FinishAfterRoute
+)
+
+func (record RequestRecord) WriteStep() RequestWriteStep {
+	if record.snapshotID == "" || record.snapshotID != record.ID {
+		return StandaloneSnapshot
+	}
+	return record.writeStep
 }
 
 type Proxy struct {
@@ -263,10 +302,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	result, reason := "error", "中转请求处理失败。"
 	healthKind, healthStatus := "", 0
 	track := p.record != nil
+	terminalStep := StandaloneSnapshot
 	if track {
 		entry.ID = rand.Text()
 		entry.UpstreamRequest = UpstreamRequest{Forwarding: "not_forwarded", IDStatus: "not_observed"}
-		if err := p.record(entry); err != nil {
+		if err := p.record(entry.forWrite(AcceptRequest)); err != nil {
 			logRequestRecordWriteFailure(entry, "accepted", err)
 			relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "无法记录中转请求。")
 			return
@@ -275,13 +315,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if entry.EgressMode == "pending" {
 				entry.EgressMode = "unselected"
+				terminalStep = StandaloneSnapshot // The egress snapshot is still changing.
 			}
 			if result == "disconnected" && errors.Is(context.Cause(r.Context()), ErrServiceStopping) {
 				result, reason = "interrupted", ErrServiceStopping.Error()
 			}
 			entry.Status, entry.Error, entry.FinishedAt = result, reason, time.Now().UTC()
 			entry.FailureKind = RequestFailureKind(result, healthKind, reason)
-			p.publishRecord(entry)
+			p.publishRecord(entry, terminalStep)
 			attrs := []any{"event", "codex.request_completed", "request_id", entry.ID,
 				"protocol", entry.Protocol, "model", entry.Model, "status", entry.Status,
 				"duration_ms", float64(entry.FinishedAt.Sub(entry.StartedAt)) / float64(time.Millisecond)}
@@ -350,6 +391,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry.Model = input.Model
 	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
 	upstream, err := p.lookup(key, input.Model)
+	if upstream.NotificationErr != nil {
+		entry.WarnStorageFailure("codex.quality_notification_failed", "notify_quality_paused", upstream.NotificationErr)
+	}
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
 	entry.RoutePosition, entry.RouteSwitched, entry.RouteReason = upstream.RoutePosition, upstream.RouteSwitched, upstream.RouteReason
@@ -376,8 +420,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upstream.Health(HealthResult{Outcome: result, Kind: healthKind, HTTPStatus: healthStatus, Reason: reason})
 		}()
 	}
-	if track {
-		p.publishRecord(entry)
+	if track && p.publishRecord(entry, RouteAfterAcceptance) == nil {
+		terminalStep = FinishAfterRoute
 	}
 	endpoint, err := openai.ChatEndpoint(upstream.BaseURL)
 	if err != nil {
@@ -763,17 +807,32 @@ func writeSSEFailure(w http.ResponseWriter, code, message string) {
 	}
 }
 
-func (p *Proxy) publishRecord(record RequestRecord) {
+func (record RequestRecord) forWrite(step RequestWriteStep) RequestRecord {
+	record.snapshotID, record.writeStep = record.ID, step
+	return record
+}
+
+func (p *Proxy) publishRecord(record RequestRecord, step RequestWriteStep) error {
 	p.publishLive(record)
-	if err := p.record(record); err != nil {
+	if err := p.record(record.forWrite(step)); err != nil {
 		logRequestRecordWriteFailure(record, codexRecordPhase(record), err)
+		return err
 	}
+	return nil
 }
 
 func (p *Proxy) publishLive(record RequestRecord) {
 	if p.liveObserver != nil {
 		p.liveObserver(record)
 	}
+}
+
+func (record RequestRecord) WarnStorageFailure(event, phase string, err error) {
+	attrs := []any{"event", event, "request_id", record.ID, "storage_phase", phase}
+	if record.HTTPRequestID != "" {
+		attrs = append(attrs, "http_request_id", record.HTTPRequestID)
+	}
+	slog.Warn(event, append(attrs, logging.ErrorMetadata(err)...)...)
 }
 
 func logRequestRecordWriteFailure(record RequestRecord, phase string, err error) {
@@ -808,12 +867,16 @@ func codexRecordPhase(record RequestRecord) string {
 
 func relayFailureReason(err error) string {
 	switch {
-	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
-		return err.Error()
+	case errors.Is(err, relaytransport.ErrNoRoute):
+		return relaytransport.ErrNoRoute.Error()
+	case errors.Is(err, relaytransport.ErrProxyUnavailable):
+		return relaytransport.ErrProxyUnavailable.Error()
 	case errors.Is(err, ErrUnauthorized):
 		return ErrUnauthorized.Error()
 	case errors.Is(err, ErrUnconfigured):
 		return "模型未配置中转分组。"
+	case errors.Is(err, ErrQualityUnavailable):
+		return ErrQualityUnavailable.Error()
 	case errors.Is(err, ErrUnavailable):
 		return "配置的中转分组不可用或不支持该模型。"
 	default:
@@ -824,13 +887,19 @@ func relayFailureReason(err error) string {
 func writeRelayLookupError(w http.ResponseWriter, err error, model string) {
 	switch {
 	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
-		relayError(w, 503, "egress_unavailable", err.Error())
+		code := "egress_unavailable"
+		if errors.Is(err, ErrUnavailable) {
+			code = "relay_unavailable"
+		}
+		relayError(w, http.StatusServiceUnavailable, code, relayFailureReason(err))
+	case errors.Is(err, ErrUnavailable):
+		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "模型 "+model+" 配置的中转分组不可用或不支持该模型。")
 	case errors.Is(err, ErrUnauthorized):
 		rejectResponsesKey(w)
 	case errors.Is(err, ErrUnconfigured):
 		relayError(w, http.StatusServiceUnavailable, "model_not_configured", "模型 "+model+" 尚未配置上游渠道和分组。")
-	case errors.Is(err, ErrUnavailable):
-		relayError(w, http.StatusServiceUnavailable, "model_route_unavailable", "模型 "+model+" 配置的中转分组不可用或不支持该模型。")
+	case errors.Is(err, ErrQualityUnavailable):
+		relayError(w, http.StatusServiceUnavailable, "relay_quality_unavailable", "模型 "+model+" "+ErrQualityUnavailable.Error())
 	default:
 		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "读取中转分组失败。")
 	}

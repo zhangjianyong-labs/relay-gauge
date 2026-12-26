@@ -124,54 +124,6 @@ func (s *store) migrateGroups(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func (s *store) loadStationViews(ctx context.Context, tx *sql.Tx, state *benchmarkState) error {
-	stationIndexes := make(map[int64]int, len(state.Stations))
-	for index := range state.Stations {
-		stationIndexes[state.Stations[index].ID] = index
-		state.Stations[index].Groups = []groupView{}
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT station_groups.station_id, station_groups.id,
-		station_groups.name, station_groups.model, station_groups.multiplier, COALESCE(station_group_models.models_json, '[]'),
-		COALESCE(station_group_generation_settings.default_model, ''),
-		COALESCE(relay_group_bindings.unavailable, 0),
-		COALESCE(relay_group_bindings.unavailable = 0 AND relay_group_bindings.remote_key_id <> ''
-			AND station_group_models.group_id IS NOT NULL AND station_group_secrets.group_id IS NOT NULL, 0)
-		FROM stations JOIN station_groups ON stations.id = station_groups.station_id
-		LEFT JOIN station_group_models ON station_groups.id = station_group_models.group_id
-			AND BINARY stations.base_url = BINARY station_group_models.base_url
-		LEFT JOIN station_group_generation_settings ON station_groups.id = station_group_generation_settings.group_id
-		LEFT JOIN relay_group_bindings ON station_groups.id = relay_group_bindings.group_id
-		LEFT JOIN station_group_secrets ON station_groups.id = station_group_secrets.group_id
-		WHERE station_groups.active = 1 ORDER BY station_groups.station_id, station_groups.position, station_groups.id`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var stationID int64
-		var group groupView
-		var modelsJSON []byte
-		if err := rows.Scan(&stationID, &group.ID, &group.Name, &group.Model, &group.Multiplier, &modelsJSON,
-			&group.DefaultGenerationModel, &group.RelayUnavailable, &group.CodexRoutable); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(modelsJSON, &group.Models); err != nil {
-			return fmt.Errorf("分组 %d 的模型列表缓存格式无效：%w", group.ID, err)
-		}
-		group.Models = filterGPTModels(group.Models)
-		group.CodexRoutable = group.CodexRoutable && len(group.Models) > 0
-		index, exists := stationIndexes[stationID]
-		if !exists {
-			continue
-		}
-		if len(state.Stations[index].Groups) == 0 {
-			state.Stations[index].Model = group.Model
-		}
-		state.Stations[index].Groups = append(state.Stations[index].Groups, group)
-	}
-	return rows.Err()
-}
-
 func (s *store) saveStationGroups(input StationInput) (any, error) {
 	if input.ID != nil && *input.ID <= 0 {
 		return nil, validationError("站点编号无效。")
@@ -211,7 +163,7 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 		station.Model = strings.TrimSpace(groups[0].Model)
 	}
 
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		baseURLChanged := false
 		if input.ID == nil {
 			result, err := tx.ExecContext(ctx, `INSERT INTO stations (name, base_url, model, api_key)
@@ -285,8 +237,17 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 			station.Groups[index] = group.groupView
 		}
 		station.Model = station.Groups[0].Model
+		if input.ID != nil {
+			if err := invalidateProbeInputs(ctx, tx, station.ID); err != nil {
+				return err
+			}
+		}
 		return s.mirrorStationKey(ctx, tx, station.ID, savedGroups[0].apiKey)
 	})
+	if err == nil && input.ID != nil {
+		s.probes.invalidate(false)
+		signalBackground(s.autoWake)
+	}
 	return station, err
 }
 
@@ -532,7 +493,7 @@ func loadGroupModelCache(ctx context.Context, tx *sql.Tx, groupID int64, baseURL
 }
 
 func (s *store) saveGroupModels(stationID, groupID int64, baseURL, queriedKey string, models []string) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		key, _, err := s.readGroupCredentials(ctx, tx, stationID, groupID, baseURL)
 		if err != nil {
 			return err
@@ -655,7 +616,9 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	tasks := make([]runTask, 0, len(uniqueTargets))
 	runIDs := make([]int64, 0, len(uniqueTargets))
 	timeouts := defaultDetectionTimeoutSettings
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	var autoRetries int
+	var autoGeneration uint64
+	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
@@ -664,14 +627,12 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			if err != nil {
 				return err
 			}
-			var eligible bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets
-				WHERE id = ? AND run_id IS NULL)`, automaticID).Scan(&eligible); err != nil {
+			eligible, err := s.eligiblePelicanDemand(ctx, tx, automaticID, settings)
+			if err != nil || !eligible {
 				return err
 			}
-			if !settings.Enabled || !eligible {
-				return nil
-			}
+			autoRetries = settings.RetryCount
+			autoGeneration = settings.Generation
 		}
 		conditions := make([]string, 0, len(uniqueTargets))
 		arguments := make([]any, 0, len(uniqueTargets)*2)
@@ -734,6 +695,16 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			}
 		}
 		// The scheduler row serializes admission before this transaction takes a snapshot.
+		for _, target := range uniqueTargets {
+			var fingerprintActive bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_runs
+				WHERE group_id = ? AND status IN ('queued','running'))`, target.groupID).Scan(&fingerprintActive); err != nil {
+				return err
+			}
+			if fingerprintActive {
+				return errGroupRunActive
+			}
+		}
 		var existingID int64
 		placeholders := strings.Repeat("?,", len(groupIDs)-1) + "?"
 		err = tx.QueryRowContext(ctx, `SELECT runs.id FROM run_groups JOIN runs ON runs.id = run_groups.run_id
@@ -759,6 +730,11 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			group := found[target]
 			if group.unavailable {
 				return errRelayGroupUnavailable
+			}
+			if automaticID != 0 && group.relay {
+				if err := checkPelicanRelayModel(ctx, tx, group.groupID, detectionModel); err != nil {
+					return err
+				}
 			}
 			if detectionModel != "" {
 				group.model = detectionModel
@@ -814,7 +790,13 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				return err
 			}
 			if automaticID != 0 {
-				if _, err := tx.ExecContext(ctx, "UPDATE auto_pelican_targets SET run_id = ? WHERE id = ?", runID, automaticID); err != nil {
+				if _, err := tx.ExecContext(ctx, "UPDATE auto_pelican_targets SET run_id = ?, instance_id = ? WHERE id = ?", runID, s.instanceID, automaticID); err != nil {
+					return err
+				}
+				if err := startPelicanRun(ctx, tx, runID); err != nil {
+					return err
+				}
+				if err := setPelicanNotificationTrigger(ctx, tx, runID); err != nil {
 					return err
 				}
 			}
@@ -823,7 +805,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				id: runID, stationID: group.stationID, groupID: group.groupID, baseURL: group.baseURL, model: group.model,
 				apiKey: apiKey, relay: group.relay, requestIDHeader: billingRequestIDHeader(group.provider),
 				route: snap, owner: s,
-				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle,
+				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle, autoRetries: autoRetries, autoGeneration: autoGeneration,
 			})
 		}
 		return nil
@@ -832,8 +814,14 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 		return nil, err
 	}
 	for _, task := range tasks {
+		if automaticID != 0 {
+			s.group.Go(func() { s.completeRun(task) })
+			continue
+		}
 		s.pendingTasks[task.id] = task
 	}
-	s.wakeScheduler()
+	if automaticID == 0 {
+		s.wakeScheduler()
+	}
 	return runIDs, nil
 }

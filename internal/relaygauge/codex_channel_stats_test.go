@@ -56,7 +56,7 @@ func TestCodexChannelAPIAccessAndFilters(t *testing.T) {
 
 func TestCodexChannelStatsMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
+	s, _, db := testNodePair(t)
 	start := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
 	var zero, input, cached, output, largerInput, otherCache, canceledOutput int64 = 0, 100, 50, 20, 300, 10, 8
 	write := func(id, status string, offset, duration, firstByte time.Duration, in, out, hits *int64) {
@@ -112,18 +112,25 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 			t.Fatalf("GET %s = %d %s", path, res.Code, res.Body.String())
 		}
 	}
+	for page, wantID := range map[string]string{"1": "unmatched", "2": "error"} {
+		var failures codexRequestListResult
+		get("/api/codex/requests?status=error&page_size=1&page="+page, &failures)
+		if failures.Total != 2 || len(failures.Requests) != 1 || failures.Requests[0].ID != wantID {
+			t.Fatalf("failed requests page %s = %+v", page, failures)
+		}
+	}
 	filters := url.Values{
 		"node": {"current"}, "model": {"main"}, "protocol": {"responses"},
 		"from": {start.Format(time.RFC3339)}, "to": {start.Add(10 * time.Second).Format(time.RFC3339)},
 	}
 	var stats codexChannelStatsResult
 	get("/api/codex/channel-stats?"+filters.Encode(), &stats)
-	if len(stats.Channels) != 1 || !slices.Equal(stats.Models, []string{"Historic", "historic", "main"}) {
+	if len(stats.Channels) != 1 || !slices.Equal(stats.Models, []string{"main"}) {
 		t.Fatalf("filtered statistics = %+v", stats)
 	}
 	channel := stats.Channels[0]
 	if channel.StationID != 11 || channel.GroupID != 21 || channel.StationName != "Renamed station" || channel.GroupName != "Renamed group" ||
-		channel.Requests != 6 || channel.Success != 2 || channel.Failed != 1 || channel.Canceled != 2 || channel.Running != 1 ||
+		channel.Requests != 5 || channel.Success != 2 || channel.Failed != 1 || channel.Canceled != 2 || channel.Running != 0 ||
 		channel.CacheSamples != 2 {
 		t.Fatalf("channel = %+v", channel)
 	}
@@ -148,7 +155,7 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 	var detail codexChannelRequestsResult
 	get("/api/codex/channel-requests?"+filters.Encode(), &detail)
 	if len(detail.Requests) != int(channel.Requests) || detail.HasMore || detail.Requests[0].ID != "zero-output" ||
-		detail.Requests[0].OutputTPS == nil || *detail.Requests[0].OutputTPS != 0 || detail.Requests[5].ID != "success" {
+		detail.Requests[0].OutputTPS == nil || *detail.Requests[0].OutputTPS != 0 || detail.Requests[4].ID != "success" {
 		t.Fatalf("matching details = %+v", detail)
 	}
 	filters.Set("from", start.Add(time.Nanosecond).Format(time.RFC3339Nano))
@@ -163,7 +170,7 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 	for _, channel := range stats.Channels {
 		got[[2]int64{channel.StationID, channel.GroupID}] = channel
 	}
-	if len(got) != 4 || got[[2]int64{0, 31}].GroupName != "Old group" || got[[2]int64{0, 0}].Failed != 1 || got[[2]int64{11, 21}].Requests != 7 {
+	if len(got) != 4 || got[[2]int64{0, 31}].GroupName != "Old group" || got[[2]int64{0, 0}].Failed != 1 || got[[2]int64{11, 21}].Requests != 6 {
 		t.Fatalf("all-node responses statistics = %+v", stats)
 	}
 	other := got[[2]int64{12, 21}]
@@ -176,7 +183,7 @@ func TestCodexChannelStatsMySQL(t *testing.T) {
 		t.Fatalf("legacy Responses details = %+v", detail)
 	}
 	get("/api/codex/channel-stats?protocol=chat_completions", &stats)
-	if len(stats.Channels) != 1 || stats.Channels[0].Running != 1 || stats.Channels[0].Requests != 1 {
+	if len(stats.Channels) != 0 {
 		t.Fatalf("chat-only statistics = %+v", stats)
 	}
 	get("/api/codex/channel-requests?station_id=0&group_id=0", &detail)
@@ -254,14 +261,14 @@ func TestCodexChannelRequestsPaginationMySQL(t *testing.T) {
 	}
 }
 
-func TestCodexChannelAPIsUseIndependentConnectionMySQL(t *testing.T) {
+func TestCodexChannelAndRequestAPIsUseIndependentConnectionMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
 	s, _ := openRelayTestStore(t)
 	h := newHandler(s, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	for _, path := range []string{"/api/codex/channel-stats", "/api/codex/channel-requests"} {
+	for _, path := range []string{"/api/codex/channel-stats", "/api/codex/channel-requests", "/api/codex/requests?page_size=10"} {
 		t.Run(path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
@@ -302,6 +309,14 @@ func TestCodexChannelReadDeadlinePreservesWorkLeaseMySQL(t *testing.T) {
 	})
 	if !errors.Is(err, context.DeadlineExceeded) || readConnectionID == 0 || readConnectionID == workConnectionID {
 		t.Fatalf("work MySQL connection %d, read connection %d, read error %v", workConnectionID, readConnectionID, err)
+	}
+	handler := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	canceled, cancelRequest := context.WithCancel(t.Context())
+	cancelRequest()
+	request := httptest.NewRequestWithContext(canceled, http.MethodGet, "/api/codex/requests", nil)
+	if code := callWeb(handler, request, cookie).Code; code != http.StatusServiceUnavailable {
+		t.Fatalf("canceled request list read = %d", code)
 	}
 	if err := s.recordCodexRequest(responses.RequestRecord{
 		ID: "after-read-timeout", Protocol: "responses", Model: "fixture", StartedAt: time.Now().UTC(), Status: "running",

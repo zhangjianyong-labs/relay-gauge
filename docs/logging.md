@@ -6,6 +6,10 @@ Go 服务统一使用标准库 `log/slog` 输出一行一个 JSON 对象到标�
 
 日志不记录请求或响应正文、查询参数、授权头、Key、密码、Cookie、数据库连接串、账单站点请求编号或 IP 地址。HTTP 路径仅记录不含查询串的 `URL.Path`。普通成功 HTTP 请求不逐笔记录。业务事件、Codex 中转请求完成、异常 HTTP 状态和操作失败仍会记录。实例运行锁探测短暂失败并恢复时记录 `instance.lease_probe_recovered`；确认锁丢失或连续探测失败达到上限时记录 `instance.lease_lost`，其中 `reason` 区分 `lock_not_owned` 与 `probe_failed`，便于判断任务为何显示「执行实例已停止」。
 
+## 数据库流量
+
+每五分钟和正常关闭时，`database.traffic` 输出进程窗口总量，`database.contribution` 给出同一匿名 `node` 下按池、业务、类别分组的实际收发、SQL/s 和占比。两者不相加。节点标记每次启动重新生成，`INFO` 以上的日志阈值会隐藏汇总。字段口径与独占库验证见[数据库流量](db-traffic.md)。
+
 ## 查询服务日志
 
 本机用户服务：
@@ -27,5 +31,7 @@ journalctl --user -u relaygauge.service --since today --no-pager -o cat | jq -R 
 ```
 
 重点检查 `request_id`、`phase`、`storage_phase`、`error_type`、`mysql_code` 和 `sqlstate`。其中 `phase` 表示代理调用所处的大阶段，`storage_phase` 表示存储事务内失败的操作。HTTP 错误的 `request_id` 是 HTTP 关联编号；Codex 事件另含中转请求 `request_id`。
+
+路由快照提交后的自动检测提交失败单独记录 `codex.pelican_submit_failed`（`pelican_channel_selected`）；质量暂停通知写入失败记录 `codex.quality_notification_failed`（`notify_quality_paused`）。两者可按 `request_id` 关联中转结果，不表示请求记录写入失败，也不改变业务响应。
 
 查看 `codex.requests_recovered` 的 `count` 可核对每批恢复数量，`codex.request_recovery_failed` 表示检查或更新失败。日志用于诊断失败，不能补全历史请求缺失的真实终态。日志留存和轮转沿用 journald 的主机配置。

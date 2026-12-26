@@ -861,7 +861,7 @@ th {
   align-items: center;
 }
 
-#detection-timeout-dialog #auto-pelican-enabled {
+#detection-timeout-dialog .auto-pelican-toggle input[type="checkbox"] {
   width: 18px;
   min-height: 18px;
   padding: 0;
@@ -1268,6 +1268,9 @@ th {
 .route-channel-line small { color: var(--muted); }
 .route-channel-frozen { color: var(--bad) !important; }
 .route-channel-available { color: var(--good); }
+.route-override { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 6px; }
+.route-override select { width: auto; max-width: 100%; padding: 4px; font-size: 13px; }
+.route-override .button { padding: 4px 0; font-size: 13px; color: var(--bad); }
 .route-editor footer { display: flex; border-top: 1px solid var(--line); padding-top: 16px; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
 .route-editor .route-heading { margin-bottom: 10px; }
 .route-choices { border: 1px solid var(--line); border-radius: 9px; margin-top: 12px; max-height: 320px; overflow-y: auto; overflow-x: hidden; }
@@ -2016,7 +2019,6 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 #relay-site-tools :is(select, input) { max-width: 100%; }
 #relay-extension-version { white-space: nowrap; }
 
-#auto-pelican-custom-interval:not([hidden]) { display:block; margin-top:6px; }
 .history-ranking .history-ranking-value { display:block; color:var(--teal); font-size:19px; font-weight:750; }
 .history-ranking .history-ranking-declared { color:var(--muted); font-size:12px; }
 .run-detail-dialog { width:min(680px, calc(100vw - 28px)); max-height:calc(100dvh - 32px); overflow:auto; }
@@ -2025,6 +2027,30 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 .run-detail-content dd { margin:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
 @media (max-width:560px) { .run-detail-content { grid-template-columns:1fr; gap:2px 12px; } .run-detail-content dd { margin-bottom:9px; } }
 .preview-model-title { color:var(--dark-green); font-size:clamp(1.35rem, 3vw, 1.8rem); font-weight:800; overflow-wrap:anywhere; }
+.preview-fingerprint { border-top:1px solid var(--line); padding:12px 0; }
+.preview-fingerprint summary { cursor:pointer; font-weight:700; color:var(--dark-green); }
+.preview-fingerprint-body { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding-top:12px; overflow-wrap:anywhere; }
+.preview-fingerprint-history button { white-space:normal; max-width:100%; height:auto; text-align:left; }
+.preview-fingerprint-question { border-top:1px solid var(--line); padding-top:10px; font-size:.88rem; }
+.preview-fingerprint-result details { margin:10px 0; }
+.preview-fingerprint-warning { margin:0; padding:10px 12px; border-radius:8px; background:#fff7e6; color:#754b13; line-height:1.5; }
+.preview-fingerprint-snapshot { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 16px; margin:0; }
+.preview-fingerprint-snapshot div { min-width:0; }
+.preview-fingerprint-snapshot dt { color:var(--muted); font-size:12px; }
+.preview-fingerprint-snapshot dd { margin:2px 0 0; overflow-wrap:anywhere; }
+.preview-fingerprint-actions { display:flex; gap:8px; flex-wrap:wrap; }
+.preview-fingerprint-history { display:flex; gap:6px; flex-wrap:wrap; }
+.preview-fingerprint-history button[aria-current=true] { background:var(--dark-green); color:#fff; }
+.preview-fingerprint-result { border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+.preview-fingerprint-result p { margin:0 0 8px; }
+.preview-fingerprint-ranking { display:grid; gap:5px; margin:0; padding-left:22px; }
+.preview-fingerprint-ranking li { display:flex; justify-content:space-between; gap:12px; }
+@media(max-width:560px) {
+  .preview-modal .modal-header { flex-direction:column; align-items:stretch; }
+  .preview-navigation { justify-content:flex-start; }
+  .preview-fingerprint-snapshot { grid-template-columns:1fr; }
+  .preview-fingerprint-ranking li { flex-direction:column; gap:2px; }
+}
 
 /* 站点共享出口：详情与对应模型行相邻，未配置模型的站点单列。 */
 .eg-controls, .eg-footer, .eg-other { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

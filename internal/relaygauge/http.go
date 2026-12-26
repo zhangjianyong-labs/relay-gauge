@@ -2,16 +2,19 @@ package relaygauge
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,13 +72,14 @@ type modelsRequest struct {
 }
 
 type benchmarkHandler struct {
+	readCache      workspaceReadCache
 	store          httpStore
 	relay          *relayService
 	responses      *responses.Proxy
 	relays         relayDrain
 	workspace      *store
 	activeRequests *codexActiveRequestHub
-	remoteRequests *remoteActiveRequests
+	feishu         *http.Client
 	verifyLogin    func(netip.Addr, string) (int, error)
 	secureCookie   bool
 
@@ -88,26 +92,29 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 	node := ""
 	if s != nil {
 		node = s.node
+		for _, entry := range s.serviceNodes {
+			if entry.ID == s.nodeID {
+				node = entry.Name
+			}
+		}
 	}
 	h := &benchmarkHandler{
 		store:          s,
 		relay:          newRelayService(s),
 		workspace:      s,
+		feishu:         newFeishuClient(),
 		activeRequests: newCodexActiveRequestHub(node),
 		secureCookie:   secureCookie,
 		sessions:       make(map[string]time.Time),
 	}
 	if s != nil {
-		s.setCodexBillingRunner(h.relay.runCodexBillingJob)
 		h.verifyLogin = s.verifyWorkspaceLogin
 		h.responses = responses.NewProxy(s.authorizeCodexKey, s.responsesUpstream, safeRelayTransport)
 		h.responses.SetRecorder(s.recordCodexRequest)
 		h.responses.SetLiveObserver(h.activeRequests.update)
 		if s.ctx != nil {
-			h.remoteRequests = &remoteActiveRequests{store: s, hub: h.activeRequests}
-			s.group.Add(2)
-			go h.remoteRequests.poll()
-			go s.publishActiveProgress(h.activeRequests)
+			s.group.Add(1)
+			go h.dispatchFeishu()
 		}
 	}
 	return h
@@ -118,6 +125,9 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", sitePolicy)
+	if workspaceMutation(r) {
+		w = &workspaceMutationWriter{ResponseWriter: w, cache: &h.readCache}
+	}
 
 	switch r.URL.EscapedPath() {
 	case "/v1/responses", "/v1/models", "/v1/chat/completions":
@@ -130,6 +140,12 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/codex/routes":
 		h.codexRoutes(w, r)
+		return
+	case "/api/codex/quality":
+		h.codexQuality(w, r)
+		return
+	case "/api/codex/quality/override":
+		h.codexQualityOverride(w, r)
 		return
 	}
 
@@ -146,12 +162,34 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
+	if id, landing := strings.CutPrefix(path, "/service-node/"); landing {
+		if h.workspace == nil || id == "" || id != h.workspace.nodeID {
+			http.Error(w, "目标服务节点身份不符，请返回并检查节点配置。", http.StatusConflict)
+			return
+		}
+		// Cross-site top-level requests omit SameSite=Strict cookies. Once
+		// the destination is loaded, check only its own session, without
+		// sending the workspace or relaxing the cookie policy.
+		if r.Method == http.MethodHead {
+			if h.active(sessionToken(r)) {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			return
+		}
+		if !h.active(sessionToken(r)) {
+			writeAsset(w, "login.html", "text/html")
+			return
+		}
+		path = "/"
+	}
 	switch path {
 	case "/", "/login":
 		active := h.active(sessionToken(r))
 		switch {
 		case path == "/" && active:
-			writeAsset(w, "index.html", "text/html")
+			h.writeWorkspace(w)
 		case path == "/login" && !active:
 			writeAsset(w, "login.html", "text/html")
 		case active:
@@ -172,13 +210,24 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "请先输入访问密码。")
 		return
 	}
+	h.readCache.serve(w, r, h.getAuthenticated)
+}
+
+func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.EscapedPath()
 	switch path {
+	case "/feishu.js":
+		writeAsset(w, path[1:], "text/javascript")
 	case "/notifications.css", "/official-prices.css", "/app.css", "/relay-overview.css", "/workspace-theme.css":
 		writeAsset(w, path[1:], "text/css")
 	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
 		writeAsset(w, path[1:], "text/javascript")
+	case "/review-reminders.js":
+		writeAsset(w, "review-reminders.js", "text/javascript")
 	case "/browser-extension.zip":
 		h.writeBrowserExtension(w, r)
+	case "/desktop-notifications.js":
+		writeAsset(w, "desktop-notifications.js", "text/javascript")
 	case "/api/model-settings":
 		model, err := h.store.loadDefaultGPTModel()
 		writeStoreResult(w, http.StatusOK, map[string]string{"default_model": model}, err)
@@ -210,6 +259,8 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.streamCodexActiveRequests(w, r)
 	case "/api/codex/overview", "/api/codex/overview/minute":
 		h.getCodexOverview(w, r, path == "/api/codex/overview/minute")
+	case "/api/codex/overview/live", "/api/codex/overview/trend":
+		h.getCodexLive(w, r, path == "/api/codex/overview/trend")
 	case "/api/codex/overview/latency":
 		h.getCodexLatency(w, r)
 	case "/api/codex/overview/period":
@@ -219,7 +270,12 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/overview/cache", "/api/codex/overview/cache/requests":
 		h.getCodexCache(w, r, path == "/api/codex/overview/cache/requests")
 	case "/api/codex/requests":
-		page, pageSize, offset, err := parseListPage(r.URL.Query())
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query["scope"]) > 1 || query.Has("scope") && query.Get("scope") != "all" && query.Get("scope") != "current" {
+			writeError(w, http.StatusBadRequest, "请求范围必须是 all 或 current。")
+			return
+		}
+		page, pageSize, offset, err := parseListPage(query)
 		if err != nil {
 			writeStoreResult(w, http.StatusOK, nil, err)
 			return
@@ -233,7 +289,11 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "中转请求记录暂不可用。")
 			return
 		}
-		result, err := h.workspace.listCodexRequestsPage(page, pageSize, offset, status == "error")
+		if query.Has("id") || query.Get("summary") == "1" || query.Has("snapshot") {
+			h.getHistory(w, r, query, page, pageSize, offset)
+			return
+		}
+		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error", query.Get("scope") == "current")
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
 		h.getCodexChannels(w, r)
@@ -243,9 +303,69 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.getGroupRankings(w, r)
 	case "/api/notifications", "/api/notifications/summary":
 		h.getNotifications(w, r)
+	case "/api/notifications/reminder":
+		h.reviewReminderSettings(w, nil)
+	case "/api/notifications/subscriptions":
+		h.notificationSettings(w, nil)
+	case "/api/notifications/feishu":
+		h.feishuSettings(w, r, nil)
+	case "/api/notifications/browser":
+		h.browserNotifications(w, r)
+	case "/api/workbench/events":
+		h.workbenchEvents(w, r)
+	case "/api/workbench/changes", "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary", "/api/workbench/history", "/api/workbench/review":
+		h.getWorkbench(w, r)
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
+	case "/api/model-fingerprint/runs":
+		fingerprints, ok := h.store.(interface {
+			fingerprintRunsForWork(int64) ([]fingerprintRunView, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
+		if err != nil || workID <= 0 {
+			writeError(w, http.StatusBadRequest, "作品编号无效。")
+			return
+		}
+		runs, err := fingerprints.fingerprintRunsForWork(workID)
+		writeStoreResult(w, http.StatusOK, runs, err)
+	case "/api/model-fingerprint/status":
+		fingerprints, ok := h.store.(interface {
+			fingerprintAvailable() bool
+			previewFingerprintRoute(int64) (*fingerprintRouteSnapshot, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		status := map[string]any{"enabled": fingerprints.fingerprintAvailable()}
+		if r.URL.Query().Has("work_id") {
+			workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
+			if err != nil || workID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			route, err := fingerprints.previewFingerprintRoute(workID)
+			if err != nil {
+				writeStoreResult(w, http.StatusOK, nil, err)
+				return
+			}
+			status["current_route"] = route
+		}
+		writeJSON(w, http.StatusOK, status)
+	case "/api/model-fingerprint/package":
+		packages, ok := h.store.(interface {
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, packages.fingerprintPackageStatus())
 	case "/api/relays/browser/sites":
 		if h.relay == nil {
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
@@ -271,23 +391,30 @@ func (h *benchmarkHandler) get(w http.ResponseWriter, r *http.Request) {
 		previewPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
 		id, hasSuffix := strings.CutSuffix(previewPath, "/preview")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {
-			h.preview(w, id)
+			h.preview(w, r, id)
 			return
 		}
 		detailID, detailPath := strings.CutSuffix(previewPath, "/details")
 		if hasPrefix && detailPath && strings.Trim(detailID, "0123456789") == "" && detailID != "" {
-			state, err := h.store.state()
+			id, err := strconv.ParseInt(detailID, 10, 64)
+			if err != nil || id <= 0 {
+				writeError(w, http.StatusNotFound, "检测请求不存在。")
+				return
+			}
+			if h.workspace == nil {
+				writeError(w, http.StatusServiceUnavailable, "检测详情暂不可用。")
+				return
+			}
+			current, err := h.workspace.workbenchRead(r, func(ctx context.Context, tx *sql.Tx) (any, error) {
+				var state benchmarkState
+				err := loadRunDetails(ctx, tx, &state, id)
+				return state.Runs, err
+			})
 			if err != nil {
 				writeStoreResult(w, http.StatusOK, nil, err)
 				return
 			}
-			current, ok := state.(benchmarkState)
-			if !ok {
-				writeError(w, http.StatusServiceUnavailable, "检测详情暂不可用。")
-				return
-			}
-			id, _ := strconv.ParseInt(detailID, 10, 64)
-			for _, run := range current.Runs {
+			for _, run := range current.([]runView) {
 				if run.ID == id {
 					writeJSON(w, http.StatusOK, struct {
 						runView
@@ -320,7 +447,8 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "请先输入访问密码。")
 		return
 	}
-	if !h.sameOrigin(r) {
+	requestSecure, validOrigin := h.requestSecurity(r)
+	if !validOrigin {
 		writeError(w, http.StatusForbidden, "请从本站页面提交。")
 		return
 	}
@@ -330,6 +458,35 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ok := readRequestJSON(w, r, requestLimit)
 	if !ok {
+		return
+	}
+	if path == "/api/notifications/feishu" || path == "/api/notifications/feishu/test" {
+		h.feishuSettings(w, r, data)
+		return
+	}
+	if path == "/api/notifications/subscriptions" {
+		h.notificationSettings(w, data)
+		return
+	}
+	if path == "/api/codex/quality/recovery/restart" {
+		if h.workspace == nil {
+			writeError(w, http.StatusServiceUnavailable, "恢复计划暂不可用。")
+			return
+		}
+		var confirm bool
+		if json.Unmarshal(data["confirm"], &confirm) != nil || !confirm {
+			writeError(w, http.StatusBadRequest, "请确认重启恢复计划。")
+			return
+		}
+		delete(data, "confirm")
+		target, valid := readDetectionTarget(w, data)
+		if valid {
+			writeStoreResult(w, http.StatusOK, target, h.workspace.restartPelicanRecovery(target))
+		}
+		return
+	}
+	if path == "/api/notifications/reminder" {
+		h.reviewReminderSettings(w, data)
 		return
 	}
 	if action, ok := strings.CutPrefix(path, "/api/notifications/"); ok {
@@ -491,7 +648,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		result, err := h.relay.startRelaySync(input)
 		writeStoreResult(w, http.StatusAccepted, result, err)
 	case "/api/login":
-		h.login(w, r, data["password"])
+		h.login(w, r, data["password"], requestSecure)
 	case "/api/workspace/password":
 		h.updateWorkspacePassword(w, data)
 	case "/api/codex/relay-group", "/api/codex/key/issue", "/api/codex/key/reveal", "/api/codex/key/revoke":
@@ -500,7 +657,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		delete(h.sessions, token)
 		h.mu.Unlock()
-		h.setCookie(w, "", -1)
+		h.setCookie(w, "", -1, requestSecure)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case "/api/model-settings":
 		var model string
@@ -527,18 +684,64 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	case "/api/workspace-settings":
 		var proxyURL string
 		var view detectionTimeoutSettingsView
-		var auto *autoPelicanSettings
-		if len(data) == 5 {
-			var enabled *bool
-			var minutes int
-			if json.Unmarshal(data["auto_pelican_enabled"], &enabled) != nil || enabled == nil ||
-				json.Unmarshal(data["auto_pelican_interval_minutes"], &minutes) != nil || (minutes < 5 || minutes > 1440) {
-				writeError(w, http.StatusBadRequest, "请指定自动鹈鹕测试开关和 5–1440 分钟的检查间隔。")
+		auto := &autoPelicanSettings{}
+		expectedFields := 3
+		thresholdRaw, hasThreshold := data["auto_pelican_request_threshold"]
+		retryRaw, hasRetry := data["auto_pelican_retry_count"]
+		validityRaw, hasValidity := data["auto_pelican_validity_minutes"]
+		cooldownRaw, hasCooldown := data["auto_pelican_cooldown_minutes"]
+		for _, option := range []struct {
+			name, message string
+			value, set    *bool
+		}{
+			{"auto_pelican_recovery_enabled", "请指定自动恢复检测开关。", &auto.RecoveryEnabled, &auto.recoverySet},
+			{"auto_pelican_pass_slowdown", "请指定连续过关降频开关。", &auto.PassSlowdown, &auto.passSlowdownSet},
+			{"auto_pelican_pending_limit", "请指定待评审限制开关。", &auto.PendingLimit, &auto.pendingLimitSet},
+			{"auto_pelican_enabled", "请指定自动鹈鹕测试开关。", &auto.Enabled, &auto.enabledSet},
+		} {
+			raw, present := data[option.name]
+			if !present {
+				continue
+			}
+			var value *bool
+			if json.Unmarshal(raw, &value) != nil || value == nil {
+				writeError(w, http.StatusBadRequest, option.message)
 				return
 			}
-			auto = &autoPelicanSettings{Enabled: *enabled, IntervalMinutes: minutes}
+			*option.value, *option.set = *value, true
+			expectedFields++
 		}
-		if (len(data) != 3 && auto == nil) || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
+		if hasValidity {
+			expectedFields++
+			if json.Unmarshal(validityRaw, &auto.ValidityMinutes) != nil || !validPelicanValidity(auto.ValidityMinutes) {
+				writeError(w, http.StatusBadRequest, invalidValidity)
+				return
+			}
+		}
+		if hasCooldown {
+			expectedFields++
+			if json.Unmarshal(cooldownRaw, &auto.CooldownMinutes) != nil || !validPelicanCooldown(auto.CooldownMinutes, auto.ValidityMinutes) {
+				writeError(w, http.StatusBadRequest, invalidCooldown)
+				return
+			}
+		}
+		if hasThreshold {
+			expectedFields++
+			if json.Unmarshal(thresholdRaw, &auto.RequestThreshold) != nil || auto.RequestThreshold == 0 {
+				writeError(w, http.StatusBadRequest, "基础请求阈值必须为 1–4,294,967,295 次。")
+				return
+			}
+		}
+		if hasRetry {
+			expectedFields++
+			var retries *int
+			if json.Unmarshal(retryRaw, &retries) != nil || retries == nil || *retries < 0 || *retries > maxAutoPelicanRetryCount {
+				writeError(w, http.StatusBadRequest, "自动鹈鹕测试失败重试次数必须为 0–10 次。")
+				return
+			}
+			auto.RetryCount, auto.retryCountSet = *retries, true
+		}
+		if len(data) != expectedFields || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
 			json.Unmarshal(data["total_timeout_ms"], &view.TotalTimeoutMS) != nil ||
 			json.Unmarshal(data["idle_timeout_ms"], &view.IdleTimeoutMS) != nil {
 			writeError(w, http.StatusBadRequest, "工作台设置格式有误。")
@@ -553,6 +756,9 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "工作台设置暂不可用。")
 			return
+		}
+		if expectedFields == 3 {
+			auto = nil
 		}
 		settings, err := settingsStore.saveWorkspaceSettings(proxyURL, timeouts, auto)
 		writeStoreResult(w, http.StatusOK, settings, err)
@@ -653,6 +859,87 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.saveDetectionDefaultModel(w, data)
 	case "/api/detection/runs":
 		h.startDetection(w, data)
+	case "/api/model-fingerprint/runs":
+		var input struct {
+			WorkID       int64  `json:"work_id"`
+			SubmissionID string `json:"submission_id"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || input.WorkID <= 0 || !validFingerprintSubmissionID(input.SubmissionID) {
+			writeError(w, http.StatusBadRequest, "作品或提交编号无效。")
+			return
+		}
+		fingerprints, ok := h.store.(interface {
+			startFingerprintRun(int64, string) (int64, error)
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		id, err := fingerprints.startFingerprintRun(input.WorkID, input.SubmissionID)
+		writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+	case "/api/model-fingerprint/cancel":
+		var input struct {
+			WorkID int64 `json:"work_id"`
+			RunID  int64 `json:"run_id"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || len(data) != 2 || input.WorkID <= 0 || input.RunID <= 0 {
+			writeError(w, http.StatusBadRequest, "作品或运行编号无效。")
+			return
+		}
+		fingerprints, ok := h.store.(interface {
+			cancelFingerprintRun(int64, int64) error
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, map[string]bool{"cancelled": true}, fingerprints.cancelFingerprintRun(input.WorkID, input.RunID))
+	case "/api/model-fingerprint/package":
+		var input struct {
+			Action  string `json:"action"`
+			Dir     string `json:"directory"`
+			Digest  string `json:"digest"`
+			Version string `json:"version"`
+		}
+		body, decodeErr := json.Marshal(data)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if decodeErr != nil || decoder.Decode(&input) != nil || input.Action == "" {
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作无效。")
+			return
+		}
+		packages, ok := h.store.(interface {
+			switchFingerprintPackage(fingerprintPackage) error
+			rollbackFingerprintPackage() error
+			disableFingerprintPackage() error
+			revokeFingerprintPackage(string) error
+			fingerprintPackageStatus() fingerprintPackageView
+		})
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "模型指纹发布包管理暂不可用。")
+			return
+		}
+		var err error
+		switch input.Action {
+		case "activate":
+			err = packages.switchFingerprintPackage(fingerprintPackage{Directory: input.Dir, Digest: input.Digest, Version: input.Version})
+		case "rollback":
+			err = packages.rollbackFingerprintPackage()
+		case "revoke":
+			err = packages.revokeFingerprintPackage(input.Version)
+		case "disable":
+			err = packages.disableFingerprintPackage()
+		default:
+			writeError(w, http.StatusBadRequest, "模型指纹发布包操作不受支持。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, packages.fingerprintPackageStatus(), err)
 	case "/api/runs":
 		if len(data["targets"]) != 0 {
 			var targets []RunTarget
@@ -672,6 +959,36 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		ids, err := h.store.startRuns(stations)
 		writeStoreResult(w, http.StatusAccepted, map[string][]int64{"ids": ids}, err)
 	default:
+		fingerprintPath, hasFingerprintPrefix := strings.CutPrefix(path, "/api/model-fingerprint/runs/")
+		runID, hasCancelSuffix := strings.CutSuffix(fingerprintPath, "/cancel")
+		if hasFingerprintPrefix && hasCancelSuffix && runID != "" && strings.Trim(runID, "0123456789") == "" {
+			var input struct {
+				WorkID int64 `json:"work_id"`
+			}
+			if len(data) != 1 || json.Unmarshal(data["work_id"], &input.WorkID) != nil || input.WorkID <= 0 {
+				writeError(w, http.StatusBadRequest, "作品编号无效。")
+				return
+			}
+			id, err := strconv.ParseInt(runID, 10, 64)
+			if err != nil || id <= 0 {
+				writeError(w, http.StatusBadRequest, "运行编号无效。")
+				return
+			}
+			fingerprints, ok := h.store.(interface {
+				cancelFingerprintRun(int64, int64) error
+			})
+			if !ok {
+				writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
+				return
+			}
+			err = fingerprints.cancelFingerprintRun(input.WorkID, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "作品或模型指纹运行不存在。")
+				return
+			}
+			writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+			return
+		}
 		runPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
 		id, hasSuffix := strings.CutSuffix(runPath, "/judgment")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {
@@ -747,13 +1064,26 @@ func (h *benchmarkHandler) models(w http.ResponseWriter, r *http.Request, data m
 	writeJSON(w, http.StatusOK, map[string][]string{"models": models})
 }
 
-func (h *benchmarkHandler) preview(w http.ResponseWriter, rawID string) {
+func (h *benchmarkHandler) preview(w http.ResponseWriter, r *http.Request, rawID string) {
 	id, err := strconv.ParseInt(rawID, 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusNotFound, "作品尚未生成或不存在。")
 		return
 	}
-	html, err := h.store.preview(id)
+	var html string
+	if h.workspace == nil {
+		html, err = h.store.preview(id)
+	} else {
+		var result any
+		result, err = h.workspace.workbenchRead(r, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			var body string
+			err := tx.QueryRowContext(ctx, "SELECT html FROM runs WHERE id = ? AND status = 'success'", id).Scan(&body)
+			return body, err
+		})
+		if err == nil {
+			html = result.(string)
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "作品尚未生成或不存在。")
 		return
@@ -766,19 +1096,75 @@ func (h *benchmarkHandler) preview(w http.ResponseWriter, rawID string) {
 	writeBody(w, http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }
 
-func (h *benchmarkHandler) sameOrigin(r *http.Request) bool {
+func (h *benchmarkHandler) requestSecurity(r *http.Request) (bool, bool) {
 	origins := r.Header.Values("Origin")
 	if len(origins) == 0 {
-		return true
+		return h.secureCookie || r.TLS != nil, true
 	}
-	scheme := "http"
+	if len(origins) != 1 {
+		return false, false
+	}
+	origin, secure, ok := canonicalOrigin(origins[0])
+	if !ok {
+		return false, false
+	}
+	requestScheme := "http"
 	if r.TLS != nil || h.secureCookie {
-		scheme = "https"
+		requestScheme = "https"
 	}
-	return len(origins) == 1 && strings.EqualFold(origins[0], scheme+"://"+r.Host)
+	requestOrigin, _, validHost := canonicalOrigin(requestScheme + "://" + r.Host)
+	if !validHost {
+		return false, false
+	}
+	if origin == requestOrigin {
+		return secure, true
+	}
+	if secure {
+		return false, false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false, false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	address, err := netip.ParseAddr(host)
+	localOrigin, _, validLocalOrigin := canonicalOrigin("http://" + r.Host)
+	return false, err == nil && address.IsLoopback() && validLocalOrigin && origin == localOrigin
 }
 
-func (h *benchmarkHandler) login(w http.ResponseWriter, r *http.Request, rawPassword json.RawMessage) {
+func (h *benchmarkHandler) sameOrigin(r *http.Request) bool {
+	_, valid := h.requestSecurity(r)
+	return valid
+}
+
+func canonicalOrigin(raw string) (string, bool, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.Host == "" ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false, false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false, false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "" {
+		return "", false, false
+	}
+	port := parsed.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host, scheme == "https", true
+}
+
+func (h *benchmarkHandler) login(w http.ResponseWriter, r *http.Request, rawPassword json.RawMessage, secure bool) {
 	var password *string
 	if err := json.Unmarshal(rawPassword, &password); err != nil || password == nil {
 		writeError(w, http.StatusBadRequest, "请输入访问密码。")
@@ -800,7 +1186,7 @@ func (h *benchmarkHandler) login(w http.ResponseWriter, r *http.Request, rawPass
 	}
 	switch status {
 	case http.StatusOK:
-		h.setCookie(w, h.createSession(), int(sessionLifetime/time.Second))
+		h.setCookie(w, h.createSession(), int(sessionLifetime/time.Second), secure)
 		writeJSON(w, status, map[string]bool{"ok": true})
 	case http.StatusTooManyRequests:
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginWindow/time.Second)))
@@ -842,7 +1228,7 @@ func (h *benchmarkHandler) active(token string) bool {
 	return ok
 }
 
-func (h *benchmarkHandler) setCookie(w http.ResponseWriter, token string, age int) {
+func (h *benchmarkHandler) setCookie(w http.ResponseWriter, token string, age int, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,
@@ -850,7 +1236,7 @@ func (h *benchmarkHandler) setCookie(w http.ResponseWriter, token string, age in
 		MaxAge:   age,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   h.secureCookie,
+		Secure:   secure,
 	})
 }
 
@@ -900,6 +1286,8 @@ func writeStoreResult(w http.ResponseWriter, status int, data any, err error) {
 		writeJSON(w, status, data)
 	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
 		writeError(w, 503, err.Error())
+	case errors.Is(err, errHistoryChanged):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "history_changed"})
 	case errors.Is(err, errGroupRunActive):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": errGroupRunActive.Error(), "code": "group_run_active"})
 	case errors.As(err, &validation):
@@ -918,6 +1306,21 @@ func writeStoreResult(w http.ResponseWriter, status int, data any, err error) {
 func redirectTo(w http.ResponseWriter, location string) {
 	w.Header().Set("Location", location)
 	writeBody(w, http.StatusSeeOther, "text/plain; charset=utf-8", nil)
+}
+
+func (h *benchmarkHandler) writeWorkspace(w http.ResponseWriter) {
+	if h.workspace == nil || len(h.workspace.serviceNodes) < 2 {
+		writeAsset(w, "index.html", "text/html")
+		return
+	}
+	body, err := web.ReadFile("index.html")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "页面暂时无法加载。")
+		return
+	}
+	data, _ := json.Marshal(map[string]any{"current": h.workspace.nodeID, "nodes": h.workspace.serviceNodes})
+	body = bytes.Replace(body, []byte(`name="service-nodes" content=""`), []byte(`name="service-nodes" content="`+html.EscapeString(string(data))+`"`), 1)
+	writeBody(w, http.StatusOK, "text/html; charset=utf-8", body)
 }
 
 func writeAsset(w http.ResponseWriter, name, mimeType string) {

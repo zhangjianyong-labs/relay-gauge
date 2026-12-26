@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func (s *store) processAutoPelican(now time.Time) error {
+func (s *store) processAutoPelican() error {
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -16,41 +16,10 @@ func (s *store) processAutoPelican(now time.Time) error {
 		if err != nil || !settings.Enabled {
 			return err
 		}
-		end := now.UnixMilli()
-		if now.IsZero() {
-			if err := tx.QueryRowContext(ctx, `SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)`).Scan(&end); err != nil {
-				return err
-			}
-		}
-		if end < settings.NextCheckMS {
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE t FROM auto_pelican_targets t JOIN runs r ON r.id=t.run_id WHERE r.status <> 'running'`); err != nil {
+		if err := expireIdlePelicanDemands(ctx, tx); err != nil || !settings.RecoveryEnabled {
 			return err
 		}
-		targets, err := recentCodexTargets(ctx, tx, time.UnixMilli(end-settings.intervalMS()), time.UnixMilli(end))
-		if err != nil {
-			return err
-		}
-		for _, target := range targets {
-			if !isGPTModel(target.Model) {
-				continue
-			}
-			var manual bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_groups g JOIN runs r ON r.id=g.run_id
-     WHERE g.group_id=? AND r.status='running' AND NOT EXISTS(SELECT 1 FROM auto_pelican_targets a WHERE a.run_id=r.id))`, target.GroupID).Scan(&manual); err != nil {
-				return err
-			}
-			if manual {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO auto_pelican_targets(station_id,group_id,model,instance_id)
-    SELECT ?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM auto_pelican_targets WHERE station_id=? AND group_id=? AND BINARY model=BINARY ?)`, target.StationID, target.GroupID, target.Model, s.instanceID, target.StationID, target.GroupID, target.Model); err != nil {
-				return err
-			}
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE auto_pelican_settings SET next_check_ms=? WHERE id=1`, end+settings.intervalMS())
-		return err
+		return s.schedulePelicanRecoveries(ctx, tx)
 	})
 	if err != nil {
 		return err
@@ -59,39 +28,28 @@ func (s *store) processAutoPelican(now time.Time) error {
 }
 
 func (s *store) drainAutoPelican() error {
-	type queuedTarget struct {
-		id int64
-		detectionTarget
-	}
-	var targets []queuedTarget
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id,station_id,group_id,model FROM auto_pelican_targets WHERE run_id IS NULL AND instance_id=? ORDER BY id`, s.instanceID)
-		if err != nil {
+	for {
+		var targets []pelicanDemand
+		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			targets, err = s.pendingPelicanDemands(ctx, tx, true)
+			return err
+		})
+		if err != nil || len(targets) == 0 {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var target queuedTarget
-			if err := rows.Scan(&target.id, &target.StationID, &target.GroupID, &target.Model); err != nil {
-				return err
-			}
-			targets = append(targets, target)
-		}
-		return rows.Err()
-	})
-	if err != nil {
-		return err
-	}
-	for _, target := range targets {
-		_, err := s.enqueueGenerationRuns([]RunTarget{{StationID: target.StationID, GroupID: target.GroupID}}, target.Model, target.id)
+		target := targets[0]
+		_, err = s.enqueueGenerationRuns([]RunTarget{{StationID: target.StationID, GroupID: target.GroupID}}, target.Model, target.id)
 		if errors.Is(err, errGroupRunActive) {
-			continue
+			return nil
 		}
 		var invalid validationError
 		if errors.As(err, &invalid) || errors.Is(err, errRelayGroupUnavailable) {
 			if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, "DELETE FROM auto_pelican_targets WHERE id=? AND run_id IS NULL", target.id)
-				return err
+				if err := lockGenerationScheduler(ctx, tx); err != nil {
+					return err
+				}
+				return discardPelicanDemand(ctx, tx, target.id)
 			}); err != nil {
 				return err
 			}
@@ -101,7 +59,6 @@ func (s *store) drainAutoPelican() error {
 			return err
 		}
 	}
-	return nil
 }
 
 func cancelQueuedAutoPelican(ctx context.Context, tx *sql.Tx) error {
@@ -117,6 +74,60 @@ func cancelQueuedAutoPelican(ctx context.Context, tx *sql.Tx) error {
   WHERE j.phase='queued' AND r.status='running'`); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE a FROM auto_pelican_targets a LEFT JOIN generation_jobs j ON j.run_id=a.run_id WHERE a.run_id IS NULL OR j.phase='finished'`)
+	_, err := tx.ExecContext(ctx, `DELETE a,d FROM auto_pelican_targets a LEFT JOIN generation_jobs j ON j.run_id=a.run_id
+		LEFT JOIN pelican_demand_details d ON d.target_id=a.id AND d.run_id IS NULL WHERE a.run_id IS NULL OR j.phase='finished'`)
 	return err
+}
+
+// Ordinary validity and request-count triggers remain on the request path.
+// Only recovery plans have a wall-clock trigger. Read the DB-relative delay
+// on the work session so client clock skew cannot move a plan.
+func (s *store) autoPelicanTick() (time.Time, error) {
+	start := time.Now()
+	var pending bool
+	var recovery sql.NullInt64
+	var observed time.Time
+	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT UTC_TIMESTAMP(3),IF(a.enabled,EXISTS(SELECT 1 FROM auto_pelican_targets WHERE run_id IS NULL),0),
+   IF(a.enabled AND r.enabled,TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(due_at) FROM pelican_recovery_plans)),NULL)
+   FROM auto_pelican_settings a JOIN pelican_recovery_settings r ON r.id=1 WHERE a.id=1`).Scan(&observed, &pending, &recovery)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	var next time.Time
+	if recovery.Valid {
+		next = start.Add(time.Duration(recovery.Int64) * time.Microsecond)
+	}
+	if !pending && (!recovery.Valid || recovery.Int64 > 0) {
+		return next, nil
+	}
+	if err := s.processAutoPelican(); err != nil {
+		return time.Time{}, err
+	}
+	if !recovery.Valid || recovery.Int64 > 0 {
+		// A slot may be held on another node. Recheck while work is queued.
+		return earlier(next, start.Add(900*time.Millisecond)), nil
+	}
+	// An expired plan may have no configured route. Do not keep acquiring
+	// scheduler locks for it. Route/egress changes wake this worker. Keep the
+	// next *other* deadline, even if it elapsed during this batch.
+	err = s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auto_pelican_targets WHERE run_id IS NULL),
+   TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),MIN(GREATEST(p.due_at,COALESCE(b.retry_at,p.due_at))))
+   FROM pelican_recovery_plans p LEFT JOIN pelican_backoffs b ON b.station_id=p.station_id
+   AND b.group_id=p.group_id AND b.model_digest=p.model_key
+   WHERE p.due_at IS NOT NULL AND (p.due_at>? OR b.retry_at>?)`, observed, observed).Scan(&pending, &recovery)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	next = time.Time{}
+	if recovery.Valid {
+		next = time.Now().Add(time.Duration(recovery.Int64) * time.Microsecond)
+	}
+	if pending {
+		next = earlier(next, start.Add(900*time.Millisecond))
+	}
+	return next, nil
 }

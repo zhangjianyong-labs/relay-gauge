@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strings"
@@ -19,6 +20,71 @@ import (
 	"relaygauge/internal/relaytransport"
 	"relaygauge/internal/responses"
 )
+
+func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
+	check := func(t *testing.T, event, phase string, request func() int, status int) {
+		t.Helper()
+		previous := slog.Default()
+		var output bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+		defer slog.SetDefault(previous)
+		if code := request(); code != status {
+			t.Fatalf("unexpected business status %d", code)
+		}
+		var warning, completed string
+		for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte{'\n'}) {
+			var fields map[string]any
+			if err := json.Unmarshal(line, &fields); err != nil {
+				t.Fatal(err)
+			}
+			switch fields["event"] {
+			case "codex.request_record_write_failed":
+				t.Error("secondary failure reported as a snapshot failure")
+			case "codex.request_completed":
+				completed, _ = fields["request_id"].(string)
+			case event:
+				warning, _ = fields["request_id"].(string)
+				if fields["storage_phase"] != phase || fields["error_type"] == nil || fields["error"] != nil {
+					t.Error("missing diagnostic metadata or exposed raw error")
+				}
+				if phase == "notify_quality_paused" && (fields["mysql_code"] == nil || fields["sqlstate"] == nil) {
+					t.Error("missing MySQL metadata")
+				}
+			}
+		}
+		if warning == "" || warning != completed {
+			t.Fatalf("missing correlated %s", event)
+		}
+	}
+	t.Run("selection", func(t *testing.T) {
+		entry, database := openRelayTestStore(t)
+		if _, err := database.Exec(`DELETE FROM pelican_trigger_settings`); err != nil {
+			t.Fatal(err)
+		}
+		check(t, "codex.pelican_submit_failed", "pelican_channel_selected", func() int {
+			return pelicanBusinessRequest(entry, detectionTarget{1, 1, qualityModel}, true, func() int { return 400 })
+		}, 400)
+	})
+	t.Run("pause", func(t *testing.T) {
+		database := newTestDatabase(t)
+		enrollTestDatabase(t, database, bytes.Repeat([]byte{73}, 32))
+		if _, err := database.Exec(`CREATE TABLE codex_quality_pauses (model VARCHAR(255) PRIMARY KEY, source_id BIGINT CHECK (source_id<0))`); err != nil {
+			t.Fatal(err)
+		}
+		entry := secondRelayTestStore(t, database)
+		group := saveCodexFixtureGroup(t, entry, "primary", qualityModel)
+		saveCodexRoutePassingWork(t, entry, database, group, qualityModel)
+		if err := entry.saveCodexModelRoute(qualityModel, group); err != nil {
+			t.Fatal(err)
+		}
+		work := saveCodexRouteTestWork(t, database, group, qualityModel, "2026-12-08T01:00:00Z")
+		if err := entry.saveDetectionJudgment(work, "fail"); err != nil {
+			t.Fatal(err)
+		}
+		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
+		check(t, "codex.quality_notification_failed", "notify_quality_paused", func() int { return post().Code }, 503)
+	})
+}
 
 func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 	db := newTestDatabase(t)
@@ -260,16 +326,9 @@ func TestCodexRequestBillingReadModelMySQL(t *testing.T) {
 	}
 	newRequest("pending-billing", "0.29")
 	newRequest("matched-zero-billing", "0.99")
-	obtainedAt := "2026-12-15 01:02:03.000000"
-	if _, err := db.Exec(`UPDATE codex_relay_billing SET status = 'matched', raw_amount = '0', raw_unit = 'quota', amount = '0', currency = 'USD'
-		WHERE request_id = 'matched-zero-billing'`); err != nil {
+	if _, err := db.Exec(`INSERT INTO codex_relay_billing(request_id,status,next_at,amount,currency) VALUES ('matched-zero-billing','matched',UTC_TIMESTAMP(),'0','USD'),('pending-billing','pending',UTC_TIMESTAMP(),NULL,NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE codex_relay_billing_metadata SET detail_id = 'bill-row-77', quota_per_unit = '500000', obtained_at = ?
-		WHERE request_id = 'matched-zero-billing'`, obtainedAt); err != nil {
-		t.Fatal(err)
-	}
-
 	items, err := s.listCodexRequests()
 	if err != nil {
 		t.Fatal(err)
@@ -281,50 +340,14 @@ func TestCodexRequestBillingReadModelMySQL(t *testing.T) {
 	if len(byID) != 3 {
 		t.Fatalf("request count = %d, want 3", len(byID))
 	}
-	var old, pending, matched struct {
-		Status       string  `json:"status"`
-		Reason       *string `json:"reason"`
-		Provider     *string `json:"provider"`
-		RequestID    *string `json:"request_id"`
-		DetailID     *string `json:"detail_id"`
-		RawAmount    *string `json:"raw_amount"`
-		RawUnit      *string `json:"raw_unit"`
-		Quota        *string `json:"quota"`
-		QuotaPerUnit *string `json:"quota_per_unit"`
-		Amount       *string `json:"amount"`
-		Currency     *string `json:"currency"`
-		BillingType  *string `json:"billing_type"`
-		ObtainedAt   *string `json:"obtained_at"`
-	}
-	decodeBilling := func(item codexRelayRequestView, out any) {
-		t.Helper()
-		data, err := json.Marshal(item.Billing)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(data, out); err != nil {
-			t.Fatal(err)
+	for _, id := range []string{"pending-billing", "matched-zero-billing"} {
+		item := byID[id]
+		if item.Estimate == nil || item.Estimate.Amount == nil || *item.Estimate.Amount != "0.32" || item.Billing.Status != "disabled" || item.Billing.Amount != nil || item.Comparable {
+			t.Fatalf("legacy invoice or reported cost affected %s", id)
 		}
 	}
-	decodeBilling(byID["historical-billing"], &old)
-	decodeBilling(byID["pending-billing"], &pending)
-	decodeBilling(byID["matched-zero-billing"], &matched)
-	if old.Status != "historical_uncollected" {
-		t.Fatalf("old request billing = %+v", old)
-	}
-	if pending.Status != "pending" || pending.Provider == nil || *pending.Provider != "newapi" || pending.Amount != nil {
-		t.Fatalf("pending request billing = %+v", pending)
-	}
-	if matched.Status != "matched" || matched.RawAmount == nil || *matched.RawAmount != "0" ||
-		matched.RawUnit == nil || *matched.RawUnit != "quota" || matched.Quota == nil || *matched.Quota != "0" ||
-		matched.QuotaPerUnit == nil || *matched.QuotaPerUnit != "500000" || matched.Amount == nil || *matched.Amount != "0" ||
-		matched.Currency == nil || *matched.Currency != "USD" || matched.ObtainedAt == nil ||
-		matched.RequestID == nil || *matched.RequestID != "upstream-matched-zero-billing" ||
-		matched.DetailID == nil || *matched.DetailID != "bill-row-77" {
-		t.Fatalf("matched request billing = %+v", matched)
-	}
-	if !byID["matched-zero-billing"].Comparable || byID["matched-zero-billing"].ExcludedReason != nil {
-		t.Fatalf("zero matched bill should be comparable against positive standard cost: %+v", byID["matched-zero-billing"])
+	if byID["historical-billing"].Estimate != nil {
+		t.Fatal("old row gained an estimate")
 	}
 }
 
@@ -553,13 +576,13 @@ func TestCodexRequestDetailsWriteIsAtomicMySQL(t *testing.T) {
 // failed final write must both leave the live count correct.
 func TestCodexRequestProcessingLockMySQL(t *testing.T) {
 	s, db := openRelayTestStore(t)
-	observer := &store{db: db}
 	rec := responses.RequestRecord{ID: "processing-lock", Protocol: "responses", StartedAt: time.Now().UTC(), Status: "running"}
 	check := func(want int64) {
 		t.Helper()
-		overview, err := observer.codexOverview(t.Context(), "", time.Now())
-		if err != nil || overview.Active != want {
-			t.Fatalf("active requests after %s: got %d, want %d, err %v", rec.ID, overview.Active, want, err)
+		var held int64
+		err := db.QueryRow("SELECT IS_USED_LOCK(CONCAT(?, LEFT(SHA2(?,256),40))) IS NOT NULL", codexRequestLockPrefix, rec.ID).Scan(&held)
+		if err != nil || held != want {
+			t.Fatalf("processing lock %s = %d, want %d, err %v", rec.ID, held, want, err)
 		}
 	}
 	write := func() {

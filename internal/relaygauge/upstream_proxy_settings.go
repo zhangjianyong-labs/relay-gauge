@@ -127,7 +127,7 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 	if err := validateDetectionTimeoutSettings(timeouts); err != nil {
 		return workspaceSettings{}, err
 	}
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
 		legacyURL, err := s.loadUpstreamProxyURL(ctx, tx)
 		if err != nil {
 			return err
@@ -146,6 +146,10 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 	})
 	if err != nil {
 		return workspaceSettings{}, err
+	}
+	if auto != nil {
+		s.wakeScheduler()
+		signalBackground(s.feishuWake)
 	}
 	stationProxyTransports.retireExcept(proxyURL)
 	return s.workspaceSettings()
@@ -183,7 +187,8 @@ func (s *store) workspaceSettings() (workspaceSettings, error) {
 			return err
 		}
 		result.Detection = detectionTimeoutSettingsResponse(timeouts)
-		return tx.QueryRowContext(ctx, `SELECT enabled, interval_minutes,next_check_ms FROM auto_pelican_settings WHERE id=1`).Scan(&result.Enabled, &result.IntervalMinutes, &result.NextCheckMS)
+		result.autoPelicanSettings, err = readAutoPelican(ctx, tx, false)
+		return err
 	})
 	return result, err
 }

@@ -32,7 +32,7 @@ Managed by mini-trellis. Edits outside this block are preserved.
 - 不公开个人域名和工作目录、真实主机/IP、SSH 别名、DNS 目标、实际端口、部署及凭据路径、库名、部署拓扑、内部系统地址和私有仓库引用。真实参数只从环境变量或仓库外私有配置读取；模板用占位符、回环地址或保留示例值。允许 Git 作者邮箱、支持的第三方站点和公开 API、协议适配与导入逻辑。
 - 上述边界同样适用于代码、测试、提示词、README、文档、mini-trellis 的 spec/research/workspace、CI、截图、日志、验收报告、提交信息、Issue 和 PR。保密优先于自动记忆、同步文档和保留原始证据：只记录脱敏结论和变量名，不复制原始对话、终端输出或配置；必要的私有记录留在仓库外。
 - 测试使用合成数据，不输出完整环境变量、请求响应或浏览器存储。新增本地文件时检查忽略规则，已跟踪的文件仍须复核。
-- 提交前核对待提交文件、暂存区差异和提交信息，运行 `./scripts/check-sensitive.sh staged`；推送前检查全部待推送提交并运行 `range`。按[安全检查说明](docs/deployment.md#敏感信息检查)安装钩子并核对扫描范围，不能跳过检查或用宽泛例外掩盖命中。
+- 每次提交前先独立预检当前工作树的安全钩子；未通过即停止并查阅[安全检查说明](docs/deployment.md#敏感信息检查)，不自动修复或降级。通过后核对待提交文件、暂存区差异和提交信息，运行 `./scripts/check-sensitive.sh staged`；推送前检查全部待推送提交并运行 `range`。不能跳过检查或用宽泛例外掩盖命中。
 - 发现疑似泄露或扫描异常时停止提交和推送，先核实并脱敏。真实凭据若已进入历史，提醒立即吊销或轮换，删除当前文件不等于清理历史。未经明确授权不得公开私有仓库、改写远端历史或外传私有配置。
 
 ## Agent skills
@@ -52,6 +52,6 @@ Managed by mini-trellis. Edits outside this block are preserved.
 ## 开发与验证
 
 - 所有分支（含 main）按 `docs/test-environment.md` 与 `docs/mysql-test-environment.md` 在本机隔离验证。不为测试部署或复用常驻服务、账号及数据库。临时 MySQL 优先 tmpfs，不可用时自动使用私有磁盘临时目录；`disk` 强制使用私有磁盘临时实例。
-- 普通需求本机默认运行 `./scripts/test.sh affected`；成功且覆盖改动风险时，不要求再重复运行 `full`，完整 Node、Go、MySQL 回归交由 PR CI。只有测试编排/测试基础设施改动、跨领域大改、数据库或并发核心逻辑改动，或无法确认选测范围覆盖风险时，才在本机追加 `full`。CI 未通过时按失败项本机复现和修复；PR 因基线过期而跳过完整 job 时，先更新分支，不能把跳过视为通过。
+- 本机默认运行 `./scripts/test.sh affected`，追加 `full` 的条件见[推荐执行分工](docs/test-framework.md#推荐执行分工)。合并与 CI 验收按[持续集成](docs/test-framework.md#持续集成)区分目标分支；关单前后按[交付检查](docs/issue-check.md)核验。
 - 浏览器相关改动由 `affected` 自动运行整套 `accept`；`full` 不含浏览器。若 `affected` 已完成 `accept`，无需重复运行。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
 - 测试中的模型请求只走模拟上游。外部站点仅限另行授权的独立手动验收。真实 CLI 通过 `RELAYGAUGE_TEST_CODEX` 指定本机可执行程序运行 `full`。常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，真实在线价格仅限单独授权的指定 `go test` 用例。

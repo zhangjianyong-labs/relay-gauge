@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 const appSource = readFileSync(join(__dirname, "app.js"), "utf8");
+const overviewSource = readFileSync(join(__dirname, "relay-overview.js"), "utf8");
 const detectionSource = readFileSync(join(__dirname, "detection.js"), "utf8");
 const workspaceSource = readFileSync(join(__dirname, "workspace-settings.js"), "utf8");
 const primaryModel = "gpt-5";
@@ -128,6 +129,7 @@ class Option extends Element {
 
 async function routePage({
   initialRoutes = {}, initialKeyID = "key-id", failRead = false, rankingOverrides = {},
+  quality, recovery,
   sidebarStorage = new Map(), sidebarMobile = false,
 } = {}) {
   const document = new Element("document");
@@ -245,7 +247,11 @@ async function routePage({
           return Response.json({node:"fixture", nodes:[], sites:state.stations.map(s => ({station_id:s.id,
             station_name:s.name, mode:s.id === 2 ? outletMode : "direct", current:"direct",config_version:0,routes:{}}))});
         }
-        case "/api/state": return Response.json(state);
+        case "/api/workbench/config": return Response.json({stations: state.stations, config: JSON.stringify(state.stations)});
+        case "/api/workbench/changes": return Response.json({config: JSON.stringify(state.stations), reviews: JSON.stringify(state.detection_conclusions), works: 0, runs: []});
+        case "/api/workbench/filter": return Response.json({failed: []});
+        case "/api/workbench/summary": return Response.json({runs: [], detection_conclusions: state.detection_conclusions});
+        case "/api/workbench/history": return Response.json({runs: [], cursor: ""});
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": {
           if (failRead && !byId("page-models").hidden) {
@@ -255,10 +261,18 @@ async function routePage({
           const groups = state.stations.flatMap(station => station.groups.filter(group => group.codex_routable)
             .map(group => ({ id: group.id, station_id: station.id, station: station.name,
               name: group.name, models: group.models })));
-          return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups });
+          const route_channels = Object.fromEntries([...routes].map(([model, id]) => [model, [id]]));
+          return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups, route_channels });
         }
         case "/api/group-rankings": {
           const model = url.searchParams.get("model");
+          if (url.searchParams.has("group_ids")) {
+            const ids = url.searchParams.get("group_ids").split(",").map(Number);
+            const groups = state.stations.flatMap(station => station.groups.filter(group => ids.includes(group.id))
+              .map(group => ({ station_id: station.id, station_name: station.name, group_id: group.id,
+                group_name: group.name, ...rankingMetrics.get(group.id) })));
+            return Response.json({ groups, page: 1, total: groups.length, snapshot: "selected" });
+          }
           const groups = state.stations.flatMap(station => station.groups
             .filter(group => group.models.includes(model) && group.codex_routable && state.detection_conclusions.some(review =>
               review.station_id === station.id && review.group_id === group.id && review.model === model && review.judgment === "pass"))
@@ -285,7 +299,29 @@ async function routePage({
           keyID = "";
           return Response.json({ ok: true });
         }
+        case "/api/codex/quality/recovery/restart": {
+          assert.equal(options.method, "POST");
+          mutations.push(JSON.parse(options.body));
+          recovery = { state: "waiting", remaining: 3, due_ms: 1798191000000 };
+          return Response.json({ ok: true });
+        }
+        case "/api/codex/quality": {
+          assert.equal(options.method, "POST");
+          quality = { ...JSON.parse(options.body), needs_confirmation: false };
+          return Response.json(quality);
+        }
         case "/api/codex/routes": {
+          if (quality && !options.method) {
+            return Response.json({ quality, routes: [{ model: primaryModel, group_id: primaryGroup.id,
+              quality_status: quality.policy === "strict" ? "paused" : "fail", strict_paused: true,
+              channels: [{ station_id: 1, station_name: "主站", group_id: primaryGroup.id, group_name: primaryGroup.name,
+                judgment: "fail", status: "available", recovery }] }] });
+          }
+          if (!options.method) {
+            const items = [...routes].map(([model, group_id]) => ({model, group_id,
+              quality_status: state.detection_conclusions.find(c => c.group_id === group_id && c.model === model)?.judgment || "pending"}));
+            return Response.json({quality: {policy: "notify_only"}, routes: items});
+          }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
           mutations.push({ method: options.method, ...data });
@@ -298,6 +334,9 @@ async function routePage({
       }
     },
   });
+  const overviewStub = context.createRelayOverview;
+  vm.runInContext(overviewSource, context);
+  context.createRelayOverview = overviewStub;
   vm.runInContext(appSource, context);
   vm.runInContext(detectionSource, context);
   vm.runInContext(workspaceSource, context);
@@ -785,6 +824,7 @@ test("adding or editing a route without passing candidates visits matching group
 
     if (entry === "add") {
       firstGroup.querySelector(".history-group-detect").click();
+      await settle();
     } else {
       firstGroup.querySelector(".history-toggle").click();
       assert.equal(firstGroup.querySelector(".history-row").querySelector(".history-model").value, unreviewedModel);
@@ -825,6 +865,77 @@ test("available saved routes warn after a missing or failing manual review", asy
   assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
   assert.equal(page.row(primaryModel).retestButton.hidden, false);
   assert.deepEqual(page.mutations, []);
+});
+
+test("升级预览严格模式影响，确认后暂停并可立即复测或修改路由", async () => {
+  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+    quality: { policy: "notify_only", needs_confirmation: true } });
+  await page.open();
+  const policy = page.node("route-quality-policy");
+  assert.equal(policy.value, "notify_only");
+  assert.match(page.node("route-quality-preview").textContent, /升级.*不会自动切换.*严格模式可能暂停.*gpt-5/);
+  assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
+  policy.value = "strict";
+  policy.dispatchEvent(new Event("change"));
+  page.answerConfirmation(false);
+  page.node("route-quality-save").click();
+  assert.equal(page.requests.includes("/api/codex/quality"), false);
+  page.answerConfirmation(true);
+  page.node("route-quality-save").click();
+  await settle();
+  assert.equal(page.requests.filter(path => path === "/api/codex/quality").length, 1);
+  assert.match(page.row(primaryModel).status.textContent, /无过关渠道.*暂停/);
+  assert.doesNotMatch(page.row(primaryModel).status.textContent, /仍在转发/);
+  assert.equal(page.row(primaryModel).editButton.disabled, false);
+  page.row(primaryModel).retestButton.click();
+  await settle();
+  assert.equal(page.node("history-ranking-model").value, primaryModel);
+  assert.deepEqual(page.mutations, []);
+});
+
+test("恢复计划区分待评审、技术退避和耗尽，只有确认后才能重启", async () => {
+  const open = async recovery => {
+    const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+      quality: { policy: "strict", needs_confirmation: false }, recovery });
+    await page.open();
+    return page;
+  };
+  const pending = await open({ state: "review", remaining: 0 });
+  assert.match(pending.row(primaryModel).status.textContent, /等待人工评审/);
+  assert.doesNotMatch(pending.row(primaryModel).status.textContent, /耗尽|重启/);
+  const failed = await open({ state: "backoff", remaining: 2, due_ms: 1798191000000 });
+  assert.match(failed.row(primaryModel).status.textContent, /技术退避.*2026.*剩余 2/);
+  const page = await open({ state: "exhausted", remaining: 0 });
+  const status = () => page.row(primaryModel).status;
+  assert.match(status().textContent, /恢复额度耗尽/);
+  const restart = status().querySelectorAll("button").find(button => button.textContent === "重启恢复计划");
+  page.answerConfirmation(false);
+  restart.click();
+  assert.deepEqual(page.mutations, []);
+  page.answerConfirmation(true);
+  restart.click();
+  await settle();
+  assert.deepEqual(page.mutations, [{ station_id: 1, group_id: primaryGroup.id, model: primaryModel, confirm: true }]);
+  assert.match(status().textContent, /等待复测.*剩余 3/);
+});
+
+test("暂停提示拒绝无效时长，取消临时放行不提交", async () => {
+  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+    quality: { policy: "strict", needs_confirmation: false } });
+  await page.open();
+  const status = page.row(primaryModel).status;
+  const duration = status.querySelector("select");
+  const action = status.querySelector("button");
+  assert.match(action.getAttribute("aria-label"), /临时放行.*主站.*主分组.*gpt-5/);
+  duration.value = "45";
+  action.click();
+  assert.match(page.node("codex-relay-message").textContent, /有效的临时放行时长/);
+  duration.value = "60";
+  page.answerConfirmation(false);
+  action.click();
+  await settle();
+  assert.equal(page.requests.includes("/api/codex/quality/override"), false);
+  assert.match(status.textContent, /无过关渠道/);
 });
 
 test("an unavailable saved route can be rebound and requires confirmation to delete", async () => {
@@ -918,7 +1029,7 @@ test("visibility changes resume the overview stream and refresh history only on 
   page.nav.find(link => link.dataset.page === "requests").click();
   page.overviewCalls.length = 0;
   switchTabs();
-  assert.equal(page.overviewCalls.filter(call => call === "requests").length, 1);
+  assert.deepEqual(page.overviewCalls, [false, true]);
 });
 
 test("same-site model rows share one egress switch and one inline detail", async () => {

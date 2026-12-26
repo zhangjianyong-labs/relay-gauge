@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <meta name="service-nodes" content="">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <link rel="icon" href="data:,">
@@ -13,13 +14,16 @@
   <script src="/app.js" defer></script>
   <script src="/detection.js" defer></script>
   <script src="/browser-relay.js" defer></script>
+  <script src="/desktop-notifications.js" defer></script>
   <script src="/relay-overview.js" defer></script>
   <script src="/proxy-management.js" defer></script>
   <link rel="stylesheet" href="/official-prices.css">
   <script src="/official-prices.js" defer></script>
   <script src="/workspace-settings.js" defer></script>
   <script src="/relay-quotes.js" defer></script>
+  <script src="/review-reminders.js" defer></script>
   <script src="/notifications.js" defer></script>
+  <script src="/feishu.js" defer></script>
 </head>
 <body>
   <div class="shell" id="workspace-shell">
@@ -60,8 +64,14 @@
           </button>
           <section id="notification-panel" aria-label="站内通知" hidden>
             <div class="notification-heading">
-              <strong>站内通知</strong>
+              <strong>评审中心</strong>
+              <button type="button" id="notification-settings" aria-haspopup="dialog">通知设置</button>
               <button type="button" id="notification-read-all" disabled>全部已读</button>
+            </div>
+            <div class="notification-tabs" role="group" aria-label="通知分类">
+              <button type="button" id="notification-pending" aria-pressed="true">待评审</button>
+              <button type="button" id="notification-exceptions" aria-pressed="false">异常</button>
+              <button type="button" id="notification-all" aria-pressed="false">全部</button>
             </div>
             <div id="notification-list"></div>
             <p id="notification-status" role="status" hidden></p>
@@ -137,6 +147,19 @@
           <h2 id="codex-relay-models-title" tabindex="-1">模型路由</h2>
           <span class="route-tag" id="route-count"></span>
           <button class="button button-primary" id="route-add" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
+        </div>
+        <div id="route-quality" hidden>
+          <div class="route-heading">
+            <label for="route-quality-policy">全局质量策略</label>
+            <select class="input-small" id="route-quality-policy" aria-describedby="route-quality-hint">
+              <option value="strict">严格模式</option>
+              <option value="prefer_pass">优先过关渠道</option>
+              <option value="notify_only">仅提醒</option>
+            </select>
+            <button class="button button-outline button-small" type="button" id="route-quality-save">保存策略</button>
+          </div>
+          <p class="muted" id="route-quality-hint"></p>
+          <p class="action-message" id="route-quality-preview" role="status" hidden></p>
         </div>
         <p id="egress-message" role="status" class="action-message" hidden></p>
         <table class="route-table" id="route-table">
@@ -220,7 +243,7 @@
                 <input id="relay-access-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 New API 个人访问令牌">
                 <button class="button button-primary button-small" id="relay-access-submit" type="submit">验证并导入</button>
               </div>
-              <p class="field-note" id="relay-access-help">请使用可信的 HTTPS 官网地址。需要个人资料查看、API 密钥查看、编辑和查看完整密钥、用量查看权限。保存后自动同步，只复用或创建工作台专用 Key。</p>
+              <p class="field-note" id="relay-access-help">请使用可信的 HTTPS 官网地址。需要个人资料查看、API 密钥查看、编辑和查看完整密钥权限。保存后自动同步，只复用或创建工作台专用 Key。</p>
               <p class="field-note" id="relay-nexo-help" hidden>在 NexoToken 官网「个人中心 → 管理令牌」生成全局访问令牌。保存后由服务端核价和同步，优先复用本地绑定，按需读取或创建工作台专用 Key。</p>
               <label id="relay-access-reuse-label" class="relay-reuse-option" hidden><input id="relay-access-reuse-only" type="checkbox">仅复用本地专用 Key，不读取官网 Key 明文或创建 Key</label>
               <p class="field-note" id="relay-access-feedback" role="status"></p>
@@ -303,6 +326,8 @@
           </div>
         </div>
         <div class="history-ranking-feedback">
+          <button class="button button-outline button-small" id="history-refresh" type="button">刷新分组</button>
+          <span id="history-updated"></span>
           <p class="action-message" id="history-ranking-status" role="status" hidden></p>
           <button class="button button-outline button-small" id="history-ranking-retry" type="button" hidden>重新读取排名</button>
         </div>
@@ -315,6 +340,7 @@
           <summary id="history-progress-summary" role="status"></summary>
           <ul id="detection-job-list" class="detection-job-list"></ul>
         </details>
+        <ol class="history-list" id="notification-history" aria-label="通知关联的历史作品" hidden></ol>
         <p class="empty-note" id="history-placeholder">正在读取历史…</p>
         <ol class="history-list" id="history" aria-labelledby="history-title" hidden></ol>
         <nav class="relay-pagination history-pagination" id="history-pagination" aria-label="分组列表分页" hidden>
@@ -420,6 +446,47 @@
     </div>
   </dialog>
 
+  <dialog class="modal" id="notification-settings-dialog" aria-labelledby="notification-settings-title">
+    <div class="modal-header">
+      <h2 id="notification-settings-title">通知设置</h2>
+      <button class="button button-quiet button-small" type="button" data-close>关闭</button>
+    </div>
+    <p class="field-note">站内通知始终保留。桌面通知还需扩展授权，飞书还需配置机器人。</p>
+    <form id="review-reminder-form" aria-label="待评审作品补提醒" novalidate>
+      <label><input id="review-reminder-enabled" type="checkbox" disabled>待评审作品补提醒</label>
+      <label>生成后
+        <span class="settings-input-unit"><input id="review-reminder-interval" type="number" min="1" max="1440" step="1" required disabled aria-label="补提醒间隔（分钟）"><span>分钟</span></span>
+      </label>
+      <p class="field-note">仅当同一站点、分组和模型仍在使用，且作品仍是最新、尚未评审时，再提醒一次。已读不影响补提醒。</p>
+      <div class="modal-actions">
+        <span id="review-reminder-status" class="action-message" role="status"></span>
+        <button id="review-reminder-save" class="button button-outline button-small" type="submit" disabled>保存补提醒</button>
+      </div>
+    </form>
+    <p class="action-message" id="notification-settings-message" role="status" hidden></p>
+    <form id="notification-browser" aria-label="浏览器桌面通知"></form>
+    <form id="notification-feishu" aria-label="飞书通知"></form>
+    <form id="feishu-robot" aria-label="飞书群自定义机器人" autocomplete="off">
+      <strong>飞书群自定义机器人</strong>
+      <p class="field-note">仅发送文字。保存机器人后，评审链接使用当前工作台入口，仍需登录。自动发送需另行启用上方飞书订阅。</p>
+      <div class="relay-stack">
+        <label for="feishu-webhook">Webhook 地址</label>
+        <input id="feishu-webhook" type="password" spellcheck="false" autocomplete="new-password" disabled>
+        <label for="feishu-secret">签名密钥（可选）</label>
+        <input id="feishu-secret" type="password" spellcheck="false" autocomplete="new-password" maxlength="256" disabled>
+        <label id="feishu-clear-label" hidden><input type="checkbox" id="feishu-clear">移除已保存的签名密钥</label>
+      </div>
+      <p class="field-note" id="feishu-origin"></p>
+      <p class="action-message" id="feishu-result" role="status"></p>
+      <div class="modal-actions">
+        <button class="button button-quiet button-small" type="button" id="feishu-remove" disabled>移除机器人</button>
+        <button class="button button-outline button-small" type="button" id="feishu-test" disabled>测试发送</button>
+        <button class="button button-primary button-small" type="submit" id="feishu-save" disabled>保存机器人</button>
+      </div>
+      <p class="action-message" id="feishu-message" role="status"></p>
+    </form>
+  </dialog>
+
   <dialog class="modal" id="workspace-password-dialog" aria-labelledby="workspace-password-title">
     <div class="modal-header">
       <h2 id="workspace-password-title">修改访问密码</h2>
@@ -461,24 +528,34 @@
       </section>
       <section class="settings-section" aria-labelledby="auto-pelican-title">
         <div class="settings-section-heading">
-          <div><h3 id="auto-pelican-title">自动鹈鹕测试</h3><p>按最近一个间隔内成功的 Codex CLI 请求，为每个站点、分组和模型组合生成一张测试图，可能产生费用。</p></div>
+          <div><h3 id="auto-pelican-title">自动鹈鹕测试</h3><p>为符合条件的站点、分组和模型组合生成测试图，可能产生费用。</p></div>
         </div>
         <div class="settings-timeout-fields">
           <label class="auto-pelican-toggle"><input id="auto-pelican-enabled" type="checkbox">全局启用</label>
-          <label for="auto-pelican-interval">检查间隔
-            <select id="auto-pelican-interval">
-              <option value="5">5 分钟</option>
-              <option value="10">10 分钟</option>
-              <option value="15">15 分钟</option>
-              <option value="30">30 分钟</option>
-              <option value="60">1 小时</option>
-              <option value="120">2 小时</option>
-              <option value="custom">自定义</option>
-            </select>
-            <input id="auto-pelican-custom-interval" type="number" min="5" max="1440" step="1" placeholder="5–1440 分钟" hidden>
+          <label for="auto-pelican-validity" id="auto-pelican-validity-field">检测有效期
+            <span class="settings-input-unit"><input id="auto-pelican-validity" type="number" min="5" max="1440" step="1" required><span>分钟</span></span>
+          </label>
+          <label for="auto-pelican-request-threshold" id="auto-pelican-request-threshold-field">基础请求阈值
+            <span class="settings-input-unit"><input id="auto-pelican-request-threshold" type="number" min="1" max="4294967295" step="1" required><span>次</span></span>
+          </label>
+          <label for="auto-pelican-cooldown" id="auto-pelican-cooldown-field">最小冷却时间
+            <span class="settings-input-unit"><input id="auto-pelican-cooldown" type="number" min="1" max="120" step="1" required><span>分钟</span></span>
+          </label>
+          <label for="auto-pelican-retry-count">失败后最多重试
+            <span class="settings-input-unit"><input id="auto-pelican-retry-count" type="number" min="0" max="10" step="1" required><span>次</span></span>
           </label>
         </div>
-        <small class="field-note">自定义范围为 5–1440 分钟。开启、调整间隔或服务重启后，等待一个完整间隔再检查。关闭后取消排队中的自动任务，正在生成的任务继续完成。</small>
+        <small class="field-note" id="auto-pelican-validity-note">有效期为 5–1440 分钟，冷却为 1 分钟至有效期，均从最近一次成功生成起算。首次使用或过期后，Codex CLI 选定渠道即并行检测，不等待评审。即使业务失败也可能产生检测费用。成功请求按站点、分组、模型分别累计；冷却内达标，冷却结束后下次使用再测。</small>
+        <div id="auto-pelican-review-fields">
+          <div class="settings-timeout-fields">
+            <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
+            <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
+            <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
+          </div>
+          <small class="field-note">人工判不过关后，即使没有流量也可自动复测。每份恢复计划最多 3 个任务，每个任务按设置重试，生成成功后等待评审。关闭再开启不会补回额度。</small>
+          <small class="field-note">开启降频后，连续过关 3–5 次时请求阈值加倍，6 次起为 4 倍，不过关后恢复基础值。开启待评审限制后，最新作品未评审时仍累计请求，只暂停数量触发，过期仍可复测。</small>
+        </div>
+        <small class="field-note">自动任务失败或超时后可重试 0–10 次，不含首次。新安装默认且推荐 3 次，升级保留原值，0 表示不重试。关闭后停止累计并取消排队任务，当前尝试可完成，但不再重试。重新开启或修改阈值保留进度，下一笔请求再判断。</small>
       </section>
       <p class="action-message" id="detection-timeout-message" role="status" hidden></p>
       <div class="modal-actions">
@@ -565,6 +642,28 @@
       </div>
     </div>
     <iframe id="single-preview" title="作品预览" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+    <section class="preview-fingerprint" id="preview-fingerprint" aria-label="模型指纹旁证" hidden>
+      <details id="preview-fingerprint-details">
+        <summary>模型指纹旁证 · <span id="preview-fingerprint-status">未运行</span></summary>
+        <div class="preview-fingerprint-body">
+          <p class="preview-fingerprint-warning">最多 3 次额外请求，可能产生费用。实际模型可能未收录。排名只比较本轮新请求与库内样本，不能证明模型身份或原作品来源，也不改变作品判断。各轮独立，不合并投票，不跨版本比较分数。</p>
+          <dl class="preview-fingerprint-snapshot">
+            <div><dt>目标分组</dt><dd id="preview-fingerprint-group">—</dd></div>
+            <div><dt>请求模型</dt><dd id="preview-fingerprint-model">—</dd></div>
+            <div><dt>当前采样路线预览</dt><dd id="preview-fingerprint-route">—</dd></div>
+            <div><dt>所选轮次的评分包</dt><dd id="preview-fingerprint-package">—</dd></div>
+            <div><dt>新请求（路线与版本提交时冻结）</dt><dd>最多 3 次 · Responses · low · 4096 Token</dd></div>
+          </dl>
+          <div class="preview-fingerprint-actions">
+            <button class="button button-outline button-small" id="preview-fingerprint-start" type="button">发起旁证</button>
+            <button class="button button-quiet button-small" id="preview-fingerprint-cancel" type="button" hidden>取消</button>
+          </div>
+          <p class="action-message" id="preview-fingerprint-message" role="status" hidden></p>
+          <div id="preview-fingerprint-history" class="preview-fingerprint-history"></div>
+          <div id="preview-fingerprint-result" class="preview-fingerprint-result" hidden></div>
+        </div>
+      </details>
+    </section>
     <section class="preview-review" id="preview-review" aria-label="作品评审" hidden>
       <div>
         <strong id="preview-judgment"></strong>
