@@ -1,0 +1,34 @@
+#detection-timeout-dialog {
+  width: min(1010px, calc(100vw - 28px));
+  max-width: none;
+  overflow-wrap: anywhere;
+}
+
+.auto-detection-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(350px, 100%), 1fr));
+  gap: 14px;
+  margin-block: 16px;
+  align-items: start;
+}
+
+.auto-detection-grid .settings-section-heading { flex-wrap: wrap; gap: 6px; }
+.auto-detection-grid strong { font-size: 14px; color: var(--dark-green); }
+.auto-detection-grid p { font-size: 14px; line-height: 1.6; margin: 0; }
+.auto-detection-grid form, .auto-detection-grid details { min-width: 0; }
+.auto-detection-grid fieldset:not(.fp-fields) {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.auto-detection-grid select { max-width: 100%; min-height: 42px; }
+#detection-timeout-dialog summary { color: var(--dark-green); font-weight: 620; cursor: pointer; }
+#detection-timeout-dialog .auto-pelican-toggle { min-height: 32px; cursor: pointer; }
+#detection-timeout-dialog .auto-pelican-toggle input { flex: none; }
+#detection-timeout-dialog .button { white-space: normal; }
+#detection-timeout-dialog .action-message { margin: 0; }
+#auto-pelican-review-fields { display: grid; gap: 8px; }
+#detection-timeout-dialog .action-message.is-error { color: var(--bad); }

@@ -41,6 +41,7 @@ test('连接设置按行预览，只授权本次明确勾选的规范化地址',
   form.all().find(n => n.tag === 'textarea').value = 'https://a.example\nhttps://a.example/v1\nhttps://b.example/api\nhttp://localhost';
   await form.click('去重预览');
   assert.match(form.text(), /示例站.*分组凭据.*跨域.*重复.*非公开 HTTPS/);
+  assert.match(form.text(), /共库.*勾选.*分组凭据.*模型目录.*探测.*检测.*中转/);
   const boxes = form.all().filter(n => n.type === 'checkbox');
   assert.equal(boxes.length, 2);
   assert.ok(boxes.every(n => !n.checked));

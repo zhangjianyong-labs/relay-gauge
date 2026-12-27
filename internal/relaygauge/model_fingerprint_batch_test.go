@@ -297,7 +297,7 @@ func TestGenerationFingerprintWholeBatchCancelAndRotatedKeyMySQL(t *testing.T) {
 
 func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	owner, db := openRelayTestStore(t)
-	// Only meter HTTP reads on borrowed sessions, not background schedulers.
+	// Only meter reads on dedicated test sessions, not background schedulers.
 	config := preflightTestTarget(t, db)
 	config.meter = new(dbtraffic.Meter)
 	pool, err := config.openPool(false, true)
@@ -384,6 +384,48 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	}
 	if result.RequestedMatch != "exact" || result.RequestedRank != 4 || result.RequestedProbability == nil || *result.RequestedProbability != 0.084 || bytes.Contains(run.Result, []byte("questions")) {
 		t.Fatal("summary should distinguish the fourth-ranked requested model from the leader without including questions")
+	}
+	// The overview must project the same finished summaries, even with a
+	// queued run and a newer failure for a differently cased model ID.
+	w := httptest.NewRecorder()
+	(&benchmarkHandler{store: owner, workspace: owner}).getAuthenticated(w, httptest.NewRequest("GET", "/api/model-fingerprint/policy", nil))
+	var overview struct {
+		Targets []struct {
+			ID     int64           `json:"last_run_id"`
+			Result json.RawMessage `json:"last_result"`
+		} `json:"targets"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &overview) != nil || len(overview.Targets) != 3 {
+		t.Fatalf("unexpected fingerprint overview: HTTP %d, %d targets", w.Code, len(overview.Targets))
+	}
+	// Isolate the projection from BEGIN/COMMIT and the overview's unrelated reads.
+	conn, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected := make(map[detectionTarget]fingerprintManagementTarget)
+	err = inTransaction(t.Context(), conn, func(ctx context.Context, tx *sql.Tx) error {
+		config.meter.Drain()
+		if err := addFingerprintLatest(ctx, tx, projected); err != nil {
+			return err
+		}
+		if got := config.meter.Drain().Total.SQL; got != 1 {
+			t.Errorf("latest projection issued %d statements, want one for all targets", got)
+		}
+		return nil
+	})
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []fingerprintRunView{all.Runs[299], all.Runs[0], run} {
+		row := projected[detectionTarget{want.StationID, want.GroupID, want.Model}]
+		if row.LastRunID != want.ID || !bytes.Equal(row.LastResult, want.Result) {
+			t.Errorf("latest projection disagrees with history for %s run #%d", want.Status, want.ID)
+		}
+		if got := overview.Targets[i]; got.ID != want.ID || !bytes.Equal(got.Result, want.Result) {
+			t.Errorf("overview disagrees with history for %s run #%d", want.Status, want.ID)
+		}
 	}
 	read(query+"&known="+all.Version, 200, &unchanged, 1)
 	if len(unchanged.Runs) != 0 || !unchanged.Unchanged || unchanged.Version != "" || len(unchanged.IDs) != 0 {
@@ -475,12 +517,33 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 			t.Errorf("expected %s reason for unscored round", item.Status)
 		}
 	}
+
+	// A linked work takes precedence over its initiator, even if the work is gone.
+	exec(`UPDATE model_fingerprint_runs SET initiator='manual' WHERE id IN (?,?)`, all.IDs[0], all.IDs[1])
+	exec(`UPDATE model_fingerprint_runs SET source_work_id=42 WHERE id=?`, all.IDs[0])
+	var work, manual, firstPage, nextPage, same summary
+	read("source=work", 200, &work, 2)
+	read(query+"&source=manual", 200, &manual, 3)
+	if len(work.Runs) != 1 || work.Runs[0].Source != "work" || len(manual.Runs) != 1 || manual.Runs[0].ID != run.ID {
+		t.Fatal("history must filter by displayed source")
+	}
+	read("view=summary&source=batch", 200, &firstPage, 3)
+	if len(firstPage.IDs) != 100 || firstPage.IDs[0] != all.IDs[2] || !firstPage.HasMore {
+		t.Fatal("unexpected first page for batch source")
+	}
+	pageQuery := fmt.Sprintf("view=summary&source=batch&before_id=%d", firstPage.IDs[99])
+	read(pageQuery, 200, &nextPage, 3)
+	read(pageQuery+"&known="+nextPage.Version, 200, &same, 1)
+	if len(nextPage.IDs) != 100 || nextPage.IDs[0] != all.IDs[102] || !same.Unchanged {
+		t.Fatal("source filter lost on next page or incremental read")
+	}
 }
 
 func TestFingerprintHistoryViewValidation(t *testing.T) {
 	s := &store{}
 	h := benchmarkHandler{store: s, workspace: s}
-	for _, query := range []string{"view=latest", "view=latest&model=gpt-5&before_id=2", "view=unknown", "run_id=0", "run_id=1&view=summary", "known=x", "view=summary&known=x"} {
+	for _, query := range []string{"view=latest", "view=latest&model=gpt-5&before_id=2", "view=unknown", "run_id=0", "run_id=1&view=summary", "known=x", "view=summary&known=x",
+		"source=unknown", "view=summary&source=WORK", "run_id=1&source=manual", "view=latest&model=gpt-5&source=batch"} {
 		w := httptest.NewRecorder()
 		h.getFingerprintWorkspace(w, httptest.NewRequest("GET", "/api/model-fingerprint/history?"+query, nil))
 		if w.Code != 400 {

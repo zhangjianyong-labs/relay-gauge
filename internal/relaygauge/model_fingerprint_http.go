@@ -30,7 +30,8 @@ func (h *benchmarkHandler) getFingerprintWorkspace(w http.ResponseWriter, r *htt
 		return
 	}
 	values := r.URL.Query()
-	q := fingerprintHistoryQuery{Known: values.Get("known"), Summary: values.Get("view") == "summary", Model: values.Get("model"), BatchID: values.Get("batch_id")}
+	q := fingerprintHistoryQuery{Known: values.Get("known"), Summary: values.Get("view") == "summary",
+		Source: values.Get("source"), Model: values.Get("model"), BatchID: values.Get("batch_id")}
 	for name, id := range map[string]*int64{"group_id": &q.GroupID, "before_id": &q.BeforeID, "run_id": &q.RunID} {
 		if !values.Has(name) {
 			continue
@@ -57,7 +58,12 @@ func (h *benchmarkHandler) getFingerprintWorkspace(w http.ResponseWriter, r *htt
 }
 
 func (q fingerprintHistoryQuery) validView(view string) bool {
-	filtered := q.GroupID != 0 || q.BeforeID != 0 || q.BatchID != ""
+	switch q.Source {
+	case "", "work", "manual", "batch", fpFirst, fpCount, fpExpired, fpReview, fpRecovery:
+	default:
+		return false
+	}
+	filtered := q.GroupID != 0 || q.BeforeID != 0 || q.BatchID != "" || q.Source != ""
 	switch view {
 	case "":
 		return q.Known == "" && (q.RunID == 0 || !filtered && q.Model == "")

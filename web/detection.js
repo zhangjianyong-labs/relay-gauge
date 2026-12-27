@@ -41,12 +41,15 @@
     return `${seed.slice(0, 8).padEnd(8, "0")}-${seed.slice(8, 12).padEnd(4, "0")}-4${seed.slice(12, 15).padEnd(3, "0")}-8${seed.slice(15, 18).padEnd(3, "0")}-${seed.slice(18, 30).padEnd(12, "0")}`;
   }
 
+  const legacyCancellation = "模型指纹运行已取消。";
+
   function fingerprintStatusLabel(run) {
     if (!run) return "未运行";
     if (run.status === "queued") return "排队中";
     if (run.status === "running") return run.cancel_requested ? "正在取消" : "采样中";
     if (run.status === "success") return "已完成";
-    return "未得到排名";
+    if (run.status === "cancelled" || (run.status === "error" && run.error === legacyCancellation)) return "已取消";
+    return run.status === "timeout" ? "超时" : "检测失败";
   }
 
   function fingerprintElapsed(run) {
@@ -74,13 +77,24 @@
     return { unknown, cost };
   }
 
+  const fingerprintSources = { work: "作品旁证", manual: "手动", batch: "批量", first: "首次使用", count: "成功次数达标",
+    expired: "有效期届满", review: "异常复核", recovery: "自动恢复" };
+
   function fingerprintSourceLabel(source) {
-    return { work: "作品旁证", manual: "手动", batch: "批量", first: "首次使用", count: "成功次数达标",
-      expired: "有效期届满", review: "异常复核", recovery: "自动恢复" }[source] || "未知来源";
+    return fingerprintSources[source] || "未知来源";
   }
 
   function fingerprintVerdict(verdict) {
     return { match: "匹配", mismatch: "不匹配", uncertain: "无法确定", ignored: "已忽略", error: "技术失败" }[verdict] || "无判定记录";
+  }
+
+  function formatFingerprintProbability(value) {
+    if (!Number.isFinite(value) || value < 0 || value > 1) return "";
+    return value > 0 && value < 0.0001 ? "<0.01%" : (value * 100).toFixed(2) + "%";
+  }
+
+  function fingerprintProbabilityReason(reason) {
+    return { not_in_reference: "未收录", uncalibrated: "无适用校准", invalid_distribution: "概率分布无效" }[reason] || "历史依据不足";
   }
 
   function calibratedRanking(result) {
@@ -155,6 +169,8 @@
   }
 
   function renderFingerprintResult(run, container = fingerprintResult) {
+    const sampling = container.querySelector(".fp-result-sampling");
+    const samplingOpen = sampling?.open && sampling.dataset.fingerprintId === String(run?.id);
     container.replaceChildren();
     container.hidden = !run;
     if (!run) return;
@@ -163,7 +179,6 @@
     const success = questions.filter(question => question.completed).length;
     const sent = questions.filter(question => question.sent).length;
     const { unknown, cost } = fingerprintCost(run, result);
-    if (container === fingerprintResult) renderFingerprintEvidence(run, container);
     if (run.status === "queued") {
       container.append(element("p", "", "正在排队等待执行…"));
     } else if (run.status === "running") {
@@ -173,60 +188,96 @@
     } else if (run.status === "success") {
       renderRanking(result, run.model, container);
     } else {
-      container.append(element("strong", "", run.error || "本轮未得到排名。"));
+      const last = questions.at(-1);
+      const question = last && !last.completed && `第 ${last.number || questions.length} 题`;
+      const reason = run.error && run.error !== legacyCancellation ? run.error : fingerprintStatusLabel(run);
+      container.append(element("strong", "", [question, reason, "本轮未得到排名"].filter(Boolean).join(" · ")));
     }
-    const settings = run.parameters;
+    if (container === fingerprintResult) renderFingerprintEvidence(run, container);
     container.append(
       element("p", "", (unknown ? "请求次数未知，已记录 " : "请求 ") + sent + " 次 · 成功 " + success + " 次 · 用时 " + fingerprintElapsed(run)),
       element("p", "", "估算费用合计：" + cost + "（非账单，失败或取消仍可能计费）"),
+    );
+    const settings = run.parameters;
+    const details = element("details", "fp-result-sampling");
+    details.dataset.fingerprintId = String(run.id);
+    details.open = Boolean(samplingOpen);
+    container.append(details);
+    details.append(
+      element("summary", "", "采样详情 · 版本、路线与逐题用量"),
       element("p", "field-note", (run.work_id ? "作品路线：" + fingerprintRouteLabel(run.source_route) + "；" : "") + "本轮采样路线：" + fingerprintRouteLabel(run.sampling_route)),
       element("p", "field-note", "本轮请求模型：" + (run.model || "未采集") + " · 发布包：" + (run.package_version || "未采集") + " · 价格版本：" + (run.price?.version || "未知") + " · 分组倍率：" + (run.price?.multiplier ?? "未知")),
     );
     if (settings) {
-      container.append(element("p", "field-note", [settings.protocol, "reasoning.effort=" + settings.reasoning_effort,
+      details.append(element("p", "field-note", [settings.protocol, "reasoning.effort=" + settings.reasoning_effort,
         "max_output_tokens=" + settings.max_output_tokens, "stream=" + settings.stream, "store=" + settings.store].join(" · ")));
-      if (settings.package_digest) container.append(element("p", "field-note", "特征库摘要：" + settings.package_digest));
-      if (settings.question_set_sha256) container.append(element("p", "field-note", "题集 SHA-256：" + settings.question_set_sha256));
+      if (settings.package_digest) details.append(element("p", "field-note", "特征库摘要：" + settings.package_digest));
+      if (settings.question_set_sha256) details.append(element("p", "field-note", "题集 SHA-256：" + settings.question_set_sha256));
     }
-    if (run.total_timeout_ms) container.append(element("p", "field-note", "排队 / 执行 / 无流时限（ms）：" + [run.queue_timeout_ms, run.total_timeout_ms, run.idle_timeout_ms].join(" / ")));
+    if (run.total_timeout_ms) details.append(element("p", "field-note", "排队 / 执行 / 无流时限（ms）：" + [run.queue_timeout_ms, run.total_timeout_ms, run.idle_timeout_ms].join(" / ")));
     for (const [index, question] of questions.entries()) {
-      container.append(fingerprintQuestionFacts(question, index, run.model));
+      details.append(fingerprintQuestionFacts(question, index, run.model));
     }
   }
 
-  function renderRanking(result, model, container) {
+  function fingerprintRanking(result, model) {
     const ranking = result?.ranking;
-    if (!ranking?.length || ranking.length !== result.candidate_count) {
-      container.append(element("p", "", "本轮未得到完整排名。"));
-      return;
+    const missing = { ranking: [], value: "历史依据不足" };
+    if (!Array.isArray(ranking) || !ranking.length || ranking.length !== result.candidate_count) return missing;
+    let rank = 0;
+    const ids = new Set();
+    const hasRanks = ranking.some(item => item?.rank !== undefined);
+    for (const [index, candidate] of ranking.entries()) {
+      if (typeof candidate?.id !== "string" || !candidate.id.trim() || ids.has(candidate.id) ||
+          (hasRanks && candidate.rank !== index + 1)) return missing;
+      ids.add(candidate.id);
+      if (candidate.id === model) rank = index + 1;
     }
-    const requested = result.requested_match === "exact" ? result.requested_rank
-      : !result.requested_match && model ? ranking.findIndex(candidate => candidate.id === model) + 1 : 0;
-    const match = requested > 0 ? "请求模型在本轮排名第 " + requested + " 名"
-      : result.requested_match === "not_in_reference" ? "请求模型未收录于参考库" : "请求模型在本轮的名次未知";
-    container.append(element("p", "", match + "。参考库 " + ranking.length + " 个候选，原始分数越高排名越靠前，分数不是百分比，也不是概率。"));
-    const list = element("ol", "preview-fingerprint-ranking");
-    const probabilities = element("details");
-    probabilities.append(element("summary", "", "参考库内概率（按全库分配，不对前三重算）"));
+    const { requested_match: match, requested_rank: savedRank } = result;
+    // 旧记录缺少收录标记时按 ID 精确匹配；保留的正名次也必须吻合。
+    const exact = match === "exact" && savedRank === rank;
+    const legacy = (match == null || match === "") && (savedRank == null || savedRank === 0 || savedRank === rank);
+    const requested = exact || legacy ? rank : 0;
+    const absent = model && !rank && match === "not_in_reference" && (savedRank == null || savedRank === -1 || savedRank === 0);
     const calibrated = calibratedRanking(result);
-    const full = container !== fingerprintResult && ranking.length > 3 ? element("details") : null;
-    if (full) full.append(element("summary", "", `完整候选排名（${ranking.length}）`));
+    const reason = { unavailable: "uncalibrated", calibrated: "invalid_distribution" }[result.calibration];
+    const value = requested && calibrated ? formatFingerprintProbability(ranking[requested - 1].probability)
+      : fingerprintProbabilityReason(absent ? "not_in_reference" : requested ? reason : "insufficient_history");
+    return { ranking, requested, calibrated, value };
+  }
+
+  function renderRanking(result, model, container) {
+    const { ranking, requested, calibrated, value } = fingerprintRanking(result, model);
+    const focus = element("div", "fp-result-focus");
+    const target = element("div", "fp-result-target");
+    target.append(element("span", "field-note", "所测模型 · 库内概率"),
+      element("strong", "", (model || "未采集") + (requested > 0 ? ` · 第 ${requested} 名` : "")),
+      element("strong", "fp-result-value", value));
+    focus.append(target);
+    container.append(focus);
+    if (!ranking.length) return;
+    const list = element("ol", "preview-fingerprint-ranking");
+    const full = element("details", "fp-result-ranking");
+    full.append(element("summary", "", `完整候选排名（${ranking.length}）与原始分数`),
+      element("div", "field-note", "按原始分数从高到低排列。分数不是百分比，也不是概率。"));
     ranking.forEach((candidate, index) => {
       const rank = index + 1;
       const label = candidate.display_name && candidate.display_name !== candidate.id
         ? candidate.display_name + "（" + candidate.id + "）" : candidate.id;
-      const name = "第 " + rank + " 名 · " + label + (rank === requested ? " · 请求模型" : "");
-      const probability = calibrated ? (candidate.probability * 100).toFixed(2) + "%" : "";
-      if (full) full.append(element("p", "", `${name} · 分数 ${candidate.score}` + (probability ? ` · 库内概率 ${probability}` : "")));
-      if (rank > 3 && rank !== requested) return;
+      const name = `第 ${rank} 名 · ${label}` + (rank === requested ? " · 所测模型" : "");
+      const percent = calibrated ? formatFingerprintProbability(candidate.probability) : "";
+      full.append(element("p", "", `${name} · 分数 ${candidate.score ?? "未知"}` + (percent ? ` · 库内概率 ${percent}` : "")));
+      if (rank > 3) return;
       const item = element("li");
-      item.append(element("span", "", name), element("strong", "", String(candidate.score)));
+      item.append(element("span", "", (rank === 1 ? "首位" : `第 ${rank} 名`) + ` · ${candidate.id}`));
+      if (percent) item.append(element("strong", "", percent));
       list.append(item);
-      if (calibrated) probabilities.append(element("p", "", name + "：" + probability));
     });
-    container.append(list, calibrated ? probabilities : element("p", "field-note", result.calibration === "unavailable"
-      ? "无适用校准：本版本仅提供候选排序。" : "无适用校准：缺少有效的全库校准记录。"));
-    if (full) container.append(full);
+    focus.append(list);
+    const note = result.calibration === "unavailable" ? "本版本无适用校准" : "全库校准记录不完整或无效";
+    container.append(element("p", "field-note", calibrated
+      ? "概率仅在本轮参考库内分配，不能证明模型身份、能力下降或原作品来源。"
+      : `${note}，仅展示候选排名。`), full);
   }
 
   function fingerprintQuestionFacts(question, index, model) {
@@ -282,9 +333,16 @@
         });
         fingerprintHistory.append(button);
       }
-      const saved = fingerprintResultData(item);
-      const leader = item.status === "success" && saved?.ranking?.length === saved?.candidate_count ? saved?.ranking?.[0]?.id : null;
-      button.textContent = ["第 " + (index + 1) + " 次", item.package_version, fingerprintStatusLabel(item), leader && "首位 " + leader].filter(Boolean).join(" · ");
+      const labels = [`第 ${index + 1} 次`];
+      if (item.status === "success") {
+        const { ranking, requested, calibrated, value } = fingerprintRanking(fingerprintResultData(item), item.model);
+        labels.push(`${item.model || "未采集"} ${value}`);
+        const first = ranking[0];
+        if (first && requested !== 1) labels.push(`首位 ${first.id}` + (calibrated ? ` ${formatFingerprintProbability(first.probability)}` : ""));
+      } else {
+        labels.push(fingerprintStatusLabel(item));
+      }
+      button.textContent = labels.join(" · ");
       button.setAttribute("aria-current", String(item === run));
     }
     while (fingerprintHistory.children.length > history.length) fingerprintHistory.children[history.length].remove();
@@ -508,7 +566,7 @@
   detectionView = {
     render: renderReview,
     submissionID, fingerprintResultData, fingerprintElapsed, fingerprintCost, renderFingerprintResult,
-    fingerprintSourceLabel, fingerprintVerdict, fingerprintPlan, calibratedRanking, renderFingerprintEvidence,
+    fingerprintSources, fingerprintSourceLabel, fingerprintVerdict, fingerprintPlan, calibratedRanking, formatFingerprintProbability, fingerprintProbabilityReason, renderFingerprintEvidence,
     showReview,
     refresh: refreshReview,
     closeReview() { stopPreviewReads(); currentReview = null; },

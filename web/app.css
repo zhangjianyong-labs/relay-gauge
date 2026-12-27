@@ -920,6 +920,10 @@ input::placeholder {
   min-width: 0;
 }
 
+#relay-endpoint-station {
+  overflow-wrap: anywhere;
+}
+
 .relay-gateway-hosts {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);

@@ -188,9 +188,11 @@ async function routePage({
   window.scrollX = 0;
   window.scrollY = 0;
   const confirmations = [];
-  window.confirm = () => {
+  window.confirm = message => {
     assert.ok(confirmations.length, "unexpected confirmation");
-    return confirmations.shift();
+    const { confirmed, expected } = confirmations.shift();
+    if (expected) assert.match(message, expected);
+    return confirmed;
   };
   const routes = new Map(Object.entries(initialRoutes));
   const overviewCalls = [];
@@ -397,7 +399,7 @@ async function routePage({
     cancelButton: byId("route-cancel"),
     confirmButton: byId("route-confirm"),
     detectButton: byId("route-detect"),
-    answerConfirmation(confirmed) { confirmations.push(confirmed); },
+    answerConfirmation(confirmed, expected) { confirmations.push({ confirmed, expected }); },
     visibleModels() { return tableBody.children.filter(row => !row.hidden).map(row => row.children[0].textContent); },
     models() { return modelResults.children.filter(button => !button.hidden).map(button => button.textContent); },
     searchModels(query) { setSearch(modelSearch, query); },
@@ -919,7 +921,7 @@ test("恢复计划区分待评审、技术退避和耗尽，只有确认后才�
   const status = () => page.row(primaryModel).details;
   assert.match(status().textContent, /恢复额度耗尽/);
   const restart = status().querySelectorAll("button").find(button => button.textContent === "重启恢复计划");
-  page.answerConfirmation(false);
+  page.answerConfirmation(false, /3 个任务.*含重试.*最多 33 次.*可能收费/);
   restart.click();
   assert.deepEqual(page.mutations, []);
   page.answerConfirmation(true);

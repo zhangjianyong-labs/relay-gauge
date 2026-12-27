@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -219,6 +221,54 @@ func TestFingerprintOverviewRouteImpactMySQL(t *testing.T) {
 	if disable == 0 || enable != disable {
 		t.Fatalf("preview issued additional SQL: disable=%d enable=%d", disable, enable)
 	}
+	w := httptest.NewRecorder()
+	(&benchmarkHandler{store: reader, workspace: reader}).getAuthenticated(w, httptest.NewRequest("GET", "/api/model-fingerprint/policy?view=settings", nil))
+	var settings fingerprintManagement
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &settings) != nil || settings.Policy != v.Policy || settings.QualityPolicy != v.QualityPolicy ||
+		len(settings.PausedModels) != 1 || settings.PausedModels[0] != qualityModel || len(settings.Targets) != 1 {
+		t.Fatal("settings must include the policy, quality policy and pause preview")
+	}
+	if target := settings.Targets[0]; !target.Available || !target.Avoiding || target.detectionTarget != v.Targets[0].detectionTarget || target.AffectingRunID != 42 {
+		t.Fatal("settings lost affected channel identity")
+	}
+	if reads := meter.Drain().Total.SQL; reads <= 0 || reads >= enable || settings.EstimateUSD != "" {
+		t.Fatalf("settings read full overview: SQL %d vs %d", reads, enable)
+	}
+}
+
+func TestFingerprintSwitchConfirmationMySQL(t *testing.T) {
+	owner, db := openRelayTestStore(t)
+	group := saveCodexFixtureGroup(t, owner, "switch", qualityModel)
+	saveCodexRoutePassingWork(t, owner, db, group, qualityModel)
+	if err := owner.saveCodexModelRoute(qualityModel, group); err != nil {
+		t.Fatal(err)
+	}
+	seedRouteAvoidance(t, db, group, 42)
+	view := fpOverview(t, owner)
+	policy := view.Policy
+	policy.Enabled = false
+	h := newHandler(owner, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	post := func(quality string, evidence int64, want int) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"policy": policy, "confirmed": true, "paused_models": view.PausedModels, "quality_policy": quality,
+			"affected_targets": []any{map[string]any{"station_id": view.Targets[0].StationID, "group_id": group, "model": qualityModel, "affecting_run_id": evidence}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := callWeb(h, newWebJSON("/api/model-fingerprint/policy", string(body)), cookie).Code; got != want {
+			t.Fatalf("switch status = %d, want %d", got, want)
+		}
+	}
+	// A disable never adds pauses, even if quality or avoidance evidence changed.
+	post(qualityNotify, 42, 400)
+	post(qualityStrict, 41, 400)
+	if after := fpOverview(t, owner); after.Policy != view.Policy {
+		t.Fatal("stale preview changed fingerprint policy")
+	}
+	post(qualityStrict, 42, 200)
 }
 
 func TestFingerprintAutomaticSharedMySQL(t *testing.T) {

@@ -336,16 +336,8 @@ body {
   color: var(--muted);
 }
 
-#page-overview .page-description {
-  margin-top: 0;
-}
-
 .page-width:has(#page-overview:not([hidden])) {
   padding: clamp(16px, 1.5vw, 24px) clamp(12px, 2.4vw, 36px) 32px;
-}
-
-#page-overview .intro {
-  margin-bottom: 12px;
 }
 
 .intro h1 {
@@ -1267,6 +1259,7 @@ th {
 .route-target .mono { display: block; margin: 3px 0; font-size: 16px; }
 .route-draft-list { display: grid; gap: 8px; margin-bottom: 10px; }
 .route-draft-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto auto; gap: 8px; align-items: center; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: #f4f8f2; }
+.route-draft-row > span { overflow-wrap: anywhere; }
 .route-channel-line { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding: 3px 0; }
 .route-channel-position { color: var(--muted); min-width: 18px; }
 .route-channel-line small { color: var(--muted); }
@@ -1437,6 +1430,26 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
   margin-top: 4px;
   color: var(--muted);
   font-size: 13px;
+}
+
+.workspace-help {
+  max-width: 42em;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.workspace-help summary {
+  width: fit-content;
+  padding-block: 6px;
+  color: var(--teal);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.workspace-help p + p {
+  margin-top: 6px;
 }
 
 .groups-actions {
@@ -2024,7 +2037,8 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 #relay-extension-version { white-space: nowrap; }
 
 .history-ranking .history-ranking-value { display:block; color:var(--teal); font-size:19px; font-weight:750; }
-.history-ranking .history-ranking-declared { color:var(--muted); font-size:12px; }
+.history-ranking .history-ranking-declared { color:var(--ink); font-size:13px; font-weight:600; }
+.history-ranking-value[hidden] + .history-ranking-declared { color:var(--teal); font-size:15px; }
 .run-detail-dialog { width:min(680px, calc(100vw - 28px)); max-height:calc(100dvh - 32px); overflow:auto; }
 .run-detail-content { display:grid; grid-template-columns:minmax(130px,.7fr) minmax(0,1.3fr); gap:8px 16px; }
 .run-detail-content dt { color:var(--muted); }

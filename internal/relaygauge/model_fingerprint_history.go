@@ -25,6 +25,7 @@ type fingerprintHistoryQuery struct {
 	WorkID   int64
 	GroupID  int64
 	BeforeID int64
+	Source   string
 	BatchID  string
 	Model    string
 }
@@ -107,6 +108,12 @@ func readFingerprintHistory(ctx context.Context, tx *sql.Tx, q fingerprintHistor
 		if q.Model != "" {
 			query += ` AND BINARY r.model=?`
 			args = append(args, q.Model)
+		}
+		if q.Source == "work" {
+			query += ` AND r.source_work_id IS NOT NULL`
+		} else if q.Source != "" {
+			query += ` AND r.source_work_id IS NULL AND BINARY r.initiator=?`
+			args = append(args, q.Source)
 		}
 		if q.BatchID != "" {
 			query += ` AND b.batch_id=?`
