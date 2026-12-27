@@ -20,6 +20,9 @@ const endpointWorkerDDL = `CREATE TABLE IF NOT EXISTS endpoint_workers (
 // Older programs cannot announce readiness or be fenced by new SQL. Require
 // the operator to stop and exclude them even when every known node is live.
 func (s *store) checkEndpointWorkers(ctx context.Context, tx *sql.Tx, in endpointMigrationInput) error {
+	if in.cutover != nil {
+		return s.checkCutover(ctx, tx, in.cutover)
+	}
 	if !in.OldStopped || !in.OldFenced || !in.WorkersReady {
 		return validationError("请先停齐并隔离旧版，确认所有实例和后台执行者就绪。")
 	}
