@@ -3698,6 +3698,17 @@ test("指纹恢复：队列仅为选中组合显示详情和操作，刷新后�
   assert.doesNotMatch(fp("detail").textContent, /人工解除/);
 });
 
+test("指纹历史：区分采样失败与自动判定未采纳", async () => {
+  const record = fpRun(31, primary, "error", { error: "Responses 流式响应超过 8 MiB 上限（含事件信息）。",
+    decision: { verdict: "ignored", reason: "提交时自动检测未开启" } });
+  const { fp, enter } = await fingerprintPage({ records: [record] });
+  await enter();
+  fp("records").click();
+  await settle();
+  assert.match(fp("runs").textContent, /自动判定未采纳：提交时自动检测未开启/);
+  assert.match(fp("runs").textContent, /Responses 流式响应超过 8 MiB/);
+});
+
 test("指纹历史：取消未采纳也保留计划和费用，重启及解除展示前后快照，不用当前策略回填", async () => {
   const before = { plan_id: "plan-1", plan_created_ms: 1735689600000, plan_limit: 4, plan_used: 4, plan_end: "exhausted", affecting_run_id: 12 };
   const after = { plan_id: "plan-2", plan_created_ms: 1735693200000, plan_limit: 7, plan_used: 0, next_ms: 1735695000000, affecting_run_id: 12 };

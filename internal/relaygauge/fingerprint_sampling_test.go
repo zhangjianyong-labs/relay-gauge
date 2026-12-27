@@ -198,7 +198,7 @@ func TestFingerprintSamplerAcceptsMinimumCountAndRejectsOutputOverLimit(t *testi
 		recorder := &fingerprintTestRecorder{}
 		result := runFingerprintSample(t.Context(), fingerprintSampleTarget{Model: "fixture"}, func(_ context.Context, _ fingerprintSampleTarget, _ fingerprintChallenge) (openai.Completion, error) {
 			calls++
-			return openai.Completion{Text: strings.Repeat("1", fingerprintQuestionLimit+1)}, nil
+			return openai.Completion{Text: strings.Repeat("1", (128<<10)+1)}, nil
 		}, recorder)
 		if calls != 1 || result.Status != "response_too_large" || recorder.questions[0].ParsedNumbers != 0 {
 			t.Fatalf("oversized answer = calls %d, result %+v", calls, result)

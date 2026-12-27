@@ -348,7 +348,7 @@ func TestFingerprintOffStopsNextQuestionMySQL(t *testing.T) {
 	}
 	page, err := one.fingerprintHistory(fingerprintHistoryQuery{})
 	var d fingerprintDecision
-	if err != nil || len(page.Runs) != 1 || json.Unmarshal(page.Runs[0].Decision, &d) != nil || d.Verdict != "ignored" {
+	if err != nil || len(page.Runs) != 1 || json.Unmarshal(page.Runs[0].Decision, &d) != nil || d.Verdict != "ignored" || d.Reason != "自动检测开启周期已变化" {
 		t.Fatal("cycle not recorded")
 	}
 }
