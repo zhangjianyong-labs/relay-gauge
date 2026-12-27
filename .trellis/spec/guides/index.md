@@ -4,7 +4,7 @@
 |-------|---------|-------------|
 | [Mini-Trellis Memory Layer](./mini-memory.md) | Journal, research inbox, spec indexes, and SessionStart | Session start, compact, remember, or promoting research into spec |
 | [模型中转工作台](./relay-workspace.md) | 工作台导航、模型路由和选组规则 | 修改工作台页面或模型中转接入 |
-| [降智检测与人工评审](./relay-detection.md) | 作品评审、历史归属与模型指纹旁证设计 | 规划或修改手动检测及评审流程 |
+| [降智检测与人工评审](./relay-detection.md) | 作品评审、历史归属、模型指纹旁证、独立工作台与自动避让规则 | 规划或修改检测、评审及指纹选路规则 |
 | [自动批量生成鹈鹕测试图](./batch-generation.md) | Codex CLI 请求筛选、组合触发、旧版迁移与任务调度规则 | 规划或实施自动鹈鹕测试 |
 | [Go 项目目录规划](./go-project-layout.md) | 已确认的目录规划、迁移范围和兼容边界 | 继续规划或实施 Go 目录迁移 |
 | [Go 包边界](./go-package-boundaries.md) | 渐进拆包计划、构建入口约束及待决包边界 | 规划或实施 Go 包整理 |

@@ -1189,6 +1189,19 @@ class StageTimingTests(unittest.TestCase):
 
 
 class ExecutionPolicyTests(unittest.TestCase):
+    def test_trimmed_builds_keep_execution_policy(self):
+        for mode, formal in (("quick", False), ("quick", True), ("full", True), ("affected", False), ("accept", True)):
+            with self.subTest(mode=mode, formal=formal), redirect_stdout(None), patch.object(run_tests, "execute_go") as go:
+                env = run_tests.test_environment({"GOFLAGS": "-count=0"}, mode)
+                selection = {"go_packages": ["./internal/gptmodel"]} if mode == "affected" else None
+                run_tests.run_go(run_tests.parse_args([mode]), env, selection, {"formal": formal})
+                command = go.call_args.args[0]
+                self.assertEqual(env["GOFLAGS"], "")
+                self.assertEqual(command.count("-trimpath"), 1)
+                self.assertEqual(command.count("-count=1"), int(formal or mode != "quick"))
+                if selection:
+                    self.assertEqual(command[-1:], selection["go_packages"])
+
     @staticmethod
     def receipt(phase):
         guard = phase == "guard"

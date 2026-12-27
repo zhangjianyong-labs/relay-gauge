@@ -126,6 +126,9 @@ func loadCodexRouteChannels(ctx context.Context, tx routeQueryer, data []byte) (
 }
 
 func writeCodexRouteChannels(ctx context.Context, tx *sql.Tx, channels map[string][]int64) error {
+	if err := clearRemovedFingerprintDemands(ctx, tx, channels); err != nil {
+		return err
+	}
 	legacy := make(map[string]int64, len(channels))
 	for model, list := range channels {
 		if len(list) > 0 && list[0] > 0 {
@@ -359,7 +362,7 @@ func (s *store) saveCodexRelayGroup(groupID int64) error {
 		return writeCodexModelRoutes(ctx, tx, routes)
 	})
 	if err == nil {
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	return err
 }
@@ -425,7 +428,7 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 	})
 	if err == nil {
 		s.probes.invalidate(false)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	return err
 }
@@ -561,7 +564,7 @@ func (s *store) availableCodexRouteModels(ctx context.Context, tx *sql.Tx, chann
 		if err != nil {
 			return nil, err
 		}
-		if choice, _ := chooseCodexRoute(candidates, qualityNotify); choice.GroupID != 0 {
+		if choice, _ := chooseCodexRoute(candidates, codexQualitySettings{Policy: qualityNotify}); choice.GroupID != 0 {
 			models = append(models, model)
 		}
 	}
@@ -649,6 +652,8 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 	var upstream responses.Upstream
 	var outcome error
 	var pausedRunID int64
+	var alert responsesRouteGroup
+	var alertKind string
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		// The authentication, route and group credentials come from one snapshot.
 		// The open stream retains them after the database transaction ends.
@@ -684,27 +689,40 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		if err != nil {
 			return err
 		}
-		var judgments map[detectionTarget]detectionConclusion
-		if quality.Policy != qualityNotify {
-			judgments, err = routeJudgments(ctx, tx, model)
-			if err != nil {
-				return err
-			}
+		judgments, err := routeJudgments(ctx, tx, model)
+		if err != nil {
+			return err
 		}
 		access := make(map[int64]routeAccess, len(groupIDs))
 		candidates, err := s.loadRouteCandidates(ctx, tx, model, groupIDs, judgments, access)
 		if err != nil {
 			return err
 		}
-		choice, status := chooseCodexRoute(candidates, quality.Policy)
+		choice, status := chooseCodexRoute(candidates, quality)
+		upstream.RouteReason = codexRouteReasonSnapshot(candidates, quality, choice, status)
+		switch status {
+		case "fallback_single", "fallback_double":
+			// The channel enabling five-tier ranking need not be the winner.
+			// Only the winner's remaining restriction identifies this alert.
+			alert, alertKind = choice, "fallback"
+		case "paused":
+			if quality.FingerprintEnabled {
+				for _, c := range candidates {
+					if c.Status == "available" && c.FingerprintAvoiding && c.FingerprintOverrideUntil == "" && c.FingerprintRunID > 0 {
+						alert, alertKind = c, "paused"
+						break
+					}
+				}
+			}
+		}
 		groupID, routePosition := choice.GroupID, choice.Position
 		if groupID == 0 {
 			outcome = responses.ErrUnavailable
 			if status == "paused" {
 				outcome = responses.ErrQualityUnavailable
 				for _, candidate := range candidates {
-					if candidate.Status == "available" && candidate.Judgment == "fail" {
-						pausedRunID = max(pausedRunID, candidate.judgedRunID)
+					if candidate.Status == "available" && candidate.Judgment == "fail" && candidate.OverrideUntil == "" {
+						pausedRunID = max(pausedRunID, candidate.JudgedRunID)
 					}
 				}
 				return nil
@@ -723,19 +741,6 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.GroupID = groupID
 		upstream.RoutePosition = routePosition
 		upstream.RouteSwitched = routePosition > 1
-		if status == "unreviewed" && quality.Policy == qualityStrict {
-			upstream.RouteReason = "历史渠道未评审，请尽快复测并评审"
-		} else if status == "override" {
-			upstream.RouteReason = "人工评审不过关，按管理员临时放行转发"
-		} else if upstream.RouteSwitched {
-			upstream.RouteReason = "前序渠道临时冻结或不可用"
-			for _, earlier := range candidates[:routePosition-1] {
-				if earlier.Status == "available" {
-					upstream.RouteReason = "按质量策略优先使用过关渠道"
-					break
-				}
-			}
-		}
 		var provider, panelURL, baseURL, remoteID, remoteKeyID string
 		var quoteCapturedAt []byte
 		var quoteUpdatedAt string
@@ -838,7 +843,19 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.Transport = nil
 		return upstream, err
 	}
-	if pausedRunID != 0 {
+	if alertKind != "" && (alertKind == "paused" || outcome == nil) {
+		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			source := alert.FingerprintRunID
+			if alertKind == "fallback" && (!alert.FingerprintAvoiding || alert.FingerprintOverrideUntil != "") {
+				// Pelican work IDs occupy a disjoint namespace from fingerprint run IDs.
+				source = -alert.JudgedRunID
+			}
+			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, alertKind, source)
+		})
+		if upstream.NotificationErr == nil {
+			signalBackground(s.feishuWake)
+		}
+	} else if pausedRunID != 0 {
 		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			return notifyQualityPaused(ctx, tx, pausedRunID)
 		})

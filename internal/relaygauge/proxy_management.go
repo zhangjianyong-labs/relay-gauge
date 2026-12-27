@@ -381,7 +381,7 @@ func (s *store) proxyPoolChange(change func(context.Context, *sql.Tx) error) err
 	})
 	if err == nil {
 		s.probes.invalidate(true)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 		s.wakePrices()
 	}
 	return err

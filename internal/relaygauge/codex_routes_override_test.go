@@ -123,7 +123,7 @@ func TestCodexRouteQualityOverrideMySQL(t *testing.T) {
 	admin, relay, db := testNodePair(t)
 	target := pausedQualityTarget(t, admin, db)
 	start := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
-	qualityOverrideClock(t, admin, start)
+	setPelicanTestClock(t, start, admin, relay)
 	qualityOverrideRequest(t, admin, target, "POST", "", 200)
 	qualityOverrideClock(t, relay, start.Add(29*time.Minute+59*time.Second))
 	handler := newHandler(nil, false)
@@ -158,7 +158,7 @@ func TestCodexRouteQualityOverrideMySQL(t *testing.T) {
 func TestCodexRouteQualityOverrideDurationsMySQL(t *testing.T) {
 	admin, relay, db := testNodePair(t)
 	start := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
-	qualityOverrideClock(t, admin, start)
+	setPelicanTestClock(t, start, admin, relay)
 	target := pausedQualityTarget(t, admin, db)
 	plan := recoveryScenario{first: admin, start: start}
 	plan.expect(t, "waiting", 3, 30)
@@ -189,16 +189,20 @@ func TestCodexRouteQualityOverrideDurationsMySQL(t *testing.T) {
 func TestCodexRouteQualityOverrideRevokeMySQL(t *testing.T) {
 	admin, relay, db := testNodePair(t)
 	target := pausedQualityTarget(t, admin, db)
-	start := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
-	qualityOverrideClock(t, admin, start)
+	start := time.Now().UTC().Truncate(time.Second)
+	setPelicanTestClock(t, start, admin, relay)
 	qualityOverrideRequest(t, admin, target, "POST", "15", 200)
 	qualityOverrideClock(t, relay, start.Add(10*time.Minute))
 	qualityOverrideRequest(t, relay, target, "POST", "15", 200)
 	qualityOverrideRequest(t, relay, target, "DELETE", "15", 400)
 	reopened := secondRelayTestStore(t, db)
+	// Force the startup sweep before this session's simulated time is set.
+	if _, err := reopened.reminderTick(); err != nil {
+		t.Fatal(err)
+	}
 	qualityOverrideClock(t, reopened, start.Add(12*time.Minute))
 	routes, err := reopened.listResponsesRoutes()
-	if err != nil || len(routes) != 1 || routes[0].Channels[0].OverrideUntil != "2026-12-10T09:15:00Z" {
+	if err != nil || len(routes) != 1 || routes[0].Channels[0].OverrideUntil != start.Add(15*time.Minute).Format(time.RFC3339) {
 		t.Fatalf("restart must preserve original deadline: %v", err)
 	}
 	started, release := make(chan struct{}, 1), make(chan struct{})

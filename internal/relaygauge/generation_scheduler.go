@@ -31,17 +31,18 @@ func (s *store) scheduleGenerations() {
 				break
 			}
 		}
-		err = errors.Join(err, s.dispatchNextFingerprint())
+		next, fpErr := s.fingerprintTick()
+		err = errors.Join(err, fpErr)
 		s.queueMu.Lock()
 		defer s.queueMu.Unlock()
 		switch {
 		case len(s.pendingTasks)+len(s.fingerprintPending) > 0:
 			// Another owner may release a global slot without a local event.
-			return start.Add(900 * time.Millisecond), err
+			return earlier(next, start.Add(900*time.Millisecond)), err
 		case len(s.fingerprintCancels) > 0:
-			return start.Add(1900 * time.Millisecond), err
+			return earlier(next, start.Add(1900*time.Millisecond)), err
 		}
-		return time.Time{}, err
+		return next, err
 	})
 }
 

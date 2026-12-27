@@ -36,6 +36,17 @@ func (h *benchmarkHandler) codexRoutes(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "请选择文本模型。")
 			return
 		}
+		// A draft may contain groups that are not in the saved route yet. Read
+		// their retained avoidance records without writing or adding a save gate.
+		if r.Method == http.MethodPost && data["preview"] != nil {
+			if len(data) != 3 || string(data["preview"]) != "true" || json.Unmarshal(data["channels"], &route.Channels) != nil || len(route.Channels) == 0 || validateGPTModel(route.Model) != nil {
+				writeError(w, http.StatusBadRequest, "请选择需要预览的模型和渠道。")
+				return
+			}
+			avoiding, err := h.workspace.previewRouteAvoidance(route.Model, route.Channels)
+			writeStoreResult(w, http.StatusOK, map[string]any{"avoiding": avoiding}, err)
+			return
+		}
 		var err error
 		if r.Method == http.MethodPost {
 			if raw, ok := data["channels"]; ok {

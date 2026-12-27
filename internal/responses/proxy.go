@@ -36,7 +36,7 @@ var (
 	ErrServiceStopping    = errors.New("中转服务停止，请求已中断。")
 	ErrUnauthorized       = errors.New("RelayGauge 客户端 Key 无效。")
 	ErrUnavailable        = errors.New("当前中转分组不可用或不支持该模型。")
-	ErrQualityUnavailable = errors.New("无过关渠道，严格模式已暂停转发。请联系管理员在「模型与接入」复测、修改路由或临时放行。")
+	ErrQualityUnavailable = errors.New("没有符合质量策略的可用渠道，严格模式已暂停转发。请联系管理员在「模型与接入」复测、修改路由或临时放行。")
 	ErrUnconfigured       = errors.New("模型未配置中转分组。")
 )
 
@@ -401,7 +401,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
 	upstream, err := p.lookup(key, input.Model)
 	if upstream.NotificationErr != nil {
-		entry.WarnStorageFailure("codex.quality_notification_failed", "notify_quality_paused", upstream.NotificationErr)
+		phase := "notify_quality_fallback"
+		if errors.Is(err, ErrQualityUnavailable) {
+			phase = "notify_quality_paused"
+		}
+		entry.WarnStorageFailure("codex.quality_notification_failed", phase, upstream.NotificationErr)
 	}
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
@@ -919,7 +923,7 @@ func writeRelayLookupError(w http.ResponseWriter, err error, model string) {
 	case errors.Is(err, ErrUnconfigured):
 		relayError(w, http.StatusServiceUnavailable, "model_not_configured", "模型 "+model+" 尚未配置上游渠道和分组。")
 	case errors.Is(err, ErrQualityUnavailable):
-		relayError(w, http.StatusServiceUnavailable, "relay_quality_unavailable", "模型 "+model+" "+ErrQualityUnavailable.Error())
+		relayError(w, http.StatusServiceUnavailable, "relay_quality_unavailable", ErrQualityUnavailable.Error())
 	default:
 		relayError(w, http.StatusServiceUnavailable, "relay_unavailable", "读取中转分组失败。")
 	}

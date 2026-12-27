@@ -230,7 +230,7 @@ func (s *store) reconcileBrowserRelayGroups(parent context.Context, connection r
 	}
 	if len(response.Results) > 0 {
 		s.probes.invalidate(false)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	for _, blocked := range input.BlockedGroups {
 		response.Results = append(response.Results, blocked.result(connection.Provider))

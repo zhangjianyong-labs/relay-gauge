@@ -94,7 +94,7 @@ func (scope endpointScope) review(ctx context.Context, tx *sql.Tx, in endpointAc
 		row.Problem = "此地址已由其他站点绑定。"
 	case slices.ContainsFunc(scope.endpoints, func(e stationEndpoint) bool { return e.Compatibility }):
 		row.Problem = "单端点兼容模式不能扩展地址。"
-	case in.ID != 0 && (original.ID == 0 || original.Version != in.Version):
+	case in.ID != 0 && (original.ID == 0 || original.editVersion() != in.Version):
 		return row, endpointChanged
 	case in.ID != 0 && current.ID != 0 && current.ID != in.ID:
 		row.Problem = "此地址已在本站配置，不能覆盖已有端点。"
@@ -103,7 +103,7 @@ func (scope endpointScope) review(ctx context.Context, tx *sql.Tx, in endpointAc
 	default:
 		// A review is an optimistic precondition, not a reusable permission. Bind
 		// even an absent target to its last incarnation, including tombstones.
-		state := fmt.Sprintf("%d:%d:%q:%q:%q:%d:%d:%d:%d", scope.station, scope.connection, scope.account, scope.panel, base, lastID, current.Version, in.ID, in.Version)
+		state := fmt.Sprintf("%d:%d:%q:%q:%q:%d:%d:%d:%d", scope.station, scope.connection, scope.account, scope.panel, base, lastID, current.editVersion(), in.ID, in.Version)
 		row.Review = fmt.Sprintf("%x", sha256.Sum256([]byte(state)))
 	}
 	return row, nil

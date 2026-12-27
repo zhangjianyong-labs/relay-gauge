@@ -2164,3 +2164,69 @@ test("渠道翻页和下钻被隐藏中止后沿用窗口和游标，已完成�
   await resume();
   assert.equal(requestButtons(page.channelRequests).length, 2);
 });
+
+
+test("请求详情以选路快照解释首选、跳过、兜底及证据，不读取当前路由", async () => {
+  const route_reason = JSON.stringify({ version: 1, policy: "prefer_pass", fingerprint_enabled: true,
+    selected_group_id: 9, reason: "单项质量限制仍生效，使用异常渠道兜底", channels: [
+      { position: 1, group_id: 8, station_name: "首站", group_name: "原分组", judgment: "fail", fingerprint_avoiding: true, fingerprint_run_id: 17, judged_run_id: 2 },
+      { position: 2, group_id: 9, station_name: "备用站", group_name: "次分组", judgment: "pass", fingerprint_avoiding: true },
+    ] });
+  const page = fixture();
+  page.setResponse(({ searchParams }) => searchParams.has("id")
+    ? { ...recordedRequest, route_reason, route_switched: true, instance_id: "worker-b",
+        endpoint_name: "线路乙", endpoint_url: "https://b.fixture.example/v1" }
+    : { requests: [{ ...recordedRequest, summary: true }], total: 1, snapshot: "first" });
+  page.showPage("requests");
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("summary"), "1");
+  const before = page.reads;
+  requestButtons(page.list)[0].click();
+  await settle();
+  assert.deepEqual(page.requested.slice(before).map(read => read.url.pathname + read.url.search),
+    [`/api/codex/requests?id=${recordedRequest.id}`]);
+  const details = requestDetails(page.dialog);
+  assert.equal(details["估算费用"], "0.008 USD");
+  assert.equal(details["运行实例"], "worker-b");
+  assert.equal(details["出站方式"], "代理 · 我的代理");
+  assert.equal(details["API 端点"], "线路乙 · https://b.fixture.example/v1");
+  assert.equal(details["自动切换"], "是 · 单项质量限制仍生效，使用异常渠道兜底");
+  assert.equal(details["全局质量策略"], "优先过关渠道");
+  assert.equal(details["原首选"], "首站 / 原分组");
+  assert.equal(details["实际渠道"], "备用站 / 次分组");
+  assert.match(text(page.dialog), /异常渠道兜底.*跳过.*人工：不过关.*指纹：避让中.*作品 #2.*指纹证据 #17.*采用/);
+  assert.doesNotMatch(text(page.dialog), /selected_group_id/);
+});
+
+
+test("未切换的请求也展示仅提醒和请求时两项放行期限", async () => {
+  const route_reason = JSON.stringify({ version: 1, policy: "notify_only", fingerprint_enabled: true,
+    selected_group_id: 8, reason: "仅提醒，未改变选路", channels: [
+      { position: 1, group_id: 8, station_name: "首站", group_name: "原分组", judgment: "fail", fingerprint_avoiding: true,
+        override_until: "2026-12-10T09:15:00Z", fingerprint_override_until: "2026-12-10T09:30:00Z" },
+    ] });
+  const page = fixture([{ ...recordedRequest, route_reason, route_switched: false }]);
+  page.showPage("requests");
+  await settle();
+  requestButtons(page.list)[0].click();
+  const details = requestDetails(page.dialog);
+  assert.equal(details["实际渠道"], details["原首选"]);
+  assert.match(text(page.dialog), /仅提醒，未改变选路.*采用.*人工放行至 .*指纹放行至 /);
+  assert.doesNotMatch(text(page.dialog), /跳过/);
+});
+
+test("后置指纹渠道只解释兜底分档，不是实际转发或跳过的渠道", async () => {
+  const route_reason = JSON.stringify({ version: 1, policy: "prefer_pass", fingerprint_enabled: true,
+    selected_group_id: 8, fingerprint_basis_group_id: 9, status: "fallback_single", reason: "单项质量限制仍生效，使用异常渠道兜底", channels: [
+      { position: 1, group_id: 8, station_name: "首站", group_name: "原分组", judgment: "fail", judged_run_id: 2 },
+      { position: 2, group_id: 9, station_name: "备用站", group_name: "次分组", judgment: "pass", fingerprint_avoiding: true, fingerprint_run_id: 42 },
+    ] });
+  const page = fixture([{ ...recordedRequest, route_reason, route_switched: false }]);
+  page.showPage("requests");
+  await settle();
+  requestButtons(page.list)[0].click();
+  const details = requestDetails(page.dialog);
+  assert.equal(details["实际渠道"], "首站 / 原分组");
+  assert.match(text(page.dialog), /采用.*作品 #2.*分档依据.*备用站.*指纹证据 #42/);
+  assert.doesNotMatch(text(page.dialog), /跳过/);
+});

@@ -11,7 +11,6 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -203,10 +202,10 @@ func (entry fingerprintEntry) wait(t *testing.T, work, id int64, want string) (f
 	return fingerprintRunView{}, fingerprintResult{}
 }
 
-func startFingerprintEntry(t *testing.T, dir, catalog, upstream string) fingerprintEntry {
+func startFingerprintEntry(t *testing.T, dir, upstream string) fingerprintEntry {
 	t.Helper()
 	process := launchTestWorkbench(t, currentWorkbench(t), dir, []string{
-		"RELAYGAUGE_FINGERPRINT_RELEASES=" + catalog, "HTTP_PROXY=" + upstream, "HTTPS_PROXY=" + upstream, "NO_PROXY=127.0.0.1",
+		"HTTP_PROXY=" + upstream, "HTTPS_PROXY=" + upstream, "NO_PROXY=127.0.0.1",
 	})
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -249,50 +248,24 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	config := preflightTestTarget(t, db)
-	var dirs, nodes []string
+	var dirs []string
 	for range 2 {
 		dir := writePreflightTestConfig(t, config, hex.EncodeToString(key))
-		node, err := loadOrCreateNodeID(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dirs, nodes = append(dirs, dir), append(nodes, node)
+		dirs = append(dirs, dir)
 	}
-	calibrated := releaseFixture(t, "synthetic-calibrated")
-	rankingOnly := releaseFixtureWithCalibration(t, "synthetic-ranking", false)
-	trusted := map[string]string{
-		"synthetic-calibrated": "d81047b0f7bd0e61a0775c276de39f719bb0c75863559e5325664717204fd130",
-		"synthetic-ranking":    "b6341b37654891dcaef19c700cccf9cbb6e3fbc3f8d67ca874fc6b68403e3084",
-	}
-	for _, pkg := range []fingerprintPackage{calibrated, rankingOnly} {
-		if pkg.Digest != trusted[pkg.Version] {
-			t.Fatalf("review changed synthetic package %s: %s", pkg.Version, pkg.Digest)
-		}
-	}
-	catalog := writeFingerprintCatalog(t, nodes, calibrated, rankingOnly)
-	first := startFingerprintEntry(t, dirs[0], catalog, server.URL)
-	second := startFingerprintEntry(t, dirs[1], catalog, server.URL)
+	first := startFingerprintEntry(t, dirs[0], server.URL)
+	second := startFingerprintEntry(t, dirs[1], server.URL)
 	var before, after benchmarkState
 	first.api(t, "/api/state", nil, 200, &before)
 	if len(before.Runs) != 3 || len(before.Stations) != 1 {
 		t.Fatal("unexpected initial state")
 	}
-	first.submitRun(t, work, 1, 400)
-	if upstream.calls.Load() != 0 {
-		t.Fatal("disabled service contacted upstream")
+	var pkg fingerprintPackageView
+	second.api(t, fingerprintControlAPI, nil, 200, &pkg)
+	if !pkg.Enabled || pkg.Digest != dubiaspackage.BuiltinDigest || pkg.Version != dubiaspackage.BuiltinVersion || pkg.Ready != 2 || pkg.Required != 2 || len(pkg.Models) != 89 || !pkg.Calibrated || upstream.calls.Load() != 0 {
+		t.Fatal("bundled release not ready without configuration or contacted upstream")
 	}
-	for index, pkg := range []fingerprintPackage{calibrated, rankingOnly} {
-		vote := map[string]string{"action": "activate", "version": pkg.Version}
-		var pending fingerprintPackageView
-		first.api(t, fingerprintControlAPI, vote, 200, &pending)
-		if pending.Ready != 1 || pending.Required != 2 || pending.Pending != pkg.Version || pending.Digest == pkg.Digest {
-			t.Fatal("one vote published a release or did not record readiness")
-		}
-		var active fingerprintPackageView
-		second.api(t, fingerprintControlAPI, vote, 200, &active)
-		if !active.Enabled || active.Digest != pkg.Digest {
-			t.Fatal("release not activated on both entries")
-		}
+	for index := range 2 {
 		counts := []int{296, 310 + index, 327}
 		for question, count := range counts {
 			upstream.steps <- fingerprintReply{question: question + 1, count: count, model: "synthetic-returned"}
@@ -311,11 +284,11 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 				t.Fatalf("question %d: incorrect completion, usage or fee", number+1)
 			}
 		}
-		if valueOrEmpty(result.EstimateUSD) != "0.00198" || result.RequestedMatch != "not_in_reference" || result.RequestedRank != -1 || len(result.Ranking) != 89 || result.Ranking[0].Score < 8 || result.Calibration != []string{"calibrated", "unavailable"}[index] {
+		if valueOrEmpty(result.EstimateUSD) != "0.00198" || result.RequestedMatch != "not_in_reference" || result.RequestedRank != -1 || len(result.Ranking) != 89 || result.Calibration != "calibrated" {
 			t.Fatal("incorrect total, high-score explanation or calibration")
 		}
 		for rank, candidate := range result.Ranking {
-			if candidate.Rank != rank+1 || candidate.ID != fmt.Sprintf("synthetic-%02d", rank) || (candidate.Probability != nil) != (index == 0) {
+			if candidate.Rank != rank+1 || candidate.ID == "" || candidate.Probability == nil {
 				t.Fatalf("incorrect candidate or probability at rank %d", rank+1)
 			}
 		}
@@ -349,44 +322,28 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		if question == 2 && valueOrEmpty(partial.Questions[0].EstimateUSD) != "0.00066" {
 			t.Fatal("interruption lost first question cost")
 		}
+		second.submitRun(t, work, 50+question, 400)
 		if question == 1 {
 			second.stop()
 			checkFingerprintLog(t, second)
-			second = startFingerprintEntry(t, dirs[1], catalog, server.URL)
+			second = startFingerprintEntry(t, dirs[1], server.URL)
 		}
-		first = startFingerprintEntry(t, dirs[0], catalog, server.URL)
+		first = startFingerprintEntry(t, dirs[0], server.URL)
 		if first.submitRun(t, work, 39+question, 202) != interrupted {
 			t.Fatal("replayed an uncertain submission on restart")
 		}
-		vote := map[string]string{"action": "activate", "version": calibrated.Version}
 		var status fingerprintPackageView
-		first.api(t, fingerprintControlAPI, vote, 200, &status)
-		if status.Enabled || status.Ready != 1 || status.Pending != calibrated.Version {
-			t.Fatal("restart reused votes from previous instances")
-		}
-		first.submitRun(t, work, 50+question, 400)
-		if question == 1 {
-			second.submitRun(t, work, 53, 400)
-		}
-		second.api(t, fingerprintControlAPI, vote, 200, &status)
-		if !status.Enabled || status.Ready != 0 {
-			t.Fatal("matching fresh votes did not restore the release")
+		first.api(t, fingerprintControlAPI, nil, 200, &status)
+		if !status.Enabled || status.Ready != 2 || status.Version != pkg.Version {
+			t.Fatal("verified restart did not restore readiness")
 		}
 	}
-	first.api(t, fingerprintControlAPI, map[string]string{"action": "revoke", "version": rankingOnly.Version}, 200, nil)
-	second.api(t, fingerprintControlAPI, map[string]string{"action": "activate", "version": rankingOnly.Version}, 400, nil)
 	second.api(t, fingerprintControlAPI, map[string]string{"action": "disable"}, 200, nil)
 	first.submitRun(t, work, 43, 400)
 	second.submitRun(t, work, 42, 400)
-	if err := os.Chmod(rankingOnly.Directory, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(rankingOnly.Directory, dubiaspackage.DetectorName)); err != nil {
-		t.Fatal(err)
-	}
 	history := first.history(t, work)
-	if len(history) < 2 || history[0].PackageVersion != calibrated.Version || history[1].PackageVersion != rankingOnly.Version || !bytes.Contains(history[1].Result, []byte("synthetic-88")) || len(second.history(t, sameGroup)) != 0 {
-		t.Fatal("history changed after restart, disable or package removal")
+	if len(history) < 2 || history[0].PackageVersion != pkg.Version || history[1].PackageVersion != pkg.Version || !bytes.Contains(history[1].Result, []byte(pkg.Models[0].ID)) || len(second.history(t, sameGroup)) != 0 {
+		t.Fatal("history changed after restart or disable")
 	}
 	first.api(t, "/api/state", nil, 200, &after)
 	if !reflect.DeepEqual(before, after) {
@@ -441,6 +398,7 @@ func waitFingerprintRequest(t *testing.T, started <-chan struct{}) {
 }
 
 func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstream, first, second fingerprintEntry, work, sameGroup, other int64) {
+	singleFingerprintSlot(t, db)
 	t.Helper()
 	before := upstream.calls.Load()
 	started := make(chan struct{})
@@ -474,12 +432,12 @@ func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstre
 	frozen := second.submitRun(t, other, 33, 202)
 	first.wait(t, other, frozen, "queued")
 	for _, entry := range []fingerprintEntry{first, second} {
-		entry.api(t, fingerprintControlAPI, map[string]string{"action": "rollback"}, 200, nil)
+		entry.api(t, fingerprintControlAPI, map[string]string{"action": "rollback"}, 400, nil)
 	}
 	var active fingerprintPackageView
 	first.api(t, fingerprintControlAPI, nil, 200, &active)
-	if !active.Enabled || active.Version != "synthetic-calibrated" {
-		t.Fatal("rollback did not activate the preceding release")
+	if !active.Enabled || active.Version != dubiaspackage.BuiltinVersion {
+		t.Fatal("external rollback changed the bundled release")
 	}
 	for number, count := range []int{296, 311, 327} {
 		upstream.steps <- fingerprintReply{question: number + 1, count: count, model: "gpt-5-mini"}
@@ -490,7 +448,7 @@ func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstre
 		t.Fatal("in-flight cancellation lost known fees, invented a total or retained a ranking")
 	}
 	run, result := first.wait(t, other, frozen, "success")
-	if run.PackageVersion != "synthetic-ranking" || result.Calibration != "unavailable" || len(result.Ranking) != 89 || upstream.calls.Load()-before != 5 {
+	if run.PackageVersion != dubiaspackage.BuiltinVersion || result.Calibration != "calibrated" || len(result.Ranking) != 89 || upstream.calls.Load()-before != 5 {
 		t.Fatal("queued run switched package, missed scoring or retried after cancellation")
 	}
 }
@@ -547,8 +505,8 @@ func checkFingerprintBoundaries(t *testing.T, upstream *fingerprintUpstream, fir
 			}
 			last := result.Questions[len(result.Questions)-1]
 			if want == "success" {
-				if len(result.Ranking) != 89 || result.Calibration != "unavailable" {
-					t.Fatal("incomplete or calibrated ranking")
+				if len(result.Ranking) != 89 || result.Calibration != "calibrated" {
+					t.Fatal("incomplete or uncalibrated ranking")
 				}
 			} else if run.Error == nil || last.Status != test.status || len(result.Ranking) != 0 || result.RequestedMatch != "" || result.RequestedRank != 0 || result.Calibration != "" {
 				t.Fatalf("failure leaked a conclusion or had unexpected reason: %s", last.Status)

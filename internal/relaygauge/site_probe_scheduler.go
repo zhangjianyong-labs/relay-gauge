@@ -330,7 +330,7 @@ func (s *store) scheduleProbes() {
 				delete(p.jobs, id)
 				p.mu.Unlock()
 				p.invalidate(false)
-				signalBackground(s.autoWake)
+				s.wakeScheduler()
 			})
 		}
 		if err != nil {

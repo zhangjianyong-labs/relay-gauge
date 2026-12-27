@@ -50,6 +50,7 @@ let stations = [];
 let detectionConclusions = new Map();
 let detectionView;
 let openWorkspaceDetection;
+let openWorkspaceFingerprint;
 let openWorkspaceRoute;
 let openWorkspaceGroupSelection;
 let openWorkspaceGroupRequests;
@@ -101,12 +102,13 @@ function element(tagName, className, content) {
   return node;
 }
 
-async function request(path, data, { signal, method = "POST", refresh = false } = {}) {
+async function request(path, data, { signal, method, refresh = false } = {}) {
   const options = data === undefined ? {} : {
-    method,
+    method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   };
+  if (method) options.method = method;
   if (signal) options.signal = signal;
   if (refresh) options.headers = { ...options.headers, "Cache-Control": "no-cache" };
   const response = await fetch(path, options);
@@ -226,7 +228,7 @@ function gptModelName(model) {
 
 function isGPTModel(model) {
   const name = gptModelName(model);
-  return /^(?:chat)?gpt[ ._-]?[0-9]/.test(name) &&
+  return (/^(?:chat)?gpt[ ._-]?[0-9]/.test(name) || /^gpt-daybreak-(?:blue|red)-latest$/.test(name)) &&
     !/[-_.](?:realtime|transcribe|tts|image|embedding)(?:[-_.:]|$)/.test(name);
 }
 
@@ -680,13 +682,13 @@ function updateHistoryCard(card, run) {
 function generationCandidates(models) {
   // Dated snapshots (gpt-5-2026-01-01) share their base version.
   return gptCandidates(models).map(model => {
-    const [, major, minor, suffix] = /^(?:chat)?gpt[ ._-]?(\d+)(?:[ ._-](?!\d{4}-)(\d+))?(.*)$/.exec(gptModelName(model));
+    const [, major, minor, suffix] = /^(?:chat)?gpt[ ._-]?(\d+)(?:[ ._-](?!\d{4}-)(\d+))?(.*)$/.exec(gptModelName(model)) || [model, 0, 0, ""];
     return { model, major: Number(major), minor: Number(minor || 0), astra: /^[ ._-]*astra\b/.test(suffix) };
   }).sort((a, b) => b.major - a.major || b.minor - a.minor || b.astra - a.astra)
     .map(item => item.model);
 }
 
-function enableGenerationPicker(row) {
+function enableModelPicker(row, select) {
   const { model, options } = row;
   let active;
   let query = "";
@@ -722,12 +724,6 @@ function enableGenerationPicker(row) {
     options.hidden = !found;
     options.scrollTop = 0;
     model.setAttribute("aria-expanded", String(found));
-  }
-
-  function select(value) {
-    row.selection = value;
-    showGenerationFeedback(row, "");
-    renderGenerationControls(row);
   }
 
   row.closeOptions = close;
@@ -776,11 +772,9 @@ function enableGenerationPicker(row) {
   });
 }
 
-function createHistoryRow() {
-  const node = element("li", "history-row");
-  const label = element("div", "history-row-label");
+function createModelPicker(title) {
   const picker = element("div", "history-model-picker");
-  const caption = element("label", "", "生成模型");
+  const caption = element("label", "", title);
   const model = element("input", "history-model");
   model.type = "search";
   model.placeholder = "选择或输入 GPT 模型";
@@ -790,7 +784,7 @@ function createHistoryRow() {
   options.id = `history-options-${++historyRowNumber}`;
   options.hidden = true;
   options.setAttribute("role", "listbox");
-  options.setAttribute("aria-label", "可用生成模型");
+  options.setAttribute("aria-label", "可用" + title);
   model.id = options.id + "-input";
   caption.htmlFor = model.id;
   model.setAttribute("role", "combobox");
@@ -798,6 +792,13 @@ function createHistoryRow() {
   model.setAttribute("aria-expanded", "false");
   model.setAttribute("aria-autocomplete", "list");
   picker.append(caption, model, options);
+  return { picker, model, options, candidates: [] };
+}
+
+function createHistoryRow() {
+  const node = element("li", "history-row");
+  const label = element("div", "history-row-label");
+  const input = createModelPicker("生成模型");
   const defaultNote = element("p", "history-default-note");
   const saveDefault = element("button", "button button-text button-small", "设为默认");
   saveDefault.type = "button";
@@ -810,7 +811,7 @@ function createHistoryRow() {
   const feedback = element("p", "history-row-feedback");
   feedback.setAttribute("role", "status");
   feedback.hidden = true;
-  label.append(picker, defaultNote, saveDefault, conclusion, workEmpty, buttons, feedback);
+  label.append(input.picker, defaultNote, saveDefault, conclusion, workEmpty, buttons, feedback);
 
   const content = element("div", "history-row-content");
   const empty = element("p", "history-empty", "暂无作品");
@@ -829,10 +830,14 @@ function createHistoryRow() {
   node.append(label, content);
 
   const row = {
-    node, picker, model, options, candidates: [], defaultNote, saveDefault, generate, conclusion, workEmpty, feedback,
+    node, ...input, defaultNote, saveDefault, generate, conclusion, workEmpty, feedback,
     empty, track, actions, more, collapse, cards: new Map(), limit: historyPageSize, target: null,
   };
-  enableGenerationPicker(row);
+  enableModelPicker(row, value => {
+    row.selection = value;
+    showGenerationFeedback(row, "");
+    renderGenerationControls(row);
+  });
   saveDefault.addEventListener("click", () => saveGenerationDefault(row));
   generate.addEventListener("click", () => submitGeneration(row));
   enableHistoryPaging(row);
@@ -1142,7 +1147,8 @@ function createHistoryGroup() {
   const toggle = element("button", "history-toggle");
   const actions = element("div", "history-group-actions");
   const detect = element("button", "button button-outline button-small history-group-detect", "检测");
-  toggle.type = detect.type = "button";
+  const fingerprint = element("button", "button button-outline button-small history-group-fingerprint", "指纹");
+  toggle.type = detect.type = fingerprint.type = "button";
   const metrics = element("dl", "history-group-metrics");
   const metricValues = new Map();
   const cacheCoverage = element("small", "history-cache-coverage");
@@ -1187,13 +1193,14 @@ function createHistoryGroup() {
   quote.type = "button";
   quote.addEventListener("click", () => window.relaygaugeSyncQuote?.(group.requestGroup.station_id));
   ranking.append(multiplier, source, samples, quote);
-  actions.append(requests, detect);
+  actions.append(requests, detect, fingerprint);
   header.append(identity, ranking, metrics, latest, actions);
   node.append(header, models);
   const group = {
-    node, station, name, unavailable, ranking, multiplier, source, samples, quote, models, toggle, detect,
+    node, station, name, unavailable, ranking, multiplier, source, samples, quote, models, toggle, detect, fingerprint,
     metrics, metricValues, cacheCoverage, requests, judgment, passed, latestButton, latestFrame, latestModel, latestTime, latestWork,
   };
+  fingerprint.addEventListener("click", () => openWorkspaceFingerprint({ target: group.row.target }));
   detect.addEventListener("click", () => openWorkspaceDetection?.(group.row.target, detect));
   requests.addEventListener("click", () => openWorkspaceGroupRequests?.(
     group.requestGroup, rankingModel.value, rankingPeriod.value || "7d", rankingFrom, rankingExcludeFailed.checked, requests,
@@ -1775,6 +1782,9 @@ function renderHistoryGroup(group, details, configured, model, website, refresh)
   group.detect.hidden = !configured || configured.legacy;
   group.detect.disabled = Boolean(configured?.relay_unavailable);
   group.detect.setAttribute("aria-label", `检测 · ${details.station_name} · ${runGroupName(details)}`);
+  group.fingerprint.hidden = group.detect.hidden;
+  group.fingerprint.disabled = group.detect.disabled;
+  group.fingerprint.setAttribute("aria-label", `模型指纹检测 · ${details.station_name} · ${runGroupName(details)}`);
   group.passed.hidden = Boolean(model) || !latestWork;
   group.passed.textContent = `${passed.length} 个模型过关`;
   group.judgment.textContent = latestConclusion || latestWork ? detectionConclusionLabel(latestConclusion) : statusNames[latestAttempt?.status] || "未检测";

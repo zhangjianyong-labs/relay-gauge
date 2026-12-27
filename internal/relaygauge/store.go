@@ -186,10 +186,10 @@ type store struct {
 	rankingWake              chan struct{}
 	proxyWake                chan struct{}
 	pendingTasks             map[int64]runTask
+	fingerprintCleanup       func()
 	fingerprintPackage       fingerprintPackage
-	fingerprintPackages      map[string]fingerprintPackage
-	fingerprintNodes         string
 	fingerprintVerifyMu      sync.Mutex
+	fingerprintCatalogMu     sync.RWMutex
 	fingerprintPending       map[int64]fingerprintTask
 	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
@@ -312,14 +312,13 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.feishuWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
-	s.fingerprintPackages = make(map[string]fingerprintPackage)
 	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
 		return err
 	}
 	if dir != "" {
-		configureFingerprintRunner(s)
+		s.fingerprintCleanup = configureFingerprintRunner(s)
 		if err := s.bootstrapWorkspacePassword(dir); err != nil {
 			s.close()
 			return err
@@ -330,6 +329,7 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 		}
 	}
 	if _, err := s.conn.ExecContext(ctx, `INSERT INTO endpoint_workers(node_id,instance_id) VALUES(?,?) ON DUPLICATE KEY UPDATE instance_id=VALUES(instance_id)`, s.nodeID, s.instanceID); err != nil {
+		s.close()
 		return err
 	}
 	if dir != "" {
@@ -699,6 +699,36 @@ func (s *store) initialize(ctx context.Context) error {
 			id TINYINT NOT NULL PRIMARY KEY
 		) ENGINE=InnoDB`,
 		`INSERT IGNORE INTO generation_scheduler (id) VALUES (1)`,
+		fingerprintNotificationSchema,
+		`CREATE TABLE IF NOT EXISTS codex_quality_grant_evidence (
+ expiry_key BIGINT NOT NULL PRIMARY KEY,
+ judged_run_id BIGINT NOT NULL DEFAULT 0,
+ fingerprint_run_id BIGINT NOT NULL DEFAULT 0
+ ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_policy (
+   id TINYINT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT 0, cycle BIGINT NOT NULL DEFAULT 0, settings JSON NULL
+  ) ENGINE=InnoDB`,
+		`INSERT IGNORE INTO model_fingerprint_policy(id) VALUES(1)`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_progress (
+   station_id BIGINT NOT NULL, group_id BIGINT NOT NULL, model TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+   model_key BINARY(32) GENERATED ALWAYS AS (UNHEX(SHA2(model,256))) STORED,
+   state_json JSON NOT NULL, avoiding BOOLEAN NOT NULL, affecting_run_id BIGINT NOT NULL,
+   due_ms BIGINT NOT NULL, UNIQUE KEY fingerprint_target(station_id,group_id,model_key),KEY fingerprint_due(due_ms)
+  ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_requests (
+   request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, cycle BIGINT NOT NULL, counted BOOLEAN NOT NULL DEFAULT 0,
+   FOREIGN KEY (request_id) REFERENCES codex_relay_requests(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_evidence (
+   run_id BIGINT PRIMARY KEY, cycle BIGINT NOT NULL, identity_hash CHAR(64) CHARACTER SET ascii NOT NULL,
+   started_day BIGINT, successes BIGINT NOT NULL DEFAULT 0, automatic BOOLEAN NOT NULL, ordinary BOOLEAN NOT NULL,
+   decision JSON NOT NULL, KEY fingerprint_day(started_day,automatic)
+  ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_actions (
+   id BIGINT AUTO_INCREMENT PRIMARY KEY, affecting_run_id BIGINT NOT NULL, last_run_id BIGINT NOT NULL,
+   action VARCHAR(16) CHARACTER SET ascii NOT NULL, reason VARCHAR(32) CHARACTER SET ascii NOT NULL,
+   snapshot JSON NOT NULL, created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), KEY fingerprint_actions(affecting_run_id,id), KEY fingerprint_action_history(last_run_id,id)
+  ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_runs (
 			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 			submission_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -729,6 +759,12 @@ func (s *store) initialize(ctx context.Context) error {
 			KEY fingerprint_queue (status, id),
 			KEY fingerprint_group_active (group_id, status)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_batch_runs (
+			run_id BIGINT NOT NULL PRIMARY KEY,
+			batch_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+			round_number TINYINT UNSIGNED NOT NULL,
+			KEY fingerprint_batch_history (batch_id, run_id)
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_cancel_requests (
 			run_id BIGINT NOT NULL PRIMARY KEY,
 			created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
@@ -756,6 +792,12 @@ func (s *store) initialize(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_active_nodes (
             node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
             instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+        ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS model_fingerprint_builtin_ready (
+            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
         ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_ready (
             node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
@@ -1584,6 +1626,10 @@ func (s *store) close() {
 		s.cancel()
 		s.queueMu.Unlock()
 		s.group.Wait()
+		// Scoring processes must exit before their private catalog is removed.
+		if s.fingerprintCleanup != nil {
+			s.fingerprintCleanup()
+		}
 
 		s.connMu.Lock()
 		defer s.connMu.Unlock()

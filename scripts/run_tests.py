@@ -626,7 +626,7 @@ def local_upstream(env, mode):
     root = Path(env["TMPDIR"])
     binary = root / "test-upstream"
     child_env = {k: v for k, v in env.items() if not k.startswith(("PELICAN_", "RELAYGAUGE_"))}
-    subprocess.run(["go", "build", "-o", binary, "./cmd/test-upstream"], env=child_env, check=True)
+    subprocess.run(["go", "build", "-trimpath", "-o", binary, "./cmd/test-upstream"], env=child_env, check=True)
     log = root / "upstream.log"
     with log.open("x") as stream:
         proc = subprocess.Popen([binary, "-listen", "127.0.0.1:0"], env=child_env, stderr=stream, start_new_session=True)
@@ -673,7 +673,7 @@ def unexpected_skips(tests, mode="full", inputs=()):
 
 def run_go(args, env, selection, report):
     timeout = "0" if args.mode == "serve" else "40m"
-    command = ["go", "test", "-json", f"-timeout={timeout}", f"-parallel={args.parallel}"]
+    command = ["go", "test", "-json", "-trimpath", f"-timeout={timeout}", f"-parallel={args.parallel}"]
     if args.mode != "quick" or report.get("formal"):
         command.append("-count=1")
     if args.mode != "quick":

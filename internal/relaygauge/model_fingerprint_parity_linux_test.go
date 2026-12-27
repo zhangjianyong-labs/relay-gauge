@@ -25,6 +25,7 @@ type parityRelay struct {
 	proxy, key          string
 	handler             *benchmarkHandler
 	ordinary, automatic atomic.Int32
+	samples             atomic.Bool
 }
 
 func newParityRelay(t *testing.T, owner *store, db *sql.DB) *parityRelay {
@@ -58,6 +59,19 @@ func newParityRelay(t *testing.T, owner *store, db *sql.DB) *parityRelay {
 			relay.ordinary.Add(1)
 		} else {
 			relay.automatic.Add(1)
+			if relay.samples.Load() {
+				number := int(relay.automatic.Load())
+				if number > 3 {
+					t.Error("unexpected extra question")
+					writer.WriteHeader(400)
+					return
+				}
+				reply := fingerprintReply{question: number, count: []int{296, 311, 327}[number-1]}
+				writer.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(writer, `data: {"type":"response.output_text.delta","delta":%q}`+"\n\n", reply.text())
+				fmt.Fprint(writer, `data: {"type":"response.completed","response":{"status":"completed","model":"gpt-5.5","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":50,"total_tokens":150}}}`+"\n\n")
+				return
+			}
 		}
 		writer.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(writer, `data: {"type":"response.output_text.delta","delta":"<html><svg>pelican</svg></html>"}`)
@@ -232,9 +246,9 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			}
 			pkg := releaseFixtureWithCalibration(t, "parity", false)
 			for _, entry := range []*store{owner, peer} {
-				configureReleases(t, entry, pkg)
+				registerFingerprintNodes(t, entry)
 				if mode != "disabled" {
-					if err := entry.switchFingerprintPackage(pkg); err != nil {
+					if err := entry.verifyFingerprintBuiltin(pkg); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -286,5 +300,51 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGenerationFingerprintAutomaticHTTPMySQL(t *testing.T) {
+	t.Setenv("RELAYGAUGE_TEST_INTERPOLATE", "1")
+	owner, db := openRelayTestStore(t)
+	relay := newParityRelay(t, owner, db)
+	relay.samples.Store(true)
+	pkg := builtinFingerprintFixture(t)
+	registerFingerprintNodes(t, owner)
+	verifyBuiltinFixture(t, owner, pkg)
+	view := fpOverview(t, owner)
+	if view.Policy.Enabled || len(view.Targets) != 1 || !view.Targets[0].Supported || !view.Targets[0].Available {
+		t.Fatal("expected supported route")
+	}
+	view.Policy.Enabled = true
+	change, _ := json.Marshal(map[string]any{"confirmed": true, "policy": view.Policy, "paused_models": view.PausedModels})
+	cookie := &http.Cookie{Name: sessionCookie, Value: relay.handler.createSession()}
+	for _, status := range []int{200, 400} {
+		res := callWeb(relay.handler, newWebJSON("/api/model-fingerprint/policy", string(change)), cookie)
+		if res.Code != status {
+			t.Fatalf("policy: got %d, want %d", res.Code, status)
+		}
+	}
+	relay.send(t)
+	var page fingerprintHistoryPage
+	var err error
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		page, err = owner.fingerprintHistory(fingerprintHistoryQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Runs) > 0 && (page.Runs[0].Status == "success" || page.Runs[0].Status == "error") {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	view = fpOverview(t, owner)
+	if view.Used != 1 || view.Ordinary != 1 || view.Requests != 3 || relay.ordinary.Load() != 1 || relay.automatic.Load() != 3 || len(page.Runs) != 1 {
+		t.Fatalf("unexpected charges: %d rounds, %d requests, %d business, %d samples", view.Used, view.Requests, relay.ordinary.Load(), relay.automatic.Load())
+	}
+	var d fingerprintDecision
+	run := page.Runs[0]
+	if run.Status != "success" || run.Source != fpFirst || json.Unmarshal(run.Decision, &d) != nil || d.Verdict == "ignored" || d.LastRunID != run.ID || view.Targets[0].LastRunID != run.ID {
+		t.Fatalf("automatic round: %s %s %s %s", run.Status, run.Source, d.Verdict, d.Reason)
 	}
 }

@@ -93,7 +93,7 @@ var buildWorkbench = sync.OnceValues(func() (string, error) {
 	}
 	workbenchBuildDir = dir
 	bin := filepath.Join(dir, "relaygauge")
-	build := exec.Command("go", "build", "-o", bin, "./cmd/relaygauge")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/relaygauge")
 	build.Dir = "../.."
 	if output, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build workbench: %w\n%s", err, output)
@@ -316,7 +316,24 @@ func launchTestWorkbench(t *testing.T, binary, dir string, env []string) testWor
 	}
 	t.Cleanup(func() { logFile.Close() })
 	cmd := exec.Command(binary, "-config-dir", dir, "-listen", "127.0.0.1:0")
-	cmd.Env = append(workbenchEnvironment(), env...)
+	// A simulated crash skips the server's deferred removal of its read-only
+	// fingerprint package. Only reclaim copies belonging to this child.
+	tmp := t.TempDir()
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), "relaygauge-fingerprint-") {
+				if err := os.Chmod(filepath.Join(tmp, entry.Name()), 0700); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	})
+	cmd.Env = append(append(workbenchEnvironment(), env...), "TMPDIR="+tmp)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

@@ -16,9 +16,23 @@ func configuredFingerprintRunner(packageDir, packageDigest string) fingerprintRu
 }
 
 func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, preflight func(fingerprintTask) error) fingerprintRunner {
-	client := fingerprint.Client{PackageDir: packageDir, PackageDigest: packageDigest}
+	return newFingerprintRunner(fingerprint.Client{PackageDir: packageDir, PackageDigest: packageDigest}, preflight, nil)
+}
+
+func newFingerprintRunner(client fingerprint.Client, preflight func(fingerprintTask) error, onInvalidCopy func()) fingerprintRunner {
+	verifyCopy := func() error {
+		if err := dubiaspackage.Verify(client.PackageDir, client.PackageDigest, false); err != nil {
+			if onInvalidCopy != nil {
+				onInvalidCopy()
+			}
+			return errors.New("模型指纹发布包复核失败。")
+		}
+		return nil
+	}
 	return func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
 		if err := client.Verify(ctx); err != nil {
+			// Cancellation and SDK failures alone are not evidence of damage.
+			_ = verifyCopy()
 			return fingerprintResult{}, errors.New("模型指纹发布包复核失败。")
 		}
 		if preflight != nil {
@@ -42,8 +56,8 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 			Authorize:    task.authorize,
 		}
 		target.Validate = func() error {
-			if err := dubiaspackage.Verify(packageDir, packageDigest, false); err != nil {
-				return errors.New("模型指纹发布包复核失败。")
+			if err := verifyCopy(); err != nil {
+				return err
 			}
 			if preflight == nil {
 				return nil
@@ -77,10 +91,11 @@ func configuredFingerprintRunnerWithPreflight(packageDir, packageDigest string, 
 		}
 		scored, scoreErr := client.Score(ctx, fingerprint.Input{
 			ProtocolVersion: fingerprint.ProtocolVersion,
-			PackageID:       packageDigest,
+			PackageID:       client.PackageDigest,
 			Outputs:         outputs,
 		})
 		if scoreErr != nil {
+			_ = verifyCopy()
 			return result, scoreErr
 		}
 		err = result.applyScore(task.Package, scored)

@@ -2678,6 +2678,57 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     renderCacheDialog(view);
   }
 
+  function readRouteSnapshot(reason) {
+    if (!reason?.startsWith("{")) return;
+    try {
+      const data = JSON.parse(reason);
+      if (data.version === 1 && Array.isArray(data.channels) && data.channels.length) return data;
+    } catch { /* Older requests have a plain-text reason. */ }
+  }
+
+  function routeSnapshotSection(item, snapshot) {
+    const policies = { strict: "严格模式", prefer_pass: "优先过关渠道", notify_only: "仅提醒" };
+    const channelName = c => `${c.station_name || "未知站点"} / ${c.group_name || `分组 #${c.group_id}`}`;
+    const selected = snapshot.channels.find(c => c.group_id === snapshot.selected_group_id);
+    const fields = [
+      ["全局质量策略", policies[snapshot.policy] || "未知"], ["指纹避让", snapshot.fingerprint_enabled ? "开启" : "关闭"],
+      ["原首选", channelName(snapshot.channels[0])], ["实际渠道", selected ? channelName(selected) : "未选中"],
+      ["选路依据", snapshot.reason, true],
+    ];
+    for (const c of snapshot.channels) {
+      const review = c.judgment === "pass" ? "过关" : c.judgment === "fail" ? "不过关" : "未评审";
+      const fingerprint = c.fingerprint_status || (c.fingerprint_avoiding ? "避让中" : "无避让记录");
+      const technical = { frozen: "临时冻结", unavailable: "技术不可用", egress_unavailable: "出口不可用" }[c.status];
+      const summary = [channelName(c), technical || c.impact, `人工：${review}`, `指纹：${fingerprint}`];
+      if (c.override_until) summary.push(`人工放行至 ${requestTime(c.override_until).textContent}`);
+      if (c.fingerprint_override_until) summary.push(`指纹放行至 ${requestTime(c.fingerprint_override_until).textContent}`);
+      const detail = element("div");
+      detail.append(element("span", "", summary.join(" · ")));
+      if (c.judged_run_id) {
+        const work = button(`作品 #${c.judged_run_id}`, async () => {
+          try {
+            const run = await request(`/api/runs/${c.judged_run_id}/details`);
+            if (run.id !== c.judged_run_id || run.station_id !== c.station_id || run.group_id !== c.group_id || run.model !== item.model || run.status !== "success") throw new Error();
+            if (work.isConnected) openPreview(run);
+          } catch { work.textContent = "作品已失效或暂不可用"; }
+        });
+        detail.append(work);
+      }
+      const run = c.fingerprint_run_id || c.fingerprint_last_run_id;
+      if (run) detail.append(button(`指纹证据 #${run}`, () => {
+        abandonDialog();
+        showPage("fingerprint", { fingerprint: { history: { group_id: c.group_id, model: item.model, before_id: run + 1 } } });
+      }));
+      const roles = [];
+      if (c === selected) roles.push("采用");
+      else if (!selected || c.position < selected.position) roles.push("跳过");
+      if (c.group_id === snapshot.fingerprint_basis_group_id) roles.push("分档依据");
+      fields.push([[...roles, `第 ${c.position} 条`].join(" · "), detail, true]);
+    }
+    if (snapshot.omitted) fields.push(["其余渠道", `快照长度受限，省略 ${snapshot.omitted} 条。`, true]);
+    return requestSection("请求开始时的选路快照", fields);
+  }
+
   function renderDetails(item) {
     const { station, group } = requestRoute(item);
     const missingUsage = missingRequestUsage(item);
@@ -2698,16 +2749,20 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       content.push(error);
     }
     const token = (value) => value == null ? missingUsage : countFormat.format(value);
+    const routeSnapshot = readRouteSnapshot(item.route_reason);
+    const switchReason = routeSnapshot ? routeSnapshot.reason : item.route_reason;
     content.push(requestSection("基本信息", [
       ["协议", requestProtocol(item.protocol)], ["思考强度", reasoningEffortLabel(item)],
       ["处理节点", item.node || "历史记录未采集"], ["请求时的站点", station],
       ["请求时的分组", group], ["渠道顺序位置", item.route_position == null ? "历史未采集" : `第 ${item.route_position} 条`],
-      ["自动切换", item.route_switched == null ? "历史未采集" : item.route_switched ? `是 · ${item.route_reason || "前序渠道不可用"}` : "否"],
+      ["自动切换", item.route_switched == null ? "历史未采集" : item.route_switched ? `是 · ${switchReason || "前序渠道不可用"}` : "否"],
       ["运行实例", item.instance_id || "未采集"], ["出站方式", requestEgressLabel(item)],
       ["API 端点", endpointLabel(item), true],
       ["开始时间", requestTime(item.started_at)],
       ["首字时间", requestTime(item.first_byte_at)], ["结束时间", requestTime(item.finished_at)],
-    ]), requestSection("Token 用量", [
+    ]));
+    if (routeSnapshot) content.push(routeSnapshotSection(item, routeSnapshot));
+    content.push(requestSection("Token 用量", [
       ["输入 Token", token(item.input_tokens)], ["缓存命中 Token", item.cached_tokens_status === "missing" && item.cached_tokens == null
         ? "上游未返回（缓存统计按 0 计入）" : token(item.cached_tokens)],
       ["输出 Token", token(item.output_tokens)], ["总 Token", token(item.total_tokens)],

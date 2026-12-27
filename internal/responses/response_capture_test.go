@@ -32,6 +32,11 @@ func TestResponsesLookupFailures(t *testing.T) {
 			httpStatus: http.StatusServiceUnavailable,
 		},
 		{
+			name: "quality pause", lookupErr: responses.ErrQualityUnavailable,
+			upstream:   responses.Upstream{RouteReason: `{"version":1,"channels":[{"station_name":"sample-private-station"}]}`},
+			httpStatus: http.StatusServiceUnavailable, egressCode: "relay_quality_unavailable", reason: responses.ErrQualityUnavailable.Error(),
+		},
+		{
 			name: "configured but unavailable", lookupErr: responses.ErrUnavailable,
 			upstream:   responses.Upstream{StationID: 2, StationName: "station", GroupID: 7, GroupName: "selected"},
 			httpStatus: http.StatusServiceUnavailable,
@@ -87,6 +92,9 @@ func TestResponsesLookupFailures(t *testing.T) {
 			}
 			if running.Model != "" || running.StationID != 0 || running.GroupID != 0 {
 				t.Fatalf("request started with an unexpected route: %+v", running)
+			}
+			if finished.RouteReason != tc.upstream.RouteReason || strings.Contains(w.Body.String(), "sample-private-station") {
+				t.Fatal("route evidence must stay in the request record, not in the client error")
 			}
 			if finished.StationID != tc.upstream.StationID || finished.StationName != tc.upstream.StationName ||
 				finished.GroupID != tc.upstream.GroupID || finished.GroupName != tc.upstream.GroupName {
