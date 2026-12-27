@@ -139,7 +139,9 @@
     const adopted = d.verdict === "match" || d.verdict === "mismatch";
     if (d.verdict || finished) {
       const reason = d.reason || (!d.verdict && run.error);
-      container.append(element("p", "", `本轮结论：${fingerprintVerdict(d.verdict)} · ${adopted ? "已采纳" : "未采纳"}${reason ? "：" + reason : ""}`));
+      const label = d.verdict === "ignored" ? "自动判定未采纳"
+        : `本轮结论：${fingerprintVerdict(d.verdict)} · ${adopted ? "已采纳" : "未采纳"}`;
+      container.append(element("p", "", reason ? `${label}：${reason}` : label));
     }
     const facts = [triggers, d.confidence_percent > 0 && `置信度阈值 ≥${d.confidence_percent}%`];
     // An ignored run can have a plan snapshot without an effective decision.

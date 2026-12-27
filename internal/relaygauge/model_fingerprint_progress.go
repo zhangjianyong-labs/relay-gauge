@@ -251,8 +251,12 @@ func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fing
 	}
 	d.Verdict = "ignored"
 	switch {
-	case admitted < 0 || !p.Enabled || admitted != cycle:
-		d.Reason = "自动检测已关闭或开启周期已变化"
+	case admitted < 0:
+		d.Reason = "提交时自动检测未开启"
+	case !p.Enabled:
+		d.Reason = "自动检测已关闭"
+	case admitted != cycle:
+		d.Reason = "自动检测开启周期已变化"
 	case cancelled:
 		d.Reason = "已取消"
 	case hash == "":

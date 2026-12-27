@@ -129,3 +129,61 @@ func TestFingerprintSamplerTimesOutOnlyAfterSixtySecondsWithoutStreamBytes(t *te
 		}
 	})
 }
+
+func TestFingerprintSamplerAcceptsFragmentedAnswers(t *testing.T) {
+	// Tiny deltas keep each answer near 1 KiB but push its SSE stream past 128 KiB.
+	counts := []int{296, 311, 327}
+	target := fingerprintStreamTarget(func(_ context.Context, sequence int, w io.Writer) {
+		var stream strings.Builder
+		for i, ch := range numberSequence(counts[sequence-1]) {
+			fmt.Fprintf(&stream, `event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_fixture","output_index":0,"content_index":0,"sequence_number":%d,"delta":%q}
+
+`, i+1, string(ch))
+		}
+		fmt.Fprint(&stream, `data: {"type":"response.completed","response":{"model":"fixture","usage":{"output_tokens":900}}}`+"\n\n")
+		io.WriteString(w, stream.String())
+	})
+	result := sampleFingerprint(t.Context(), target, nil)
+	if result.Status != "sampled_unscored" || len(result.Questions) != 3 {
+		t.Fatalf("status=%s, questions=%d", result.Status, len(result.Questions))
+	}
+	for i, q := range result.Questions {
+		if q.ParsedNumbers != counts[i] || q.ResponseModel == nil || *q.ResponseModel != "fixture" || q.OutputTokens == nil || *q.OutputTokens != 900 {
+			t.Fatalf("question %d lost text or terminal metadata", i+1)
+		}
+	}
+}
+
+func TestFingerprintSamplerReportsWhichLimitStoppedTheRound(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		write      func(io.Writer)
+	}{
+		{"answer", "单题回答正文超过 128 KiB 上限。", func(w io.Writer) {
+			fmt.Fprintf(w, `data: {"type":"response.output_text.delta","delta":%q}`+"\n\n", strings.Repeat("1", (128<<10)+1))
+			fmt.Fprint(w, `data: {"type":"response.completed"}`+"\n\n")
+		}},
+		{"stream", "Responses 流式响应超过 8 MiB 上限（含事件信息）。", func(w io.Writer) {
+			comment := ":" + strings.Repeat("x", 8190) + "\n\n"
+			for range 1024 {
+				if _, err := io.WriteString(w, comment); err != nil {
+					return
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := fingerprintStreamTarget(func(_ context.Context, _ int, w io.Writer) { tc.write(w) })
+			result := sampleFingerprint(t.Context(), target, nil)
+			if result.Status != "response_too_large" || len(result.Questions) != 1 {
+				t.Fatalf("status=%s, questions=%d", result.Status, len(result.Questions))
+			}
+			q := result.Questions[0].question()
+			round := fingerprintResult{Questions: []fingerprintQuestion{q}}
+			if reason := round.finalize(fingerprintTask{}, nil); reason != tc.want || q.Error != tc.want {
+				t.Fatalf("round=%q, question=%q", reason, q.Error)
+			}
+		})
+	}
+}

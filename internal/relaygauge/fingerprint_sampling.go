@@ -14,7 +14,7 @@ import (
 const (
 	fingerprintSamplingVersion = "dubias-fixed-zh-en-zh-v1"
 	fingerprintChallengeDigest = "73c3976a80e38d3a68aca3182ea92c21c0b618e12cb86f684f58d3ad8443489c"
-	fingerprintQuestionLimit   = 128 << 10
+	fingerprintAnswerLimit     = 128 << 10
 	fingerprintOutputLimit     = 4096
 	fingerprintTotalLimit      = 5 * time.Minute
 )
@@ -99,8 +99,9 @@ func requestFingerprintChallenge(ctx context.Context, target fingerprintSampleTa
 		idle = fingerprintIdleTimeout
 	}
 	return openai.StreamWithOptions(ctx, target.BaseURL, target.Model, target.APIKey, challenge.Prompt, target.Transport, openai.RequestOptions{
-		IdleTimeout:     idle,
-		ReasoningEffort: "low", MaxOutputTokens: fingerprintOutputLimit, MaxResponseBytes: fingerprintQuestionLimit, DisableTools: true,
+		IdleTimeout: idle, ReasoningEffort: "low", MaxOutputTokens: fingerprintOutputLimit, DisableTools: true,
+		// SSE framing counts toward the stream budget, not the answer budget.
+		MaxResponseBytes: openai.MaxResponseBytes,
 	})
 }
 
@@ -192,8 +193,9 @@ func runFingerprintSample(ctx context.Context, target fingerprintSampleTarget, r
 			result.Status = record.Status
 			break
 		}
-		if len(completion.Text) > fingerprintQuestionLimit {
-			record.Status, record.Error = "response_too_large", "单题回答超过 128 KiB 上限。"
+		if len(completion.Text) > fingerprintAnswerLimit {
+			record.Status, record.FailureKind = "response_too_large", "answer_too_large"
+			record.Error = safeFingerprintError(record.Status, record.FailureKind)
 			appendFingerprintRecord(&result, recorder, record)
 			result.Status = record.Status
 			break
@@ -321,7 +323,10 @@ func safeFingerprintError(status, failureKind string) string {
 	case "unsupported_protocol":
 		return "上游未返回 Responses 流式协议。"
 	case "response_too_large":
-		return "Responses 响应超过大小上限。"
+		if failureKind == "answer_too_large" {
+			return "单题回答正文超过 128 KiB 上限。"
+		}
+		return "Responses 流式响应超过 8 MiB 上限（含事件信息）。"
 	default:
 		return "Responses 请求失败。"
 	}
