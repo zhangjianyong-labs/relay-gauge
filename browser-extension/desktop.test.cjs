@@ -79,10 +79,10 @@ function browser() {
     context.importScripts("worker.js");
     system.click = id => chrome.notifications.onClicked.fire(id);
     system.tick = () => Promise.all([...alarms.keys()].map(name => chrome.alarms.onAlarm.fire({ name })));
-    system.request = (action, cursor) => new Promise(resolve => {
+    system.request = (action, cursor, url = workspace) => new Promise(resolve => {
       const internal = action === "grant";
       const sender = internal ? { id: "test", url: tabs.at(-1).url } : {
-        url: workspace, origin: new URL(workspace).origin, frameId: 0, tab: { id: 1 }, documentId: "doc", documentLifecycle: "active",
+        url, origin: new URL(workspace).origin, frameId: 0, tab: { id: 1 }, documentId: "doc", documentLifecycle: "active",
       };
       const port = internal ? chrome.runtime.onMessage : chrome.runtime.onMessageExternal;
       port.fire({ type: channel, action, cursor }, sender, resolve).then(results => {
@@ -164,4 +164,37 @@ test("foreground consumes events; overlapping alarms and worker restart never re
   client.items.push({ id: 5, event: "first", result: "success" });
   await client.tick();
   assert.equal(client.notices.length, 1);
+});
+
+test("desktop keeps the same workspace binding on a fingerprint batch page", async () => {
+  const client = browser();
+  client.granted = true;
+  await client.request("authorize");
+  await client.request("grant");
+  const batch = "#fingerprint=00000000-0000-4000-8000-000000000001";
+  const status = suffix => client.request("status", undefined, workspace + suffix);
+  assert.equal((await status(batch))?.granted, true);
+  assert.equal((await status("#notification=4"))?.granted, true);
+  assert.equal(await status("#fingerprint=invalid"), null);
+  assert.equal(await status("other" + batch), null);
+});
+
+test("fingerprint notifications use safe labels and the common workspace link", async () => {
+  const client = browser();
+  client.granted = true;
+  await client.request("authorize");
+  await client.request("grant");
+  const events = ["avoided", "recovered", "exhausted", "budget", "unsupported", "released", "paused", "fallback", "grant_expired"];
+  for (const kind of events) {
+    const result = ["recovered", "released"].includes(kind) ? "resolved" : "alert";
+    client.items.push({ id: client.items.length + 1, event: "fingerprint_" + kind, result, model: "private-label" });
+  }
+  await client.tick();
+  assert.equal(client.notices.length, events.length);
+  for (const { options } of client.notices) assert.match(options.title, /模型指纹.*避让与恢复/);
+  assert.match(client.notices[1].options.message, /自动恢复成功/);
+  assert.match(client.notices[5].options.message, /人工解除/);
+  assert.doesNotMatch(JSON.stringify(client.notices), /private-label|鹈鹕|评审|生成失败/);
+  await client.click(client.notices[2].id);
+  assert.equal(client.tabs.at(-1).url, workspace + "#notification=4");
 });

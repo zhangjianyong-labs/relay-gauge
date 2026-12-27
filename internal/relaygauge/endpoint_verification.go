@@ -29,7 +29,7 @@ func (s *store) reserveEndpoint(ctx context.Context, in endpointAction) (station
 		}
 		if in.Action == "retry" {
 			e = scope.find(in.ID, "")
-			if e.ID == 0 || e.Version != in.Version || !e.Authorized || e.Verified || !strings.HasPrefix(e.Status, "failed_") || e.ConnectionID != scope.connection || e.AccountID != scope.account {
+			if e.ID == 0 || e.editVersion() != in.Version || !e.Authorized || e.Verified || !strings.HasPrefix(e.Status, "failed_") || e.ConnectionID != scope.connection || e.AccountID != scope.account {
 				return endpointChanged
 			}
 		} else {
@@ -78,10 +78,10 @@ func (s *store) verificationInput(ctx context.Context, tx *sql.Tx, e stationEndp
 		return input, err
 	}
 	current := scope.find(e.ID, "")
-	if current.Version != e.Version || !current.Authorized || current.BaseURL != e.BaseURL || scope.connection != e.ConnectionID || scope.account != e.AccountID {
+	if current.Version != e.Version || current.Name != e.Name || !current.Authorized || current.BaseURL != e.BaseURL || scope.connection != e.ConnectionID || scope.account != e.AccountID {
 		return input, endpointChanged
 	}
-	if in.ID != 0 && in.ID != e.ID && scope.find(in.ID, "").Version != in.Version {
+	if in.ID != 0 && in.ID != e.ID && scope.find(in.ID, "").editVersion() != in.Version {
 		return input, endpointChanged
 	}
 	var sealed []byte
@@ -118,6 +118,7 @@ func (s *store) verifyEndpoint(ctx context.Context, in endpointAction) (string, 
 		return "", err
 	}
 	if e.Verified {
+		s.wakeScheduler()
 		return "已合并同址来源，保留原有设置。", nil
 	}
 	keepDisabled := e.Status == "failed_pending_disabled"
@@ -237,6 +238,7 @@ func (s *store) verifyEndpoint(ctx context.Context, in endpointAction) (string, 
 			s.cancelEndpointTasks(in.ID)
 		}
 		s.probes.invalidate(false)
+		s.wakeScheduler()
 	}
 	return message, err
 }

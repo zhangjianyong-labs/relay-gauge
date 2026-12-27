@@ -151,7 +151,19 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	check("backup")
 	freezeCodexRouteForTest(t, db, qualityModel, backup)
 	check("primary")
-	qualityAdmin(t, admin, "strict", 200)
+	qualityAdmin(t, admin, "strict", 400)
+	check("primary")
+	handler := newHandler(admin, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	for _, preview := range []struct {
+		model  string
+		status int
+	}{{"gpt-other", 400}, {qualityModel, 200}} {
+		req := newWebJSON("/api/codex/quality", fmt.Sprintf(`{"policy":"strict","confirmed_pauses":[%q]}`, preview.model))
+		if response := callWeb(handler, req, cookie); response.Code != preview.status {
+			t.Fatalf("confirm pauses: HTTP %d", response.Code)
+		}
+	}
 	check("relay_quality_unavailable")
 	resetCodexRouteHealth(t, db, qualityModel, backup)
 	fail(backup)

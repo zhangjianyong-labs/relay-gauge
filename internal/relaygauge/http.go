@@ -217,9 +217,9 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 	switch path {
 	case "/feishu.js":
 		writeAsset(w, path[1:], "text/javascript")
-	case "/notifications.css", "/official-prices.css", "/app.css", "/relay-overview.css", "/workspace-theme.css":
+	case "/notifications.css", "/official-prices.css", "/app.css", "/model-fingerprint.css", "/relay-overview.css", "/workspace-theme.css":
 		writeAsset(w, path[1:], "text/css")
-	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/probe-budget.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
+	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/model-fingerprint.js", "/proxy-management.js", "/probe-budget.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
 		writeAsset(w, path[1:], "text/javascript")
 	case "/station-endpoints.js":
 		writeAsset(w, path[1:], "text/javascript")
@@ -323,6 +323,10 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 	case "/api/state":
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
+	case "/api/model-fingerprint/policy":
+		h.fingerprintManagement(w, "", nil)
+	case "/api/model-fingerprint/history", "/api/model-fingerprint/targets":
+		h.getFingerprintWorkspace(w, r)
 	case "/api/model-fingerprint/runs":
 		fingerprints, ok := h.store.(interface {
 			fingerprintRunsForWork(int64) ([]fingerprintRunView, error)
@@ -340,14 +344,15 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		writeStoreResult(w, http.StatusOK, runs, err)
 	case "/api/model-fingerprint/status":
 		fingerprints, ok := h.store.(interface {
-			fingerprintAvailable() bool
+			fingerprintPackageStatus() fingerprintPackageView
 			previewFingerprintRoute(int64) (*fingerprintRouteSnapshot, error)
 		})
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "模型指纹旁证暂不可用。")
 			return
 		}
-		status := map[string]any{"enabled": fingerprints.fingerprintAvailable()}
+		pkg := fingerprints.fingerprintPackageStatus()
+		status := map[string]any{"enabled": pkg.Enabled, "package": pkg}
 		if r.URL.Query().Has("work_id") {
 			workID, err := strconv.ParseInt(r.URL.Query().Get("work_id"), 10, 64)
 			if err != nil || workID <= 0 {
@@ -874,6 +879,10 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.saveDetectionDefaultModel(w, data)
 	case "/api/detection/runs":
 		h.startDetection(w, data)
+	case "/api/model-fingerprint/policy", "/api/model-fingerprint/action":
+		h.fingerprintManagement(w, path, data)
+	case "/api/model-fingerprint/batches", "/api/model-fingerprint/batches/cancel":
+		h.postFingerprintBatch(w, path, data)
 	case "/api/model-fingerprint/runs":
 		var input struct {
 			WorkID       int64  `json:"work_id"`
@@ -918,8 +927,6 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	case "/api/model-fingerprint/package":
 		var input struct {
 			Action  string `json:"action"`
-			Dir     string `json:"directory"`
-			Digest  string `json:"digest"`
 			Version string `json:"version"`
 		}
 		body, decodeErr := json.Marshal(data)
@@ -930,8 +937,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		packages, ok := h.store.(interface {
-			switchFingerprintPackage(fingerprintPackage) error
-			rollbackFingerprintPackage() error
+			resumeFingerprintPackage() error
 			disableFingerprintPackage() error
 			revokeFingerprintPackage(string) error
 			fingerprintPackageStatus() fingerprintPackageView
@@ -942,10 +948,8 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		}
 		var err error
 		switch input.Action {
-		case "activate":
-			err = packages.switchFingerprintPackage(fingerprintPackage{Directory: input.Dir, Digest: input.Digest, Version: input.Version})
-		case "rollback":
-			err = packages.rollbackFingerprintPackage()
+		case "resume":
+			err = packages.resumeFingerprintPackage()
 		case "revoke":
 			err = packages.revokeFingerprintPackage(input.Version)
 		case "disable":

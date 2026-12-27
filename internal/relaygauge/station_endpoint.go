@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -115,13 +116,38 @@ func (s *store) stationEndpoints(ctx context.Context, tx *sql.Tx, stationID int6
 
 const endpointChanged = validationError("端点配置已变更，请刷新后重试。")
 
-func (s *store) saveStationEndpoint(ctx context.Context, tx *sql.Tx, e *stationEndpoint) error {
+// Only routable endpoints need separate edit and send preconditions. Pending
+// discovery and verification must still invalidate their own writes on rename.
+func (e stationEndpoint) canFreezeTarget() bool {
+	return e.Enabled && e.Authorized && e.Verified || e.keepsLegacyDetection()
+}
+
+// The management API echoes a content tag, not the version used by send locks.
+// Keep it exactly representable by JavaScript and bind it to the route epoch:
+// revocation and reauthorization must invalidate even a matching display name.
+func (e stationEndpoint) editVersion() int64 {
+	if !e.canFreezeTarget() {
+		return e.Version
+	}
+	buf := binary.BigEndian.AppendUint64(nil, uint64(e.Version))
+	digest := sha256.Sum256(append(buf, e.Name...))
+	return int64(binary.BigEndian.Uint64(digest[:])>>12) | 1<<52
+}
+
+func checkEndpointWritePhase(ctx context.Context, tx *sql.Tx) error {
 	var phase string
 	if err := tx.QueryRowContext(ctx, `SELECT phase FROM endpoint_migration WHERE id=1 FOR SHARE`).Scan(&phase); err != nil {
 		return err
 	}
 	if phase != "active" {
 		return validationError("端点尚未激活或已冻结，不能修改。")
+	}
+	return nil
+}
+
+func (s *store) saveStationEndpoint(ctx context.Context, tx *sql.Tx, e *stationEndpoint) error {
+	if err := checkEndpointWritePhase(ctx, tx); err != nil {
+		return err
 	}
 	return writeStationEndpoint(ctx, tx, e)
 }

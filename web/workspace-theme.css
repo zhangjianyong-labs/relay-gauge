@@ -1193,13 +1193,17 @@ th {
 .route-table { width: 100%; min-width: 0; table-layout: fixed; font-size: 13px; text-align: left; }
 .route-table th { padding: 11px 9px; font-weight: 600; }
 .route-table td { min-width: 0; padding: 17px 10px; overflow-wrap: anywhere; }
-.route-table th:nth-child(1) { width: 19%; }
-.route-table th:nth-child(2) { width: 16%; }
-.route-table th:nth-child(3) { width: 15%; }
-.route-table th:nth-child(4) { width: 13%; }
-.route-table th:nth-child(5) { width: 19%; }
-.route-table th:nth-child(6) { width: 18%; }
-.route-table tr:not(:last-child) td, .route-table th { border-bottom: 1px solid #e6ebe4; }
+/* Keep a single accessible row per model. Its actions cell also owns the
+   full-width channel comparison below the six aligned columns. */
+@media (width > 760px) {
+  .route-table:not([hidden]), .route-table thead, .route-table tbody { display: block; }
+  .route-table tr { display: grid; grid-template-columns: 19% 16% 15% 13% 19% 18%; align-items: center; }
+  .route-table tr.eg-expanded { grid-template-columns: minmax(0, 1fr); }
+  .route-table tr:not(:last-child), .route-table thead { border-bottom: 1px solid #e6ebe4; }
+  .route-table td[data-label="操作"] { display: contents; }
+  .route-table .route-actions { padding: 17px 10px; }
+  .route-table .route-channel-details { grid-column: 1 / -1; padding: 0 10px 12px; }
+}
 .route-table :is(th,td):last-child { text-align: right; }
 .route-table tr[aria-current] { background: #f1f8ed; }
 .route-table .mono { font: 600 14px var(--mono); }
@@ -2086,4 +2090,24 @@ label.route-choice span:last-child { grid-column: 2 / -1; text-align: left; }
 .eg-event { border-inline-start: 3px solid #81a98b; }
 @media (max-width: 950px) {
   .eg-detail > div:first-child { max-height: none; overflow: visible; }
+}
+
+/* Full-width comparison under each model, in original saved order. */
+.route-channel-details { text-align: left; overflow-wrap: anywhere; min-width: 0; }
+.route-channel-details .route-channel-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) 1fr 1.2fr 1fr 1.4fr;
+  align-items: center;
+  padding: 9px 10px;
+  background: var(--surface-soft, #f6f8f5);
+}
+.route-channel-line + .route-channel-line { border-top: 1px solid var(--line); }
+.route-channel-actions, .route-override label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.route-channel-actions .button { padding: 2px; font-size: 12px; }
+.route-channel-line .route-override { grid-column: 1/-1; gap: 10px; }
+.route-override input[type=checkbox] { width: auto; margin: 0; }
+@media (max-width: 900px) {
+  .route-channel-details { margin-top: 8px; }
+  .route-channel-details .route-channel-line { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .route-channel-line > :first-child, .route-channel-actions { grid-column: 1/-1; }
 }

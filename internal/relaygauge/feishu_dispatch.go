@@ -120,6 +120,12 @@ func (robot feishuRobot) text(item notification, completed int64) string {
 	run := item.Run
 	summary := "站点：" + robot.field(run.StationName) + "\n分组：" + robot.field(run.GroupName) + "\n模型：" + robot.field(run.Model)
 	link := robot.Origin + item.Link
+	if title := fingerprintNotificationTitles[item.Event]; title != "" {
+		if item.Event != "fingerprint_budget" {
+			title += "\n" + summary
+		}
+		return title + "\n避让与恢复：" + link
+	}
 	if item.Result == "success" {
 		generated := time.UnixMilli(completed).UTC().Format(time.RFC3339)
 		return summary + "\n触发原因：" + feishuReasons[item.Event] + "\n生成时间：" + generated + "\n评审：" + link

@@ -1,0 +1,301 @@
+<!doctype html>
+<!-- 可丢弃的独立页面原型：?variant=A/B/C 对比先看全局、逐项处理、按模型追溯选路。仅合成数据。 -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>RelayGauge · 模型指纹检测交互原型</title>
+<style>
+:root{--paper:#f4f6f1;--ink:#182d2a;--line:#dce3db;--muted:#60736c;--green:#177762;--lime:#daf490;--red:#a14639;font:14px/1.55 Inter,'Noto Sans CJK SC','Microsoft YaHei',sans-serif;color:var(--ink);background:var(--paper);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}html{scroll-padding-bottom:90px}body,h1,h2,h3,p{margin:0}body{overflow-wrap:anywhere}h1{font-size:28px;letter-spacing:-1px}h2{font-size:17px}h3{font-size:14px}p,small,.muted{font-size:12px;color:var(--muted)}small{display:block}p{margin-top:4px}code{font-size:13px}svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+button,select,input{font:inherit;font-size:13px;color:inherit;border-radius:7px;border:1px solid #cbd8cf;background:white;padding:7px 11px;max-width:100%;accent-color:var(--green)}input[type=checkbox]{width:17px;height:17px;margin:0;flex:none}button,select,summary,label:has(input[type=checkbox]){cursor:pointer}button{font-weight:550}button:hover:not(:disabled),.picked{background:#eaf4e8;border-color:#73a58b;color:#135844}button:disabled{opacity:.48;cursor:not-allowed}.primary,.primary:hover:not(:disabled){background:var(--ink);color:white;border-color:var(--ink)}.primary:hover{filter:brightness(1.35)}.danger{color:var(--red);border-color:#e2b7ad}.link{border:0;background:none;padding:5px;color:var(--green)}:focus-visible{outline:3px solid #63ae9c;outline-offset:2px}
+.shell{display:grid;grid-template-columns:212px minmax(0,1fr)}aside{height:100dvh;position:sticky;top:0;padding:22px 15px;background:#142f2b;color:#c2d2cb;display:flex;flex-direction:column;gap:6px}.brand{display:flex;gap:9px;align-items:center;font-size:19px;font-weight:750;color:white;letter-spacing:-1px;margin:0 7px 22px}.brand svg{width:30px;height:30px;background:var(--lime);padding:4px;border-radius:8px;color:var(--ink);stroke-width:2.3}aside small{color:#97aea4;margin:12px 10px 4px;font-size:11px}aside button{display:flex;align-items:center;gap:11px;text-align:left;border:none;background:none;padding:12px;font-size:14px}aside .here{background:var(--lime);color:var(--ink);font-weight:700}.foot{margin-top:auto;border-top:1px solid #34544d;padding:15px 8px 0}.foot small{margin:4px 0}header{border-bottom:1px solid var(--line);padding:12px 3vw;font-size:13px}main{padding:25px 3vw 112px;max-width:1430px;margin:auto}.flex,.between,.actions,.check{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.between{justify-content:space-between}.check{flex-wrap:nowrap;padding:8px 0}.actions{gap:5px}.top{align-items:start}.stack{display:grid;gap:14px;align-content:start}.card{padding:18px;border:1px solid var(--line);background:white;border-radius:12px}.tabs{display:flex;gap:22px;border-bottom:1px solid #d4ded6;margin:17px 0 19px;flex-wrap:wrap}.tabs button{border:0;border-radius:0;background:none;padding:10px 1px;color:var(--muted);font-size:14px}.tabs button.here{color:var(--green);font-weight:700;box-shadow:inset 0 -3px var(--green)}
+.tag{display:inline-block;background:#edf1ed;color:#546a62;font-size:12px;font-weight:550;border-radius:6px;padding:3px 8px}.good{background:#e6f4e7;color:#1e6b49}.warn{background:#fff2d9;color:#85520a}.bad{background:#fbeae5;color:#963d31}.info{background:#e8f0fe;color:#345b89}.note{border-radius:8px;padding:11px 14px;font-size:13px}.soft{background:var(--paper)}.metrics,.pair,.fields,.split,.inbox{display:grid;gap:14px}.metrics{grid-template-columns:repeat(4,1fr)}.metric strong{display:block;font-size:27px;line-height:1.55}.metric small{font-size:13px}.pair{grid-template-columns:1fr 1fr}.split{grid-template-columns:1.28fr 1fr;align-items:start}.inbox{grid-template-columns:minmax(245px,30%) 1fr;align-items:start}.fields{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}.fields label{display:grid;gap:5px;font-size:13px}.fields input,.fields select{width:100%}.meter{display:flex;background:#edf1e9;height:9px;border-radius:7px;overflow:hidden;margin:13px 0 8px}.meter i{background:#24836a}.meter i+i{background:#e5aa50}.meter i+i+i{background:#efe4c9}.row{display:grid;grid-template-columns:1.25fr 1fr 1fr 1.3fr auto;gap:12px;padding:13px 0;align-items:center;border-bottom:1px solid #e9eee8;font-size:13px}.row:last-child,.item:last-child{border:0}.row.head{font-size:12px;color:var(--muted);margin-top:5px;padding:10px 0 7px}.board .row{grid-template-columns:1.25fr 1fr 1fr 1.3fr 100px}.item{padding:12px 0;border-bottom:1px solid #e9eee8}.item:last-child{padding-bottom:0}.item:first-child{padding-top:0}.item .actions{margin-top:7px}.path{border-left:2px solid #d5e4da;padding:0 0 16px 18px;margin-left:8px;position:relative}.path:before{content:'';position:absolute;background:var(--green);width:10px;height:10px;border:3px solid white;border-radius:50%;left:-9px;top:3px}.path:last-child{padding-bottom:1px}.pick{width:100%;text-align:left;padding:13px;margin:5px 0}.pick small{margin-top:4px}.eyebrow{font-size:11px;color:var(--green);font-weight:700;letter-spacing:.1em}.hero{background:#163c34;color:white;border-radius:12px;padding:20px}.hero p{color:#c2d7cd}.hero h2{font-size:22px;color:var(--lime)}.hero button{background:#254d44;color:white;border-color:#537169}.hero .picked{background:var(--lime);color:var(--ink)}.hero .flex{margin-bottom:14px}.compact{font-size:13px}.compact .card{padding:12px}.chip{padding:8px;border-radius:8px;border:1px solid var(--line)}.chip:has(:checked){background:#eff8ed;border-color:#92b7a1}.chip:has(:disabled){opacity:.6}.controls{margin:8px 0}.mobile{display:none}.right{text-align:right}.wide{width:100%}summary{font-size:13px;color:var(--green);font-weight:600}details[open]>summary{margin-bottom:9px}dialog{border:0;border-radius:16px;color:inherit;padding:22px;width:min(640px,94vw);max-height:90dvh;overscroll-behavior:contain;box-shadow:0 18px 80px #0d29254d}dialog::backdrop{background:#112e2880}dialog .between:first-child{align-items:start}body:has(dialog[open]){overflow:hidden}#tip{pointer-events:none;position:fixed;bottom:85px;left:50%;transform:translateX(-50%);background:var(--ink);color:white;padding:12px 20px;border-radius:9px;width:max-content;max-width:90vw;z-index:3}.bar{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;background:#142f2b;color:white;padding:7px;border-radius:30px;box-shadow:0 6px 26px #192f2a55;z-index:2;width:max-content;max-width:98vw;font-size:13px}.bar b{min-width:117px;text-align:center}.bar button{background:#24463f;border:1px solid #526e65;color:white;border-radius:24px;padding:6px 10px}.bar .arrow{font-size:18px;line-height:22px}.bar b span{color:var(--lime)}.switch{appearance:none;width:42px!important;height:24px!important;border:none;background:#94a39c;border-radius:20px;padding:3px}.switch:checked{background:var(--green)}.switch:before{content:'';display:block;background:white;border-radius:50%;width:18px;height:18px}.switch:checked:before{margin-left:auto}
+@media(max-width:1120px){.shell{grid-template-columns:178px 1fr}.card{padding:14px}main{padding-inline:2vw}.split{grid-template-columns:1fr}.row,.board .row{gap:8px}.brand{font-size:17px;margin-inline:0}.pair>.note{font-size:12px}}
+@media(max-width:930px){.shell{display:block}aside{display:none}.mobile{display:inline-block}main{padding:19px 14px 100px}.row,.board .row{grid-template-columns:1fr 1fr;gap:8px 16px}.row .actions{grid-column:1/-1}.row.head{display:none}.row>div:before{content:attr(data-label);font-size:11px;color:var(--muted);display:block}.tabs{gap:12px}.metrics,.inbox{grid-template-columns:1fr 1fr}.inbox{grid-template-columns:1fr}.choices{max-height:210px;overflow:auto}.choices .pick{margin:2px 0}.top{align-items:center}}
+@media(max-width:620px){.pair{grid-template-columns:1fr}.stack,.pair,.metrics{gap:10px}.card{padding:13px}h1{font-size:23px}h2{font-size:16px}.tabs{justify-content:space-between;gap:2px;margin:11px 0 14px}.tabs button{font-size:12px;padding:10px 0}.metric strong{font-size:23px}.metric small{font-size:12px}.bar{gap:3px;font-size:12px}.bar button{padding:6px 8px;font-size:12px}.bar b{min-width:96px}.desk{display:none}.hero{padding:12px}.hero button{padding:6px 8px}.fields{grid-template-columns:repeat(2,1fr)}dialog{padding:16px}.header-tools{gap:6px}header{padding:9px 12px}.row{font-size:12px}.check{font-size:13px}.actions button{padding:8px}.actions button.link{padding:7px 3px}.title-actions{width:100%;justify-content:space-between}.tag{font-size:11px}.note{padding:10px}}
+</style>
+<div class="shell"><aside id="nav"></aside><div><header id="header" class="between"></header><main id="app"></main></div></div>
+<div id="bar" class="bar" aria-label="原型布局"></div><div id="tip" hidden role="status"></div><dialog id="modal"></dialog>
+<script>
+const $=id=>document.getElementById(id),modal=$('modal'),join=a=>a.join(''),unique=a=>[...new Set(a)],money=n=>'$'+n.toFixed(2)
+const btn=(text,action,cls='',disabled=false)=>`<button class="${cls}" type="button" data-act="${action}" ${disabled?'disabled':''}>${text}</button>`
+const tag=(text,cls='')=>`<span class="tag ${cls}">${text}</span>`
+const options=(items,v)=>join(items.map(x=>`<option ${x==v?'selected':''}>${x}</option>`))
+const select=(id,items,v,label=id)=>`<select id="${id}" aria-label="${label}">${options(items,v)}</select>`
+const check=(attr,text,on=false,off=false)=>`<label class="check chip"><input type="checkbox" ${attr} ${on?'checked':''} ${off?'disabled':''}>${text}</label>`
+const card=(s,cls='')=>`<section class="card ${cls}">${s}</section>`, note=(s,cls='soft')=>`<div class="note ${cls}">${s}</div>`
+const title=(l,r='')=>`<div class="between"><h2>${l}</h2><div class="actions">${r}</div></div>`
+const actions=(...a)=>`<div class="actions">${join(a)}</div>`
+const stack=(...a)=>`<div class="stack">${join(a)}</div>`
+const metric=(a,b,c)=>card(`<small>${a}</small><strong>${b}</strong><p>${c}</p>`,'metric')
+const empty=()=>note('没有符合条件的记录。')
+function table(labels,rows){return `<div class="board"><div class="row head">${join(labels.map(l=>`<div>${l}</div>`))}</div>${join(rows.map(row=>`<div class="row">${join(row.map((x,i)=>`<div data-label="${i<4?labels[i]:''}" class="${i===4?'actions':''}">${x}</div>`))}</div>`))||empty()}</div>`}
+let timer
+function tell(text){clearTimeout(timer);$('tip').textContent=text;$('tip').hidden=false;timer=setTimeout(()=>$('tip').hidden=true,3100)}
+function show(name,body){modal.innerHTML=stack(title(name,btn('关闭','close','link')),body);if(!modal.open)modal.showModal();modal.scrollTop=0}
+const icons=['M3 11 12 3 21 11V21H3ZM9 21V14H15V21','M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z','M12 21V12M8 20V12A4 4 0 0 1 16 12V17M4 17V12A8 8 0 0 1 20 12V15M7 3Q12 0 17 3','M3 3H9V9H3ZM15 15H21V21H15ZM9 6H16Q21 6 21 10M15 18H8Q3 18 3 14','M4 21V3M4 21H21M9 17V11M14 17V5M19 17V9','M4 18H20L18 14V9A6 6 0 0 0 6 9V14ZM10 21H14']
+const svg=d=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`
+const tabs=['检测概览','发起检测','避让与恢复','检测历史','设置'], menus=['中转概览','全部分组','模型指纹检测','模型与接入','请求统计','站内通知']
+const variants={A:'全局看板',B:'处置队列',C:'选路推演'},params=new URLSearchParams(location.search)
+let variant=Object.keys(variants).includes(params.get('variant'))?params.get('variant'):'A',page=2,tab=0,focusId=0,routeModel=0,historyId=-1,filter=['全部站点','全部模型','全部状态'],ready=true
+const library=['gpt-5.4','gpt-5.3-codex','gpt-5.2'],models=[...library,'gpt-legacy','gpt-lab'],version='567fb2b · 演示子集'
+const policies=['严格模式','优先过关渠道','仅提醒'],outcomes=['匹配','不匹配','低置信度','失败']
+let cfg={on:true,policy:policies[0],scope:'Codex CLI 业务请求',ttl:120,count:200,cool:15,delay:5,threshold:90,bad:2,good:2,window:24,daily:30,each:12,reserve:20,pool:2},cycle=1
+// 场景时钟固定在 14:00，只有手动批次模拟逐题执行。历史和请求快照不会随设置变更而重算。
+const clock=mins=>`${mins>=600?"次日 ":""}${String((14+Math.floor(mins/60))%24).padStart(2,'0')}:${String(mins%60).padStart(2,'0')}`
+const groups=[['北辰','高速组',[0,1,2]],['青屿','标准组',[0,1]],['北辰','经济组',[0,2,4]],['云岚','编程组',[1,2]],['青屿','备用组',[1,3]],['云岚','实验组',[2,4]],['北辰','归档组',[2]]]
+const groupName=g=>groups[g].slice(0,2).join(' · ')
+const targets=[],records=[],events=[],alerts=[],snapshots=[]
+function target(g,m,review='未评审',extra={}){
+ const t={id:targets.length,g,m,review,route:false,avoid:false,count:0,used:0,total:4,today:0,pass:[],wait:30,...extra};targets.push(t);return t
+}
+const name=t=>`${groupName(t.g)} · ${models[t.m]}`,ident=t=>`<b>${groupName(t.g)}</b><small>${models[t.m]}</small>`
+const latest=t=>records.find(r=>r.id===t.id),known=t=>library.includes(models[t.m]),available=t=>t.g!==6
+function log(t,text,notify=false,time='14:00'){const event={time,text,id:t.id};events.unshift(event);if(notify)alerts.unshift(event)}
+function record(t,time,source,result,reason,progress,work=false,old=false){
+ const requests=result==='失败'?1:result==='取消'?0:3,ranked=requests===3
+ const list=old?[...library,'gpt-legacy']:library
+ const first=result==='匹配'&&list.includes(models[t.m])?models[t.m]:list.find(m=>m!==models[t.m])
+ const score=result==='低置信度'?82:result==='不匹配'?96:97
+ const ranks=ranked?[first,...list.filter(m=>m!==first)].map((m,i)=>[m,i===0?score:i===1?99-score:1/(list.length-2)]):[]
+ const trigger=source==='普通自动'?(t.id===7?'首次使用':'成功请求数达标'):source==='自动恢复'?'恢复计划到期':'管理员发起'
+ const r={id:t.id,time,source,trigger,result,reason,progress,work,requests,ranks,fee:!requests?0:t.g===2||!known(t)&&!old?null:requests*.02,version:old?'旧版 · 演示':version,threshold:cfg.threshold,window:cfg.window}
+ records.unshift(r);return r
+}
+const route={route:true},avoid={...route,avoid:true}
+target(0,0,'过关',{...avoid,count:1,used:1,today:1,wait:30})
+target(1,0,'过关',{...route,today:10,cleared:'匹配'})
+target(2,0,'不过关',{...avoid,used:4,today:0})
+target(3,1,'过关',{...avoid,today:12,used:2})
+target(4,1,'不过关',{...avoid,paused:true})
+target(4,3,'过关',avoid)
+target(0,2,'过关',{...route,count:1,today:3})
+target(3,2,'未评审',{...route,backoff:true,today:1})
+target(5,4);target(6,2,'过关',route)
+// 24 轮普通检测，3 轮恢复；前一天停止的计划不占今天额度。
+for(const t of targets.filter(t=>t.avoid)){
+ const old=!known(t),time={0:'13:27',2:'昨日 08:15',3:'12:25',4:'09:15',5:'昨日 08:15'}[t.id]
+ for(const i of [1,2])record(t,time,'手动','不匹配',i===1?'采纳 · 第一候选不同':'采纳 · 连续异常，触发避让',`异常 ${i-1} → ${i}/2`,false,old)
+ log(t,'连续异常，已建立指纹恢复计划 · 4 轮',true,time)
+ if(old)log(t,'当前库不再收录，等待人工处理',true,'昨日 08:20')
+ if(t.paused)log(t,'管理员暂停恢复',false,'09:20')
+}
+for(const [id,n] of [[1,10],[3,10],[6,2]]){
+ for(let i=0;i<n;i++)record(targets[id],`${String(3+i).padStart(2,'0')}:12`,'普通自动','匹配','采纳 · 声明与首位一致','异常 0 → 0')
+}
+for(const [i,time] of ['08:45','09:45','11:45','13:45'].entries())record(targets[2],'昨日 '+time,'自动恢复',i===3?'失败':'不匹配',i===3?'忽略 · 超时，保留避让':'采纳 · 仍不匹配','恢复 0 → 0')
+log(targets[2],'计划耗尽，跨日不补发',true,'昨日 13:45')
+record(targets[3],'12:55','自动恢复','不匹配','采纳 · 维持避让','恢复 0 → 0')
+record(targets[3],'13:55','自动恢复','失败','忽略 · 超时，保留避让','恢复 0 → 0');log(targets[3],'单组合今日额度不足，跨日再检查',true,'13:55')
+record(targets[0],'13:56','作品旁证','低置信度','忽略 · 82% 低于 90%，不延长窗口','恢复 0 → 0',true)
+record(targets[0],'13:57','自动恢复','匹配','采纳 · 恢复观察，仍有指纹限制','恢复 0 → 1/2')
+record(targets[6],'13:58','普通自动','不匹配','采纳 · 首次异常，尚不避让','异常 0 → 1/2')
+record(targets[7],'13:59','普通自动','失败','忽略 · 超时，技术退避','异常 0 → 0')
+records[0].fee=null
+for(const list of [records,events,alerts])list.sort((a,b)=>Number(a.time.startsWith('昨日'))-Number(b.time.startsWith('昨日'))||b.time.localeCompare(a.time))
+const active=()=>targets.filter(t=>t.avoid),routes=m=>targets.filter(t=>t.route&&t.m===m),routed=()=>unique(targets.filter(t=>t.route).map(t=>t.m))
+const budget=()=>Math.max(0,cfg.daily-27),ordinary=()=>Math.max(0,Math.min(budget(),Math.floor(cfg.daily*(100-cfg.reserve)/100)-24))
+function state(t){return t.avoid?t.count?'恢复观察':'避让中':t.count?'疑似降智':!known(t)?'未收录':t.cleared||(!latest(t)?'未检测':'无法确定')}
+const badge=t=>tag(state(t),t.avoid?t.count?'warn':'bad':t.count?'warn':state(t)==='匹配'?'good':'')
+function next(t){
+ if(!available(t))return '分组禁用'
+ if(t.avoid&&t.used>=t.total)return '计划耗尽 · 等待人工处理'
+ if(!known(t))return t.avoid?'不再收录 · 人工处理':'未收录 · 仅手动'
+ if(t.paused)return '人工暂停 · 须手动继续'
+ if(!t.route)return '未加入路由 · 仅手动'
+ if(!cfg.on)return '自动开关已关闭'
+ if(!ready)return '库未就绪 · 暂停'
+ if(t.today>=cfg.each||!budget())return `${t.today>=cfg.each?'组合':'全局'}每日额度不足 · 跨日复核`
+ if(t.avoid)return t.count&&!t.restarted?`快速确认 ${t.due||'14:02'}`:`下次恢复 ${t.due||clock(t.wait)}`
+ if(t.count)return `待复核 ${t.due||'14:03'}`
+ return `${t.backoff?'技术退避至 14:04，之后等业务':'下次使用时检查到期或请求量'}${ordinary()?'':' · 普通额度已满'}`
+}
+
+function restrictions(t,c=cfg){return [t.review==='不过关'?'人工':'',t.avoid&&c.on?'指纹':''].filter(Boolean)}
+function decision(m,c=cfg){
+ const list=routes(m),remind=c.policy===policies[2],priority=c.policy===policies[1],legacy=priority&&!(c.on&&list.some(t=>t.avoid))
+ const rows=list.map(t=>{
+  const hard=restrictions(t,c),left=hard.filter(x=>!t.pass.includes(x)),detail=left.join('、')
+  let level=1,why='人工过关'
+  if(!available(t)){level=99;why='技术不可用 · 禁用'}
+  else if(remind){why='仅提醒，未改变选路'}
+  else if(legacy){level=t.review==='过关'?1:4;why=level===1?'人工过关':'无过关时按原顺序兜底'}
+  else if(left.length){level=priority?3+left.length:99;why=`${detail}限制${priority?' · 异常兜底':' · 跳过'}`}
+  else if(hard.length){level=3;why='全部限制临时放行'}
+  else if(t.review==='未评审'){level=2;why='历史未评审 · 请补测'}
+  return {t,level,why}
+ })
+ const winner=rows.filter(r=>r.level<99).sort((a,b)=>a.level-b.level)[0]
+ const result=winner?groupName(winner.t.g)+(winner.level>=4?' · 异常兜底':''):!rows.length?'未配置路由':`HTTP 503 · ${list.some(available)?'relay_quality_unavailable':'relay_unavailable'}`
+ for(const row of rows)row.effect=(row===winner?'首选':row.level===99?'不可选':'备用')+' · '+row.why
+ return {rows,winner,result}
+}
+const effect=t=>t.route?decision(t.m).rows.find(r=>r.t===t).effect:'未配置路由，不影响转发'
+function snapshot(m){const d=decision(m);snapshots.unshift({model:models[m],policy:cfg.policy,on:cfg.on,result:d.result,rows:d.rows.map(({t,effect})=>({id:t.id,review:t.review,fp:state(t),effect,pass:t.pass.join('、'),evidence:records.filter(r=>r.id===t.id)}))})}
+snapshot(1);snapshot(0)
+function quota(){const requests=records.filter(r=>!r.time.startsWith('昨日')&&['普通自动','自动恢复'].includes(r.source)).reduce((sum,r)=>sum+r.requests,0);return stack(title('今日自动额度',tag(budget()?`复核 / 恢复可用 ${budget()} 轮`:'全部用尽',budget()?'good':'bad')),
+ `<div><div class="between"><b>普通 24 轮　·　复核与恢复 3 轮</b><b>27 / ${cfg.daily} 轮</b></div><div class="meter">${[24,3,budget()-ordinary()].map(n=>`<i style="width:${100*n/Math.max(27,cfg.daily)}%"></i>`).join('')}</div><p>${ordinary()?`普通还可用 ${ordinary()} 轮`:'普通额度已用尽'}，预留比例 ${cfg.reserve}%。单组合每天最多 ${cfg.each} 轮。开跑扣除，失败不退。</p><p>自动请求 ${requests} 次，日上限 ${cfg.daily*3} 次 · 所有节点共享 · 上海时间零点重置</p></div>`)}
+function lib(){return stack(title('内置特征库',tag(ready?'节点一致 · 就绪':'节点版本不一致',ready?'good':'bad')),`<div><b>Dubias　<code>${version}</code></b><div class="flex controls">${join(library.map(m=>tag(m)))}</div><p>随 RelayGauge 重新打包发布。收录范围为原型示例。</p></div>`)}
+function metrics(){const today=records.filter(r=>!r.time.startsWith('昨日'));return `<div class="metrics">${metric('已记录避让',active().length,`含 ${active().filter(t=>t.count).length} 个恢复观察`)}${metric('疑似降智',targets.filter(t=>!t.avoid&&t.count).length,`未检测 ${targets.filter(t=>!latest(t)&&available(t)).length} 个组合`)}${metric('今日实际请求',today.reduce((s,r)=>s+r.requests,0),'含自动、手动与作品旁证')}${metric('已知估算费用',money(today.reduce((s,r)=>s+(r.fee||0),0)),`另有 ${today.filter(r=>r.fee===null).length} 轮费用未知`)}</div>`}
+const summary=()=>`<div class="pair">${card(quota())}${card(lib())}</div>`
+const testButton=t=>btn('复测','test:'+t.id,'link',!available(t)||!ready)
+const see=t=>btn('证据','detail:'+t.id,'link')
+function VariantA(){return stack(metrics(),summary(),card(title('组合状态',btn('查看避让与恢复 →','tab:2','link'))+table(['站点 / 分组 / 请求模型','最近一轮','组合判定','下次检测条件','操作'],targets.map(t=>{const r=latest(t);return [ident(t),r?`${r.result}<small>${r.time} · ${r.source}</small>`:'—',badge(t),next(t),see(t)+testButton(t)]}))))}
+function VariantB(){const t=targets[focusId];return stack(`<div class="inbox">${card(title('逐项处理',tag(`${active().length} 个避让`))+`<div class="choices">${join(targets.map(x=>btn(`<div class="between">${groupName(x.g)}${badge(x)}</div><small>${models[x.m]} · ${next(x)}</small>`,'focus:'+x.id,'pick '+(x===t?'picked':''))))}</div>`)}${card(stack(title(name(t),badge(t)),plan(t),manage(t),title('最近判定',btn('组合历史','history:'+t.id,'link')),timeline(records.filter(r=>r.id===t.id).slice(0,3))))}</div>`,metrics(),summary())}
+function VariantC(){const d=decision(routeModel);return stack(`<section class="hero"><div class="flex">${join(routed().map(m=>btn(models[m],'model:'+m,m===routeModel?'picked':'')))}</div><p>${cfg.policy} · 原首选 ${groupName(d.rows[0].t.g)} → 新请求去向</p><div class="between"><h2>${d.result}</h2>${btn('模拟一笔请求 →','simulate:'+routeModel)}</div></section>`,
+ `<div class="split">${card(stack(title('原顺序与实际影响',btn('调整策略','tab:4','link')),`<div>${join(d.rows.map(({t,effect},i)=>`<div class="path"><div class="between"><b>${i+1}　${groupName(t.g)}</b>${badge(t)}</div><p>人工${t.review} · ${effect}</p><p>${next(t)}</p>${manage(t)}</div>`))}</div>`))}${stack(card(quota()),card(lib()))}</div>`,metrics())}
+function plan(t){return stack(note(`<b>${effect(t)}</b><br>${next(t)}${!cfg.on&&t.avoid?' · 保留记录，指纹不影响新请求':''}${t.pass.length?`<br>${t.pass.join('、')}已放行至 ${t.until}`:''}`,t.avoid?'warn':'soft'),`<div class="pair">${note(`<b>${t.avoid?'连续恢复匹配':'连续异常'} ${t.count} / ${t.avoid?cfg.good:cfg.bad}</b><p>${cfg.window} 小时窗口${t.count?' · 从 '+(t.since||(!t.avoid?'13:58':'13:57'))+' 起算':''} · 阈值 ≥ ${cfg.threshold}%</p>`)}${note(`<b>${t.avoid?`计划已用 ${t.used} / ${t.total} 轮`:'未启动恢复计划'}</b><p>组合今日 ${t.today} / ${cfg.each} 轮 · 计划跨日不补</p>`)}</div>`)}
+function passes(t){return (restrictions(t).length?btn('临时放行','pass:'+t.id,'',!available(t)):'')+(t.pass.length?btn('提前结束放行','end:'+t.id):'')}
+function manage(t){return actions(testButton(t),t.avoid?(t.used>=t.total?btn('重启计划','restart:'+t.id,'',!cfg.on||!known(t)||!ready):btn(t.paused?'继续恢复':'暂停恢复','pause:'+t.id)):'',passes(t),t.avoid?btn('人工解除','clear:'+t.id,'danger'):'',btn('证据与操作记录','detail:'+t.id,'link'))}
+function recovery(){const all=active(),fns={'全部状态':()=>true,'恢复观察':t=>t.count,'计划耗尽':t=>t.used>=t.total,'人工暂停':t=>t.paused,'每日额度不足':t=>next(t).includes('每日'),'不再收录':t=>!known(t)}
+ const items=all.filter(t=>(filter[0]==='全部站点'||filter[0]===groups[t.g][0])&&(filter[1]==='全部模型'||filter[1]===models[t.m])&&fns[filter[2]](t))
+ return stack(`<div class="metrics">${join(Object.keys(fns).slice(0,4).map((k,i)=>metric(i?k:'避让中',all.filter(fns[k]).length,['含暂停与观察','匹配未达标','需人工处理','不会自动继续'][i])))}</div>`,
+ `<div class="flex">${select('site',['全部站点',...unique(groups.map(g=>g[0]))],filter[0])}${select('model',['全部模型',...models],filter[1])}${select('status',Object.keys(fns),filter[2])}${btn('重置筛选','resetFilters','link')}</div>`,
+ join(items.map(t=>card(stack(title(name(t),badge(t)),`<div class="compact">最近一轮：${latest(t)?.result||'—'} · 人工${t.review}</div>`,plan(t),manage(t)))))||empty())}
+function timeline(list){return `<div>${join(list.map(r=>`<div class="path"><div class="between"><b>${r.time} · ${r.source}　${r.result}</b>${tag(r.progress,r.reason.startsWith('采纳')?'good':'')}</div><p>${r.trigger} · ${r.reason} · ${r.window} 小时窗口 · 阈值 ≥ ${r.threshold}%</p><p>${r.requests} 次请求 · ${r.fee===null?'费用未知':money(r.fee)} · ${r.version} · ${r.requests*4} 秒</p>${r.ranks.length?`<details><summary>${r.ranks[0][0]}　${r.ranks[0][1]}% · 库内候选排名</summary>${join(r.ranks.map(([m,n],i)=>`<p>${i+1}　${m}　${n}%</p>`))}<p>三题独立采样 · low · 4096 tokens · 校准有效</p></details>`:''}${r.work?btn('关联作品 · 鹈鹕 01','work','link'):''}</div>`))||empty()}</div>`}
+function historyPage(){const t=targets[historyId];return stack(`<div class="flex">${select('hist',['全部组合',...targets.map(name)],t?name(t):'全部组合','组合历史')}${t?see(t)+testButton(t):''}</div>`,t?card(stack(title('组合历史 · 各入口合并',badge(t)),timeline(records.filter(r=>r.id===t.id)),audit(t))):card(table(['站点 / 分组 / 模型','时间 / 来源','本轮结果','是否采纳','操作'],records.map(r=>[ident(targets[r.id]),`${r.time}<small>${r.source}</small>`,`${r.result}<small>${r.ranks.length?r.ranks[0].join(' · ')+'%':''}</small>`,r.reason,btn('组合历史','history:'+r.id,'link')]))))}
+function audit(t){return `<div><h3>计划与人工操作</h3>${join(events.filter(e=>e.id===t.id).map(e=>`<p>${e.time} · ${e.text}</p>`))||'<p>暂无操作</p>'}</div>`}
+function detail(t){show(name(t),stack(title('当前组合',badge(t)),plan(t),actions(testButton(t),btn('完整历史','history:'+t.id),btn('模型路由','route:'+t.m,'',!t.route),t.avoid?btn('避让与恢复','tab:2'):''),audit(t),timeline(records.filter(r=>r.id===t.id))))}
+function work(){const t=targets[0];show('作品预览 · 鹈鹕 01',stack(`<div class="note soft between"><svg style="width:142px;height:85px" viewBox="0 0 140 80" aria-label="鹈鹕骑自行车示意图"><circle cx="33" cy="56" r="20"/><circle cx="107" cy="56" r="20"/><path d="M33 56 52 28 68 56Z M68 56 92 30 107 56M52 28H92L88 19H102M42 25H57M46 16Q63 31 78 24Q74 0 90 5L116 12Q105 21 86 14Q97 36 70 35Q53 35 46 16ZM69 35 78 41 68 56"/><circle cx="87" cy="9" r="1"/></svg><div>${ident(t)}<p>人工评审：过关</p></div></div>`,title('本作品发起的旁证',btn('发起旁证','workTest','primary',!ready)),note('旁证是新的检测请求，不能倒推作品来源。独立记录只在组合历史中展示。'),timeline(records.filter(r=>r.work)),btn('查看组合历史','history:0')))}
+function groupsPage(){return stack(title('导入分组',btn('多组选测','tab:1','primary')),card(join(groups.map((g,i)=>`<div class="item between"><div><b>${groupName(i)}</b><p>${g[2].map(m=>models[m]).join(' / ')}</p></div>${actions(i===0?btn('预览鹈鹕作品','work'):'',btn(i===6?'分组禁用':'指纹检测','group:'+i,'',i===6))}</div>`))))}
+function routesPage(){return stack(title('模型路由',btn('策略与开关','tab:4')),join(routed().sort((a,b)=>(b===routeModel)-(a===routeModel)).map(m=>{const d=decision(m);return card(stack(title(models[m],btn('模拟请求快照','simulate:'+m)),note('新请求 → '+d.result,d.winner?d.winner.level>=4?'warn':'good':'bad'),table(['原顺序','人工评审','指纹记录','实际选路影响','操作'],d.rows.map(({t,effect},i)=>[`${i+1} · ${groupName(t.g)}${t.id===0?'<br>'+btn('作品','work','link'):''}`,t.review,badge(t),`${effect}<small>${t.pass.length?t.pass.join('、')+'放行至 '+t.until:''}</small>`,see(t)+testButton(t)+passes(t)]))))}))) }
+function requestsPage(){return stack(note('选路快照保留请求开始时的策略与证据。调整设置后，可在「模型与接入」模拟新请求进行对照。'),card(join(snapshots.map((s,i)=>`<div class="between item"><div><b>${s.model} → ${s.result}</b><p>样本 ${snapshots.length-i} · ${s.policy} · 指纹${s.on?'开启':'关闭'}</p></div>${btn('选路依据','snap:'+i)}</div>`))))}
+function snapshotDetail(s){show('请求详情 · '+s.model,stack(note(`${s.policy} · 指纹${s.on?'开启':'关闭'}<br>原首选：${groupName(targets[s.rows[0].id].g)}<br><b>实际：${s.result}</b>`),join(s.rows.map((r,i)=>`<div><b>${i+1}　${groupName(targets[r.id].g)} · ${r.effect}</b><p>人工${r.review} · 指纹${r.fp} ${r.pass?' · 放行 '+r.pass:''}</p><details><summary>当时的判定证据</summary>${timeline(r.evidence)}</details></div>`)),btn('全部请求快照','page:4')))}
+function notifications(){return stack(note('持续异常合并提醒 · 浏览器与飞书按订阅发送，本原型不会外发。'),card(join(alerts.map(e=>`<div class="item between"><div><b>${e.text}</b><p>${e.time}　${name(targets[e.id])}</p></div>${see(targets[e.id])}</div>`))))}
+const settingsFields=[['触发与调度',['ttl','有效期（分钟）'],['count','成功请求数'],['cool','数量冷却（分钟）'],['delay','复核 / 快速确认（分钟）']],['连续判定',['threshold','最低库内置信度 %',80,100],['bad','连续异常次数',2,5],['good','连续恢复匹配',2,5],['window','证据窗口（小时）',1,168]],['每日自动预算',['daily','全局轮数'],['each','单组合轮数'],['reserve','复核与恢复预留 %',0,100],['pool','全局并发',1,4]]]
+function settings(){return `<form id="settings" class="stack">${card(stack(`<div class="between"><label class="check"><input id="on" class="switch" role="switch" type="checkbox" ${cfg.on?'checked':''}><b>自动降智检测与路由避让</b></label>${tag('新安装默认关闭')}</div>`,note('演示已预置历史，模拟管理员曾开启此开关。独立于自动鹈鹕测试。开启后，手动与自动的有效结果都可能影响新请求；无业务时只做异常复核与恢复。'),`<div class="fields"><label>全局质量策略${select('policy',policies,cfg.policy)}</label><label>检测范围${select('scope',['Codex CLI 业务请求','全部符合条件的业务请求'],cfg.scope)}</label></div>`))}${join(settingsFields.map(([group,...fields])=>card(stack(`<h3>${group}</h3>`,`<div class="fields">${join(fields.map(([key,label,min=1,max])=>`<label>${label}<input type="number" required id="${key}" min="${min}" ${max?'max="'+max+'"':''} value="${cfg[key]}"></label>`))}</div>`))))}${note('首次使用、到期后再次使用或成功请求数达标时触发。失败不重试，退避 5 / 15 / 30 / 60 分钟。恢复等待 30 / 60 / 120 分钟。')}${btn('预览变更影响','preview','primary')}${card(lib())}</form>`}
+let pending
+function preview(){if(!$('settings').reportValidity())return
+ const c=Object.fromEntries(Object.entries(cfg).map(([k,v])=>[k,k==='on'?$('on').checked:typeof v==='number'?Number($(k).value):$(k).value]));pending=c
+ const changes=routed().map(m=>{const before=decision(m),after=decision(m,c);return note(`<b>${models[m]}</b><p>${before.result} → ${after.result}</p>${join(after.rows.filter(r=>r.t.avoid).map(r=>`<p>${groupName(r.t.g)}：${r.effect}</p>`))}`,after.winner?'soft':'bad')})
+ const stop=routed().some(m=>!decision(m,c).winner)
+ show('预览新请求的选路影响',stack(`<b>${c.policy} · 指纹${c.on?'开启':'关闭'} · 每日最多 ${c.daily*3} 次自动请求</b>`,note(!c.on?'关闭后忽略指纹限制，取消待复核并清空未完成计数。保留已成立避让、每日用量和人工限制。':'立即应用保留的避让，不回算历史，不批量补测。调整阈值或判定次数会清空未完成计数。'),join(changes),stop?check('id="risk"','我已知晓部分模型可能停转（HTTP 503）'):'',btn('确认应用','apply','primary',stop)))}
+function apply(){if($('risk')&&!$('risk').checked)return
+ const reset=['on','threshold','bad','good'].some(k=>cfg[k]!==pending[k]);if(reset){cycle++;for(const t of targets){if(t.count){t.count=0;t.due=clock(t.wait);t.cleared='待新证据';log(t,'设置变化 · 清空未完成证据')}}}
+ const before=routed().map(m=>decision(m).result);cfg=pending;routed().forEach((m,i)=>{const d=decision(m);if(!d.winner&&before[i]!==d.result)log(d.rows[0].t,'质量停转 · '+d.result,true)})
+ modal.close();go(3);tell('已应用到模拟新请求，旧快照保持不变')}
+function confirmAction(t,action){const max=cfg.good+2
+ const bodies={restart:stack(note(`新计划 ${max} 轮，最多 ${max*3} 次额外请求。14:30 起按条件执行，今日用量不重置。费用可能未知。`,'warn'),check('id="risk"','我确认额外请求与费用风险'),btn('确认重启','doRestart:'+t.id,'primary',true)),
+ clear:stack(note('只结束本次指纹避让和计划，不改写为匹配，不改变人工评审，不触发付费检测，也不永久免检。','warn'),select('reason',['请选择解除原因','其他方式确认正常','疑似误判','特征库不适用','其他'],'请选择解除原因','解除原因'),check('id="risk"','我已核对目标，确认该组合可能重新参与中转'),btn('确认人工解除','doClear:'+t.id,'danger',true)),
+ pass:stack(note('只覆盖本次勾选的限制。双重异常仅放行一项，另一项仍生效。放行不会停止恢复，也不能绕过技术限制。'),join(restrictions(t).map(x=>check(`data-pass="${x}"`,x+'限制'))),`<label>有效时长（分钟） ${select('duration',[15,30,60,120],30)}</label>`,note('确认后替换当前放行范围。正常过关渠道仍优先。'),btn('确认放行','doPass:'+t.id,'primary',true))}
+ show({restart:'重启恢复计划',clear:'人工解除指纹避让',pass:'临时放行'}[action],stack(`<div><b>${name(t)}</b><p>人工${t.review} · ${state(t)} · 最近一轮：${latest(t)?.result||'未检测'}</p><p>${effect(t)}</p></div>`,bodies[action]))}
+let ticker,gs=[0,2],ms=[0],outside=[],rounds=1,scenario=0,fromWork=false,only=null,jobs=[],batch=0
+const find=(g,m)=>targets.find(t=>t.g===g&&t.m===m)
+const pairs=()=>gs.flatMap(g=>ms.map(m=>({g,m,key:g+'-'+m,inDir:groups[g][2].includes(m)}))).filter(p=>!only||only.includes(p.key))
+const chosen=()=>pairs().filter(p=>p.inDir||outside.includes(p.key))
+const busy=()=>jobs.some(j=>!j.end)
+function prepare(groups,models,work=false){gs=groups;ms=models;outside=[];rounds=1;only=null;fromWork=work;scenario=0;go(2,1)}
+function manual(){return stack(fromWork?note('来源：鹈鹕 01 · 固定为本作品目标，结果只作为该作品旁证。'+btn('改为独立检测','independent','link'),'info'):'',
+ `<div class="split"><div class="stack">${fromWork?'':card(stack(title('1　选择分组',tag('无需作品或已有路由')),`<div class="flex">${join(['所选分组','未检测','疑似降智','避让中','上次失败','当前模型所有路由分组'].map((x,i)=>btn(x,'pick:'+i,'link')))}</div>`,`<div class="pair">${join(groups.map((g,i)=>check(`data-g="${i}"`,`${groupName(i)}${i===6?' · 禁用':''}`,gs.includes(i),i===6)))}</div>`))}
+ ${fromWork?'':card(stack(title('2　请求模型',tag('按分组目录匹配')),`<div class="flex"><input id="custom" type="search" placeholder="搜索或手填 GPT 文本模型 ID" aria-label="请求模型 ID" maxlength="80" style="flex:1">${btn('添加模型','add')}</div>`,`<div class="flex" id="models">${join(models.map((m,i)=>check(`data-m="${i}"`,m,ms.includes(i))))}</div><small>快捷筛选按第一个所选模型。修改选择会重新核对目录外目标。</small>`))}</div>
+ ${card(stack(title(fromWork?'检测清单':'3　核对清单',tag(version)),note('目录外须手动勾选。未收录仍能测相似度，但不参与判定。'),`<div>${join(pairs().map(p=>`<div class="item">${p.inDir?`<b>${groupName(p.g)} · ${models[p.m]}</b>`:check(`data-out="${p.key}"`,`${groupName(p.g)} · ${models[p.m]}`,outside.includes(p.key))}<div class="flex controls">${tag(p.inDir?'目录内':'目录外 · 须勾选',p.inDir?'':'warn')}${tag(library.includes(models[p.m])?'已收录':'未收录 · 仅相似度',library.includes(models[p.m])?'good':'warn')}</div></div>`))||empty()}</div>`,`<div class="between"><label>每目标轮数　${select('rounds',[1,2,3],rounds)}</label><label>模拟结果　${select('scenario',outcomes,outcomes[scenario])}</label></div>`,cost(),btn(busy()?'本批运行中':chosen().length*rounds>1?'核对费用与影响':'开始检测','submit','primary',!chosen().length||busy()||!ready)))}</div>`,progress())}
+function cost(){const n=chosen().length*rounds,u=chosen().filter(p=>p.g===2||!library.includes(models[p.m])).length*rounds
+ return note(`<b>${chosen().length} 个目标 × ${rounds} 轮 · 最多 ${n*3} 次请求</b><br>已知部分估算 ${n===u?'—':money((n-u)*.06)}${u?`，另有 ${u} 轮费用未知，不能按零计算`:''}。非金额上限。<p>各轮独立评分，不占自动额度。${cfg.on?'有效结果可直接触发或解除指纹避让。'+(cfg.policy===policies[2]?'当前仅提醒，不改变选路。':'可能改变后续选路。'):'开关关闭，只留历史。'}</p>`,'warn')}
+function submit(){if(!ready||busy()||!chosen().length)return
+ if(chosen().length*rounds===1)return start()
+ show('确认批量 / 多轮检测',stack(join(chosen().map(p=>`<div>${groupName(p.g)} · ${models[p.m]} ${p.inDir?'':'（目录外）'} ${library.includes(models[p.m])?'':'（未收录）'}</div>`)),cost(),check('id="risk"','我确认费用风险和选路影响'),btn('确认执行','start','primary',true)))}
+function progress(){return `<div id="jobs">${jobs.length?card(stack(title(`模拟批次 ${batch} · ${jobs.filter(j=>j.end).length} / ${jobs.length} 个目标`,busy()?btn('取消整批','cancelAll','danger'):btn('仅重测失败目标','retry','',!jobs.some(j=>j.end==='失败'))),`<p>同组串行 · 不自动重试 · 可切换页面，原型刷新后重置</p>`,join(jobs.map((j,i)=>`<div class="between item"><div>${ident(j.t)}<p>${j.end||(!j.running?'排队中':`第 ${j.done+1} 轮 · 第 ${j.q+1} / 3 题`)} · 已结束 ${j.done} / ${j.n} 轮</p></div>${j.end?see(j.t):btn('取消目标','cancel:'+i)}</div>`)))):''}</div>`}
+function start(){if(busy()||!ready)return;modal.close();clearTimeout(ticker);batch++
+ jobs=chosen().map(({g,m})=>({t:find(g,m)||target(g,m),n:rounds,done:0,q:0,cycle,work:fromWork,source:fromWork?'作品旁证':chosen().length>1?'批量':'手动',result:outcomes[scenario]}))
+ render();$('jobs').scrollIntoView({block:'center'});step()}
+function complete(j,result){const t=j.t,old=t.count,mode=t.avoid?'恢复':'异常',goal=t.avoid?cfg.good:cfg.bad
+ let reason=result==='取消'?'已取消':result==='失败'?'超时':!known(t)?'未收录，仅比较相似度':!cfg.on?'自动开关关闭':j.cycle!==cycle?'设置周期已变化':(result==='低置信度'?82:result==='匹配'?97:96)<cfg.threshold?'低于置信度阈值':''
+ let progress=mode+' '+old+' → '+old
+ if(!reason){t.restarted=false;t.backoff=false;const match=result==='匹配';t.count=match===t.avoid?old+1:0
+  if(!old&&t.count)t.since='14:00';progress=mode+' '+old+' → '+t.count+'/'+goal
+  if(t.count>=goal){t.avoid=!t.avoid;t.count=0;t.paused=false;t.wait=30;t.due='14:30';t.cleared=t.avoid?'':'匹配'
+   if(t.avoid){t.used=0;t.total=cfg.good+2}else t.pass=t.pass.filter(x=>x!=='指纹')
+   log(t,t.avoid?'连续异常 · 建立恢复计划 '+t.total+' 轮':'连续匹配达标 · 已解除指纹避让',true)
+  }else if(t.count)t.due=clock(cfg.delay)
+  else if(t.avoid){t.wait=Math.min(120,t.wait*2);t.due=clock(t.wait)}else t.cleared='匹配'
+ }
+ const r=record(t,'14:00',j.source,!known(t)&&!['失败','取消'].includes(result)?'仅相似度':result,reason?'忽略 · '+reason:'采纳 · '+state(t),progress,j.work);r.manual=true
+ if(result==='取消'&&j.q){r.requests=j.q;r.fee=t.g===2||!known(t)?null:j.q*.02}
+ j.done++;j.q=0;if(j.done===j.n||result==='取消')j.end=result==='取消'||result==='失败'?result:'已完成'
+}
+function step(){if(!busy())return
+ const running=jobs.filter(j=>j.running&&!j.end)
+ for(const j of running)if(++j.q===3||j.result==='失败')complete(j,j.result)
+ const used=jobs.filter(j=>j.running&&!j.end).map(j=>j.t.g)
+ for(const j of jobs)if(!j.end&&!j.running&&used.length<cfg.pool&&!used.includes(j.t.g)){j.running=true;used.push(j.t.g)}
+ if($('jobs'))$('jobs').outerHTML=progress()
+ if(busy())ticker=setTimeout(step,1100)
+ else{
+  if(page!==2||tab!==4)render();else $('header').querySelector('[data-act=progress]')?.remove()
+  tell('批次已结束，可查看组合历史')
+ }
+}
+function menu(){return join(menus.map((m,i)=>`${i===4?'<small>分析</small>':''}${btn(svg(icons[i])+' '+m,'page:'+i,page===i?'here':'')}`))}
+function go(p,k=0){modal.close();page=p;tab=k;render();window.scrollTo(0,0)}
+function render(){
+ $('nav').innerHTML=`<div class="brand">${svg('M2 14h5l3-9 4 15 3-9h5')}RelayGauge</div><small>中转管理</small>${menu()}<div class="foot">管理员<small>模拟时钟固定 · 14:00</small></div>`
+ $('header').innerHTML=`<div class="flex">${btn('☰ 菜单','menu','mobile')}<span class="desk muted">工作台　 /　 ${menus[page]}</span></div><div class="flex header-tools">${busy()?btn('批次进度','progress','link'):''}${tag('交互原型 · 合成数据','warn')}${btn(svg(icons[5])+' '+alerts.length,'page:5','link')}</div>`
+ const head=`<div class="between top"><div><h1>${menus[page]}</h1>${page===2?'<p>指纹只反映行为相似度，不能证明模型身份、换模或能力下降。</p>':''}</div>${[2,3].includes(page)?`<div class="flex title-actions">${btn(`自动${cfg.on?'已开启':'已关闭'} · ${cfg.policy}`,'tab:4')}${tab!==1?btn('＋ 发起检测','tab:1','primary'):''}</div>`:''}</div>`
+ let body
+ if(page===2)body=[{A:VariantA,B:VariantB,C:VariantC}[variant],manual,recovery,historyPage,settings][tab]()
+ else body=[()=>stack(metrics(),summary(),btn('进入模型指纹检测','page:2','primary')),groupsPage,null,routesPage,requestsPage,notifications][page]()
+ $('app').innerHTML=head+(page===2?`<div class="tabs">${join(tabs.map((l,i)=>btn(l,'tab:'+i,tab===i?'here':'')))}</div>`:'<br>')+stack(!ready?note('必要节点的内置库版本不一致，暂停新检测。一致后自动恢复。已有避让、普通转发和已受理任务不变。','bad'):'',body)
+ $('bar').innerHTML=`<button class="arrow" aria-label="上一布局" data-act="prev">‹</button><b><span>${variant}</span> · ${variants[variant]}</b><button class="arrow" aria-label="下一布局" data-act="next">›</button>${btn(ready?'模拟库不一致':'恢复一致','ready')}${btn('重置','reset')}`
+}
+function switcher(delta){variant=Object.keys(variants)[('ABC'.indexOf(variant)+delta+3)%3];const u=new URL(location.href);u.searchParams.set('variant',variant);try{history.replaceState(null,'',u)}catch{location.replace(u);return}go(2)}
+window.addEventListener('keydown',e=>{if(modal.open||e.target.matches('input,textarea,select')||e.target.isContentEditable||e.altKey||e.metaKey||e.ctrlKey)return;if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();switcher(e.key==='ArrowLeft'?-1:1)}})
+document.addEventListener('submit',e=>e.preventDefault())
+document.addEventListener('input',e=>{if(e.target.id==='custom')for(const l of $('models').children)l.hidden=!l.textContent.includes(e.target.value.trim())})
+const toggle=(a,v)=>a.includes(v)?a.filter(x=>x!==v):[...a,v]
+document.addEventListener('change',e=>{const el=e.target,d=el.dataset
+ if(modal.open){const confirm=modal.querySelector('button[disabled], button[data-act^="do"], button[data-act="apply"], button[data-act="start"]');if(confirm)confirm.disabled=$('risk')?!$('risk').checked||($('reason')&&!$('reason').selectedIndex):!modal.querySelector('[data-pass]:checked');return}
+ if('g'in d||'m'in d){if('g'in d)gs=toggle(gs,+d.g);else ms=toggle(ms,+d.m);outside=[];only=null}
+ else if('out'in d)outside=toggle(outside,d.out)
+ else if(el.id==='rounds')rounds=+el.value
+ else if(el.id==='scenario')scenario=el.selectedIndex
+ else if(el.id==='hist')historyId=el.selectedIndex-1
+ else if(['site','model','status'].includes(el.id))filter[['site','model','status'].indexOf(el.id)]=el.value
+ else return
+ render()
+})
+document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b||b.disabled)return
+ const [a,v]=b.dataset.act.split(':'),i=+v,t=targets[i]
+ switch(a){
+ case 'close':return modal.close()
+ case 'menu':return show('工作台导航',stack(menu()))
+ case 'prev':case 'next':return switcher(a==='prev'?-1:1)
+ case 'ready':ready=!ready;break
+ case 'reset':return location.reload()
+ case 'page':return go(i)
+ case 'tab':if(i===1&&fromWork)return prepare(gs,ms);if(i===2)filter=['全部站点','全部模型','全部状态'];if(i===3)historyId=-1;return go(2,i)
+ case 'history':historyId=i;return go(2,3)
+ case 'detail':return detail(t)
+ case 'focus':focusId=i;break
+ case 'model':routeModel=i;break
+ case 'route':routeModel=i;return go(3)
+ case 'simulate':snapshot(i);if(snapshots[0].result.includes('兜底')){const w=decision(i).winner.t;if(!alerts.some(e=>e.id===w.id&&e.text==='异常渠道兜底'))log(w,'异常渠道兜底',true)}return snapshotDetail(snapshots[0])
+ case 'snap':return snapshotDetail(snapshots[i])
+ case 'work':return work()
+ case 'workTest':return prepare([0],[0],true)
+ case 'group':return prepare([i],[groups[i][2][0]])
+ case 'test':return prepare([t.g],[t.m])
+ case 'independent':return prepare(gs,ms)
+ case 'progress':go(2,1);return $('jobs').scrollIntoView({block:'center'})
+ case 'resetFilters':filter=['全部站点','全部模型','全部状态'];break
+ case 'add':{const m=$('custom').value.trim();if(!/^gpt-[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(m))return tell('请填写 GPT 文本模型 ID，例如 gpt-lab');if(!models.includes(m))models.push(m);ms=unique([...ms,models.indexOf(m)]);outside=[];only=null;break}
+ case 'pick':{if(!ms.length)return tell('请先选择模型');if(!i){tell('已保留当前勾选分组');return}gs=groups.map((_,g)=>g).filter(g=>{const x=find(g,ms[0]);return g!==6&&[false,!x||!latest(x),x&&!x.avoid&&x.count,x?.avoid,x&&latest(x)?.result==='失败',x?.route][i]});outside=[];only=null;break}
+ case 'submit':return submit()
+ case 'start':return start()
+ case 'cancel':case 'cancelAll':for(const [idx,j] of jobs.entries())if(!j.end&&(a==='cancelAll'||idx===i))complete(j,'取消');if(!busy())clearTimeout(ticker);break
+ case 'retry':{const failed=jobs.filter(j=>j.end==='失败');gs=unique(failed.map(j=>j.t.g));ms=unique(failed.map(j=>j.t.m));only=failed.map(j=>j.t.g+'-'+j.t.m);outside=[];rounds=1;scenario=0;fromWork=failed[0].work;window.scrollTo(0,0);tell('仅载入失败目标，请重新核对');break}
+ case 'preview':return preview()
+ case 'apply':return apply()
+ case 'pass':case 'restart':case 'clear':return confirmAction(t,a)
+ case 'pause':t.paused=!t.paused;log(t,t.paused?'管理员暂停恢复':'管理员继续恢复 · 沿用剩余额度');tell(next(t));break
+ case 'doRestart':if(!t.avoid||t.used<t.total)return modal.close();t.used=0;t.total=cfg.good+2;t.restarted=true;t.paused=false;t.wait=30;t.due='14:30';log(t,`重启计划 · ${t.total} 轮，14:30 起执行`);modal.close();tell('已重启 · 每日用量未重置');break
+ case 'doClear':if(!t.avoid)return modal.close();t.avoid=false;t.count=0;t.paused=false;t.cleared='人工解除';t.pass=t.pass.filter(x=>x!=='指纹');log(t,'人工解除 · '+$('reason').value+` · 计划结束 ${t.used}/${t.total}，不等于匹配或永久免检`,true);modal.close();tell('已解除本次指纹避让 · '+effect(t));break
+ case 'doPass':t.pass=[...modal.querySelectorAll('[data-pass]:checked')].map(x=>x.dataset.pass);t.until=clock(+$('duration').value);log(t,t.pass.join('、')+'放行至 '+t.until);modal.close();tell(effect(t));break
+ case 'end':t.pass=[];log(t,'提前结束临时放行');tell(effect(t));break
+ }
+ render()
+})
+render()
+</script>
+</html>

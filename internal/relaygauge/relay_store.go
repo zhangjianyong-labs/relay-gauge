@@ -631,7 +631,7 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 	})
 	if err == nil && changed {
 		s.probes.invalidate(false)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	return err
 }
@@ -945,7 +945,8 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			return relayMatchRequired
 		}
 
-		if group.ID == 0 {
+		existing := group.ID != 0
+		if !existing {
 			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position) + 1, 0) FROM station_groups
 				WHERE station_id = ? AND active = 1`, connection.StationID).Scan(&position); err != nil {
 				return err
@@ -975,7 +976,7 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			group.ID, connection.ID, input.RemoteID, remoteHash[:], input.RemoteKeyID, input.StableID); err != nil {
 			return err
 		}
-		if err := s.saveSyncedKey(ctx, tx, group.ID, input.APIKey); err != nil {
+		if err := s.saveGroupKey(ctx, tx, group.ID, input.APIKey, existing); err != nil {
 			return err
 		}
 		operationHash := remoteHash
@@ -1028,7 +1029,7 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 	})
 	if err == nil {
 		s.probes.invalidate(false)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	return group, err
 }

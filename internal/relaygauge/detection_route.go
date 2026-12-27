@@ -93,7 +93,16 @@ func (s *store) detectionEndpoint(ctx context.Context, tx *sql.Tx, station int64
 			continue
 		}
 		connection, account, err := s.endpointBinding(ctx, tx, station)
-		if err != nil || connection == 0 || connection != ep.ConnectionID || account != ep.AccountID {
+		if err != nil {
+			// A missing station or conflicting binding invalidates the target;
+			// a failed read only prevents this attempt from proceeding.
+			var invalid validationError
+			if errors.Is(err, sql.ErrNoRows) || errors.As(err, &invalid) {
+				return h, false, endpointChanged
+			}
+			return h, false, err
+		}
+		if connection == 0 || connection != ep.ConnectionID || account != ep.AccountID {
 			return h, false, endpointChanged
 		}
 		h.EndpointID, h.EndpointVersion, h.EndpointName, h.EndpointURL = ep.ID, ep.Version, ep.Name, ep.BaseURL

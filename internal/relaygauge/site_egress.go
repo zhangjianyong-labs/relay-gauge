@@ -230,7 +230,7 @@ func (s *store) configureEgress(in egressInput) error {
 	})
 	if err == nil {
 		s.probes.invalidate(false)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	return err
 }
@@ -380,7 +380,7 @@ func (s *store) siteEgressNode(ctx context.Context, tx *sql.Tx, station int64) (
 	if e.EndpointID != 0 {
 		endpoint, err := s.authorizedEndpoint(ctx, tx, station, e.EndpointID)
 		if err != nil {
-			return snap, errors.Join(relaytransport.ErrNoRoute, err)
+			return snap, err
 		}
 		snap.endpointVersion, snap.baseURL, snap.endpointName, snap.connectionID = endpoint.Version, endpoint.BaseURL, endpoint.Name, endpoint.ConnectionID
 		if snap.endpointName == "" {

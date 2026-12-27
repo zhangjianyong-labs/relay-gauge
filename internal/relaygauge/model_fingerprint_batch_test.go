@@ -1,0 +1,546 @@
+package relaygauge
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+
+	"relaygauge/internal/dbtraffic"
+)
+
+func TestGenerationFingerprintManualBatchHTTPMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 18)}
+	server := httptest.NewServer(upstream.serve(t))
+	t.Cleanup(server.Close)
+	key := bytes.Repeat([]byte{72}, 32)
+	setup, err := startTestStore(t, db, enrollTestDatabase(t, db, key), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := setup.saveStation(StationInput{Name: "synthetic", BaseURL: server.URL, Groups: []GroupInput{
+		{Name: "first", Model: "gpt-5-mini", Models: []string{"gpt-5-mini"}, APIKey: "fixture-key"},
+		{Name: "second", Model: "gpt-5-mini", APIKey: "fixture-key"},
+		{Name: "inactive", Model: "gpt-5-mini", APIKey: "fixture-key"},
+	}})
+	setup.close()
+	singleFingerprintSlot(t, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	if _, err := db.ExecContext(t.Context(), `UPDATE station_groups SET active=0 WHERE id=?`, station.Groups[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	entry := startFingerprintEntry(t, writePreflightTestConfig(t, preflightTestTarget(t, db), hex.EncodeToString(key)), server.URL)
+	var groups []fingerprintGroup
+	entry.api(t, "/api/model-fingerprint/targets", nil, 200, &groups)
+	if len(groups) != 2 || len(groups[0].Models) != 1 || len(groups[1].Models) != 0 {
+		t.Fatal("unexpected independent targets")
+	}
+	const path = "/api/model-fingerprint/batches"
+	target := func(i int) fingerprintSelection {
+		return fingerprintSelection{StationID: station.ID, GroupID: station.Groups[i].ID, Model: "gpt-5-mini"}
+	}
+	in := fingerprintBatchInput{SubmissionID: "ad00ff18-ec46-49ee-b9e2-5b6cbbe00001", Rounds: 1, Targets: []fingerprintSelection{target(2)}}
+	entry.api(t, path, in, 400, nil)
+	in.Targets = []fingerprintSelection{target(0), target(1), target(0)}
+	in.Rounds = 3
+	in.Confirmed = true
+	entry.api(t, path, in, 400, nil) // Outside the catalogue requires an explicit choice.
+	in.Targets[1].OutsideCatalog = true
+	in.Confirmed = false
+	entry.api(t, path, in, 400, nil)
+	var page fingerprintHistoryPage
+	entry.api(t, "/api/model-fingerprint/history", nil, 200, &page)
+	if len(page.Runs) != 0 || upstream.calls.Load() != 0 {
+		t.Fatal("rejected submission partially enqueued or sampled")
+	}
+	for range 6 {
+		for i, count := range []int{296, 311, 327} {
+			upstream.steps <- fingerprintReply{question: i + 1, count: count, model: "gpt-5-mini"}
+		}
+	}
+	in.Confirmed = true
+	var accepted, retry fingerprintBatch
+	entry.api(t, path, in, 202, &accepted)
+	entry.api(t, path, in, 202, &retry)
+	if len(accepted.RunIDs) != 6 || !reflect.DeepEqual(accepted, retry) {
+		t.Fatal("expected six independent rounds with idempotent replay")
+	}
+	in.Rounds = 2
+	entry.api(t, path, in, 400, nil)
+	until := time.Now().Add(75 * time.Second)
+	for {
+		entry.api(t, "/api/model-fingerprint/history?batch_id="+accepted.BatchID, nil, 200, &page)
+		if len(page.Runs) != 6 {
+			t.Fatal("refresh lost batch progress")
+		}
+		if page.Runs[0].Status == "success" || page.Runs[0].Status == "error" {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("manual batch did not finish")
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	for i, run := range page.Runs {
+		var result fingerprintResult
+		if run.Status != "success" || run.WorkID != 0 || run.Source != "batch" || run.Round != 3-i%3 || run.BatchID != accepted.BatchID || json.Unmarshal(run.Result, &result) != nil || len(result.Ranking) != 89 || len(result.Questions) != 3 {
+			t.Fatalf("wrong standalone result %d: %s", i, run.Status)
+		}
+	}
+	var works int
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM runs`).Scan(&works); err != nil || works != 0 || upstream.calls.Load() != 18 {
+		t.Fatal("independent detection created works or used wrong request count")
+	}
+}
+
+func TestGenerationFingerprintBatchCancelAndHistoryMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "synthetic", BaseURL: "https://example.test", Groups: []GroupInput{{Name: "first", Model: "gpt-5-mini", Models: []string{"gpt-5-mini", "gpt-5"}, APIKey: "fixture-key"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	group := station.Groups[0].ID
+	const mini = "gpt-5-mini"
+	owner.fingerprintPackage = fingerprintPackage{Version: "synthetic", Candidates: []string{mini, "gpt-6"}}
+	var calls atomic.Int32
+	started := make(chan struct{})
+	owner.fingerprintRunner = func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		switch calls.Add(1) {
+		case 1:
+			close(started)
+			<-ctx.Done()
+			return fingerprintResult{}, ctx.Err()
+		case 2:
+			return fingerprintResult{}, errors.New("synthetic failure")
+		}
+		result := testFingerprintResult()
+		result.Questions[0].CachedTokens = nil // Missing usage must not be priced as zero.
+		result.Ranking[0].ID = mini
+		result.Ranking[1].ID = "gpt-6"
+		return result, nil
+	}
+	makeTarget := func(model string, outside bool) fingerprintSelection {
+		return fingerprintSelection{StationID: station.ID, GroupID: group, Model: model, OutsideCatalog: outside}
+	}
+	in := fingerprintBatchInput{SubmissionID: "ad00ff18-ec46-49ee-b9e2-5b6cbbe00002", Rounds: 2, Confirmed: true, Targets: []fingerprintSelection{makeTarget(mini, false), makeTarget("gpt-5", false)}}
+	batch, err := owner.startFingerprintBatch(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintRequest(t, started)
+	if b, err := peer.startFingerprintBatch(in); err != nil || !reflect.DeepEqual(b, batch) {
+		t.Fatal("cross-node replay")
+	}
+	if _, err := owner.startFingerprintRun(1, batch.BatchID); err == nil {
+		t.Fatal("batch ID reused as work ID")
+	}
+	in.SubmissionID = "ad00ff18-ec46-49ee-b9e2-5b6cbbe00003"
+	if _, err := owner.startFingerprintBatch(in); !errors.Is(err, errGroupRunActive) {
+		t.Fatal("busy combination must not be resubmitted")
+	}
+	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID, GroupID: group, Model: mini}); err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, batch.RunIDs[3], "success")
+	page, err := peer.fingerprintHistory(fingerprintHistoryQuery{BatchID: batch.BatchID})
+	if err != nil || len(page.Runs) != 4 {
+		t.Fatal("batch history lost")
+	}
+	for index, status := range []string{"success", "error", "cancelled", "cancelled"} {
+		if page.Runs[index].Status != status {
+			t.Fatalf("run %d: expected %s", index, status)
+		}
+	}
+	var queued fingerprintDecision
+	if page.Runs[2].StartedAt != nil || json.Unmarshal(page.Runs[2].Decision, &queued) != nil || queued.Verdict != "ignored" || queued.Reason == "" || queued.ConfidencePercent == 0 {
+		t.Fatal("unstarted cancelled round lost rejection reason or registered threshold")
+	}
+	view := fpOverview(t, peer)
+	if len(view.Targets) != 2 || view.Policy.Enabled || view.Used != 0 {
+		t.Fatal("manual history not visible on switch-off without routes")
+	}
+	for _, row := range view.Targets {
+		if row.LastRunID <= 0 || row.LastVerdict != "ignored" || row.LastStatus == "" || row.EffectiveVerdict != "" {
+			t.Fatal("switch-off projection changed evidence or omitted last round")
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatal("cancellation did not stop remaining rounds")
+	}
+	in.Rounds = 1
+	in.Targets = []fingerprintSelection{makeTarget(mini, false), makeTarget("gpt-5", false), makeTarget("gpt-6", true), makeTarget("gpt-7", true)}
+	batch, err = owner.startFingerprintBatch(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, batch.RunIDs[3], "success")
+	page, err = owner.fingerprintHistory(fingerprintHistoryQuery{BatchID: batch.BatchID})
+	if err != nil || len(page.Runs) != 4 {
+		t.Fatal("missing four catalogue/library combinations")
+	}
+	for i, run := range page.Runs {
+		var result fingerprintResult
+		if json.Unmarshal(run.Result, &result) != nil || result.EstimateUSD != nil || (result.RequestedMatch == "exact") != (i%2 == 1) {
+			t.Fatalf("wrong membership or unknown cost for %s", run.Model)
+		}
+	}
+	work := insertReviewableWork(t, db, station.ID, group, "direct")
+	id, err := owner.startFingerprintRun(work, "ad00ff18-ec46-49ee-b9e2-5b6cbbe00004")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, id, "success")
+	if runs, err := peer.fingerprintRunsForWork(work); err != nil || len(runs) != 1 || runs[0].Source != "work" || !runs[0].WorkAvailable {
+		t.Fatal("work includes unrelated history")
+	}
+	if _, err := db.ExecContext(t.Context(), `DELETE FROM runs WHERE id=?`, work); err != nil {
+		t.Fatal(err)
+	}
+	q := fingerprintHistoryQuery{GroupID: group, Model: mini}
+	page, err = peer.fingerprintHistory(q)
+	if err != nil || len(page.Runs) != 4 || page.Runs[0].ID != id || page.Runs[0].WorkAvailable {
+		t.Fatal("deleting a work changed combination history")
+	}
+	q.BeforeID = id
+	if page, err = peer.fingerprintHistory(q); err != nil || len(page.Runs) != 3 {
+		t.Fatal("wrong history cursor")
+	}
+}
+
+func TestFingerprintBatchValidation(t *testing.T) {
+	for _, rounds := range []int{0, 2, 3, 4} {
+		in := fingerprintBatchInput{SubmissionID: fmt.Sprintf("ad00ff18-ec46-49ee-b9e2-%012d", rounds), Targets: []fingerprintSelection{{StationID: 1, GroupID: 1, Model: "gpt-5"}}, Rounds: rounds}
+		if in.normalize() == nil {
+			t.Fatal("invalid round count or no confirmation")
+		}
+	}
+}
+
+func TestGenerationFingerprintWholeBatchCancelAndRotatedKeyMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	saved, err := owner.saveStation(StationInput{Name: "synthetic", BaseURL: "https://example.test", Groups: []GroupInput{{Name: "first", Model: "gpt-5-mini", Models: []string{"gpt-5-mini", "gpt-5"}, APIKey: "fixture-key"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	group := station.Groups[0].ID
+	owner.fingerprintPackage = fingerprintPackage{Version: "synthetic", Candidates: []string{"gpt-5-mini", "gpt-5"}}
+	started := make(chan struct{})
+	var attempts, authorized atomic.Int32
+	owner.fingerprintRunner = func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		attempts.Add(1)
+		if err := task.authorize(ctx, 1); err != nil {
+			return fingerprintResult{}, err
+		}
+		authorized.Add(1)
+		if task.Model == "gpt-5-mini" && authorized.Load() == 1 {
+			close(started)
+			<-ctx.Done()
+			return fingerprintResult{}, ctx.Err()
+		}
+		return fingerprintResult{}, errors.New("unexpected authorization")
+	}
+	in := fingerprintBatchInput{SubmissionID: "ad00ff18-ec46-49ee-b9e2-5b6cbbe00005", Rounds: 3, Confirmed: true, Targets: []fingerprintSelection{{StationID: station.ID, GroupID: group, Model: "gpt-5-mini"}}}
+	first, err := owner.startFingerprintBatch(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintRequest(t, started)
+	in.SubmissionID = "ad00ff18-ec46-49ee-b9e2-5b6cbbe00006"
+	in.Targets[0].Model = "gpt-5"
+	in.Rounds = 1
+	other, err := owner.startFingerprintBatch(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := owner.encryptGroupKey(group, "rotated-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.ExecContext(t.Context(), `UPDATE station_group_secrets SET ciphertext=? WHERE group_id=?`, sealed, group); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: first.BatchID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFingerprintStatus(t, db, other.RunIDs[0], "error")
+	page, err := peer.fingerprintHistory(fingerprintHistoryQuery{GroupID: group})
+	if err != nil || len(page.Runs) != 4 || attempts.Load() != 2 || authorized.Load() != 1 {
+		t.Fatal("wrong number of attempted or authorized rounds")
+	}
+	for i, status := range []string{"error", "cancelled", "cancelled", "cancelled"} {
+		if page.Runs[i].Status != status {
+			t.Fatalf("round %d: want %s, got %s", i, status, page.Runs[i].Status)
+		}
+	}
+}
+
+func TestFingerprintHistoryReadsMySQL(t *testing.T) {
+	owner, db := openRelayTestStore(t)
+	// Only meter HTTP reads on borrowed sessions, not background schedulers.
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.openPool(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	reader := &store{ctx: owner.ctx, db: pool, target: owner.target, cipher: owner.cipher,
+		instanceID: owner.instanceID, leaseConnectionID: owner.leaseConnectionID}
+	h := benchmarkHandler{store: reader, workspace: reader}
+	read := func(query string, status int, out any, wantSQL int64) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		config.meter.Drain()
+		h.getFingerprintWorkspace(w, httptest.NewRequest("GET", "/api/model-fingerprint/history?"+query, nil))
+		var reads int64
+		for _, row := range config.meter.Drain().Rows {
+			if row.Business == "fingerprint" && row.Kind == "read" {
+				reads += row.SQL
+			}
+		}
+		if reads != wantSQL {
+			t.Fatalf("fingerprint SQL reads = %d, want %d", reads, wantSQL)
+		}
+		if w.Code != status || out != nil && json.Unmarshal(w.Body.Bytes(), out) != nil {
+			t.Fatalf("fingerprint history: HTTP %d, want %d and valid JSON", w.Code, status)
+		}
+	}
+	_, err = db.ExecContext(t.Context(), `INSERT INTO model_fingerprint_runs
+	(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,source_egress_json,sampling_egress_json,parameters_json,price_json,question_set_sha256,package_version,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,status,error,finished_at)
+	WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<300)
+	SELECT UUID(),1,IF(n=1,1,2),IF(n=300,'gpt-5-MINI','gpt-5-mini'),'batch','fixture','','{}','{}','{}','{}','','fixture',1,1,1,
+	IF(n=299,'success','error'),IF(n=1,'模型指纹运行已取消。',NULL),CURRENT_TIMESTAMP(3) FROM seq ORDER BY n`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latest struct {
+		Latest []struct {
+			GroupID int64  `json:"group_id"`
+			Status  string `json:"status"`
+		} `json:"latest"`
+	}
+	read("view=latest&model=gpt-5-mini", 200, &latest, 1)
+	if len(latest.Latest) != 2 || latest.Latest[0].GroupID != 1 || latest.Latest[0].Status != "cancelled" || latest.Latest[1].Status != "success" {
+		t.Fatal("latest must include older groups, match exact model spelling and distinguish cancellation")
+	}
+	read("view=latest", 400, nil, 0)
+	read("view=latest&model=gpt-5-mini&before_id=1", 400, nil, 0)
+	const batch = "ad00ff18-ec46-49ee-b9e2-5b6cbbe00007"
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO model_fingerprint_batch_runs SELECT id,?,1 FROM model_fingerprint_runs`, batch)
+	exec(`UPDATE model_fingerprint_runs SET result_json='{"questions":[{"completed":true}],"estimate_usd":"0.007","candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":0.6},{"id":"other","probability":0.4}]}' WHERE status='success'`)
+	type summary struct {
+		Unchanged bool                 `json:"unchanged"`
+		Version   string               `json:"version"`
+		IDs       []int64              `json:"ids"`
+		Runs      []fingerprintRunView `json:"runs"`
+		HasMore   bool                 `json:"has_more"`
+	}
+	const query = "view=summary&batch_id=" + batch
+	var all, unchanged, changed, ordinary summary
+	read(query, 200, &all, 3)
+	if len(all.IDs) != 300 || len(all.Runs) != 300 || all.HasMore || all.Version == "" {
+		t.Fatal("incomplete batch summary")
+	}
+	run := all.Runs[1]
+	var result struct {
+		Completed   int
+		First       string
+		Probability float64
+		Estimate    string `json:"estimate_usd"`
+	}
+	if json.Unmarshal(run.Result, &result) != nil || result.Completed != 1 || result.First != "first" || result.Probability != 0.6 || result.Estimate != "0.007" || bytes.Contains(run.Result, []byte("other")) || string(run.Parameters) != "null" {
+		t.Fatal("summary lost cost or calibrated leader, or included detail")
+	}
+	read(query+"&known="+all.Version, 200, &unchanged, 1)
+	if len(unchanged.Runs) != 0 || !unchanged.Unchanged || unchanged.Version != "" || len(unchanged.IDs) != 0 {
+		t.Fatal("unchanged batch returned runs")
+	}
+	exec(`UPDATE model_fingerprint_runs SET started_at=created_at,result_json='{"estimate_usd":"0.01"}' WHERE id=?`, all.IDs[0])
+	read(query+"&known="+all.Version, 200, &changed, 3)
+	if len(changed.Runs) != 1 || changed.Runs[0].ID != all.IDs[0] || !bytes.Contains(changed.Runs[0].Result, []byte("0.01")) {
+		t.Fatal("late usage must refresh only the affected run")
+	}
+	exec(`UPDATE model_fingerprint_runs SET result_json='{"estimate_usd":"0.02"}' WHERE id=?`, all.IDs[0])
+	var late summary
+	read(query+"&known="+changed.Version, 200, &late, 3)
+	if len(late.Runs) != 1 || !bytes.Contains(late.Runs[0].Result, []byte("0.02")) {
+		t.Fatal("same-length late usage missed")
+	}
+	exec(`INSERT INTO model_fingerprint_actions(affecting_run_id,last_run_id,action,reason,snapshot) VALUES (?,?,'pause','',JSON_OBJECT())`, run.ID, run.ID)
+	var action summary
+	read(query+"&known="+late.Version, 200, &action, 3)
+	if len(action.Runs) != 1 || action.Runs[0].ID != run.ID || len(action.Runs[0].Actions) != 1 {
+		t.Fatal("late action lost on completed run")
+	}
+	read("view=summary", 200, &ordinary, 3)
+	if !ordinary.HasMore || len(ordinary.Runs) != 100 {
+		t.Fatal("ordinary summary lost cursor")
+	}
+	var detail fingerprintHistoryPage
+	read(fmt.Sprintf("run_id=%d", run.ID), 200, &detail, 2)
+	if len(detail.Runs) != 1 || detail.Runs[0].ID != run.ID || !bytes.Contains(detail.Runs[0].Result, []byte("other")) || string(detail.Runs[0].Parameters) != "{}" {
+		t.Fatal("exact detail incomplete")
+	}
+}
+
+func TestFingerprintHistoryViewValidation(t *testing.T) {
+	s := &store{}
+	h := benchmarkHandler{store: s, workspace: s}
+	for _, query := range []string{"view=latest", "view=latest&model=gpt-5&before_id=2", "view=unknown", "run_id=0", "run_id=1&view=summary", "known=x", "view=summary&known=x"} {
+		w := httptest.NewRecorder()
+		h.getFingerprintWorkspace(w, httptest.NewRequest("GET", "/api/model-fingerprint/history?"+query, nil))
+		if w.Code != 400 {
+			t.Errorf("invalid %s unexpectedly reached the store", query)
+		}
+	}
+}
+
+func TestFingerprintBatchEndpointSwitchMySQL(t *testing.T) {
+	testFingerprintEndpointChange(t, "switch")
+}
+
+func TestFingerprintBatchEndpointRevokeMySQL(t *testing.T) {
+	t.Run("local", func(t *testing.T) { testFingerprintEndpointChange(t, "local") })
+	t.Run("peer", func(t *testing.T) { testFingerprintEndpointChange(t, "peer") })
+}
+
+func testFingerprintEndpointChange(t *testing.T, change string) {
+	const primary = "https://primary.fixture.example/v1"
+	const selected = "https://selected.fixture.example/v1"
+	owner, peer, db := testNodePair(t)
+	target := recoveryRelay(t, owner, primary, "sample", "gpt-5-mini")
+	activateTestEndpoints(t, owner)
+	if err := selectUsageEndpoint(owner, target.StationID, selected); err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	owner.queueMu.Lock()
+	owner.fingerprintPackage = testFingerprintPackage()
+	owner.fingerprintRunner = func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		var result fingerprintResult
+		if attempts.Add(1) != 1 {
+			return result, errors.New("unexpected additional round")
+		}
+		if task.BaseURL != selected || task.endpoint.EndpointID == 0 || !task.Relay {
+			t.Error("batch did not freeze the authorized endpoint")
+		}
+		if err := task.authorize(ctx, 1); err != nil {
+			t.Error("first question should use the selected endpoint")
+			return result, err
+		}
+		result.Questions = testFingerprintResult().Questions[:1]
+		task.progress(result)
+		if change == "switch" {
+			for _, base := range []string{primary, selected} {
+				if err := selectUsageEndpoint(owner, target.StationID, base); err != nil {
+					t.Error(err)
+					return result, err
+				}
+			}
+		} else {
+			writer := owner
+			if change == "peer" {
+				writer = peer
+				if err := checkFingerprintRouteLocks(t, owner, db, task); err != nil {
+					t.Error(err)
+					return result, err
+				}
+			}
+			view, err := writer.endpointSettings(ctx, task.StationID)
+			if err != nil || len(view.Endpoints) != 2 || view.Endpoints[1].ID != task.endpoint.EndpointID {
+				t.Error("selected endpoint not in management view")
+				return result, endpointChanged
+			}
+			if err := writer.modifyEndpoint(ctx, endpointAction{StationID: task.StationID, ID: task.endpoint.EndpointID, Version: view.Endpoints[1].Version, Action: "revoke"}); err != nil {
+				t.Error(err)
+				return result, err
+			}
+			if change == "local" {
+				if ctx.Err() == nil {
+					t.Error("local revoke did not cancel the current question")
+				}
+				return result, ctx.Err()
+			}
+		}
+		err := task.authorize(ctx, 2)
+		if err == nil {
+			t.Error("route change or revocation must stop further questions")
+		}
+		return result, err
+	}
+	owner.queueMu.Unlock()
+	in := fingerprintBatchInput{SubmissionID: "ad00ff18-ec46-49ee-b9e2-5b6cbbe00017", Rounds: 2, Confirmed: true,
+		Targets: []fingerprintSelection{{StationID: target.StationID, GroupID: target.GroupID, Model: target.Model, OutsideCatalog: true}}}
+	batch, err := owner.startFingerprintBatch(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, batch.RunIDs[1], "error")
+	page, err := peer.fingerprintHistory(fingerprintHistoryQuery{BatchID: batch.BatchID})
+	if err != nil || len(page.Runs) != 2 || attempts.Load() != 1 || page.Runs[0].StartedAt != nil {
+		t.Fatal("must stop queued rounds for the invalidated target")
+	}
+	for _, run := range page.Runs {
+		var snap endpointHistory
+		if bytes.Contains(run.Result, []byte("in_flight")) {
+			t.Error("blocked question recorded in flight")
+		}
+		if json.Unmarshal(run.SamplingRoute, &snap) != nil || snap.EndpointURL != selected || snap.InstanceID != owner.nodeID || snap.SelectionVersion != 1 {
+			t.Error("lost original sampling snapshot")
+		}
+	}
+}
+
+func checkFingerprintRouteLocks(t *testing.T, owner *store, db *sql.DB, task fingerprintTask) error {
+	t.Helper()
+	return owner.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := owner.recheckFingerprintTarget(ctx, tx, task); err != nil {
+			return err
+		}
+		// A concurrent change must serialize with the in-flight marker.
+		other, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer other.Rollback()
+		for query, args := range map[string][]any{
+			`SELECT id FROM station_endpoints WHERE id=? FOR UPDATE NOWAIT`:                                     {task.endpoint.EndpointID},
+			`SELECT station_id FROM station_egress_settings WHERE node_id=? AND station_id=? FOR UPDATE NOWAIT`: {owner.nodeID, task.StationID},
+		} {
+			var id int64
+			var conflict *mysql.MySQLError
+			err := other.QueryRowContext(ctx, query, args...).Scan(&id)
+			if !errors.As(err, &conflict) || conflict.Number != 3572 {
+				t.Errorf("send check did not protect %s: %v", query, err)
+			}
+		}
+		return nil
+	})
+}

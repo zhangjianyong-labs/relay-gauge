@@ -90,13 +90,15 @@
   });
 
   const officialPrices = createOfficialPrices();
+  let fingerprints;
+  openWorkspaceFingerprint = fingerprint => showWorkspacePage("fingerprint", { fingerprint });
 
   function updateOverview() {
     overview.renderSettings(settings, hasLoaded ? stations : null, settingsError);
   }
 
   function showWorkspacePage(page, {
-    model = "", onReturn, step, preserveRoutes = false, refreshRankings = false, deferRankings = false, subpageParent = "overview",
+    model = "", onReturn, step, fingerprint, preserveRoutes = false, refreshRankings = false, deferRankings = false, subpageParent = "overview",
   } = {}) {
     if (writing) return;
     const previousPage = currentPage;
@@ -135,6 +137,10 @@
     window.scrollTo(0, 0);
     overview.showPage(page);
     if (page === "overview" || (page === "models" && (!preserveRoutes || qualitySettings))) relaySettingsRead = readRelaySettings();
+    if (page === "fingerprint") {
+      fingerprints ??= createModelFingerprint();
+      void fingerprints.open(fingerprint);
+    } else if (previousPage === "fingerprint") fingerprints.leave();
     if (page === "official-prices") void officialPrices.open();
     else if (previousPage === "official-prices") officialPrices.leave();
     if (page === "proxies") void proxyUI.open();
@@ -264,7 +270,7 @@
     for (const id of ["route-cancel", "route-close", "route-reselect", "route-detect"]) {
       byId(id).disabled = writing;
     }
-    routeSave.disabled = reading || writing || (!channelsChanged() && !(draftChannels.length === 0 && selectedGroup));
+    routeSave.disabled = reading || writing || (!channelsChanged() && !(draftChannels.length <= 1 && selectedGroup && !draftChannels.includes(selectedGroup)));
     routeAddChannel.disabled = writing || !selectedGroup || draftChannels.includes(selectedGroup);
     byId("route-confirm").disabled = reading || writing;
     routeSearch.disabled = writing;
@@ -614,13 +620,17 @@
   window.setInterval(() => {
     if (!document.hidden && egressData?.sites.some(s => s.mode === "auto")) void readEgress();
     if (!document.hidden && currentPage === "models" && !routeDialog.open &&
-        [...routeDetails.values()].some(channel => Date.parse(channel.override_until) <= Date.now())) {
+        [...routeDetails.values()].some(channel => Date.parse(channel.override_until) <= Date.now() || Date.parse(channel.fingerprint_override_until) <= Date.now())) {
       void readRelaySettings();
     }
   }, 5000);
 
+  function strictPauses() {
+    return [...routeQuality.values()].filter(route => route.strict_paused).map(route => route.model);
+  }
+
   function qualityPreview() {
-    const affected = [...routeQuality.values()].filter(route => route.strict_paused).map(route => route.model);
+    const affected = strictPauses();
     return affected.length ? `严格模式可能暂停：${affected.join("、")}。` : "当前没有因严格模式暂停的模型。";
   }
 
@@ -628,11 +638,11 @@
     byId("route-quality").hidden = !qualitySettings;
     if (!qualitySettings) return;
     const hints = {
-      strict: "优先过关渠道，其次允许未评审的历史渠道，最后才使用临时放行的不过关渠道；否则暂停转发。",
-      prefer_pass: "优先过关渠道；没有可用的过关渠道时按原顺序转发。",
-      notify_only: "仅提示评审结果，按原顺序转发。",
+      strict: "优先过关且无生效避让的渠道，其次是无生效避让的未评审历史渠道，最后使用全部限制均已放行的渠道；否则暂停。",
+      prefer_pass: "指纹开启且有可用渠道避让时，先按严格模式选择，再按单项、双重异常兜底；其他情况人工过关优先，无过关则按原顺序。",
+      notify_only: "仅提醒，未改变选路。按原顺序使用技术可用渠道。",
     };
-    byId("route-quality-hint").textContent = `${hints[qualityPolicy.value]}独立于自动检测，仅影响新请求。`;
+    byId("route-quality-hint").textContent = `指纹避让：${qualitySettings.fingerprint_enabled ? "开启" : "关闭"}。${hints[qualityPolicy.value]}仅影响新请求。`;
     const upgrade = qualitySettings.needs_confirmation;
     const preview = upgrade || (qualityPolicy.value === "strict" && qualitySettings.policy !== "strict");
     setMessage(byId("route-quality-preview"), preview ?
@@ -657,7 +667,8 @@
     const policy = qualityPolicy.value;
     if (policy === "strict" && !window.confirm(`${qualityPreview()}确认对所有新请求启用严格模式？`)) return;
     void runRelayAction(async () => {
-      await request("/api/codex/quality", { policy });
+      const confirmed_pauses = policy === "strict" && qualitySettings.policy !== policy ? strictPauses() : [];
+      await request("/api/codex/quality", { policy, confirmed_pauses });
       applyRouteOverview(await request(routesPath));
       renderRoutes();
       setMessage(relayMessage, "质量策略已保存，所有入口的新请求已生效。");
@@ -667,39 +678,62 @@
   const overrideMinutes = [15, 30, 60, 120];
 
   function renderQualityOverride(parent, model, channel, buttons) {
-    const ending = Boolean(channel.override_until);
-    if (!ending && (qualitySettings?.policy !== "strict" || channel.judgment !== "fail" || channel.status !== "available")) return;
+    const scopes = [
+      ["manual", "人工评审", channel.judgment === "fail", channel.override_until],
+      ["fingerprint", "指纹避让", channel.fingerprint_avoiding && qualitySettings?.fingerprint_enabled, channel.fingerprint_override_until],
+    ];
+    const active = scopes.filter(([, , , until]) => until);
+    const options = scopes.filter(([, , applies, until]) => applies && !until && channel.status === "available" && qualitySettings?.policy !== "notify_only");
+    if (!active.length && !options.length) return;
     const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
     const controls = element("div", "route-override");
-    const duration = element("select");
-    if (ending) {
-      controls.append(element("small", "", `放行至 ${clock(Date.parse(channel.override_until))}`));
-    } else {
+    const submit = (ending, grant = {}) => void runRelayAction(async () => {
+      const target = { station_id: channel.station_id, group_id: channel.group_id, model, ...grant };
+      await request("/api/codex/quality/override", target, { method: ending ? "DELETE" : "POST" });
+      applyRouteOverview(await request(routesPath));
+      renderRoutes();
+      setMessage(relayMessage, `${label} 已${ending ? "结束临时放行" : "临时放行"}，仅影响新请求。`);
+    });
+    if (active.length) {
+      for (const [, name, , until] of active) controls.append(element("small", "", `${name}放行至 ${clock(Date.parse(until))}`));
+      const end = routeButton("提前结束", label, () => submit(true));
+      buttons.push(end);
+      controls.append(end);
+    }
+    if (options.length) {
+      const checks = options.map(([key, name]) => {
+        const option = element("label");
+        const check = element("input");
+        check.type = "checkbox";
+        check.checked = false;
+        check.setAttribute("aria-label", `放行${name} ${label}`);
+        option.append(check, element("span", "", name));
+        controls.append(option);
+        buttons.push(check);
+        return { key, name, check };
+      });
+      const duration = element("select");
       duration.setAttribute("aria-label", `放行时长 ${label}`);
       duration.append(...overrideMinutes.map(minutes => new Option(`${minutes} 分钟`, String(minutes))));
       duration.value = "30";
-      controls.append(duration);
-      buttons.push(duration);
-    }
-    const action = routeButton(ending ? "提前结束" : "临时放行", label, () => {
-      const target = { station_id: channel.station_id, group_id: channel.group_id, model };
-      if (!ending) {
+      const action = routeButton("临时放行", label, () => {
         if (!overrideMinutes.some(minutes => String(minutes) === duration.value)) {
           setMessage(relayMessage, "请选择有效的临时放行时长。", true);
           return;
         }
-        target.minutes = Number(duration.value);
-        if (!window.confirm(`临时放行「${label}」${target.minutes} 分钟？仅在没有过关或未评审渠道时使用，不改变人工结论、技术限制和恢复计划。`)) return;
-      }
-      void runRelayAction(async () => {
-        await request("/api/codex/quality/override", target, { method: ending ? "DELETE" : "POST" });
-        applyRouteOverview(await request(routesPath));
-        renderRoutes();
-        setMessage(relayMessage, `${label} 已${ending ? "结束临时放行" : "临时放行"}，仅影响新请求。`);
+        const selected = checks.filter(({ check }) => check.checked);
+        if (!selected.length) {
+          setMessage(relayMessage, "请勾选要放行的限制。", true);
+          return;
+        }
+        const grant = { minutes: Number(duration.value), manual: false, fingerprint: false };
+        for (const { key } of selected) grant[key] = true;
+        if (!window.confirm(`临时放行「${label}」的${selected.map(s => s.name).join("、")}限制 ${grant.minutes} 分钟？未勾选的限制仍生效，不改变结论、技术限制和恢复计划。`)) return;
+        submit(false, grant);
       });
-    });
-    buttons.push(action);
-    controls.append(action);
+      buttons.push(duration, action);
+      controls.append(duration, action);
+    }
     parent.append(controls);
   }
 
@@ -757,8 +791,12 @@
         channels.find(channel => channel.group?.models.includes(model));
       const available = testChannel && route?.quality_status !== "unavailable";
       const judgment = route?.quality_status;
-      const [label, tone] = judgment === "paused" ? ["无过关渠道", "warn"] :
+      const pausedByFingerprint = qualitySettings?.fingerprint_enabled && channels.some(channel =>
+        channel.status === "available" && channel.fingerprint_avoiding && !channel.fingerprint_override_until);
+      const [label, tone] = judgment === "paused" ? [pausedByFingerprint ? "质量暂停" : "无过关渠道", "warn"] :
         judgment === "override" ? ["临时放行中", "warn"] :
+        judgment === "fallback_single" ? ["单项异常兜底", "warn"] :
+        judgment === "fallback_double" ? ["双重异常兜底", "warn"] :
         !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
         judgment === "fail" ? ["复测不过关", "warn"] : ["未评审", "pending"];
       const tr = element("tr");
@@ -769,7 +807,7 @@
       const status = element("td");
       status.append(element("span", "route-tag " + tone, label));
       if (judgment === "paused") status.append(element("small", "", "已暂停，请复测、修改路由或临时放行"));
-      else if (judgment === "override") status.append(element("small", "", "评审不过关，应急转发中"));
+      else if (judgment === "override") status.append(element("small", "", "质量限制已放行，应急转发中"));
       else if (available && judgment !== "pass") status.append(element("small", "", "仍在转发，请复测"));
       if (selected && selected !== primary) status.append(element("small", "", `当前使用渠道 ${selected.position}`));
       const actions = element("div", "route-actions");
@@ -797,27 +835,49 @@
       channels.forEach((channel, index) => {
         const item = element("div", "route-channel-line");
         const name = channel.group?.name || channel.known?.name || `分组 #${channel.group_id}`;
-        const station = channel.group ? stations.find(site => site.id === channel.group.station_id)?.name : channel.known?.station || "—";
-        item.append(element("b", "route-channel-position", String(index + 1)), element("span", "", `${station} / ${name}`));
+        const station = channel.station_name || channel.group?.station || channel.known?.station || "—";
+        const label = `${station} / ${name} / ${model}`;
+        const target = { station_id: channel.station_id, group_id: channel.group_id, model };
+        const title = element("div");
+        title.append(element("b", "route-channel-position", `${index + 1}. ${station} / ${name}`));
         if (channel.status === "frozen") {
           const until = channel.frozen_until ? `，恢复 ${clock(Date.parse(channel.frozen_until))}` : "";
-          item.append(element("small", "route-channel-frozen", `临时冻结${channel.freeze_reason ? ` · ${routeFailureLabels[channel.freeze_reason] || channel.freeze_reason}` : ""}${until}`));
-        } else {
-          const review = channel.judgment === "pass" ? "过关" : channel.judgment === "fail" ? "不过关" : "未评审";
-          const detail = channel.status === "available" ? `可用 · ${review}` :
-            channel.status === "egress_unavailable" ? "出口不可用" : channel.status === "unavailable" ? "不可用" : "状态未知";
-          item.append(element("small", channel.judgment === "fail" ? "route-channel-frozen" : "route-channel-available", detail));
+          title.append(element("small", "route-channel-frozen", `临时冻结${channel.freeze_reason ? ` · ${routeFailureLabels[channel.freeze_reason] || channel.freeze_reason}` : ""}${until}`));
+        } else if (channel.status !== "available") {
+          title.append(element("small", "route-channel-frozen", channel.status === "egress_unavailable" ? "出口不可用" : "不可用"));
         }
-        renderQualityOverride(channels.length === 1 ? status : item, model, channel, buttons);
-        renderRecovery(channels.length === 1 ? status : item, model, channel, buttons, channels.length > 1);
+        const review = channel.judgment === "pass" ? "过关" : channel.judgment === "fail" ? "不过关" : "未评审";
+        const manual = element("div", channel.judgment === "fail" ? "route-channel-frozen" : "", `人工：${review}`);
+        const fp = channel.fingerprint_status || (channel.fingerprint_avoiding ? "避让中" : "无避让记录");
+        const disabled = channel.fingerprint_avoiding && !qualitySettings?.fingerprint_enabled;
+        const fingerprint = element("div", channel.fingerprint_avoiding ? "route-channel-frozen" : "", `指纹：${fp}${disabled ? "（开关已关，不生效）" : ""}`);
+        const impact = element("div", "", channel.impact || "—");
+        const evidence = element("div", "route-channel-actions");
+        if (channel.station_id) {
+          const work = routeButton("作品与复测", label, trigger => openWorkspaceDetection(target, trigger, "模型与接入"));
+          const run = channel.fingerprint_run_id || channel.fingerprint_last_run_id;
+          const history = routeButton(run ? `指纹证据 #${run}` : "指纹历史", label, () => openWorkspaceFingerprint({
+            history: { group_id: channel.group_id, model, ...(run ? { before_id: run + 1 } : {}) },
+          }));
+          buttons.push(work, history);
+          evidence.append(work, history);
+          if (channel.status === "available") {
+            const test = routeButton("指纹检测", label, () => openWorkspaceFingerprint({ target }));
+            buttons.push(test);
+            evidence.append(test);
+          }
+        }
+        item.append(title, manual, fingerprint, impact, evidence);
+        renderQualityOverride(item, model, channel, buttons);
+        renderRecovery(item, model, channel, buttons, channels.length > 1);
         channelDetails.append(item);
       });
-      if (channels.length > 1 || channels.some(channel => channel.status === "frozen")) routeCell.append(channelDetails);
       const routeLabels = ["模型", "中转站", "分组", "状态", "站点出口", "操作"];
       const routeCells = [element("td", "mono", model), element("td", "", saved?.station || "—"),
         routeCell, status, outlet, cell];
       routeCells.forEach((routeCell, index) => routeCell.setAttribute("data-label", routeLabels[index]));
       cell.append(actions);
+      if (route?.channels?.length) cell.append(channelDetails);
       tr.append(...routeCells);
       models.append(tr);
       routeRows.set(model, { tr, buttons, retest, channels: ids, label: channels.map(channel => `${channel.group?.station || channel.known?.station || "—"} / ${channel.group?.name || channel.known?.name || `分组 #${channel.group_id}`}`).join("，") });
@@ -991,7 +1051,7 @@
       row.append(moveUp, moveDown, remove);
       routeDraftList.append(row);
     });
-    routeSave.disabled = writing || (!channelsChanged() && !(draftChannels.length === 0 && selectedGroup));
+    routeSave.disabled = writing || (!channelsChanged() && !(draftChannels.length <= 1 && selectedGroup && !draftChannels.includes(selectedGroup)));
     routeAddChannel.disabled = writing || !selectedGroup || draftChannels.includes(selectedGroup);
   }
 
@@ -1037,6 +1097,13 @@
         if (targetModel === model) targetModel = "";
         setMessage(relayMessage, `已删除 ${model} 的路由。`);
       } else {
+        if (qualitySettings) {
+          const { avoiding } = await request(routesPath, { model, channels: saveChannels, preview: true });
+          if (avoiding?.length) {
+            const affected = saveChannels.filter(id => avoiding.includes(id)).map(routeGroupLabel);
+            if (!window.confirm(`${model} 的以下渠道存在指纹避让记录：${affected.join("、")}。保存不会解除避让，实际转发取决于开关和策略。继续保存？`)) return;
+          }
+        }
         const payload = saveChannels.length === 1 ? { model, group_id: saveChannels[0] } : { model, channels: saveChannels };
         await request(routesPath, payload);
         settings.routes[model] = saveChannels[0];
@@ -1453,5 +1520,7 @@
   copyField("codex-base-copy", baseURL, "接入地址");
   showKey();
   byId("workspace-nav").hidden = false;
-  showWorkspacePage("overview");
+  const batch = /^#fingerprint=([a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})$/i.exec(window.location.hash);
+  if (batch) openWorkspaceFingerprint({ history: { batch_id: batch[1] } });
+  else showWorkspacePage("overview");
 }

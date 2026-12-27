@@ -8,6 +8,12 @@
     first: "首次使用", expired: "检测过期", count: "请求量达标", recovery: "恢复检测", manual: "手动检测",
     auto_failed: "自动任务最终失败", manual_failed: "手动检测失败", quality_paused: "因质量暂停转发",
     recovery_exhausted: "恢复额度耗尽",
+    fingerprint_avoided: "已触发避让", fingerprint_recovered: "自动恢复成功",
+    fingerprint_exhausted: "恢复计划额度耗尽", fingerprint_budget: "每日自动检测额度不足",
+    fingerprint_unsupported: "特征库不再收录该模型，恢复已暂停", fingerprint_released: "已人工解除避让",
+    fingerprint_paused: "严格模式已暂停转发",
+    fingerprint_fallback: "优先模式使用异常渠道兜底",
+    fingerprint_grant_expired: "渠道临时放行已到期",
   };
   let queue = Promise.resolve();
 
@@ -72,7 +78,7 @@
 
   chrome.runtime.onMessageExternal.addListener((message, sender, reply) => {
     if (message?.type !== channel || !sender.url) return false;
-    const url = sender.url.replace(/#notification=[1-9]\d*$/, "");
+    const url = sender.url.replace(/#(?:notification=[1-9]\d*|fingerprint=[\da-fA-F]{8}-(?:[\da-fA-F]{4}-){3}[\da-fA-F]{12})$/, "");
     if (!validWorkspace({ ...sender, url })) return false;
     serialize(() => handle(url, message)).then(reply, () => reply({ ok: false }));
     return true;
@@ -97,12 +103,13 @@
     for (const item of page.items) {
       if (!Object.hasOwn(labels, item.event)) continue;
       if (await foreground() || !await allowed()) return;
-      const review = item.result === "success";
+      const title = item.event.startsWith("fingerprint_") ? "模型指纹 · 避让与恢复" :
+        item.result === "success" ? "鹈鹕作品待评审" : "检测异常";
       const result = item.result === "fail" ? "仍不过关" : item.result === "timeout" ? "生成超时" : "生成失败";
       const detail = item.event === "recovery_exhausted" ? " · " + result : "";
       await chrome.notifications.create(state.binding + ":" + item.id, {
         type: "basic", iconUrl,
-        title: review ? "RelayGauge · 鹈鹕作品待评审" : "RelayGauge · 检测异常",
+        title: "RelayGauge · " + title,
         message: labels[item.event] + detail + (item.round === 2 ? " · 再次提醒" : "") + "，点击前往工作台处理。",
       }).catch(() => {});
     }

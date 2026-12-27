@@ -97,6 +97,24 @@ func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
 
 func (item *notification) classify(automatic bool, trigger string) {
 	item.Link = "/#notification=" + strconv.FormatInt(item.ID, 10)
+	if fingerprintNotificationTitles[item.Kind] != "" {
+		item.Event = item.Kind
+		if item.Kind == "fingerprint_fallback" && item.Run.ID < 0 {
+			item.JudgedRunID = -item.Run.ID
+			item.Run.ID = 0
+		}
+		if item.Kind == "fingerprint_grant_expired" {
+			item.Run.ID = 0
+		}
+		if item.Kind == "fingerprint_budget" {
+			item.Run = runView{} // The Shanghai day key is not a run ID.
+		}
+		return
+	}
+	item.Run.Status = item.Result
+	if item.Result == "fail" {
+		item.Run.Status = "success"
+	}
 	item.Round = 1
 	if item.Kind == "review_reminder" {
 		item.Round = 2

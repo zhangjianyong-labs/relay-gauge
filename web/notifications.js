@@ -1,5 +1,17 @@
 "use strict";
 
+const fingerprintNotificationTitles = {
+  fingerprint_avoided: "模型指纹 · 已触发避让",
+  fingerprint_recovered: "模型指纹 · 自动恢复成功",
+  fingerprint_exhausted: "模型指纹 · 恢复计划额度耗尽",
+  fingerprint_budget: "模型指纹 · 每日自动检测额度不足",
+  fingerprint_unsupported: "模型指纹 · 特征库不再收录该模型，恢复已暂停",
+  fingerprint_released: "模型指纹 · 已人工解除避让",
+  fingerprint_paused: "模型指纹 · 严格模式已暂停转发",
+  fingerprint_fallback: "模型指纹 · 优先模式使用异常渠道兜底",
+  fingerprint_grant_expired: "模型指纹 · 渠道临时放行已到期",
+};
+
 {
   const root = byId("notifications");
   const bell = byId("notification-bell");
@@ -71,6 +83,14 @@
     bell.focus({ preventScroll: true });
     if (!item.read) void markRead(item.id);
     const run = item.run;
+    if (Object.hasOwn(fingerprintNotificationTitles, item.event)) {
+      openWorkspaceFingerprint({ recovery: item.event === "fingerprint_budget" ? {} : {
+        station_id: run.station_id, group_id: run.group_id, model: run.model,
+        origin_run_id: item.event === "fingerprint_grant_expired" ? item.origin_run_id || 0 : run.id,
+        judged_run_id: ["fingerprint_fallback", "fingerprint_grant_expired"].includes(item.event) ? item.judged_run_id : 0,
+      } });
+      return;
+    }
     if (item.event === "quality_paused" || item.event === "recovery_exhausted") {
       openWorkspaceRoute(run.model);
       return;
@@ -86,9 +106,17 @@
     const run = item.run;
     const button = element("button", "notification-item");
     button.type = "button";
-    button.dataset.status = item.result === "fail" ? "error" : run.status;
     button.dataset.unread = String(!item.read);
+    button.addEventListener("click", () => void openItem(item));
     const details = [dateLabel(item.created_ms)];
+    if (Object.hasOwn(fingerprintNotificationTitles, item.event)) {
+      button.dataset.status = item.result === "resolved" ? "success" : "error";
+      const target = item.event === "fingerprint_budget" ? "当日合并提醒 · 上海时间" : runTitle(run) + " · " + run.model;
+      button.append(element("strong", "", fingerprintNotificationTitles[item.event]),
+        element("span", "", target), element("small", "", details[0] + " · 查看避让与恢复"));
+      return button;
+    }
+    button.dataset.status = item.result === "fail" ? "error" : run.status;
     if (pelicanReasons[item.event]) details.push(pelicanReasons[item.event]);
     if (item.round === 2) details.push("再次提醒");
     if (Number.isFinite(item.duration_ms)) details.push("耗时 " + durationLabel(item.duration_ms));
@@ -104,7 +132,6 @@
     button.append(element("strong", "", title),
       element("span", "", runTitle(run) + " · " + run.model),
       element("small", "", details.join(" · ")));
-    button.addEventListener("click", () => void openItem(item));
     return button;
   }
 
@@ -237,6 +264,7 @@
     ...pelicanTriggers,
     auto_failed: "自动任务最终失败或超时", quality_paused: "因质量暂停转发", recovery_exhausted: "恢复额度耗尽",
     manual: "手动检测成功", manual_failed: "手动检测失败或超时",
+    ...fingerprintNotificationTitles,
   };
 
   function checkbox(name, title, checked) {

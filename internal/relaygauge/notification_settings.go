@@ -58,7 +58,9 @@ func (s *store) saveNotificationSubscription(channel string, sub notificationSub
 		return validationError("通知渠道无效。")
 	}
 	for index, event := range sub.Events {
-		if slices.Contains(sub.Events[:index], event) || (!slices.Contains(defaultNotificationEvents, event) && event != "manual" && event != "manual_failed") {
+		known := slices.Contains(defaultNotificationEvents, event) || event == "manual" ||
+			event == "manual_failed" || fingerprintNotificationTitles[event] != ""
+		if !known || slices.Contains(sub.Events[:index], event) {
 			return validationError("通知事件无效或重复。")
 		}
 	}

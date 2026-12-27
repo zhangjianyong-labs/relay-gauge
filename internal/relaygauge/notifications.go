@@ -28,17 +28,19 @@ type notificationSummary struct {
 }
 
 type notification struct {
-	ID       int64   `json:"id"`
-	Kind     string  `json:"kind"`
-	Created  int64   `json:"created_ms"`
-	Read     bool    `json:"read"`
-	Pending  bool    `json:"pending"`
-	Event    string  `json:"event"`
-	Round    int     `json:"round"`
-	Result   string  `json:"result"`
-	Link     string  `json:"link"`
-	Run      runView `json:"run"`
-	Duration *int64  `json:"duration_ms"`
+	ID          int64   `json:"id"`
+	Kind        string  `json:"kind"`
+	Created     int64   `json:"created_ms"`
+	Read        bool    `json:"read"`
+	Pending     bool    `json:"pending"`
+	Event       string  `json:"event"`
+	Round       int     `json:"round"`
+	Result      string  `json:"result"`
+	Link        string  `json:"link"`
+	Run         runView `json:"run"`
+	OriginRunID int64   `json:"origin_run_id,omitempty"`
+	JudgedRunID int64   `json:"judged_run_id,omitempty"`
+	Duration    *int64  `json:"duration_ms"`
 }
 
 type notificationPage struct {
@@ -54,7 +56,7 @@ type notificationStore interface {
 
 const notificationSummarySQL = `SELECT (SELECT COALESCE(MAX(id),0) FROM workspace_notifications) AS latest,
 			COUNT(*) AS unread,(SELECT COUNT(judgment) FROM run_detection) AS judged FROM workspace_notifications n
-			LEFT JOIN run_detection d ON d.run_id=n.source_id
+			LEFT JOIN run_detection d ON n.outcome='success' AND d.run_id=n.source_id
 			WHERE n.read_at IS NULL AND (n.outcome<>'success' OR d.judgment IS NULL)`
 
 func (s *store) notificationSummary() (notificationSummary, error) {
@@ -111,14 +113,14 @@ func stillPending(ctx context.Context, tx *sql.Tx, item notification) (bool, err
 	var pending bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_notifications n
 		JOIN (`+latestWorks+`) latest ON latest.id=n.source_id
-		LEFT JOIN run_detection d ON d.run_id=n.source_id WHERE n.id=? AND `+pendingWork+`)`, item.ID).Scan(&pending)
+		LEFT JOIN run_detection d ON n.outcome='success' AND d.run_id=n.source_id WHERE n.id=? AND `+pendingWork+`)`, item.ID).Scan(&pending)
 	return pending, err
 }
 
 var notificationViews = map[string]string{
 	"":           `(n.outcome='success' AND d.judgment IS NULL OR n.outcome<>'success' AND n.read_at IS NULL)`,
 	"pending":    pendingWork + ` AND (n.kind='review_reminder' OR NOT EXISTS(SELECT 1 FROM workspace_notifications reminder WHERE reminder.kind='review_reminder' AND reminder.source_id=n.source_id))`,
-	"exceptions": `n.outcome<>'success'`,
+	"exceptions": `n.outcome NOT IN ('success','resolved')`,
 	"all":        `TRUE`,
 }
 
@@ -141,17 +143,20 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT n.id,n.kind,CAST(UNIX_TIMESTAMP(n.created_at)*1000 AS SIGNED),
 			n.read_at IS NOT NULL OR (n.outcome='success' AND d.judgment IS NOT NULL),
-			n.source_id,n.outcome,r.station_id,COALESCE(r.station_name,''),g.group_id,COALESCE(g.group_name,''),
-			COALESCE(g.multiplier,0),r.model,r.created_at,d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
-			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons
-			FROM workspace_notifications n JOIN runs r ON r.id=n.source_id
-			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
+			n.source_id,n.outcome,COALESCE(f.station_id,r.station_id),COALESCE(f.station_name,r.station_name,''),
+			COALESCE(f.group_id,g.group_id),COALESCE(f.group_name,g.group_name,''),
+			COALESCE(g.multiplier,0),COALESCE(f.model,r.model),COALESCE(r.created_at,''),d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
+			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons,COALESCE(grant_source.judged_run_id,0),COALESCE(grant_source.fingerprint_run_id,0)
+			FROM workspace_notifications n LEFT JOIN model_fingerprint_notifications f ON f.notification_id=n.id
+ LEFT JOIN codex_quality_grant_evidence grant_source ON n.kind='fingerprint_grant_expired' AND grant_source.expiry_key=n.source_id
+			LEFT JOIN runs r ON f.notification_id IS NULL AND r.id=n.source_id
+			LEFT JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
 			LEFT JOIN (`+latestWorks+`) latest ON latest.id=r.id
 			LEFT JOIN run_request_details details ON details.run_id=r.id
 			LEFT JOIN notification_triggers tr ON tr.run_id=r.id
 			LEFT JOIN notification_trigger_sets merged ON merged.run_id=r.id
 			LEFT JOIN run_generation_metrics m ON m.run_id=r.id
-			WHERE `+notificationViews[view]+` AND `+order+" LIMIT ?", cursor, notificationPageSize+1)
+			WHERE (f.notification_id IS NOT NULL OR g.run_id IS NOT NULL) AND `+notificationViews[view]+` AND `+order+" LIMIT ?", cursor, notificationPageSize+1)
 		if err != nil {
 			return err
 		}
@@ -168,7 +173,7 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			r := &item.Run
 			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &item.Result,
 				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &item.Duration, &failure,
-				&item.Pending, &automatic, &trigger, &reasons); err != nil {
+				&item.Pending, &automatic, &trigger, &reasons, &item.JudgedRunID, &item.OriginRunID); err != nil {
 				return err
 			}
 			if reasons != nil {
@@ -177,11 +182,7 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 				}
 			}
 			item.classify(automatic, trigger)
-			r.Status = item.Result
-			if item.Result == "fail" {
-				r.Status = "success"
-			}
-			if r.Status != "success" {
+			if r.Status != "" && r.Status != "success" {
 				// Never copy upstream error text into the global feed.
 				reason := notificationFailureReasons[failure]
 				if reason == "" {
