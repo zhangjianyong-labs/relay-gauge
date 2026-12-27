@@ -415,6 +415,48 @@ func TestResponsesUsesStationTransportSnapshot(t *testing.T) {
 	}
 }
 
+func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
+	var records []responses.RequestRecord
+	var lookups, checks int
+	upstream := responses.Upstream{
+		GroupID: 7, RoutePosition: 2, RouteSwitched: true, EgressMode: "direct",
+		RouteReason:      `{"version":1,"status":"fallback_single","selected_group_id":7,"fingerprint_basis_group_id":7}`,
+		BaseURL:          "https://alternate.example/v1",
+		EndpointSnapshot: responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
+		BeforeSend: func(context.Context) error {
+			checks++
+			if len(records) != 2 || records[1].WriteStep() != responses.RouteAfterAcceptance {
+				t.Fatal("send check ran before the route was recorded")
+			}
+			return responses.ErrUnavailable
+		},
+	}
+	proxy := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		lookups++
+		return upstream, nil
+	}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("sent a request after endpoint rejection")
+		return nil, nil
+	}))
+	proxy.SetRecorder(func(record responses.RequestRecord) error {
+		records = append(records, record)
+		return nil
+	})
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, responsesRequest(t.Context(), `{"model":"gpt-5"}`))
+	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || len(records) != 3 {
+		t.Fatalf("HTTP %d, lookups=%d checks=%d records=%d", w.Code, lookups, checks, len(records))
+	}
+	for _, r := range records[1:] {
+		if r.GroupID != upstream.GroupID || r.RouteReason != upstream.RouteReason || r.EndpointSnapshot != upstream.EndpointSnapshot || r.EndpointURL != upstream.BaseURL {
+			t.Fatal("lost the selected quality decision or endpoint snapshot")
+		}
+	}
+	if final := records[2]; final.WriteStep() != responses.FinishAfterRoute || final.Status != "error" || final.RetryAttempt != 0 {
+		t.Fatal("rejected selection must finish without an upstream attempt")
+	}
+}
+
 func TestResponsesRecordingTerminalStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name, stream, status, reason, effort string

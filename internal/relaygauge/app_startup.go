@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +20,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"relaygauge/internal/dbtraffic"
+	"relaygauge/internal/dubiaspackage"
 	"relaygauge/internal/logging"
 	"relaygauge/internal/responses"
 )
@@ -240,49 +240,30 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	return cause
 }
 
-func configureFingerprintRunner(store *store) {
-	path := strings.TrimSpace(os.Getenv("RELAYGAUGE_FINGERPRINT_RELEASES"))
-	if path == "" {
-		return
+func warnLegacyFingerprintConfig() {
+	if _, set := os.LookupEnv("RELAYGAUGE_FINGERPRINT_RELEASES"); set {
+		slog.Warn("已忽略 RELAYGAUGE_FINGERPRINT_RELEASES，请移除旧配置。特征库随应用升级或回退。", "event", "fingerprint.catalog_ignored")
 	}
-	var catalog struct {
-		Nodes    []string `json:"nodes"`
-		Packages []struct {
-			Version   string `json:"version"`
-			Directory string `json:"directory"`
-			Digest    string `json:"digest"`
-			Reviewed  bool   `json:"reviewed"`
-			Replayed  bool   `json:"replayed"`
-		} `json:"packages"`
+}
+
+func configureFingerprintRunner(s *store) func() {
+	warnLegacyFingerprintConfig()
+	// Register even when extraction or the isolated self-test fails. Other nodes
+	// must not mistake a failed upgrade for a smaller, healthy cluster.
+	if err := s.registerFingerprintNode(); err != nil {
+		slog.Warn("fingerprint.node_registration_failed", "event", "fingerprint.node_registration_failed")
+		return func() {}
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &catalog) != nil {
-		slog.Warn("fingerprint.catalog_invalid", "event", "fingerprint.catalog_invalid")
-		return
-	}
-	slices.Sort(catalog.Nodes)
-	if !slices.Contains(catalog.Nodes, store.nodeID) {
-		return
-	}
-	for index, node := range catalog.Nodes {
-		if len(node) > 32 || !fingerprintVersion.MatchString(node) || index > 0 && node == catalog.Nodes[index-1] {
-			return
+	dir, cleanup, err := dubiaspackage.ExtractBuiltin()
+	if err == nil {
+		err = s.verifyFingerprintBuiltin(fingerprintPackage{Directory: dir, Version: dubiaspackage.BuiltinVersion, Digest: dubiaspackage.BuiltinDigest})
+		if err == nil {
+			return cleanup
 		}
+		cleanup()
 	}
-	packages := make(map[string]fingerprintPackage)
-	for _, item := range catalog.Packages {
-		if _, exists := packages[item.Version]; exists {
-			return
-		}
-		if !item.Reviewed || !item.Replayed || !fingerprintVersion.MatchString(item.Version) || !filepath.IsAbs(item.Directory) {
-			continue
-		}
-		packages[item.Version] = fingerprintPackage{Version: item.Version, Digest: strings.ToLower(item.Digest), Directory: item.Directory}
-	}
-	store.queueMu.Lock()
-	defer store.queueMu.Unlock()
-	store.fingerprintPackages = packages
-	store.fingerprintNodes = strings.Join(catalog.Nodes, ",")
+	slog.Warn("fingerprint.builtin_unavailable", "event", "fingerprint.builtin_unavailable")
+	return func() {}
 }
 
 // Serialize admission with shutdown so no Add can race the final Wait.

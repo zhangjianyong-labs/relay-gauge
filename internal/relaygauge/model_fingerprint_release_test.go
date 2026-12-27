@@ -142,12 +142,12 @@ func TestFingerprintReleaseVerificationAllowsCancelMySQL(t *testing.T) {
 	pkg := releaseFixture(t, "held")
 	gate := filepath.Join(t.TempDir(), "verify")
 	pkg.Directory = gate
-	configureReleases(t, owner, pkg)
+	registerFingerprintNodes(t, owner)
 	if err := os.WriteFile(gate, []byte("hold"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	checked := make(chan error, 1)
-	go func() { checked <- owner.switchFingerprintPackage(pkg) }()
+	go func() { checked <- owner.verifyFingerprintBuiltin(pkg) }()
 	for {
 		if _, err := os.Stat(gate + ".started"); err == nil {
 			break
@@ -174,103 +174,168 @@ func TestFingerprintReleaseVerificationAllowsCancelMySQL(t *testing.T) {
 	}
 }
 
-func TestFingerprintInvalidCatalogEvent(t *testing.T) {
+func TestFingerprintLegacyCatalogIgnored(t *testing.T) {
 	var output bytes.Buffer
 	previous := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 	t.Setenv("RELAYGAUGE_FINGERPRINT_RELEASES", filepath.Join(t.TempDir(), "private-fixture"))
-	configureFingerprintRunner(&store{})
+	warnLegacyFingerprintConfig()
 	var record map[string]any
-	if json.Unmarshal(output.Bytes(), &record) != nil || record["event"] != "fingerprint.catalog_invalid" || strings.Contains(output.String(), "private-fixture") {
-		t.Fatal("invalid catalog requires a stable, sanitized event")
+	if json.Unmarshal(output.Bytes(), &record) != nil || record["event"] != "fingerprint.catalog_ignored" || strings.Contains(output.String(), "private-fixture") {
+		t.Fatal("legacy catalog requires a stable, sanitized event")
 	}
 }
 
-func writeFingerprintCatalog(t *testing.T, nodes []string, packages ...fingerprintPackage) string {
+func registerFingerprintNodes(t *testing.T, entries ...*store) {
 	t.Helper()
-	var items []map[string]any
-	for _, pkg := range packages {
-		items = append(items, map[string]any{"version": pkg.Version, "directory": pkg.Directory, "digest": pkg.Digest, "reviewed": true, "replayed": true})
+	for _, entry := range entries {
+		if err := entry.registerFingerprintNode(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	path := filepath.Join(t.TempDir(), "catalog.json")
-	data, err := json.Marshal(map[string]any{"nodes": nodes, "packages": items})
+}
+
+func builtinFingerprintFixture(t *testing.T) fingerprintPackage {
+	t.Helper()
+	dir, cleanup, err := dubiaspackage.ExtractBuiltin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
+	t.Cleanup(cleanup)
+	// Use the actual CLI for the full detector. A race-instrumented test binary
+	// can exceed the 5s subprocess budget even after writing the correct digest.
+	return fingerprintPackage{
+		Directory: dir, Version: dubiaspackage.BuiltinVersion, Digest: dubiaspackage.BuiltinDigest,
+		executable: currentWorkbench(t),
 	}
-	return path
 }
 
-func configureReleases(t *testing.T, entry *store, packages ...fingerprintPackage) {
+func TestFingerprintBuiltinIndependentVerification(t *testing.T) {
+	pkg := builtinFingerprintFixture(t)
+	verified, err := verifyFingerprintRelease(t.Context(), pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !verified.Calibrated || len(verified.Candidates) != dubiaspackage.ExpectedCandidates {
+		t.Fatal("incomplete built-in catalog")
+	}
+	// Keep the full SDK self-test under the parent's race detector too, without
+	// conflating instrumentation overhead with the CLI's wall-clock contract.
+	if err := dubiaspackage.Verify(pkg.Directory, pkg.Digest, true); err != nil {
+		t.Fatal(err)
+	}
+	missing := pkg
+	missing.executable = filepath.Join(t.TempDir(), "missing")
+	if _, err := verifyFingerprintRelease(t.Context(), missing); err == nil {
+		t.Fatal("fell back to the test binary when the CLI was missing")
+	}
+	pkg.Digest = strings.Repeat("0", 64)
+	if _, err := verifyFingerprintRelease(t.Context(), pkg); err == nil {
+		t.Fatal("accepted a different trusted digest")
+	}
+}
+
+func verifyBuiltinFixture(t *testing.T, entry *store, pkg fingerprintPackage) {
 	t.Helper()
-	t.Setenv("RELAYGAUGE_FINGERPRINT_RELEASES", writeFingerprintCatalog(t, []string{"node-a", "node-b"}, packages...))
-	configureFingerprintRunner(entry)
+	if err := entry.verifyFingerprintBuiltin(pkg); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFingerprintReleaseAllNodesAndRollbackMySQL(t *testing.T) {
-	owner, peer, _ := testNodePair(t)
+	owner, peer, db := testNodePair(t)
 	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
-	for _, entry := range []*store{owner, peer} {
-		configureReleases(t, entry, first, second)
+	// The old cluster membership survives migration; old votes cannot count.
+	if _, err := db.Exec(`INSERT INTO model_fingerprint_active_nodes(node_id,instance_id) VALUES (?,?)`, peer.nodeID, peer.instanceID); err != nil {
+		t.Fatal(err)
 	}
-	if releaseRequest(t, owner, releaseAction(first), 200).Enabled {
-		t.Fatal("partial readiness enabled release")
+	registerFingerprintNodes(t, owner)
+	verifyBuiltinFixture(t, owner, first)
+	if got := releaseRequest(t, owner, "", 200); got.Enabled || got.Required != 2 || got.Ready != 1 {
+		t.Fatal("unverified peer counted")
 	}
-	if !releaseRequest(t, peer, releaseAction(first), 200).Enabled || !owner.fingerprintAvailable() {
-		t.Fatal("all nodes should serve first release")
+	registerFingerprintNodes(t, peer)
+	mismatch := releaseFixture(t, "other-content")
+	mismatch.Version = first.Version
+	verifyBuiltinFixture(t, peer, mismatch)
+	if peer.fingerprintAvailable() || owner.fingerprintAvailable() {
+		t.Fatal("same version with different content accepted")
 	}
-	if got := releaseRequest(t, owner, releaseAction(second), 200); got.Version != "v1" || !got.Enabled {
-		t.Fatal("partial preparation replaced active release")
+	registerFingerprintNodes(t, peer)
+	verifyBuiltinFixture(t, peer, first)
+	if !peer.fingerprintAvailable() || !owner.fingerprintAvailable() {
+		t.Fatal("unanimous release not enabled")
 	}
-	if got := releaseRequest(t, peer, releaseAction(second), 200); got.Version != "v2" || !got.Enabled {
-		t.Fatal("second release not activated")
+	for _, pkg := range []fingerprintPackage{second, first} {
+		registerFingerprintNodes(t, owner)
+		if peer.fingerprintAvailable() {
+			t.Fatal("unverified replacement allowed new work")
+		}
+		verifyBuiltinFixture(t, owner, pkg)
+		if peer.fingerprintAvailable() || owner.fingerprintAvailable() {
+			t.Fatal("mixed deployment allowed new work")
+		}
+		registerFingerprintNodes(t, peer)
+		verifyBuiltinFixture(t, peer, pkg)
+		if got := releaseRequest(t, owner, "", 200); !got.Enabled || got.Version != pkg.Version || got.Ready != 2 || len(got.Models) != 89 {
+			t.Fatal("restart did not restore consensus")
+		}
 	}
-	if got := releaseRequest(t, peer, `{"action":"rollback"}`, 200); got.Version != "v2" {
-		t.Fatal("rollback reused stale votes")
+	releaseRequest(t, owner, `{"action":"activate","version":"v2"}`, 400)
+	releaseRequest(t, owner, `{"action":"rollback"}`, 400)
+	releaseRequest(t, owner, `{"action":"disable"}`, 200)
+	registerFingerprintNodes(t, owner)
+	verifyBuiltinFixture(t, owner, first)
+	if peer.fingerprintAvailable() {
+		t.Fatal("restart undid emergency stop")
 	}
-	if got := releaseRequest(t, owner, `{"action":"rollback"}`, 200); got.Version != "v1" || !got.Enabled {
-		t.Fatal("rollback failed")
-	}
-	if releaseRequest(t, peer, `{"action":"revoke","version":"v1"}`, 200).Enabled {
-		t.Fatal("revoked release still available")
-	}
-	releaseRequest(t, peer, `{"action":"rollback"}`, 200)
-	if got := releaseRequest(t, owner, `{"action":"rollback"}`, 200); got.Version != "v2" || !got.Enabled {
-		t.Fatal("revocation lost last accepted version")
+	if !releaseRequest(t, peer, `{"action":"resume"}`, 200).Enabled {
+		t.Fatal("resume failed")
 	}
 	peer.close()
-	if got := releaseRequest(t, owner, `{"action":"disable"}`, 200); got.Enabled {
-		t.Fatal("disable failed")
-	}
-	if got := releaseRequest(t, owner, releaseAction(second), 200); got.Enabled {
-		t.Fatal("offline node counted as ready")
+	if got := releaseRequest(t, owner, "", 200); got.Enabled || got.Ready != 1 || got.Required != 2 {
+		t.Fatal("offline node dropped from membership")
 	}
 }
 
 func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
 	owner, peer, _ := testNodePair(t)
 	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
-	for _, entry := range []*store{owner, peer} {
-		configureReleases(t, entry, first, second)
-		releaseRequest(t, entry, releaseAction(first), 200)
-	}
-	for _, entry := range []*store{owner, peer} {
-		releaseRequest(t, entry, releaseAction(second), 200)
+	for _, pkg := range []fingerprintPackage{first, second} {
+		registerFingerprintNodes(t, owner, peer)
+		verifyBuiltinFixture(t, owner, pkg)
+		verifyBuiltinFixture(t, peer, pkg)
 	}
 	releaseRequest(t, owner, `{"action":"revoke","version":"v1"}`, 200)
-	releaseRequest(t, peer, `{"action":"rollback"}`, 400)
-	releaseRequest(t, peer, releaseAction(first), 400)
 	if !owner.fingerprintAvailable() {
 		t.Fatal("revoking inactive release disabled current version")
 	}
+	// Each application has a distinct local copy, even with an identical digest.
+	otherCopy := releaseFixture(t, "v2")
+	registerFingerprintNodes(t, owner)
+	verifyBuiltinFixture(t, owner, otherCopy)
 	if err := os.Chmod(second.Directory, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if peer.fingerprintAvailable() {
 		t.Fatal("writable package advertised as ready")
+	}
+	if owner.fingerprintAvailable() {
+		t.Fatal("peer still accepted work after local integrity failure")
+	}
+	registerFingerprintNodes(t, peer)
+	verifyBuiltinFixture(t, peer, otherCopy)
+	if !owner.fingerprintAvailable() {
+		t.Fatal("verified restart failed to recover readiness")
+	}
+	for _, version := range []string{"v1", "renamed"} {
+		first.Version = version
+		registerFingerprintNodes(t, owner, peer)
+		verifyBuiltinFixture(t, owner, first)
+		if peer.verifyFingerprintBuiltin(first) == nil || owner.fingerprintAvailable() {
+			t.Fatal("accepted revoked content")
+		}
 	}
 }
 
@@ -317,10 +382,11 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 	for _, event := range []string{"tamper", "revoke", "disable", "switch", "unavailable", "rotate", "missing"} {
 		t.Run(event, func(t *testing.T) {
 			owner, peer, db := testNodePair(t)
+			singleFingerprintSlot(t, db)
 			first, second := releaseFixture(t, "first"), releaseFixture(t, "second")
 			for _, entry := range []*store{owner, peer} {
-				configureReleases(t, entry, first, second)
-				releaseRequest(t, entry, releaseAction(first), 200)
+				registerFingerprintNodes(t, entry)
+				verifyBuiltinFixture(t, entry, first)
 			}
 			var calls atomic.Int32
 			started, release := make(chan struct{}), make(chan struct{})
@@ -374,7 +440,8 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, entry := range []*store{owner, peer} {
-				releaseRequest(t, entry, releaseAction(second), 200)
+				registerFingerprintNodes(t, entry)
+				verifyBuiltinFixture(t, entry, second)
 			}
 			switch event {
 			case "unavailable":

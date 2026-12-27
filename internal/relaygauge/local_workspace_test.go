@@ -7,13 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	randv2 "math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -110,6 +113,7 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 	}
 	if mode == "accept" {
 		checkLocalModelCatalog(t, db, key, client, bench.baseURL)
+		checkLocalFingerprintBatch(t, db, key, cfg.Target, run)
 		t.Run("QualityOverride", checkQualityOverrideBrowser)
 		t.Run("ServiceNodes", checkServiceNodeBrowser)
 	}
@@ -140,17 +144,7 @@ func checkLocalModelCatalog(t *testing.T, db *sql.DB, key []byte, client *http.C
 		t.Fatal(err)
 	}
 	station := saved.(stationView)
-	// Exercise the same local-only compatibility endpoint as an upgraded
-	// manual station, using the loopback upstream checked by the test harness.
-	endpoint := s.planEndpoint(t.Context(), legacyStation{ID: station.ID, Base: station.BaseURL}, station.BaseURL, false, false)
-	if endpoint.Status != "local" || !endpoint.Compatibility {
-		t.Fatal("模型目录夹具只能使用本地模拟上游")
-	}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		return s.saveStationEndpoint(ctx, tx, &endpoint)
-	}); err != nil {
-		t.Fatal(err)
-	}
+	saveLocalCompatibilityEndpoint(t, s, station)
 	body := fmt.Sprintf(`{"station_id":%d,"group_id":%d,"base_url":%q}`, station.ID, station.Groups[0].ID, station.BaseURL)
 	res, err := client.Post(base+"/api/models", "application/json", strings.NewReader(body))
 	if err != nil {
@@ -162,5 +156,185 @@ func checkLocalModelCatalog(t *testing.T, db *sql.DB, key []byte, client *http.C
 	}
 	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&out) != nil || len(out.Models) == 0 {
 		t.Fatalf("工作台未读取模拟上游模型目录: HTTP %d", res.StatusCode)
+	}
+}
+
+func saveLocalCompatibilityEndpoint(t *testing.T, s *store, station stationView) {
+	t.Helper()
+	// Exercise the same local-only compatibility endpoint as an upgraded
+	// manual station, using the loopback upstream checked by the test harness.
+	endpoint := s.planEndpoint(t.Context(), legacyStation{ID: station.ID, Base: station.BaseURL}, station.BaseURL, false, false)
+	if endpoint.Status != "local" || !endpoint.Compatibility {
+		t.Fatal("指纹和模型目录夹具只能使用本地模拟上游")
+	}
+	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return s.saveStationEndpoint(ctx, tx, &endpoint)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Exercise the actual workspace API and scorer, not a page.route replacement.
+func checkLocalFingerprintBatch(t *testing.T, db *sql.DB, key []byte, target databaseTarget, run func(string, ...string)) {
+	singleFingerprintSlot(t, db)
+	t.Helper()
+	upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 7)}
+	server := httptest.NewServer(upstream.serve(t))
+	defer server.Close()
+	s, err := connectStore(t.Context(), db, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.conn.Close()
+	saved, err := s.saveStation(StationInput{Name: "独立指纹验收", BaseURL: server.URL, Groups: []GroupInput{
+		{Name: "目录组", Model: "gpt-5-mini", Models: []string{"gpt-5-mini"}, APIKey: "fixture-key"},
+		{Name: "手填组", Model: "gpt-5-mini", APIKey: "fixture-key"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveLocalCompatibilityEndpoint(t, s, saved.(stationView))
+	// First target fails at question one. The second succeeds, as does the explicit retry.
+	upstream.steps <- fingerprintReply{question: 1, scenario: "http"}
+	for range 2 {
+		for i, count := range []int{296, 311, 327} {
+			upstream.steps <- fingerprintReply{question: i + 1, count: count, model: "gpt-5-mini"}
+		}
+	}
+	// Keep the existing batch coverage on the standalone binary. The second
+	// node shares its workspace and scorer but has a test-only relay transport.
+	peer, err := startTestStoreOnNode(t, db, target, key, "fingerprint-browser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer configureFingerprintRunner(peer)()
+	defer peer.close()
+	checkFlow := localFingerprintFlow(t, db, peer)
+	browser := httptest.NewServer(newHandler(peer, false))
+	defer browser.Close()
+	run("accept-fingerprint.py", strings.TrimPrefix(browser.URL, "http://127.0.0.1:"))
+	checkFlow()
+	if upstream.calls.Load() != 7 {
+		t.Fatal("unexpected manual batch request count")
+	}
+}
+
+// Fixed numeric samples for the pinned release. Only the loopback upstream is
+// scripted: the workbench executes the real scorer, policy and route selection.
+func localFingerprintNumbers(question int, matched bool) string {
+	seed, width := uint64(273), 160 // mimo-v2.6-pro
+	if matched {
+		seed, width = 278, 170 // gpt-4o
+	}
+	random := randv2.New(randv2.NewPCG(seed, uint64(question+1)))
+	var text strings.Builder
+	for i := range [...]int{296, 311, 327}[question] {
+		fmt.Fprintf(&text, "%d ", random.IntN(width)+1+(355-width)*(i%2))
+	}
+	return text.String()
+}
+
+func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) func() {
+	t.Helper()
+	var samples, works, business atomic.Int32
+	const endpoint = "https://fingerprint.fixture.example"
+	mockRecoveryGeneration(t, func(w http.ResponseWriter, r *http.Request) {
+		var in generationResponsesRequest
+		if r.Method != http.MethodPost || r.URL.String() != endpoint+"/v1/responses" || json.NewDecoder(r.Body).Decode(&in) != nil || in.Model != "gpt-4o" || !in.Stream {
+			t.Error("unexpected request to fingerprint flow fixture")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		primary := r.Header.Get("Authorization") == "Bearer fixture-primary"
+		if in.Input == "route-check" {
+			business.Add(1)
+			switch {
+			case primary:
+				writeGenerationStream(w, "fixture-first")
+			case r.Header.Get("Authorization") == "Bearer fixture-backup":
+				writeGenerationStream(w, "fixture-second")
+			default:
+				t.Error("unexpected business channel")
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+			return
+		}
+		if !primary {
+			t.Error("paid detection crossed groups")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if in.valid() {
+			works.Add(1)
+			writeGenerationStream(w, stubPreview)
+			return
+		}
+		n := int(samples.Add(1) - 1)
+		question := n % 3
+		content, _ := json.Marshal(in.Input)
+		prompt, _ := json.Marshal(fingerprintChallenges[question].Prompt)
+		if !strings.Contains(string(content), string(prompt)) || in.Reasoning["effort"] != "low" {
+			t.Errorf("unexpected fingerprint challenge at request %d", n+1)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Each viewport drives two mismatches followed by two matches.
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", localFingerprintNumbers(question, n/3%4 >= 2))
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","model":"gpt-4o","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":50,"total_tokens":150}}}`+"\n\n")
+	})
+	// Use the same approved first import as an active multi-endpoint workspace.
+	s.endpointCheck = func(_ context.Context, base string) error {
+		if base != endpoint+"/v1" {
+			return errRelayAddress
+		}
+		return nil
+	}
+	connection, err := s.saveRelayConnection(relayConnection{Provider: "newapi", PanelURL: endpoint,
+		BaseURL: endpoint + "/v1", Name: "指纹闭环验收", AccountID: "42", Session: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, err := s.reviewImport(t.Context(), connection, nil)
+	if err != nil || approval == nil {
+		t.Fatalf("缺少指纹验收端点确认：%v", err)
+	}
+	var targets []detectionTarget
+	for _, input := range []relayGroupInput{
+		{Name: "首选组", APIKey: "fixture-primary", Multiplier: 2, initial: approval},
+		{Name: "备用组", APIKey: "fixture-backup", Multiplier: 1},
+	} {
+		input.ConnectionID, input.Revision = connection.ID, connection.Revision
+		input.RemoteID, input.RemoteKeyID, input.StableID = input.Name, input.Name, true
+		input.Model, input.Models = "gpt-4o", []string{"gpt-4o"}
+		group, err := s.saveRelayGroup(t.Context(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if connection.StationID == 0 {
+			connection, err = s.loadRelayConnection(connection.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		targets = append(targets, detectionTarget{connection.StationID, group.ID, input.Model})
+	}
+	setPelicanTestRoutes(t, s, targets...)
+	for _, query := range []string{
+		`UPDATE codex_quality_settings SET policy='strict',needs_confirmation=0 WHERE id=1`,
+		`UPDATE auto_pelican_settings SET enabled=0 WHERE id=1`,
+		`UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE id=1`,
+	} {
+		if _, err := db.ExecContext(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-4o','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if samples.Load() != 24 || works.Load() != 1 || business.Load() != 5 {
+			t.Fatalf("unexpected loopback calls: samples=%d work=%d business=%d", samples.Load(), works.Load(), business.Load())
+		}
 	}
 }

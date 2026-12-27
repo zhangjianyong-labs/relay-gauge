@@ -3,6 +3,7 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -79,18 +80,39 @@ func (s *store) processReviewReminders(now time.Time) error {
 
 func (s *store) reminderTick() (time.Time, error) {
 	start := time.Now()
-	var delay sql.NullInt64
+	var review, manual, fingerprint sql.NullInt64
+	// Grant expiry is independent of the review reminder switch. Read all
+	// three relative deadlines together using the database clock.
 	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		return c.QueryRowContext(ctx, `SELECT IF(enabled,(SELECT MIN(generated_ms) FROM review_reminders)+interval_minutes*60000-CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),NULL) FROM review_reminder_settings WHERE id=1`).Scan(&delay)
+		return c.QueryRowContext(ctx, `SELECT IF(enabled,(SELECT MIN(generated_ms) FROM review_reminders)+interval_minutes*60000-CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),NULL),
+            TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(expires_at) FROM codex_quality_overrides)),
+            TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(expires_at) FROM codex_quality_fingerprint_overrides))
+            FROM review_reminder_settings WHERE id=1`).Scan(&review, &manual, &fingerprint)
 	})
-	if err != nil || !delay.Valid {
+	if err != nil {
 		return time.Time{}, err
 	}
-	if delay.Int64 > 0 {
-		return start.Add(time.Duration(delay.Int64) * time.Millisecond), nil
+	var next time.Time
+	if review.Valid {
+		if review.Int64 > 0 {
+			next = start.Add(time.Duration(review.Int64) * time.Millisecond)
+		} else if err = s.processReviewReminders(time.Time{}); err == nil {
+			next = time.Now()
+		}
 	}
-	if err := s.processReviewReminders(time.Time{}); err != nil {
-		return time.Time{}, err
+	var expires time.Time
+	for _, delay := range []sql.NullInt64{manual, fingerprint} {
+		if delay.Valid {
+			expires = earlier(expires, start.Add(time.Duration(delay.Int64)*time.Microsecond))
+		}
 	}
-	return time.Now(), nil
+	if !expires.IsZero() && !expires.After(start) {
+		if sweepErr := s.expireQualityOverrides(); sweepErr != nil {
+			return next, errors.Join(err, sweepErr)
+		}
+		signalBackground(s.feishuWake)
+		// Check for another batch without spinning on rows locked by a peer.
+		expires = time.Now().Add(200 * time.Millisecond)
+	}
+	return earlier(next, expires), err
 }

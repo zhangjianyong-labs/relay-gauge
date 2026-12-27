@@ -246,7 +246,7 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 	})
 	if err == nil && input.ID != nil {
 		s.probes.invalidate(false)
-		signalBackground(s.autoWake)
+		s.wakeScheduler()
 	}
 	return station, err
 }
@@ -424,14 +424,8 @@ func (s *store) writeActiveGroups(ctx context.Context, tx *sql.Tx, stationID int
 			if err != nil {
 				return nil, err
 			}
-		} else {
-			sealed, err := s.encryptGroupKey(groupID, apiKey)
-			if err != nil {
-				return nil, err
-			}
-			if err := saveGroupSecret(ctx, tx, groupID, sealed); err != nil {
-				return nil, err
-			}
+		} else if err := s.saveGroupKey(ctx, tx, groupID, apiKey, group.ID != 0); err != nil {
+			return nil, err
 		}
 		models := group.Models
 		switch {
@@ -459,6 +453,19 @@ func (s *store) writeActiveGroups(ctx context.Context, tx *sql.Tx, stationID int
 		})
 	}
 	return saved, nil
+}
+
+// Manual saves and relay syncs must preserve the same credential version for
+// unchanged keys. Newly inserted groups have no previous secret to compare.
+func (s *store) saveGroupKey(ctx context.Context, tx *sql.Tx, groupID int64, apiKey string, existing bool) error {
+	if existing {
+		return s.saveSyncedKey(ctx, tx, groupID, apiKey)
+	}
+	sealed, err := s.encryptGroupKey(groupID, apiKey)
+	if err != nil {
+		return err
+	}
+	return saveGroupSecret(ctx, tx, groupID, sealed)
 }
 
 func saveGroupSecret(ctx context.Context, tx *sql.Tx, groupID int64, sealed []byte) error {

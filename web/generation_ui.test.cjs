@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const appSource = readFileSync(join(__dirname, "app.js"), "utf8");
 const detectionSource = readFileSync(join(__dirname, "detection.js"), "utf8");
 const relaySource = readFileSync(join(__dirname, "relay-overview.js"), "utf8");
+const fingerprintSource = readFileSync(join(__dirname, "model-fingerprint.js"), "utf8");
 const workspaceSource = readFileSync(join(__dirname, "workspace-settings.js"), "utf8");
 const indexSource = readFileSync(join(__dirname, "index.html"), "utf8");
 const station = { id: 7, name: "测试站" };
@@ -141,7 +142,7 @@ function deferred() {
 
 const settle = () => new Promise(setImmediate);
 
-async function generationPage(initialRuns = [], groups = [primary], readRankings, relayRequests, pageStorage = new Map(), IntersectionObserver, startOnOverview = false) {
+async function generationPage(initialRuns = [], groups = [primary], readRankings, relayRequests, pageStorage = new Map(), IntersectionObserver, startOnOverview = false, fingerprint = {}) {
   const document = new Element("#document");
   document.visibilityState = "visible";
   const nodes = new Map();
@@ -175,7 +176,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   const intervals = new Map();
   let timerId = 0;
   const window = new EventTarget();
-  window.location = { origin: "https://fixture.example" };
+  window.location = { origin: "https://fixture.example", hash: fingerprint.hash || "" };
+  window.history = { replaceState(_, __, url) { window.location.hash = url.startsWith("#") ? url : ""; } };
   window.matchMedia = () => Object.assign(new EventTarget(), { matches: false });
   window.setTimeout = (callback, delay) => {
     if (delay === 0) return setImmediate(callback);
@@ -187,7 +189,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   window.clearInterval = id => intervals.delete(id);
   window.scrollTo = (left, top) => { window.scrollX = left; window.scrollY = top; };
   const navigation = Object.entries({
-    overview: "中转概览", groups: "全部分组", models: "模型与接入", stations: "中转站", requests: "请求统计",
+    overview: "中转概览", groups: "全部分组", fingerprint: "模型指纹检测", models: "模型与接入", stations: "中转站", requests: "请求统计",
   }).map(([page, label]) => {
     if (page !== "groups") document.getElementById("page-" + page).append(new Element("h1"));
     const link = new Element("button");
@@ -294,6 +296,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     setInterval: window.setInterval, clearInterval: window.clearInterval,
     async fetch(path, options) {
       requests.push(path);
+      const mock = fingerprint.respond?.(path, options);
+      if (mock) return mock;
       if (path.startsWith("/api/group-rankings?")) {
         return readRankings?.(new URLSearchParams(path.split("?")[1]), options.signal) ?? Response.json({ groups: [], models: [] });
       }
@@ -333,7 +337,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": return Response.json({ routes: {}, groups: [] });
         default: {
-          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, current_route: { mode: "direct", node_name: "current" } });
+          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, package: { version: "builtin-fixture", enabled: true, ready_nodes: 2, required_nodes: 2, models: [{ id: "alpha" }, { id: "beta" }] }, current_route: { mode: "direct", node_name: "current" } });
           if (path.startsWith("/api/model-fingerprint/runs?work_id=")) {
             const workID = Number(path.split("=")[1]);
             return Response.json(fingerprintRuns.filter(run => run.work_id === workID));
@@ -368,6 +372,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   vm.runInContext(appSource, context);
   vm.runInContext(detectionSource, context);
   vm.runInContext(relaySource, context);
+  vm.runInContext(fingerprintSource, context);
   vm.runInContext(workspaceSource, context);
   await settle();
   const startupRequests = [...requests];
@@ -384,6 +389,15 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     workspaceSettings,
     workspaceSaves,
     rejectDefault(message) { saveError = message; },
+    async pollFingerprint(expected = 1) {
+      const scheduled = [...timers].filter(([, timer]) => timer.delay === 2500);
+      assert.equal(scheduled.length, expected);
+      if (!expected) return;
+      const [[id, timer]] = scheduled;
+      timers.delete(id);
+      await timer.callback();
+      await settle();
+    },
     fireRankingTimer() {
       const [id, timer] = [...timers].find(([, timer]) => timer.delay === 150);
       timers.delete(id);
@@ -2140,6 +2154,49 @@ test("耗尽通知显示最后结果并直达模型路由处理", async () => {
   assert.equal(node("page-crumb").textContent, "模型与接入");
 });
 
+test("指纹通知链接和铃铛直达避让与恢复，预算汇总不限定组合", async () => {
+  const target = { station_id: station.id, group_id: primary.id, model: primary.model };
+  const { node, context, window, fp } = await fingerprintPage({ respond(route) {
+    if (route === "policy") return Response.json({ policy: { revision: 1 }, targets: [target] });
+    if (route === "/api/codex/routes") return Response.json({ routes: [] });
+  } });
+  const records = [
+    { id: 1, event: "fingerprint_recovered", result: "resolved" },
+    { id: 2, event: "fingerprint_budget", result: "alert" },
+    { id: 3, event: "fingerprint_unsupported", result: "alert" },
+  ].map(item => ({ ...item, run: { ...target, station_name: station.name, group_name: primary.name }, created_ms: Date.now() }));
+  const read = [];
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
+    if (path.endsWith("/summary")) return Response.json({ latest_id: 3, unread: 3 - read.length });
+    if (path.endsWith("/read")) {
+      read.push(path);
+      return Response.json({ read: true });
+    }
+    return Response.json({ items: path.endsWith("?id=1") ? records.slice(0, 1) : records });
+  };
+  window.location.hash = "#notification=1";
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  assert.equal(window.location.hash, "");
+  assert.equal(fp("recovery").getAttribute("aria-pressed"), "true");
+  assert.match(fp("matches").textContent, /已定位.*主分组.*gpt-5-nano.*1 个组合/);
+  node("notification-bell").click();
+  node("notification-all").click();
+  await settle();
+  const [resolved, budget, unsupported] = node("notification-list").children;
+  assert.match(resolved.textContent, /自动恢复成功.*测试站.*主分组.*gpt-5-nano/);
+  assert.match(budget.textContent, /每日自动检测额度不足.*合并提醒/);
+  assert.doesNotMatch(budget.textContent, /测试站|gpt-5-nano/);
+  assert.match(unsupported.textContent, /不再收录.*恢复已暂停/);
+  budget.click();
+  await settle();
+  assert.equal(fp("recovery").getAttribute("aria-pressed"), "true");
+  assert.doesNotMatch(fp("matches").textContent, /已定位/);
+  assert.deepEqual(read, ["/api/notifications/1/read", "/api/notifications/2/read"]);
+});
+
 test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
   const { node, context } = await generationPage();
   const posts = [];
@@ -2188,7 +2245,8 @@ test("通知设置分别保存浏览器和飞书订阅", async () => {
   const form = node("notification-browser");
   const inputs = form.querySelectorAll("input");
   const { triggers, exceptions } = require("../testdata/pelican-events.json");
-  assert.deepEqual(Array.from(inputs).slice(1).map(input => input.value).sort(), [...Object.keys(triggers), ...exceptions].sort());
+  const fingerprint = ["avoided", "recovered", "exhausted", "budget", "unsupported", "released", "paused", "fallback", "grant_expired"].map(kind => "fingerprint_" + kind);
+  assert.deepEqual(Array.from(inputs).slice(1).map(input => input.value).sort(), [...Object.keys(triggers), ...exceptions, ...fingerprint].sort());
   for (const [event, label] of Object.entries(triggers)) {
     assert.ok(form.textContent.includes(label));
     assert.equal(context.pelicanReasonLabel([event]), label);
@@ -2197,9 +2255,10 @@ test("通知设置分别保存浏览器和飞书订阅", async () => {
   assert.equal(node("notification-feishu").querySelector("input").checked, true);
   inputs[0].checked = true;
   inputs.find(input => input.value === "manual").checked = true;
+  inputs.find(input => input.value === "fingerprint_recovered").checked = true;
   form.dispatchEvent(new Event("submit"));
   await settle();
-  assert.deepEqual(saved, [{ channel: "browser", enabled: true, events: ["first", "manual"] }]);
+  assert.deepEqual(saved, [{ channel: "browser", enabled: true, events: ["first", "manual", "fingerprint_recovered"] }]);
 });
 
 test("分组缩略图仅加载可见作品，并为连续刷新保留连接", async () => {
@@ -2337,6 +2396,8 @@ test("旁证历史分别显示不同首位，回看旧包不替换最新运行�
   history[2].status = "error";
   await page.refresh([run(8, primary), run(7, primary)]);
   assert.equal(page.node("preview-fingerprint-package").textContent, "fixture-41");
+  assert.match(page.node("preview-fingerprint-library").textContent, /builtin-fixture.*2\/2.*2 个模型/);
+  assert.match(page.node("preview-fingerprint-models").textContent, /alpha.*beta/);
   assert.equal(page.node("preview-fingerprint-start").textContent, "再次发起旁证");
   assert.equal(page.fingerprintSubmissions.length, 0);
 });
@@ -2929,4 +2990,842 @@ test("首次服务端排名失败不把配置目录当作第一页，重试成�
   page.node("history-ranking-retry").click();
   await settle();
   assert.deepEqual(summaryReads(page), ["/api/workbench/summary?groups=10"]);
+});
+
+const fpBatch = "00000000-0000-4000-8000-000000000002";
+function fpRun(id, group, status, extra = {}) {
+  return { ...run(id, group, status), source: "batch", batch_id: fpBatch, round: 1, work_id: 0, ...extra };
+}
+
+async function fingerprintPage({ groups = [primary, secondary], work = [], records = [], hash, respond, enabled = true } = {}) {
+  const writes = [];
+  const options = {
+    hash,
+    respond(path, request) {
+      const url = new URL(path, "https://fixture.example");
+      const query = url.searchParams;
+      const route = url.pathname.replace(/^\/api\/model-fingerprint\//, "");
+      const data = request.body && JSON.parse(request.body);
+      if (path.startsWith("/api/model-fingerprint/")) assert.equal(request.method, data ? "POST" : "GET");
+      if (data) writes.push({ route, data });
+      const response = respond?.(route, query, data);
+      if (response) return response;
+      if (route === "targets") return Response.json(groups.map(group => ({
+        group_id: group.id, station_id: station.id, models: group.models || [group.model],
+      })));
+      if (route === "package") return Response.json({ version: "fixture", enabled, calibrated: true,
+        ready_nodes: 1, required_nodes: 1, models: [{ id: primary.model }] });
+      if (route === "batches") return Response.json({ batch_id: data.submission_id, run_ids: [1] });
+      if (route === "batches/cancel") return Response.json({ cancelled: true });
+      if (route === "history") {
+        const filtered = records.filter(item => (!query.has("before_id") || item.id < Number(query.get("before_id"))) &&
+          ["group_id", "batch_id", "model"].every(name => !query.has(name) || String(item[name]) === query.get(name)));
+        if (query.has("run_id")) return Response.json({ runs: filtered.filter(item => item.id === Number(query.get("run_id"))) });
+        if (query.get("view") === "latest") {
+          const latest = new Map();
+          for (const { station_id, group_id, status, cancel_requested } of filtered) {
+            const key = `${station_id}/${group_id}`;
+            if (!latest.has(key)) latest.set(key, { station_id, group_id, status, cancel_requested });
+          }
+          return Response.json({ latest: [...latest.values()] });
+        }
+        const limit = query.has("batch_id") ? 300 : 100;
+        const runs = filtered.slice(0, limit).map(({ result, ...run }) => ({ ...run, result: result && {
+          first: result.ranking?.[0].id, probability: result.ranking?.[0].probability,
+          completed: result.questions?.filter(question => question.completed).length, estimate_usd: result.estimate_usd,
+        } }));
+        return Response.json({ ids: runs.map(run => run.id), runs, has_more: filtered.length > limit });
+      }
+    },
+  };
+  const page = await generationPage(work, groups, undefined, undefined, undefined, undefined, true, options);
+  page.window.confirm = () => true;
+  const fp = name => page.node("fp-" + name);
+  const change = (input, value) => {
+    if (typeof value === "boolean") input.checked = value;
+    else input.value = value;
+    input.dispatchEvent(new Event(input.type === "search" ? "input" : "change"));
+  };
+  const click = (parent, pattern) => {
+    const action = fp(parent).querySelectorAll("button").find(node => pattern.test(node.textContent));
+    assert.ok(action, `${pattern} in ${parent}`);
+    action.click();
+  };
+  return { ...page, writes, fp, change, click, async enter() { page.navigation("fingerprint").click(); await settle(); } };
+}
+
+test("独立指纹：全部分组预选当前模型，不要求作品，不改变鹈鹕选择，目录外明确勾选后单次提交", async () => {
+  const page = await fingerprintPage();
+  const { fp, change, writes } = page;
+  page.navigation("groups").click();
+  await settle();
+  page.selectModel(primary, "gpt-7-custom");
+  page.row(primary).parent.parent.querySelector(".history-group-fingerprint").click();
+  await settle();
+  assert.equal(page.node("page-crumb").textContent, "模型指纹检测");
+  assert.match(fp("library").textContent, /fixture.*就绪.*1\/1/);
+  assert.equal(fp("catalog").textContent, primary.model);
+  const model = fp("models").querySelector("input");
+  assert.equal(model.value, "gpt-7-custom");
+  assert.match(fp("plan").textContent, /测试站.*主分组.*目录外.*未收录/);
+  assert.equal(fp("submit").disabled, true);
+  change(model, "");
+  assert.equal(model.value, "");
+  change(model, "gpt-5-image");
+  assert.equal(fp("submit").disabled, true);
+  change(model, secondary.model);
+  assert.equal(page.historyRow(primary).model.value, "gpt-7-custom");
+  change(fp("plan").querySelector("input"), true);
+  assert.match(fp("cost").textContent, /最多 3 次.*费用未知/);
+  assert.equal(writes.length, 0);
+  fp("submit").click();
+  fp("submit").click();
+  await settle();
+  assert.deepEqual(writes, [{ route: "batches", data: {
+    submission_id: "00000000-0000-4000-8000-000000000001", confirmed: false, rounds: 1,
+    targets: [{ station_id: 7, group_id: 9, model: secondary.model, outside_catalog: true }],
+  } }]);
+  assert.equal(page.window.location.hash, "#fingerprint=" + writes[0].data.submission_id);
+});
+
+test("独立指纹：两目录分别核对、重复模型去重，两目标三轮确认前不发送，返回修改重置确认", async () => {
+  const { enter, fp, change, writes } = await fingerprintPage();
+  await enter();
+  fp("select").click();
+  assert.equal(fp("models").querySelector("input").value, primary.model);
+  fp("add").click();
+  const input = fp("models").querySelectorAll("input")[1];
+  change(input, primary.model);
+  assert.equal(fp("plan").children.length, 2);
+  change(input, secondary.model);
+  assert.deepEqual(fp("plan").querySelectorAll("input").map(node => node.checked), [true, false, false, true]);
+  assert.match(fp("plan").textContent, /目录内 · 特征库已收录.*目录外 · 特征库未收录.*目录外 · 特征库已收录.*目录内 · 特征库未收录/);
+  change(fp("rounds"), "3");
+  assert.match(fp("cost").textContent, /2 个目标 × 3 轮，最多 18 次/);
+  fp("submit").click();
+  assert.ok(fp("confirm").open);
+  assert.equal(fp("confirm-list").children.length, 2);
+  assert.doesNotMatch(fp("confirm-list").textContent, /目录外/);
+  fp("execute").click();
+  change(fp("risk"), true);
+  fp("back").click();
+  fp("submit").click();
+  assert.equal(fp("execute").disabled, true);
+  assert.equal(writes.length, 0);
+  change(fp("risk"), true);
+  fp("execute").click();
+  await settle();
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].data.targets, [primary, secondary].map(group => ({
+    station_id: 7, group_id: group.id, model: group.model, outside_catalog: false,
+  })));
+  assert.equal(writes[0].data.confirmed, true);
+  assert.equal(writes[0].data.rounds, 3);
+});
+
+test("独立指纹：300 轮只取一份摘要，轮询按版本合并，展开按编号取一次完整明细", async () => {
+  const records = Array.from({ length: 300 }, (_, i) => fpRun(300 - i, primary, "queued"));
+  records[0] = fpRun(300, primary, "success", { ...savedFingerprint(300), work_id: 0,
+    sampling_route: { mode: "proxy", node_id: "proxy-b", node_name: "worker-b", instance_id: "worker-b",
+      endpoint_name: "线路乙", endpoint_url: "https://b.fixture.example/v1" } });
+  const reads = [];
+  let version = "first";
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch, records, respond(route, query) {
+    if (route !== "history") return;
+    reads.push(Object.fromEntries(query));
+    if (query.get("view") !== "summary") return;
+    if (query.get("known") === version) return Response.json({ unchanged: true, runs: [], has_more: false });
+    const runs = query.has("known") ? records.slice(1) : [
+      { ...records[0], result: { first: "alpha", probability: 0.4 } }, ...records.slice(1),
+    ];
+    return Response.json({ ids: records.map(run => run.id), version, runs, has_more: false });
+  } });
+  const { fp, pollFingerprint } = page;
+  const summary = { view: "summary", batch_id: fpBatch };
+  assert.deepEqual(reads, [summary]);
+  assert.match(fp("progress").textContent, /已结束 1 \/ 300 轮/);
+  assert.match(fp("runs").textContent, /本轮首位 · alpha.*40\.00%/);
+  const details = fp("runs").children[0].querySelector("details");
+  details.open = true;
+  details.dispatchEvent(new Event("toggle"));
+  details.dispatchEvent(new Event("toggle"));
+  await settle();
+  assert.match(details.textContent, /完整候选排名.*gamma/);
+  await pollFingerprint();
+  assert.deepEqual(reads, [summary, { run_id: "300" }, { ...summary, known: "first" }]);
+  assert.match(fp("progress").textContent, /已结束 1 \/ 300 轮/);
+  version = "finished";
+  for (const run of records.slice(1)) run.status = "cancelled";
+  records[299].status = "error";
+  await pollFingerprint();
+  assert.equal(reads.length, 4);
+  assert.deepEqual(reads.at(-1), { ...summary, known: "first" });
+  assert.equal(fp("runs").children[0].querySelector("details") === details, true);
+  assert.ok(details.textContent.includes("本轮采样路线：代理 proxy-b · 实例 worker-b · API 端点 线路乙 · https://b.fixture.example/v1"));
+  assert.doesNotMatch(details.textContent, /作品路线/);
+  assert.match(fp("progress").textContent, /已结束 300 \/ 300 轮.*失败 1 轮.*已取消 298 轮/);
+  assert.match(fp("batch-actions").textContent, /仅重测失败目标（1）/);
+  await pollFingerprint(0);
+});
+
+test("独立指纹：按批次刷新找回全部轮次，取消仅发组合或整批，失败重测不扩大成笛卡尔积", async () => {
+  const records = [fpRun(103, primary, "running"), fpRun(102, primary, "queued", { round: 2 }),
+    ...Array.from({ length: 98 }, (_, i) => fpRun(101 - i, primary, "cancelled", {
+      model: `gpt-5-test-${Math.floor(i / 3)}`, round: 3 - i % 3,
+    })),
+    fpRun(3, secondary, "error"), fpRun(2, secondary, "error", { round: 2 }), fpRun(1, primary, "error")];
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch, records });
+  const { fp, click, change, writes } = page;
+  assert.deepEqual(page.requests.filter(path => path.startsWith("/api/workbench/")), ["/api/workbench/config"]);
+  assert.ok(!page.requests.includes("/api/state"));
+  assert.match(fp("progress").textContent, /已结束 101 \/ 103 轮/);
+  assert.ok(page.requests.includes(`/api/model-fingerprint/history?view=summary&batch_id=${fpBatch}`));
+  assert.doesNotMatch(fp("batch-actions").textContent, /重测/);
+  click("runs", /取消目标/);
+  await settle();
+  records[0].status = records[1].status = "cancelled";
+  click("batch-actions", /取消整批/);
+  await settle();
+  assert.deepEqual(writes, [
+    { route: "batches/cancel", data: { batch_id: fpBatch, group_id: primary.id, model: primary.model } },
+    { route: "batches/cancel", data: { batch_id: fpBatch } },
+  ]);
+  click("batch-actions", /仅重测失败目标（2）/);
+  await settle();
+  assert.equal(fp("plan").children.length, 2);
+  assert.equal(fp("selection").hidden, true);
+  change(fp("plan").querySelector("input"), false);
+  assert.equal(writes.length, 2); // Selecting failed targets alone must not send a paid request.
+  assert.match(fp("cost").textContent, /最多 3 次额外请求/);
+  fp("submit").click();
+  await settle();
+  assert.equal(Boolean(fp("confirm").open), false);
+  assert.equal(writes.length, 3);
+  assert.notEqual(writes[2].data.submission_id, fpBatch);
+  assert.equal(writes[2].data.confirmed, false);
+  assert.deepEqual(writes[2].data.targets, [{ station_id: 7, group_id: 9, model: primary.model, outside_catalog: false }]);
+});
+
+test("独立指纹：作品和组合双向定位；停用后仍查原版、完整候选与失效作品，不混入独立轮次", async () => {
+  const work = run(8, primary);
+  const record = fpRun(41, primary, "success", { ...savedFingerprint(), source: "work", work_available: true, batch_id: "" });
+  record.result.ranking.splice(3, 0, { id: "fourth", score: 1.5, probability: 0 });
+  record.result.requested_rank = record.result.candidate_count = 5;
+  const records = [fpRun(42, primary, "error", { source: "manual" }), record,
+    { ...record, id: 40, work_id: 7, work_available: false }, fpRun(39, secondary, "queued")];
+  const page = await fingerprintPage({ work: [work], enabled: false, records, respond(route, query) {
+    if (route === "runs" && query.has("work_id")) return Response.json([record]);
+  } });
+  const { fp, click, node, writes } = page;
+  await page.enter();
+  fp("select").click();
+  assert.equal(fp("submit").disabled, true);
+  click("plan", /组合历史/);
+  await settle();
+  assert.equal(fp("runs").children.length, 3);
+  assert.match(fp("runs").textContent, /手动.*作品旁证.*fixture-41.*作品 #7 已失效/);
+  const details = fp("runs").children[1].querySelector("details");
+  details.open = true;
+  details.dispatchEvent(new Event("toggle"));
+  await settle();
+  assert.match(details.textContent, /完整候选排名.*fourth.*估算费用合计：未知/);
+  click("runs", /关联作品 #8/);
+  await settle();
+  assert.equal(node("preview-dialog").open, true);
+  assert.equal(node("preview-fingerprint-details").open, false);
+  assert.equal(node("preview-fingerprint-history").children.length, 1);
+  assert.match(node("preview-fingerprint-library").textContent, /builtin-fixture/);
+  assert.ok(page.requests.includes("/api/workbench/review?id=8"));
+  assert.ok(!page.requests.some(path => path.startsWith("/api/workbench/history?")));
+  node("preview-fingerprint-combination").click();
+  await settle();
+  assert.equal(node("preview-dialog").open, false);
+  assert.equal(fp("runs").children.length, 3);
+  assert.equal(page.requests.filter(path => path.endsWith(`history?view=summary&group_id=9&model=${primary.model}`)).length, 2);
+  assert.equal(writes.length, 0);
+});
+
+test("独立指纹：模型筛选单次读取每组最新状态，未检测、失败和路由快捷项只预选可用组", async () => {
+  const third = { ...primary, id: 11, name: "第三组" };
+  const records = [...Array.from({ length: 100 }, (_, i) => fpRun(101 - i, primary, i ? "error" : "success")),
+    fpRun(1, secondary, "error", { model: primary.model })];
+  const page = await fingerprintPage({ groups: [primary, secondary, third], records, respond(route) {
+    if (route === "/api/codex/relay-settings") return Response.json({ key_id: "", groups: [], routes: {},
+      route_channels: { [primary.model]: [9, 11, 99] } });
+  } });
+  const { fp, change, click, writes } = page;
+  await page.enter();
+  change(fp("models").querySelector("input"), primary.model);
+  const checked = () => fp("groups").querySelectorAll("input").map(item => item.checked);
+  fp("untested").click();
+  await settle();
+  assert.deepEqual(checked(), [false, false, true]);
+  fp("failed").click();
+  await settle();
+  assert.deepEqual(checked(), [false, true, false]);
+  const latest = `/api/model-fingerprint/history?view=latest&model=${primary.model}`;
+  assert.deepEqual(page.requests.filter(path => path.startsWith("/api/model-fingerprint/history")), [latest, latest]);
+  assert.match(fp("plan").textContent, /备用分组.*目录外/);
+  assert.equal(fp("submit").disabled, true);
+  fp("routed").click();
+  await settle();
+  assert.deepEqual(checked(), [true, false, true]);
+  fp("records").click();
+  await settle();
+  assert.equal(fp("runs").children.length, 100);
+  click("pages", /下一页/);
+  await settle();
+  assert.equal(fp("runs").children.length, 1);
+  click("pages", /上一页/);
+  await settle();
+  assert.equal(fp("runs").children.length, 100);
+  assert.equal(writes.length, 0);
+});
+
+test("独立指纹：最多 100 组合，单目标多轮也须确认，提交响应丢失只手动复用同一编号", async () => {
+  let attempts = 0;
+  const page = await fingerprintPage({ groups: Array.from({ length: 101 }, (_, id) => ({ ...primary, id: id + 1 })),
+    respond(route) {
+      if (route === "batches" && !attempts++) return Promise.reject(new Error("响应中断"));
+    } });
+  const { fp, change, writes } = page;
+  let uuid = 0;
+  page.context.crypto.randomUUID = () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}`;
+  await page.enter();
+  fp("select").click();
+  assert.equal(fp("submit").disabled, true);
+  assert.match(fp("cost").textContent, /最多 100 个目标/);
+  change(fp("plan").querySelector("input"), false);
+  assert.equal(fp("submit").disabled, false);
+  fp("clear").click();
+  change(fp("groups").querySelector("input"), true);
+  change(fp("rounds"), "2");
+  fp("submit").click();
+  assert.equal(writes.length, 0);
+  assert.match(fp("confirm-cost").textContent, /最多 6 次/);
+  change(fp("risk"), true);
+  fp("execute").click();
+  await settle();
+  assert.match(fp("message").textContent, /响应中断/);
+  assert.equal(writes.length, 1);
+  fp("submit").click();
+  change(fp("risk"), true);
+  fp("execute").click();
+  await settle();
+  assert.deepEqual(writes[1], writes[0]);
+  assert.equal(uuid, 1);
+});
+
+test("独立指纹：迟到历史不覆盖新筛选，后台暂停刷新，前台只恢复当前查询", async () => {
+  const late = deferred();
+  const page = await fingerprintPage({ records: [fpRun(9, secondary, "running")], respond(route, query) {
+    if (route === "history" && !query.has("model")) return late.promise;
+  } });
+  const { fp, writes } = page;
+  await page.enter();
+  fp("records").click();
+  fp("history-model").value = secondary.model;
+  fp("filter").click();
+  await settle();
+  late.resolve(Response.json({ runs: [fpRun(8, primary, "error")], has_more: false }));
+  await settle();
+  assert.match(fp("runs").textContent, /备用分组.*采样中/);
+  assert.doesNotMatch(fp("runs").textContent, /主分组/);
+  const reads = () => page.requests.filter(path => path.includes("model-fingerprint/history"));
+  page.hide();
+  assert.equal(reads().length, 2);
+  await page.refresh([]);
+  assert.equal(reads().length, 3);
+  assert.equal(reads().at(-1), `/api/model-fingerprint/history?view=summary&model=${secondary.model}`);
+  page.navigation("stations").click();
+  await page.refresh([]);
+  assert.equal(reads().length, 3);
+  assert.equal(writes.length, 0);
+});
+
+test("独立指纹：筛选期间不能提交旧清单；手改中止迟到的预选，历史往返保留草稿，刷新重核目录", async () => {
+  const late = deferred();
+  let removed = false;
+  const page = await fingerprintPage({ respond(route) {
+    if (route === "history" && !removed) return late.promise;
+    if (route === "targets" && removed) return Response.json([{ station_id: 7, group_id: primary.id, models: [] }]);
+  } });
+  const { fp, change, click, writes } = page;
+  await page.enter();
+  fp("select").click();
+  assert.equal(fp("submit").disabled, false);
+  fp("failed").click();
+  assert.equal(fp("submit").disabled, true);
+  fp("submit").click();
+  change(fp("groups").querySelectorAll("input")[1], false);
+  assert.equal(fp("message").hidden, true);
+  late.resolve(Response.json({ runs: [], has_more: false }));
+  await settle();
+  assert.equal(fp("submit").disabled, false);
+  change(fp("rounds"), "2");
+  removed = true;
+  click("plan", /组合历史/);
+  await settle();
+  fp("new").click();
+  assert.match(fp("cost").textContent, /1 个目标 × 2 轮/);
+  fp("refresh").click();
+  await settle();
+  assert.match(fp("plan").textContent, /主分组.*目录外/);
+  assert.equal(fp("plan").querySelector("input").checked, false);
+  assert.equal(fp("submit").disabled, true);
+  assert.equal(writes.length, 0);
+});
+
+function fpOverview() {
+  const target = { station_id: station.id, group_id: primary.id, model: primary.model, available: true, supported: true,
+    last_valid_ms: 1735689600000, last_run_id: 18, affecting_run_id: 12, last_verdict: "match", matches: 1, mismatches: 0,
+    avoiding: true, paused: false, successes: 25, plan_limit: 4, plan_used: 2, target_used: 3, next_ms: 1735693200000 };
+  return {
+    policy: { revision: 3, enabled: true, all_clients: false, validity_minutes: 120, success_threshold: 200,
+      cooldown_minutes: 15, review_minutes: 5, daily_limit: 30, target_limit: 12, reserve_percent: 20, concurrency: 2,
+      confidence_percent: 90, mismatch_threshold: 2, recovery_threshold: 2, window_hours: 24 },
+    used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1, quality_policy: "strict", paused_models: [],
+    targets: [target, { ...target, group_id: secondary.id, model: secondary.model, avoiding: false, affecting_run_id: 0,
+      matches: 0, mismatches: 1, last_verdict: "uncertain", plan_limit: 0, plan_used: 0 }],
+  };
+}
+
+async function fpManagementPage(view, respond, records) {
+  const page = await fingerprintPage({ records, respond(route, query, data) {
+    const response = respond?.(route, data);
+    if (response) return response;
+    if (route === "policy") return Response.json(view);
+    if (route === "/api/codex/routes") return Response.json({ routes: view.targets.map(t => ({ model: t.model, channels: [{
+      station_id: t.station_id, group_id: t.group_id, status: "available", judgment: "fail", fingerprint_avoiding: t.avoiding,
+      fingerprint_override_until: t.override_until, impact: "质量限制",
+    }] })) });
+  } });
+  await page.enter();
+  return page;
+}
+
+test("独立指纹：疑似和避让预选按首个模型和可检测分组取交集，不自动请求", async () => {
+  const view = fpOverview();
+  const { fp, change, writes } = await fpManagementPage(view);
+  change(fp("models").querySelector("input"), primary.model);
+  fp("suspect").click();
+  await settle();
+  assert.equal(fp("plan").querySelectorAll("input").length, 0);
+  view.targets[1].model = primary.model;
+  view.targets.push({ ...view.targets[1], group_id: 99 });
+  fp("suspect").click();
+  await settle();
+  assert.match(fp("message").textContent, /选中 1 个/);
+  assert.match(fp("plan").textContent, /备用分组.*目录外/);
+  assert.equal(fp("submit").disabled, true);
+  fp("avoiding").click();
+  await settle();
+  assert.match(fp("plan").textContent, /主分组/);
+  assert.doesNotMatch(fp("plan").textContent, /备用分组/);
+  assert.equal(writes.length, 0);
+});
+
+test("指纹策略：校验整数、冷却和阈值，确认停转及费用后按读取版本保存，手动清单不丢失", async () => {
+  const view = fpOverview();
+  view.policy.enabled = false;
+  view.paused_models = [primary.model];
+  const { fp, change, writes, requests } = await fpManagementPage(view, (route, data) => {
+    if (route === "policy" && data) return Response.json({ ...view, policy: { ...data.policy, revision: 4 } });
+  });
+  assert.equal(requests.includes("/api/model-fingerprint/policy"), false);
+  change(fp("groups").querySelector("input"), true);
+  change(fp("rounds"), "3");
+  fp("auto").click();
+  await settle();
+  assert.match(fp("metrics").textContent, /8\/30.*剩余22 轮.*6\/24.*待测1.*疑似降智1.*避让中1/);
+  assert.match(fp("expense").textContent, /23 次.*0\.01234000 USD.*未知费用 1/);
+  assert.equal(fp("save").disabled, true);
+  const edit = (name, value) => {
+    const field = fp("fields").querySelectorAll("input").find(node => node.id === "fp-" + name);
+    field.value = value;
+    field.dispatchEvent(new Event("input"));
+  };
+  change(fp("enabled"), true);
+  change(fp("clients"), "all");
+  for (const [field, invalid, valid] of [["cooldown-minutes", "121", "15"], ["confidence-percent", "79", "95"],
+    ["recovery-threshold", "1.5", "3"], ["reserve-percent", "", "25"], ["concurrency", "5", "4"]]) {
+    edit(field, invalid);
+    assert.equal(fp("save").disabled, true);
+    edit(field, valid);
+    assert.equal(fp("save").disabled, false);
+  }
+  fp("save").click();
+  assert.match(fp("approval-detail").textContent, /1 个避让组合.*主分组.*gpt-5-nano.*避让依据 #12/);
+  assert.match(fp("approval-detail").textContent, /全部符合条件.*暂停转发.*gpt-5-nano.*清零.*90 次额外请求.*普通最多 22 轮/);
+  change(fp("ack"), true);
+  fp("dismiss").click();
+  fp("save").click();
+  fp("apply").click();
+  assert.equal(writes.length, 0);
+  change(fp("ack"), true);
+  fp("apply").click();
+  fp("apply").click();
+  await settle();
+  assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, paused_models: view.paused_models, policy: { ...view.policy, enabled: true, all_clients: true,
+    confidence_percent: 95, recovery_threshold: 3, reserve_percent: 25, concurrency: 4 } } }]);
+  assert.match(fp("policy-title").textContent, /已开启/);
+  change(fp("enabled"), false);
+  fp("save").click();
+  assert.match(fp("approval-detail").textContent, /关闭.*保留避让记录.*手动结果只留历史.*可能重新参与选路.*主分组.*gpt-5-nano/);
+  fp("dismiss").click();
+  fp("new").click();
+  assert.match(fp("cost").textContent, /1 个目标 × 3 轮.*影响选路/);
+});
+
+test("指纹恢复：筛选、暂停、继续、重启费用与人工解除均绑定当前组合和两项证据编号", async () => {
+  const view = fpOverview();
+  const t = view.targets[0];
+  const { fp, click, change, writes, requests } = await fpManagementPage(view, (route, data) => {
+    if (route !== "action") return;
+    t.paused = data.action === "pause";
+    if (data.action === "resume") t.plan_used = t.plan_limit;
+    if (data.action === "restart") t.plan_used = 0;
+    if (data.action === "release") t.avoiding = false;
+    return Response.json({ saved: true });
+  });
+  fp("recovery").click();
+  await settle();
+  assert.equal(fp("targets").children.length, 1);
+  assert.match(fp("detail").textContent, /恢复观察中.*质量限制.*#18 匹配.*#12.*恢复匹配 1\/2.*剩余 2 轮.*自动恢复/);
+  change(fp("state"), "人工暂停");
+  assert.equal(fp("targets").children.length, 0);
+  fp("clear-filters").click();
+  for (const [label, action, warning] of [[/暂停计划/, "pause", /不解除避让/], [/继续计划/, "resume", /6 次额外请求/],
+    [/重新启动计划/, "restart", /30 分钟.*4 轮、12 次额外请求.*不重置每日额度/], [/人工解除/, "release", /可能重新参与中转.*不改写为匹配/]]) {
+    const count = writes.length;
+    click("detail", label);
+    assert.match(fp("approval-detail").textContent, /主分组.*gpt-5-nano.*#18 匹配.*#12/);
+    assert.match(fp("approval-detail").textContent, warning);
+    assert.equal(fp("apply").disabled, true);
+    change(fp("ack"), true);
+    if (action === "release") {
+      change(fp("release-reason"), "invalid");
+      fp("apply").click();
+      assert.equal(writes.length, count);
+      change(fp("release-reason"), "false_positive");
+    }
+    fp("apply").click();
+    await settle();
+    assert.deepEqual(writes[count], { route: "action", data: { action, confirmed: true, reason: action === "release" ? "false_positive" : "",
+      station_id: station.id, group_id: primary.id, model: primary.model, last_run_id: 18, affecting_run_id: 12,
+      ...(action === "restart" ? { policy_revision: 3, plan_limit: 4 } : {}) } });
+  }
+  assert.equal(requests.filter(path => path === "/api/model-fingerprint/policy").length, 5);
+  assert.equal(fp("targets").children.length, 0);
+});
+
+test("指纹放行：明确时长及单一范围，保留人工限制，刷新后不重复放行", async () => {
+  const view = fpOverview();
+  const { fp, click, change, writes } = await fpManagementPage(view, route => {
+    if (route === "/api/codex/quality/override") {
+      view.targets[0].override_until = "2026-01-01T00:00:00Z";
+      return Response.json({});
+    }
+  });
+  fp("recovery").click();
+  await settle();
+  const duration = fp("detail").querySelector("select");
+  change(duration, "9");
+  click("detail", /临时放行/);
+  assert.ok(!fp("approval").open);
+  change(duration, "60");
+  click("detail", /临时放行/);
+  assert.match(fp("approval-detail").textContent, /仅放行指纹限制 60 分钟.*人工评审限制.*恢复计划/);
+  assert.equal(writes.length, 0);
+  change(fp("ack"), true);
+  fp("apply").click();
+  await settle();
+  assert.deepEqual(writes, [{ route: "/api/codex/quality/override", data: {
+    station_id: station.id, group_id: primary.id, model: primary.model, minutes: 60, manual: false, fingerprint: true,
+  } }]);
+  assert.match(fp("detail").textContent, /人工评审不过关.*指纹放行至/);
+  assert.doesNotMatch(fp("detail").textContent, /临时放行/);
+});
+
+test("指纹判定：按服务端采纳结论呈现，不按显示概率重算；历史定位组合并安全预填复测", async () => {
+  const view = fpOverview();
+  const record = fpRun(41, primary, "success", { ...savedFingerprint(), source: "review", batch_id: "", decision: {
+    verdict: "uncertain", reason: "首位置信度不足", confidence_percent: 90, triggers: ["expired", "count"],
+    mismatches: 1, matches: 0, avoiding: false, next_ms: 1735693200000,
+  } });
+  record.result.ranking.forEach((item, index) => { item.probability = [0.899999, 0.1, 0.000001, 0][index]; });
+  const { fp, click, writes } = await fpManagementPage(view, null, [record, fpRun(40, primary, "error", { source: "first", decision: null })]);
+  fp("records").click();
+  await settle();
+  assert.match(fp("runs").textContent, /已完成.*异常复核.*本轮首位 · alpha.*90\.00%.*无法确定.*未采纳.*首位置信度不足.*有效期届满、成功次数达标.*阈值 ≥90%.*连续异常 1 次.*下次复测.*首次使用/);
+  click("runs", /路由影响/);
+  await settle();
+  assert.equal(fp("targets").children.length, 1);
+  fp("clear-filters").click();
+  assert.match(fp("targets").textContent, /疑似降智.*无法确定.*异常复核/);
+  click("targets", /立即复测/);
+  await settle();
+  assert.equal(fp("models").querySelector("input").value, primary.model);
+  assert.match(fp("cost").textContent, /最多 3 次额外请求.*选路/);
+  assert.equal(writes.length, 0);
+});
+
+test("指纹通知定位：已恢复目标不误跳到其他避让；预算入口显示汇总", async () => {
+  const view = fpOverview();
+  const { fp, context, writes, requests } = await fpManagementPage(view);
+  const packages = () => requests.filter(path => path === "/api/model-fingerprint/package").length;
+  const initial = packages();
+  context.recoveredTarget = { station_id: station.id, group_id: secondary.id, model: secondary.model };
+  vm.runInContext("openWorkspaceFingerprint({ recovery: recoveredTarget })", context);
+  await settle();
+  assert.equal(fp("recovery").getAttribute("aria-pressed"), "true");
+  assert.equal(packages(), initial + 1);
+  fp("refresh").click();
+  await settle();
+  assert.equal(packages(), initial + 2);
+  assert.match(fp("detail").textContent, /备用分组.*组合历史/);
+  assert.doesNotMatch(fp("detail").textContent, /主分组|人工解除/);
+  vm.runInContext("openWorkspaceFingerprint({ recovery: {} })", context);
+  await settle();
+  assert.match(fp("detail").textContent, /主分组/);
+  assert.doesNotMatch(fp("detail").textContent, /备用分组/);
+  assert.equal(writes.length, 0);
+});
+
+test("指纹策略：迟到响应不污染新视图，过期证据写入失败后须重新读取，不能重复执行", async () => {
+  const view = fpOverview(), late = deferred();
+  let first = true;
+  const { fp, change, click, writes } = await fpManagementPage(view, route => {
+    if (route === "policy" && first) { first = false; return late.promise; }
+    if (route === "action") return Response.json({ error: "最近结果已变化" }, { status: 400 });
+  });
+  fp("auto").click();
+  fp("recovery").click();
+  await settle();
+  late.resolve(Response.json({ ...view, targets: [] }));
+  await settle();
+  click("detail", /人工解除/);
+  change(fp("release-reason"), "other");
+  change(fp("ack"), true);
+  fp("apply").click();
+  await settle();
+  assert.match(fp("message").textContent, /刷新核对.*最近结果已变化/);
+  assert.equal(fp("management").hidden, true);
+  fp("apply").click();
+  fp("refresh").click();
+  await settle();
+  assert.equal(fp("management").hidden, false);
+  assert.equal(writes.length, 1);
+});
+
+test("指纹历史：逐轮列出管理操作、时间、依据和解除原因，空判定不伪造匹配", async () => {
+  assert.match(indexSource, /id="fp-auto">自动降智检测与路由避让/);
+  assert.match(indexSource, /id="fp-enabled"><span>开启自动降智检测与路由避让/);
+  const actions = ["pause", "resume", "restart", "release"].map((action, i) => ({
+    action, reason: action === "release" ? "unsupported" : "", last_run_id: 30,
+    created_at: `2026-01-01T00:0${i}:00Z`,
+  }));
+  const { fp, enter, writes } = await fingerprintPage({ records: [
+    fpRun(31, primary, "running", { source: "recovery", decision: { triggers: ["recovery"], verdict: "" } }),
+    fpRun(30, primary, "success", { source: "count", decision: null, actions }),
+  ] });
+  await enter();
+  fp("records").click();
+  await settle();
+  assert.doesNotMatch(fp("runs").children[0].textContent, /管理操作|本轮结论/);
+  assert.match(fp("runs").children[1].textContent, /本轮后的管理操作.*08:00:00.*暂停计划.*继续计划.*重新启动计划.*人工解除避让.*特征库不适用.*#30/);
+  assert.doesNotMatch(fp("runs").textContent, /本轮结论|已采纳/);
+  assert.equal(writes.length, 0);
+});
+
+test("指纹恢复：末轮已占额度但仍在执行，可暂停且不能重启", async () => {
+  const view = fpOverview();
+  Object.assign(view.targets[0], { plan_used: 4, running_recovery_id: 23, next_ms: 0 });
+  const { fp, click } = await fpManagementPage(view);
+  fp("recovery").click();
+  await settle();
+  assert.match(fp("detail").textContent, /末轮执行中 #23/);
+  assert.doesNotMatch(fp("detail").textContent, /计划额度耗尽|重新启动计划/);
+  assert.match(fp("metrics").textContent, /计划额度耗尽0/);
+  click("detail", /暂停计划/);
+  assert.match(fp("approval-detail").textContent, /末轮执行中 #23.*停止后续自动恢复/);
+});
+
+test("指纹概览：最近失败不覆盖有效匹配，人工解除不等于匹配，关闭期间的手动检测可追溯", async () => {
+  const view = fpOverview();
+  const target = { ...view.targets[1], last_finished_at: "2026-01-01T00:04:00Z", mismatches: 0, next_ms: 0 };
+  view.policy.enabled = false;
+  view.targets = [
+    { ...target, last_status: "error", last_source: "review", last_verdict: "error", effective_verdict: "match" },
+    { ...target, model: "gpt-5", last_status: "success", last_source: "manual", last_verdict: "match", effective_verdict: "released", last_run_id: 19 },
+    { ...target, model: "gpt-5-nano", last_status: "success", last_source: "manual", last_verdict: "ignored", effective_verdict: "", last_run_id: 20, last_valid_ms: 0 },
+  ];
+  const { fp, writes } = await fpManagementPage(view);
+  fp("auto").click();
+  await settle();
+  const [failed, released, ignored] = fp("targets").children;
+  assert.equal(failed.querySelector(".fp-status").textContent, "匹配");
+  assert.match(failed.textContent, /最近一轮 #18 技术失败.*失败.*异常复核.*08:04:00/);
+  assert.equal(released.querySelector(".fp-status").textContent, "已人工解除");
+  assert.match(ignored.textContent, /最近一轮 #20 已忽略.*已完成.*手动/);
+  assert.doesNotMatch(ignored.textContent, /未检测|暂无记录/);
+  ignored.querySelectorAll("button").find(b => b.textContent === "最近一轮 #20").click();
+  await settle();
+  assert.match(fp("history-title").textContent, /备用分组.*gpt-5-nano.*截至 #20/);
+  assert.equal(writes.length, 0);
+});
+
+test("指纹恢复：队列仅为选中组合显示详情和操作，刷新后不跳到首项", async () => {
+  const view = fpOverview();
+  Object.assign(view.targets[1], { avoiding: true, mismatches: 0, affecting_run_id: 42, last_run_id: 43,
+    plan_limit: 4, plan_used: 1, plan_id: "plan-b", plan_created_ms: 1735689600000 });
+  const { fp, click, change } = await fpManagementPage(view);
+  fp("recovery").click();
+  await settle();
+  assert.equal(fp("targets").querySelectorAll("button").length, 2);
+  assert.match(fp("detail").textContent, /主分组.*避让依据 #12/);
+  click("targets", /备用分组/);
+  assert.equal(fp("targets").querySelectorAll("button")[1].getAttribute("aria-pressed"), "true");
+  assert.match(fp("detail").textContent, /备用分组.*避让依据 #42.*plan-b.*创建.*剩余 3 轮/);
+  assert.doesNotMatch(fp("detail").textContent, /主分组/);
+  fp("refresh").click();
+  await settle();
+  click("detail", /人工解除/);
+  assert.match(fp("approval-detail").textContent, /备用分组.*#43.*#42/);
+  fp("dismiss").click();
+  change(fp("state"), "人工暂停");
+  assert.equal(fp("detail").hidden, true);
+  assert.doesNotMatch(fp("detail").textContent, /人工解除/);
+});
+
+test("指纹历史：取消未采纳也保留计划和费用，重启及解除展示前后快照，不用当前策略回填", async () => {
+  const before = { plan_id: "plan-1", plan_created_ms: 1735689600000, plan_limit: 4, plan_used: 4, plan_end: "exhausted", affecting_run_id: 12 };
+  const after = { plan_id: "plan-2", plan_created_ms: 1735693200000, plan_limit: 7, plan_used: 0, next_ms: 1735695000000, affecting_run_id: 12 };
+  const record = fpRun(30, primary, "cancelled", { source: "recovery", decision: { ...before, reason: "已取消", verdict: "ignored", confidence_percent: 90 },
+    actions: [{ action: "restart", before, after, last_run_id: 30, created_at: "2025-01-01T01:00:00Z" },
+      { action: "release", reason: "verified", before: after, after: { ...after, next_ms: 0, plan_end: "released" }, last_run_id: 30, created_at: "2025-01-01T01:01:00Z" }] });
+  const { fp, enter } = await fingerprintPage({ records: [record,
+    fpRun(29, primary, "cancelled", { decision: { verdict: "", reason: "排队取消", confidence_percent: 90 } })] });
+  await enter();
+  fp("records").click();
+  await settle();
+  const [cancelled, queued] = fp("runs").children;
+  assert.match(cancelled.textContent, /估算费用 未知.*未采纳：已取消.*计划 plan-1.*08:00:00.*4\/4 轮.*额度耗尽.*避让依据 #12/);
+  assert.match(cancelled.textContent, /重新启动计划.*操作前.*plan-1.*操作后.*plan-2.*09:00:00.*0\/7 轮.*下次复测.*09:30:00.*人工解除避让.*其他方式确认正常.*操作后.*plan-2.*人工解除/);
+  assert.match(queued.textContent, /未采纳：排队取消.*阈值 ≥90%/);
+  assert.doesNotMatch(fp("runs").textContent, /undefined|NaN|当时未避让/);
+});
+
+test("指纹恢复：时间线按所选组合展示轮次、判定、费用、操作，迟到响应不能覆盖切换后的证据", async () => {
+  const view = fpOverview(), late = deferred();
+  Object.assign(view.targets[1], { avoiding: true, mismatches: 0, affecting_run_id: 42, last_run_id: 43, plan_limit: 4, plan_used: 1 });
+  const plan = { plan_id: "plan-b", plan_used: 1, plan_limit: 4, affecting_run_id: 42, avoiding: true };
+  const record = fpRun(43, secondary, "success", { source: "recovery", package_version: "fixture-b", started_at: "2026-01-01T00:00:44Z",
+    finished_at: "2026-01-01T00:00:49Z", result: { ...savedFingerprint().result, estimate_usd: "0.24" },
+    decision: { ...plan, verdict: "uncertain", reason: "置信度不足" },
+    actions: [{ action: "pause", last_run_id: 43, before: plan, after: { ...plan, paused: true }, created_at: "2026-01-01T00:05:00Z" }] });
+  let first = true;
+  const { fp, click, writes, requests } = await fpManagementPage(view, route => {
+    if (route === "history" && first) { first = false; return late.promise; }
+  }, [record, fpRun(42, secondary, "success"), fpRun(18, primary, "error")]);
+  fp("recovery").click();
+  await settle();
+  click("targets", /备用分组/);
+  await settle();
+  late.resolve(Response.json({ runs: [fpRun(18, primary, "error")] }));
+  await settle();
+  assert.match(fp("detail").textContent, /证据时间线.*#43.*08:00:44.*08:00:49.*自动恢复.*fixture-b.*0\.24 USD.*本轮首位 · alpha.*40\.00%.*未采纳：置信度不足.*plan-b.*暂停计划.*人工暂停/);
+  assert.doesNotMatch(fp("detail").textContent, /#18|主分组/);
+  assert.ok(requests.includes("/api/model-fingerprint/history?view=summary&group_id=10&model=gpt-5-mini"));
+  click("detail", /查看第 #43 轮/);
+  await settle();
+  assert.match(fp("history-title").textContent, /备用分组.*截至 #43/);
+  assert.equal(writes.length, 0);
+});
+
+test("指纹通知：旧通知固定原判定与管理操作，当前已再次避让也不替换来源编号", async () => {
+  const view = fpOverview();
+  Object.assign(view.targets[0], { last_run_id: 152, affecting_run_id: 151 });
+  const original = fpRun(7, primary, "success", { decision: { verdict: "mismatch", reason: "旧判定", avoiding: true, affecting_run_id: 7 },
+    actions: [{ action: "release", last_run_id: 7, reason: "verified", created_at: "2026-01-01T00:00:10Z" }] });
+  const { context, window, fp, click } = await fpManagementPage(view, null, [
+    ...Array.from({ length: 100 }, (_, i) => fpRun(152 - i, primary, "success")), original]);
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path.endsWith("/notifications?id=3")) return Response.json({ items: [
+      { id: 3, read: true, event: "fingerprint_avoided", run: original, result: "alert" }] });
+    if (path.endsWith("/notifications/summary")) return Response.json({ latest_id: 3, unread: 0 });
+    return originalFetch(path, options);
+  };
+  window.location.hash = "#notification=3";
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  assert.match(fp("detail").textContent, /通知依据 #7.*旧判定.*其他方式确认正常/);
+  assert.match(fp("detail").textContent, /当前组合.*避让依据 #151/);
+  assert.doesNotMatch(fp("detail").textContent, /通知依据 #151/);
+  click("detail", /通知依据 #7/);
+  await settle();
+  assert.match(fp("history-title").textContent, /主分组.*截至 #7/);
+  assert.match(fp("runs").children[0].textContent, /旧判定/);
+});
+
+test("指纹恢复：特征库未就绪不误报模型移除，刷新后再按就绪的库确认收录状态", async () => {
+  const view = fpOverview();
+  view.targets[0].supported = false;
+  let ready = false;
+  const { fp, change } = await fpManagementPage(view, route => {
+    if (route === "package") return Response.json({ enabled: ready, version: "fixture", ready_nodes: ready ? 2 : 1,
+      required_nodes: 2, models: ready ? [{ id: secondary.model }] : [] });
+  });
+  fp("recovery").click();
+  await settle();
+  assert.match(fp("detail").textContent, /特征库未就绪/);
+  assert.doesNotMatch(fp("detail").textContent, /未收录/);
+  change(fp("state"), "未收录或校准不可用");
+  assert.equal(fp("targets").children.length, 0);
+  ready = true;
+  fp("refresh").click();
+  await settle();
+  assert.match(fp("library").textContent, /就绪.*2\/2/);
+  assert.match(fp("detail").textContent, /未收录或校准不可用/);
+});
+
+test("指纹历史：计划创建、开始与结束时间分开显示，零时间不虚构起止", async () => {
+  const plan = { plan_id: "plan-3", plan_created_ms: 1735689600000, plan_limit: 4, plan_used: 0,
+    plan_started_ms: 0, plan_ended_ms: 0, plan_end: "", verdict: "mismatch", avoiding: true };
+  const { fp, enter } = await fingerprintPage({ records: [
+    fpRun(40, primary, "success", { source: "recovery", decision: { ...plan, plan_used: 2, plan_started_ms: 1735691400000,
+      plan_ended_ms: 1735691700000, plan_end: "recovered", verdict: "match", avoiding: false } }),
+    fpRun(38, primary, "success", { decision: plan }),
+  ] });
+  await enter();
+  fp("records").click();
+  await settle();
+  const [finished, waiting] = fp("runs").children;
+  assert.match(finished.textContent, /计划 plan-3.*创建于 .*08:00:00.*开始于 .*08:30:00.*结束于 .*08:35:00.*自动恢复成功/);
+  assert.match(waiting.textContent, /计划 plan-3.*创建于 .*08:00:00/);
+  assert.doesNotMatch(waiting.textContent, /开始于|结束于|1970/);
+});
+
+for (const event of ["fingerprint_fallback", "fingerprint_grant_expired"]) test(`指纹通知：${event} 定位当时的评审作品，不把作品编号当成指纹轮次`, async () => {
+  const view = fpOverview();
+  const work = run(8, primary);
+  const { context, fp, click, window, requests, node } = await fingerprintPage({ work: [work], respond(route) {
+    if (route === "policy") return Response.json(view);
+    if (route === "/api/codex/routes") return Response.json({ routes: [] });
+  } });
+  const originalFetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path.endsWith("/notifications?id=5")) return Response.json({ items: [{ id: 5, read: true, event,
+      run: { ...work, id: 0 }, judged_run_id: 8, result: "alert" }] });
+    if (path.endsWith("/notifications/summary")) return Response.json({ latest_id: 5, unread: 0 });
+    return originalFetch(path, options);
+  };
+  window.location.hash = "#notification=5";
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  click("detail", /通知依据 · 人工评审作品 #8/);
+  await settle();
+  assert.equal(node("single-preview").src, "/api/runs/8/preview");
+  assert.equal(requests.some(path => path.includes("before_id=9")), false);
 });

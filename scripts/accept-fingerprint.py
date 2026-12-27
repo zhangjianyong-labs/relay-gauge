@@ -1,0 +1,340 @@
+"""Verify paid-action boundaries against the disposable workbench and a loopback fixture."""
+import os
+import sys
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+CONFIG = Path(os.environ['RELAYGAUGE_TEST_WORKSPACE'])
+STATION = '指纹闭环验收'
+PRIMARY = '首选组'
+BACKUP = '备用组'
+MODEL = 'gpt-4o'
+
+
+def fits(page):
+    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), '独立检测页面横向溢出'
+
+
+def navigate(page, name):
+    button = page.locator(f'[data-page="{name}"]')
+    if page.viewport_size['width'] <= 760:
+        page.locator('#menu').click()
+    button.click()
+
+
+def primary_group(page):
+    navigate(page, 'groups')
+    group = page.locator('.history-group-entry').filter(has_text=STATION).filter(has_text=PRIMARY)
+    expect(group).to_have_count(1)
+    return group
+
+
+def check_plan(page):
+    expect(page.locator('#fp-plan input:checked')).to_have_count(1)
+    expect(page.locator('#fp-plan')).to_contain_text(f'{STATION} · {PRIMARY} · {MODEL} · 目录内 · 特征库已收录')
+    expect(page.locator('#fp-cost')).to_contain_text('最多 3 次额外请求')
+    expect(page.locator('#fp-cost')).to_contain_text('影响选路')
+    fits(page)
+
+
+def history(page, target):
+    query = {'model': MODEL, 'group_id': target['group_id']}
+    response = page.request.get('/api/model-fingerprint/history', params=query)
+    assert response.ok
+    runs = response.json()['runs']
+    assert all(all(run[k] == v for k, v in target.items()) for run in runs)
+    return runs
+
+
+def relay(page, key, expected):
+    # A normal (non-CLI) request must respect avoidance but not initiate sampling.
+    response = page.request.post('/v1/responses', headers={'Authorization': 'Bearer ' + key},
+                                 data={'model': MODEL, 'input': 'route-check', 'stream': True}, max_redirects=0)
+    assert response.ok and expected in response.text(), '中转未走预期渠道'
+
+
+def submit_one(page, outcome):
+    check_plan(page)
+    page.locator('#fp-submit').click()
+    expect(page.locator('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
+    row = page.locator('#fp-runs .fp-run')
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text(outcome)
+    return row
+
+
+def check_usage(container):
+    expect(container).to_contain_text('请求 3 次 · 成功 3 次')
+    expect(container).to_contain_text('估算费用合计：0.00198 USD')
+    expect(container).to_contain_text('分组倍率：2')
+    questions = container.locator('.preview-fingerprint-question')
+    expect(questions).to_have_count(3)
+    for i in range(3):
+        expect(questions.nth(i)).to_contain_text('Token：输入 100 · 缓存 40 · 输出 50 · 总计 150')
+        expect(questions.nth(i)).to_contain_text('估算费用：0.00066 USD')
+
+
+def check_work(page, target, work, cycle):
+    find = page.locator
+    primary_group(page).locator('.history-latest-open').click()
+    summary = find('#preview-fingerprint-details > summary')
+    summary.click()
+    expect(find('#preview-fingerprint-group')).to_contain_text(PRIMARY)
+    expect(find('#preview-fingerprint-model')).to_have_text(MODEL)
+    expect(find('.preview-fingerprint-warning')).to_contain_text('最多 3 次额外请求')
+    expect(find('.preview-fingerprint-warning')).to_contain_text('影响选路')
+    choices = find('#preview-fingerprint-history button')
+    start = find('#preview-fingerprint-start')
+    expect(start).to_be_enabled()
+    expect(choices).to_have_count(cycle)
+    start.click()
+    expect(choices).to_have_count(cycle + 1)
+    expect(choices.last).to_contain_text('首位 mimo-v2.6-pro', timeout=45000)
+    result = find('#preview-fingerprint-result')
+    expect(result).to_contain_text('本轮结论：不匹配 · 已采纳')
+    expect(result).to_contain_text('当时避让中')
+    check_usage(result)
+    assert find('#preview-dialog').evaluate('node => node.scrollWidth <= node.clientWidth')
+    find('#preview-fingerprint-combination').click()
+    expect(find('#fp-history-title')).to_contain_text(f'{STATION} · {PRIMARY} · {MODEL}')
+    rows = find('#fp-runs .fp-run')
+    expect(rows).to_have_count(4 * cycle + 2)
+    expect(rows.first).to_contain_text('作品旁证')
+    expect(rows.nth(1)).to_contain_text('手动')
+    run = history(page, target)[0]
+    assert run['source'] == 'work' and run['work_id'] == work
+    rows.first.get_by_text(f'关联作品 #{work}', exact=True).click()
+    summary.click()
+    expect(choices).to_have_count(cycle + 1)
+    expect(result).to_contain_text('当时避让中')
+    find('#preview-fingerprint-combination').click()
+    expect(rows).to_have_count(4 * cycle + 2)
+    return run['id']
+
+
+def check_origin(page, origin):
+    expect(page.locator('#fp-history-title')).to_contain_text(f'截至 #{origin} 的历史')
+    row = page.locator('#fp-runs .fp-run').first
+    expect(row).to_have_attribute('data-run-id', str(origin))
+    expect(row).to_contain_text('当时避让中')
+    fits(page)
+
+
+def check_avoidance(page, origin):
+    find = page.locator
+    find('#fp-recovery').click()
+    queue = find('#fp-targets .fp-queue-item[aria-pressed=true]')
+    expect(queue).to_have_count(1)
+    expect(queue).to_contain_text(PRIMARY)
+    detail = find('#fp-detail > .fp-run')
+    expect(detail).to_contain_text(f'避让依据 #{origin}')
+    expect(detail).to_contain_text(f'避让证据 #{origin}')
+    expect(detail).to_contain_text('已用 0/4 轮')
+    expect(find(f'#fp-timeline [data-run-id="{origin}"]')).to_contain_text('作品旁证')
+    a, b = queue.bounding_box(), detail.bounding_box()
+    if page.viewport_size['width'] <= 760:
+        assert a['y'] + a['height'] <= b['y']
+    else:
+        assert a['x'] + a['width'] <= b['x']
+    fits(page)
+    for action in ('暂停计划', '继续计划'):
+        detail.get_by_text(action, exact=True).click()
+        approval = find('#fp-approval-detail')
+        expect(approval).to_contain_text(f'{STATION} · {PRIMARY} · {MODEL}')
+        if action == '继续计划':
+            expect(approval).to_contain_text('最多 12 次额外请求')
+        find('#fp-ack').check()
+        find('#fp-apply').click()
+    expect(detail).to_contain_text('暂停计划')
+    detail.get_by_text('查看路由', exact=True).click()
+    lines = find('#codex-relay-models .route-channel-line')
+    primary = lines.filter(has_text=PRIMARY)
+    expect(primary).to_contain_text('指纹：避让中')
+    expect(primary).to_contain_text('人工：未评审')
+    expect(lines.filter(has_text=BACKUP)).to_contain_text('当前首选')
+    primary.get_by_text(f'指纹证据 #{origin}', exact=True).click()
+    check_origin(page, origin)
+
+
+def check_recovery(page, cycle):
+    find = page.locator
+    find('#fp-new').click()
+    find('#fp-search').fill(PRIMARY)
+    find('#fp-select').click()
+    row = submit_one(page, '恢复匹配 1 次')
+    expect(row).to_contain_text('当时避让中')
+    find('#fp-recovery').click()
+    detail = find('#fp-detail > .fp-run')
+    expect(detail).to_contain_text('恢复匹配 1/2')
+    detail.get_by_text('立即复测', exact=True).click()
+    row = submit_one(page, '恢复匹配 2 次')
+    expect(row).to_contain_text('当时未避让')
+    row.locator('summary').first.click()
+    check_usage(row)
+    fits(page)
+    find('#fp-auto').click()
+    expect(find('#fp-expense')).to_contain_text(f'今日指纹请求 {7 + 12 * (cycle + 1)} 次')
+    expect(find('#fp-metrics')).to_contain_text('0/30')
+    find('#fp-recovery').click()
+    expect(find('#fp-matches')).to_contain_text('暂无符合条件的组合')
+    expect(find('#fp-targets .fp-queue-item')).to_have_count(0)
+
+
+def check_trace(page, origin, cycle):
+    # Reopen the old evidence after recovery, not the newest successful run.
+    find = page.locator
+    find('#notification-bell').click()
+    find('#notification-all').click()
+    items = find('#notification-list .notification-item').filter(has_text=STATION)
+    expect(items.filter(has_text='自动恢复成功')).to_have_count(cycle + 1)
+    items.filter(has_text='已触发避让').first.click()
+    expect(find('#fp-matches')).to_contain_text(f'已定位 {STATION} · {PRIMARY} · {MODEL}')
+    expect(find('#fp-origin')).to_have_text(f'通知依据 #{origin}')
+    find('#fp-origin').click()
+    check_origin(page, origin)
+    navigate(page, 'requests')
+    find('#relay-requests tr').filter(has_text=BACKUP).first.locator('button[data-request-id]').click()
+    dialog = find('#relay-request-dialog')
+    for fact in ('原首选', PRIMARY, '实际渠道', BACKUP, '指纹：避让中'):
+        expect(dialog).to_contain_text(fact)
+    dialog.get_by_text(f'指纹证据 #{origin}', exact=True).click()
+    check_origin(page, origin)
+
+
+def check_flow(page):
+    stations = page.request.get('/api/state').json()['stations']
+    station, = [s for s in stations if s['name'] == STATION]
+    group, = [g for g in station['groups'] if g['name'] == PRIMARY]
+    target = {'station_id': station['id'], 'group_id': group['id'], 'model': MODEL}
+    work = page.request.post('/api/detection/runs', data=target)
+    assert work.status == 202
+    work_id, = work.json()['ids']
+    page.wait_for_function("""async id => (await (await fetch('/api/state')).json()).runs
+        .some(r => r.id === id && r.status === 'success')""", arg=work_id, timeout=30000)
+    issued = page.request.post('/api/codex/key/issue', data={})
+    assert issued.ok
+    key = issued.json()['client_key']
+    relay(page, key, 'fixture-first')
+    for cycle, width in enumerate((1366, 390)):
+        page.set_viewport_size({'width': width, 'height': 800})
+        primary_group(page).locator('.history-group-fingerprint').click()
+        submit_one(page, '连续异常 1 次')
+        origin = check_work(page, target, work_id, cycle)
+        check_avoidance(page, origin)
+        relay(page, key, 'fixture-second')
+        check_recovery(page, cycle)
+        relay(page, key, 'fixture-first')
+        check_trace(page, origin, cycle)
+        runs = history(page, target)
+        assert len(runs) == 4 * (cycle + 1)
+        current = runs[:4][::-1]
+        assert [r['source'] for r in current] == ['manual', 'work', 'manual', 'manual']
+        assert [r['decision']['verdict'] for r in current] == ['mismatch', 'mismatch', 'match', 'match']
+        assert [r['decision']['avoiding'] for r in current] == [False, True, True, False]
+        for run in current:
+            result = run['result']
+            assert result['estimate_usd'] == '0.00198'
+            assert [q['parsed'] for q in result['questions']] == [296, 311, 327]
+            assert all(q['completed'] and q['sent'] and q['estimate_usd'] == '0.00066' for q in result['questions'])
+        print(f'模型指纹跨入口 {width}px：分组、作品、独立复测、路由切换与恢复、通知和请求追溯通过')
+    assert page.request.post('/api/codex/key/revoke', data={}).ok
+
+
+def login(browser, port):
+    base = 'http://127.0.0.1:' + str(int(port)) + '/'
+    page = browser.new_page(base_url=base, viewport={'width': 1366, 'height': 800})
+    page.set_default_timeout(10000)
+    page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base) else route.abort())
+    find = page.locator
+    page.goto(base)
+    find('#password').fill((CONFIG / 'access-password').read_text().strip())
+    find('#submit').click()
+    find('[data-page="fingerprint"]').click()
+    return page
+
+
+with sync_playwright() as pw:
+    browser = pw.chromium.launch(channel='chromium', headless=True, args=[
+        '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    ])
+    page = login(browser, os.environ['RELAYGAUGE_TEST_PORT'])
+    find = page.locator
+    expect(find('#fp-library')).to_contain_text('收录 89 个模型')
+    find('#fp-search').fill('独立指纹验收')
+    find('#fp-select').click()
+    expect(find('#fp-plan input:checked')).to_have_count(1)
+    find('#fp-plan .fp-outside input').check()
+    find('#fp-rounds').select_option('3')
+    expect(find('#fp-cost')).to_contain_text('最多 18 次')
+    find('#fp-submit').click()
+    expect(find('#fp-execute')).to_be_disabled()
+    assert not page.request.get('/api/model-fingerprint/history').json()['runs']
+    find('#fp-back').click()
+    find('#fp-rounds').select_option('1')
+    find('#fp-submit').click()
+    expect(find('#fp-confirm-cost')).to_contain_text('最多 6 次')
+    find('#fp-risk').check()
+    find('#fp-execute').click()
+    expect(find('#fp-history-title')).to_contain_text('批次进度')
+    fits(page)
+    page.set_viewport_size({'width': 390, 'height': 800})
+    page.reload()
+    expect(find('#fp-progress')).to_contain_text('已结束 2 / 2 轮 · 失败 1 轮', timeout=45000)
+    expect(find('#fp-runs .fp-run')).to_have_count(2)
+    fits(page)
+    find('#fp-batch-actions button').filter(has_text='仅重测失败目标').click()
+    expect(find('#fp-plan .fp-pair')).to_have_count(1)
+    expect(find('#fp-plan')).to_contain_text('目录组')
+    expect(find('#fp-cost')).to_contain_text('最多 3 次')
+    find('#fp-submit').click()
+    expect(find('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
+    page.set_viewport_size({'width': 320, 'height': 800})
+    find('#fp-runs summary').first.click()
+    complete = find('#fp-runs details').filter(has_text='完整候选排名').last
+    complete.locator('summary').click()
+    expect(complete.locator('p')).to_have_count(89)
+    fits(page)
+    find('#fp-runs button').filter(has_text='组合历史').first.click()
+    expect(find('#fp-runs .fp-run')).to_have_count(2)
+    find('#menu').click()
+    find('[data-page="groups"]').click()
+    row = find('.history-group-entry').filter(has_text='独立指纹验收').filter(has_text='目录组').first
+    row.locator('.history-group-fingerprint').click()
+    expect(find('#fp-plan input:checked')).to_have_count(1)
+    expect(find('#fp-plan')).to_contain_text('目录组')
+    fits(page)
+    find('#fp-auto').click()
+    expect(find('#fp-policy-title')).to_contain_text('已关闭')
+    expect(find('#fp-expense')).to_contain_text('今日指纹请求 7 次')
+    expect(find('#fp-metrics')).to_contain_text('0/30')
+    find('#fp-settings summary').click()
+    expect(find('#fp-enabled')).not_to_be_checked()
+    find('#fp-enabled').check()
+    find('#fp-save').click()
+    expect(find('#fp-apply')).to_be_disabled()
+    expect(find('#fp-approval-detail')).to_contain_text('最多 24 轮')
+    fits(page)
+    find('#fp-ack').check()
+    find('#fp-apply').click()
+    expect(find('#fp-policy-title')).to_contain_text('已开启')
+    fits(page)
+    page.set_viewport_size({'width': 1366, 'height': 800})
+    find('#fp-recovery').click()
+    expect(find('#fp-target-title')).to_contain_text('避让与恢复')
+    expect(find('#fp-targets .fp-queue-item')).to_have_count(0)
+    page.close()
+    page = login(browser, sys.argv[1])
+    find = page.locator
+    check_flow(page)
+    find('#fp-auto').click()
+    expect(find('#fp-settings')).to_be_visible()
+    find('#fp-settings summary').click()
+    find('#fp-enabled').uncheck()
+    find('#fp-save').click()
+    find('#fp-ack').check()
+    find('#fp-apply').click()
+    expect(find('#fp-policy-title')).to_contain_text('已关闭')
+    assert len(page.request.get('/api/model-fingerprint/history').json()['runs']) == 11
+    browser.close()
+    print('独立模型指纹：工作台真实接口、模拟上游、费用确认、刷新进度、仅重测失败、窄屏及开关不回放通过')

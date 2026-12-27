@@ -11,6 +11,102 @@ import (
 	"testing"
 )
 
+func TestEndpointRenameSnapshotMySQL(t *testing.T) {
+	owner, peer, _ := testNodePair(t)
+	station := recoveryRelay(t, owner, "https://rename.example/v1", "rename", "gpt-5").StationID
+	activateTestEndpoints(t, owner)
+	peer.endpointCheck = owner.endpointCheck
+	call := endpointAdmin(t, peer, station)
+	before := call("list", nil, 200).Endpoints[0]
+	var frozen egressSnapshot
+	if err := owner.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		frozen, err = owner.siteEgressNode(ctx, tx, station)
+		return err
+	}); err != nil || frozen.endpointID != before.ID {
+		t.Fatal("未冻结当前端点")
+	}
+	rename := func(e stationEndpoint, name string, want int) {
+		t.Helper()
+		call("rename", map[string]any{"id": e.ID, "version": e.Version, "name": name}, want)
+	}
+	rename(before, "新名称", 200)
+	after := call("list", nil, 200).Endpoints[0]
+	if after.Name != "新名称" || after.Version == before.Version {
+		t.Fatal("改名未更新管理版本")
+	}
+	rename(before, "过期编辑", 400)
+	if err := owner.recheckEgress(t.Context(), station, frozen); err != nil {
+		t.Error("仅改名不应阻断已冻结端点的下一次发送")
+	}
+	rename(after, "再次改名", 200)
+	rename(after, "过期编辑", 400)
+	current := call("list", nil, 200).Endpoints[0]
+	call("revoke", map[string]any{"id": current.ID, "version": current.Version}, 200)
+	row := call("preview", map[string]any{"addresses": []string{before.BaseURL}}, 200).Preview[0]
+	prior := safeRelayTransport
+	t.Cleanup(func() { safeRelayTransport = prior })
+	safeRelayTransport = relayTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-5"}]}`))}, nil
+	})
+	call("authorize", map[string]any{"base_url": row.BaseURL, "review": row.Review}, 200)
+	if view := call("list", nil, 200); view.Blocked || view.Current != before.ID {
+		t.Fatal("重新授权未恢复同一端点")
+	}
+	if err := owner.recheckEgress(t.Context(), station, frozen); err == nil {
+		t.Fatal("撤销再授权不应恢复旧快照")
+	}
+}
+
+func TestEndpointManagementWakeMySQL(t *testing.T) {
+	owner, db := openRelayTestStore(t)
+	station := recoveryRelay(t, owner, "https://primary.example/v1", "wake", "gpt-5").StationID
+	activateTestEndpoints(t, owner)
+	// Observe post-commit signals without racing the background consumers.
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s := &store{conn: conn, cipher: owner.cipher, nodeID: owner.nodeID, endpointCheck: owner.endpointCheck,
+		schedulerWake: make(chan struct{}, 1), autoWake: make(chan struct{}, 1)}
+	call := endpointAdmin(t, s, station)
+	check := func(action string, want bool) {
+		t.Helper()
+		for _, ch := range []chan struct{}{s.schedulerWake, s.autoWake} {
+			select {
+			case <-ch:
+				if !want {
+					t.Errorf("%s 意外唤醒调度", action)
+				}
+			default:
+				if want {
+					t.Errorf("%s 未立即唤醒调度", action)
+				}
+			}
+		}
+	}
+	prior := safeRelayTransport
+	t.Cleanup(func() { safeRelayTransport = prior })
+	safeRelayTransport = relayTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-5"}]}`))}, nil
+	})
+	row := call("preview", map[string]any{"addresses": []string{"https://backup.example/v1"}}, 200).Preview[0]
+	call("authorize", map[string]any{"base_url": row.BaseURL, "review": row.Review}, 200)
+	check("authorize", true)
+	for _, op := range []struct {
+		action string
+		index  int
+	}{{"rename", 1}, {"default", 1}, {"disable", 0}, {"enable", 0}, {"revoke", 0}, {"delete", 0}} {
+		e := call("list", nil, 200).Endpoints[op.index]
+		args := map[string]any{"id": e.ID, "version": e.Version, "name": "新名称"}
+		call(op.action, args, 200)
+		check(op.action, op.action != "rename")
+		call(op.action, args, 400)
+		check("过期操作", false)
+	}
+}
+
 func TestStationEndpointManagementMySQL(t *testing.T) {
 	s, _ := openRelayTestStore(t)
 	s.endpointCheck = func(context.Context, string) error { return nil }

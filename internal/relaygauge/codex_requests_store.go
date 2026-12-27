@@ -99,20 +99,64 @@ func requestSnapshotTransaction(ctx context.Context, conn *sql.Conn, write func(
 	}
 }
 
+// Keep the whole transaction, including ordinary pool acquisition, on one
+// deadline. Canceling a MySQL query can discard its connection, so never
+// run it on the session holding the instance and live request locks.
+func (s *store) fingerprintTransaction(timeout time.Duration, action func(context.Context, *sql.Tx) error) error {
+	if s.ctx == nil {
+		return errStoreUnavailable
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	defer cancel()
+	conn, release, err := s.borrow(ctx, s.db, true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer conn.Close()
+	if err := s.target.checkConnection(ctx, conn); err != nil {
+		return err
+	}
+	return inTransaction(ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
+		if err := action(ctx, tx); err != nil {
+			return err
+		}
+		var owner sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT IS_USED_LOCK(?)`, instanceLockPrefix+s.instanceID).Scan(&owner); err != nil {
+			return err
+		}
+		if !owner.Valid || owner.Int64 != s.leaseConnectionID {
+			signalBackground(s.leaseWake)
+			return errStoreUnavailable
+		}
+		return nil
+	})
+}
+
 func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 	// Hash the ID so even legacy IDs fit MySQL's 64-character lock name limit.
 	digest := sha256.Sum256([]byte(record.ID))
 	lock := codexRequestLockPrefix + hex.EncodeToString(digest[:20])
 	target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
-	var autoDue bool
+	success := record.Status == "success" && !record.FinishedAt.IsZero()
+	eligible := target.StationID > 0 && target.GroupID > 0 && isGPTModel(target.Model)
+	var autoDue, selected bool
+	var snapshotMS int64
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		var acquired bool
 		err := requestSnapshotTransaction(ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
-			inserted, err := s.writeCodexRequest(ctx, tx, record)
-			if err == nil && record.Status != "running" {
-				err = s.queueRanking(ctx, tx, record.ID)
+			// A schema retry must not publish observations from a rolled-back attempt.
+			selected, autoDue = false, false
+			inserted, err := s.writeCodexRequest(ctx, tx, record, &selected)
+			if err != nil {
+				return err
 			}
-			if err == nil && record.CodexCLI && record.Status == "success" && !record.FinishedAt.IsZero() {
+			if record.Status != "running" {
+				if err := s.queueRanking(ctx, tx, record.ID); err != nil {
+					return err
+				}
+			}
+			if record.CodexCLI && success {
 				result, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_cli_requests (request_id)
 					VALUES (?) ON DUPLICATE KEY UPDATE request_id = request_id`, record.ID)
 				if err != nil {
@@ -125,8 +169,8 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 				autoDue, err = countAutoPelicanRequest(ctx, tx, target)
 				return err
 			}
-			if err != nil || !inserted || record.Status != "running" {
-				return err
+			if !inserted || record.Status != "running" {
+				return nil
 			}
 			// Make the lock visible before the new running row commits. Replaying
 			// updates must never increment the session's lock reference count.
@@ -148,9 +192,37 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 				err = errors.Join(err, fmt.Errorf("phase=release_request_lock: %w", releaseErr))
 			}
 		}
+		// Read the business session's clock only after a successful commit and
+		// lock cleanup. A failed observation must never roll back the request.
+		if err == nil && eligible && (selected && record.Status == "running" || success) && s.fingerprintCatalog().supports(target.Model) {
+			if clockErr := conn.QueryRowContext(ctx, `SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)`).Scan(&snapshotMS); clockErr != nil {
+				record.WarnStorageFailure("codex.fingerprint_submit_failed", "fingerprint_snapshot_time", clockErr)
+				snapshotMS = 0
+				signalBackground(s.leaseWake)
+			}
+		}
 		return err
 	})
-	if err == nil && record.CodexCLI && record.Status == "running" && record.StationID > 0 && record.GroupID > 0 && isGPTModel(record.Model) {
+	// Only the first committed station snapshot can arm a selection. Success
+	// replays use the fingerprint journal's own cycle and counted guard.
+	if err == nil && snapshotMS != 0 {
+		var due bool
+		submitErr := s.fingerprintTransaction(100*time.Millisecond, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			due, err = s.observeFingerprintRequest(ctx, tx, target, record.ID, snapshotMS, record.CodexCLI, selected, success)
+			return err
+		})
+		if submitErr != nil {
+			phase := "fingerprint_channel_selected"
+			if success {
+				phase = "fingerprint_request_succeeded"
+			}
+			record.WarnStorageFailure("codex.fingerprint_submit_failed", phase, submitErr)
+		} else if due {
+			s.wakeScheduler()
+		}
+	}
+	if err == nil && record.CodexCLI && record.Status == "running" && eligible {
 		if submitErr := s.pelicanChannelSelected(target); submitErr != nil {
 			record.WarnStorageFailure("codex.pelican_submit_failed", "pelican_channel_selected", submitErr)
 		}
@@ -166,8 +238,8 @@ func (s *store) recordCodexRequest(record responses.RequestRecord) error {
 	return err
 }
 
-func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) (bool, error) {
-	inserted, err := s.writeRequestSnapshot(ctx, tx, record)
+func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record responses.RequestRecord, selected *bool) (bool, error) {
+	inserted, err := s.writeRequestSnapshot(ctx, tx, record, selected)
 	if err != nil {
 		return false, err
 	}
@@ -181,7 +253,7 @@ func (s *store) writeCodexRequest(ctx context.Context, tx *sql.Tx, record respon
 	return inserted, nil
 }
 
-func (s *store) writeRequestSnapshot(ctx context.Context, tx *sql.Tx, record responses.RequestRecord) (inserted bool, err error) {
+func (s *store) writeRequestSnapshot(ctx context.Context, tx *sql.Tx, record responses.RequestRecord, selected *bool) (inserted bool, err error) {
 	step := record.WriteStep()
 	if step == responses.AcceptRequest {
 		return s.acceptCodexRequest(ctx, tx, record)
@@ -220,11 +292,16 @@ func (s *store) writeRequestSnapshot(ctx context.Context, tx *sql.Tx, record res
 		}
 	}
 	if !routeCommitted && record.StationID != 0 {
-		_, err = tx.ExecContext(ctx, `INSERT INTO codex_relay_request_stations (request_id, station_id, station_name)
+		saved, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_request_stations (request_id, station_id, station_name)
 			VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE request_id = request_id`,
 			record.ID, record.StationID, record.StationName)
 		if err != nil {
 			return false, fmt.Errorf("phase=write_station_snapshot: %w", err)
+		}
+		// Acceptance creates the request, not its first station snapshot.
+		*selected, err = oneRequestChanged(saved)
+		if err != nil {
+			return false, err
 		}
 	}
 	if !routeCommitted && record.EgressMode != "" {

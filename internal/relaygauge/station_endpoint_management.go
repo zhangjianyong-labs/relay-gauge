@@ -91,6 +91,7 @@ func (s *store) endpointSettings(ctx context.Context, id int64) (endpointSetting
 		conn, account, bindErr := s.endpointBinding(ctx, tx, id)
 		for i := range view.Endpoints {
 			e := &view.Endpoints[i]
+			e.Version = e.editVersion()
 			if bindErr != nil || e.ConnectionID != conn || e.AccountID != account {
 				e.Authorized, e.Verified, e.Status = false, false, "conflict"
 			}
@@ -107,7 +108,7 @@ func (s *store) modifyEndpoint(ctx context.Context, in endpointAction) error {
 		if err != nil {
 			return err
 		}
-		i := slices.IndexFunc(list, func(e stationEndpoint) bool { return e.ID == in.ID && e.Version == in.Version })
+		i := slices.IndexFunc(list, func(e stationEndpoint) bool { return e.ID == in.ID && e.editVersion() == in.Version })
 		if i < 0 {
 			return endpointChanged
 		}
@@ -117,6 +118,15 @@ func (s *store) modifyEndpoint(ctx context.Context, in endpointAction) error {
 			e.Name = strings.TrimSpace(in.Name)
 			if utf8.RuneCountInString(e.Name) > 80 || strings.ContainsAny(e.Name, "\r\n\x00") {
 				return validationError("端点名称限 80 个字符，不能换行。")
+			}
+			if e.canFreezeTarget() {
+				// The row is locked and the edit tag was checked above. Do not
+				// advance the version frozen by probes and multi-round tasks.
+				if err := checkEndpointWritePhase(ctx, tx); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET name=? WHERE station_id=? AND id=? AND version=?`, e.Name, e.StationID, e.ID, e.Version)
+				return err
 			}
 			return s.saveStationEndpoint(ctx, tx, &e)
 		case "default":
@@ -165,11 +175,14 @@ func (s *store) modifyEndpoint(ctx context.Context, in endpointAction) error {
 		}
 		return s.retireEndpointRoutes(ctx, tx, e.StationID, e.ID)
 	})
-	if err == nil && in.Action != "rename" && in.Action != "default" {
-		if in.Action != "enable" {
-			s.cancelEndpointTasks(in.ID)
+	if err == nil && in.Action != "rename" {
+		if in.Action != "default" {
+			if in.Action != "enable" {
+				s.cancelEndpointTasks(in.ID)
+			}
+			s.probes.invalidate(false)
 		}
-		s.probes.invalidate(false)
+		s.wakeScheduler()
 	}
 	return err
 }

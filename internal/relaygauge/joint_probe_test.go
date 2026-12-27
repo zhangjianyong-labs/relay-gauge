@@ -249,7 +249,7 @@ func TestJointRevokeMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := peer.modifyEndpoint(t.Context(), endpointAction{Action: "revoke", StationID: station, ID: first.ID, Version: first.Version}); err != nil {
+	if err := peer.modifyEndpoint(t.Context(), endpointAction{Action: "revoke", StationID: station, ID: first.ID, Version: first.editVersion()}); err != nil {
 		t.Fatal(err)
 	}
 	revoked.Store(true)

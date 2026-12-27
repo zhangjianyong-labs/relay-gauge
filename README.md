@@ -14,8 +14,9 @@ RelayGauge 是一个可自部署的模型中转与质量检测工作台。你可
 | --- | --- |
 | 中转站管理 | 通过访问令牌或浏览器扩展导入站点，同步分组、模型、报价和专用 Key。 |
 | 模型检测 | 用同一道「鹈鹕骑自行车」题目生成 SVG 动画，跨分组对比，或回看同一模型的历史作品。 |
+| 模型指纹检测 | 用内置特征库独立检测、批量复测、查看历史，可开启自动检测与路由避让。 |
 | 分组比较 | 按模型和时段对比计算倍率、缓存命中率、首字耗时、输出速度和成功率。 |
-| 模型路由 | 为每个模型安排多个渠道，跳过冻结渠道，并按[全局质量策略](docs/codex-cli.md#全局质量策略)使用人工评审结果。 |
+| 模型路由 | 为每个模型安排多个渠道，跳过冻结渠道，并按[全局质量策略](docs/codex-cli.md#全局质量策略)处理人工评审和已开启的指纹避让。 |
 | 客户端接入 | 通过统一的 Base URL 和客户端 Key 转发 Responses 和 Chat Completions 请求。 |
 | 用量与费用 | 查看实时负载、请求趋势和单笔 Token 用量，按请求时的价格和分组报价估算费用。 |
 | 代理与线路 | 管理代理节点和[站点 API 端点](docs/relay-stations.md#多-api-端点与授权)，按模型覆盖和目录延迟选择直连或代理与端点的组合。 |
@@ -33,7 +34,7 @@ flowchart LR
     F --> G[查看用量与费用]
 ```
 
-「降智检测」由你根据作品表现作出判断，不能证明上游模型的真实身份。分组排名用于比较成本，估算费用不等于站点实际扣款。
+鹈鹕作品由你评审；[模型指纹检测](docs/relay-stations.md#模型指纹检测)可以独立使用，不用生成作品或另装特征库。可选的[自动降智检测与路由避让](docs/relay-stations.md#自动降智检测与路由避让)默认关闭，开启后会额外请求上游，可能计费。行为相似度不能证明上游模型身份或能力下降。分组排名用于比较成本，估算费用不等于站点实际扣款。
 
 ## 快速上手
 
@@ -75,7 +76,7 @@ flowchart LR
 | 任务 | 指南 |
 | --- | --- |
 | 维护站点 | [同步分组](docs/relay-stations.md#同步已导入的站点) · [排查导入失败](docs/relay-stations.md#导入失败与日志) · [代理与线路](docs/relay-stations.md#工作台设置与上游代理) |
-| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
+| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [模型指纹检测（内置特征库）](docs/relay-stations.md#模型指纹检测) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
 | 分析请求 | [实时负载](docs/codex-cli.md#查看实时负载和分钟趋势) · [缓存指标](docs/codex-cli.md#查看缓存指标) · [渠道统计](docs/codex-cli.md#查看渠道统计) |
 | 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与排名](docs/request-billing.md) · [术语表](GLOSSARY.md) |
 

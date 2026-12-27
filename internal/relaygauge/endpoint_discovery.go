@@ -166,7 +166,8 @@ func (s *store) readDiscovery(ctx context.Context, tx *sql.Tx, c relayConnection
 		v.Origin = c.PanelURL
 	}
 	v.Endpoints, err = s.stationEndpoints(ctx, tx, c.StationID, false)
-	for _, e := range v.Endpoints {
+	for i, e := range v.Endpoints {
+		v.Endpoints[i].Version = e.editVersion()
 		if e.Status == "pending" {
 			v.Pending++
 		}

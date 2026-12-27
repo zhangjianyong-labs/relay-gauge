@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 func testFingerprintPackage() fingerprintPackage {
@@ -29,8 +32,126 @@ func testFingerprintResult() fingerprintResult {
 	}
 }
 
+func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	models := []string{"gpt-5", "openai/GPT-5-mini"}
+	input := StationInput{Name: "batch", BaseURL: "https://batch.example.test"}
+	for i := range 50 {
+		input.Groups = append(input.Groups, GroupInput{Name: fmt.Sprintf("group-%d", i), Model: models[0], Models: models, APIKey: "fixture"})
+	}
+	saved, err := owner.saveStation(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	in := fingerprintBatchInput{SubmissionID: "fe5a5aa6-9047-4b22-9c30-c340d5710020", Rounds: 3, Confirmed: true}
+	for _, group := range station.Groups {
+		for _, model := range models {
+			in.Targets = append(in.Targets, fingerprintSelection{StationID: station.ID, GroupID: group.ID, Model: model})
+		}
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE model_fingerprint_policy SET enabled=1,cycle=7 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data)
+		VALUES ('gpt-5-mini','{"version":"fixture-price","active":{"input":"3"}}')`); err != nil {
+		t.Fatal(err)
+	}
+	const generationURL = "https://generation.example.test"
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO station_generation_settings(station_id,base_url) VALUES (?,?)`, station.ID, generationURL); err != nil {
+		t.Fatal(err)
+	}
+	proxyID := strings.Repeat("a", 64)
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO proxy_nodes(id,node_id,source_type,name,type,server,port,proxy_url)
+		VALUES (?,?,'external','fixture-route','http-external','127.0.0.1',8080,'http://127.0.0.1:8080')`, proxyID, owner.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.configureEgress(egressInput{StationID: station.ID, Mode: "fixed", ProxyID: proxyID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold dispatch on the real owner and meter only admission, not workers or fixture writes.
+	owner.queueMu.Lock()
+	defer owner.queueMu.Unlock()
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.openPool(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	work, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer work.Close()
+	guard := &databaseGuard{ctx: t.Context(), ordinary: make(chan struct{}, 1)}
+	var ordinary, business int
+	guard.waitObserver = func(kind string, _ time.Duration) {
+		if kind == "main" && len(guard.ordinary) == 1 {
+			ordinary++
+		}
+		if kind == "work" {
+			business++
+		}
+	}
+	s := &store{ctx: owner.ctx, target: owner.target, db: pool, conn: work, guard: guard, cipher: owner.cipher,
+		nodeID: owner.nodeID, instanceID: owner.instanceID, leaseConnectionID: owner.leaseConnectionID,
+		fingerprintPending: make(map[int64]fingerprintTask), schedulerWake: make(chan struct{}, 1),
+		fingerprintPackage: fingerprintPackage{Version: "fixture", Candidates: models[:1], Calibrated: true},
+		fingerprintRunner:  func(context.Context, fingerprintTask) (fingerprintResult, error) { return testFingerprintResult(), nil }}
+	// Reject a stale owner at the final lease check, after all three writes.
+	s.leaseConnectionID++
+	if failed, err := s.startFingerprintBatch(in); err != errStoreUnavailable || len(failed.RunIDs) != 0 || len(s.fingerprintPending) != 0 || len(s.schedulerWake) != 0 {
+		t.Fatal("stale lease published a batch")
+	}
+	var residual int
+	if err := db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM model_fingerprint_runs) +
+		(SELECT COUNT(*) FROM model_fingerprint_evidence) + (SELECT COUNT(*) FROM model_fingerprint_batch_runs)`).Scan(&residual); err != nil || residual != 0 {
+		t.Fatal("lease rejection must roll back every round, evidence and batch row")
+	}
+	s.leaseConnectionID--
+	ordinary, business = 0, 0
+	config.meter.Drain()
+	batch, err := s.startFingerprintBatch(in)
+	cost := config.meter.Drain().Total
+	if err != nil || len(batch.RunIDs) != 300 || len(s.fingerprintPending) != 300 || len(s.schedulerWake) != 1 {
+		t.Fatalf("batch admission: runs=%d pending=%d error=%T", len(batch.RunIDs), len(s.fingerprintPending), err)
+	}
+	t.Logf("100 targets x 3 rounds: SQL=%d turns=%d", cost.SQL, cost.Turns)
+	if cost.SQL == 0 || cost.SQL > 20 || ordinary != 1 || business != 0 || len(guard.ordinary) != 0 {
+		t.Errorf("SQL=%d ordinary=%d business=%d, want bounded SQL on one ordinary connection", cost.SQL, ordinary, business)
+	}
+	for i, id := range batch.RunIDs {
+		task := s.fingerprintPending[id]
+		want := in.Targets[i/3]
+		if task.ID != id || task.GroupID != want.GroupID || task.Model != want.Model || task.APIKey != "fixture" || task.Total != fingerprintTotalTimeout {
+			t.Fatalf("wrong pending snapshot at index %d", i)
+		}
+		if task.BaseURL != generationURL || !task.Relay || task.Route.id != proxyID || task.Route.node == nil || task.Route.name != "fixture-route" {
+			t.Fatalf("wrong generation or egress snapshot at index %d", i)
+		}
+		if want.Model == models[1] && (task.Price.Version != "fixture-price" || task.Price.Rate == nil || task.Price.Rate.Input != "3") {
+			t.Fatalf("lost normalized price at index %d", i)
+		}
+	}
+	var evidence int
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM model_fingerprint_runs r
+		JOIN model_fingerprint_evidence e ON e.run_id=r.id JOIN station_group_secrets k ON k.group_id=r.group_id
+		WHERE e.cycle=7 AND NOT e.automatic AND NOT e.ordinary AND e.identity_hash=
+		IF(r.model='gpt-5',SHA2(CONCAT('fixture',CHAR(0),r.base_url,CHAR(0),k.ciphertext),256),'')`).Scan(&evidence); err != nil || evidence != 300 {
+		t.Fatalf("matching evidence=%d, error=%T", evidence, err)
+	}
+	replay, err := peer.startFingerprintBatch(in)
+	if err != nil || !slices.Equal(batch.RunIDs, replay.RunIDs) {
+		t.Fatal("cross-node replay lost target or round order")
+	}
+}
+
 func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 	first, second, db := testNodePair(t)
+	singleFingerprintSlot(t, db)
 	saved, err := first.saveStation(StationInput{Name: "指纹测试站", BaseURL: "https://fingerprint.workbench.test", Groups: []GroupInput{
 		{Name: "第一组", Model: "gpt-5-mini", APIKey: "fixture-key"},
 		{Name: "第二组", Model: "gpt-5-mini", APIKey: "fixture-key"},
@@ -173,6 +294,7 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 
 func TestGenerationModelFingerprintCancellationSharedMySQL(t *testing.T) {
 	owner, peer, db := testNodePair(t)
+	singleFingerprintSlot(t, db)
 	saved, err := owner.saveStation(StationInput{Name: "指纹取消测试站", BaseURL: "https://fingerprint-cancel.workbench.test", Groups: []GroupInput{
 		{Name: "运行组", Model: "gpt-5-mini", APIKey: "fixture-key"},
 		{Name: "排队组", Model: "gpt-5-mini", APIKey: "fixture-key"},

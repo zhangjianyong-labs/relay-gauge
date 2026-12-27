@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,7 +44,7 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 		Route   fingerprintRouteSnapshot `json:"current_route"`
 	}
 	if statusResponse.Code != http.StatusOK || json.Unmarshal(statusResponse.Body.Bytes(), &fingerprintStatus) != nil || fingerprintStatus.Enabled {
-		t.Fatalf("fingerprint did not default to disabled: %d %s", statusResponse.Code, statusResponse.Body.String())
+		t.Fatalf("uninitialized fingerprint runner advertised as ready: HTTP %d", statusResponse.Code)
 	}
 	get := func() *http.Request {
 		return httptest.NewRequest(http.MethodGet, fmt.Sprintf("%s?work_id=%d", path, work), nil)
@@ -163,6 +164,7 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 
 func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 	owner, peer, db := testNodePair(t)
+	singleFingerprintSlot(t, db)
 	saved, err := owner.saveStation(StationInput{Name: "cancel", BaseURL: "https://cancel.example.test", Groups: []GroupInput{
 		{Name: "original", Model: "gpt-5", APIKey: "fixture-key", Multiplier: 1},
 		{Name: "queued", Model: "gpt-5", APIKey: "fixture-key", Multiplier: 1},
@@ -285,12 +287,30 @@ func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testin
 	case <-time.After(5 * time.Second):
 		t.Fatal("fingerprint runner did not start")
 	}
+	owner.connMu.Lock()
 	owner.loseLeaseLocked("lock_not_owned", nil, 1)
+	owner.connMu.Unlock()
+	// Discarding the client connection does not synchronously release the
+	// server-side named lock. Reap only after MySQL observes the disconnect.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var released bool
+		if err := db.QueryRowContext(t.Context(), "SELECT IS_FREE_LOCK(?)", instanceLockPrefix+owner.instanceID).Scan(&released); err != nil {
+			t.Fatal(err)
+		}
+		if released {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("instance lease still held after disconnect")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := peer.reapStoppedInstances(); err != nil {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, id, "error")
-	peer.dispatchNextFingerprint()
+	peer.fingerprintTick()
 	var message string
 	if err := db.QueryRowContext(t.Context(), "SELECT error FROM model_fingerprint_runs WHERE id=?", id).Scan(&message); err != nil {
 		t.Fatal(err)
@@ -310,5 +330,60 @@ func TestFingerprintResultFinalizesRequestedModelExplanation(t *testing.T) {
 	result.finalize(fingerprintTask{Model: "absent", Package: fingerprintPackage{Version: "fixture-v1", Candidates: []string{"one", "two"}}}, nil)
 	if result.RequestedRank != -1 || result.RequestedMatch != "not_in_reference" {
 		t.Fatalf("missing absent requested-model explanation: %+v", result)
+	}
+}
+
+func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
+	owner, peer, db, target := fingerprintAutoFixture(t, nil)
+	identity := func(node *store) string {
+		t.Helper()
+		var hash string
+		if err := node.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			hash, err = fingerprintIdentity(ctx, tx, target, node.fingerprintCatalog().Version)
+			return err
+		}); err != nil || hash == "" {
+			t.Fatal("missing fingerprint identity")
+		}
+		return hash
+	}
+	primary := identity(owner)
+	if _, err := owner.saveStationGenerationURL(target.StationID, "https://GENERATION.fixture.example/v1/chat/completions"); err != nil {
+		t.Fatal(err)
+	}
+	legacy := identity(owner)
+	if legacy == primary {
+		t.Fatal("independent generation target did not change identity")
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO model_fingerprint_progress(station_id,group_id,model,state_json,avoiding,affecting_run_id,due_ms)
+		VALUES (?,?,?,JSON_OBJECT('version',?,'last_valid_ms',42),0,0,0)`, target.StationID, target.GroupID, target.Model, legacy); err != nil {
+		t.Fatal(err)
+	}
+	activateTestEndpoints(t, owner)
+	if identity(peer) != legacy {
+		t.Fatal("pending legacy generation target lost its evidence")
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE station_endpoints SET status='failed_catalog' WHERE station_id=? AND legacy_generation`, target.StationID); err != nil {
+		t.Fatal(err)
+	}
+	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 42 {
+		t.Fatal("failed verification must preserve legacy detection evidence")
+	}
+	settings, err := owner.endpointSettings(t.Context(), target.StationID)
+	if err != nil || len(settings.Endpoints) != 2 || !settings.Endpoints[1].keepsLegacyDetection() {
+		t.Fatal("missing legacy endpoint")
+	}
+	old := settings.Endpoints[1]
+	if err := owner.modifyEndpoint(t.Context(), endpointAction{Action: "delete", StationID: target.StationID, ID: old.ID, Version: old.Version}); err != nil {
+		t.Fatal(err)
+	}
+	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 0 {
+		t.Fatal("discarded generation target still contributes evidence")
+	}
+	if err := selectUsageEndpoint(peer, target.StationID, "https://alternate.fixture.example/v1"); err != nil {
+		t.Fatal(err)
+	}
+	if identity(owner) != primary || identity(peer) != primary {
+		t.Fatal("normal endpoints must share the station identity across nodes")
 	}
 }
