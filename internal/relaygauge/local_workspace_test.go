@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -132,12 +133,24 @@ func checkLocalModelCatalog(t *testing.T, db *sql.DB, key []byte, client *http.C
 	}
 	defer s.conn.Close()
 	input := sharedStationInput(1)
+	input.BaseURL = os.Getenv("RELAYGAUGE_TEST_UPSTREAM")
 	input.Groups[0].APIKey = "fixture-upstream-key"
 	saved, err := s.saveStation(input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	station := saved.(stationView)
+	// Exercise the same local-only compatibility endpoint as an upgraded
+	// manual station, using the loopback upstream checked by the test harness.
+	endpoint := s.planEndpoint(t.Context(), legacyStation{ID: station.ID, Base: station.BaseURL}, station.BaseURL, false, false)
+	if endpoint.Status != "local" || !endpoint.Compatibility {
+		t.Fatal("模型目录夹具只能使用本地模拟上游")
+	}
+	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return s.saveStationEndpoint(ctx, tx, &endpoint)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	body := fmt.Sprintf(`{"station_id":%d,"group_id":%d,"base_url":%q}`, station.ID, station.Groups[0].ID, station.BaseURL)
 	res, err := client.Post(base+"/api/models", "application/json", strings.NewReader(body))
 	if err != nil {

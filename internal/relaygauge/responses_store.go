@@ -421,9 +421,10 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 				}
 			}
 		}
-		return nil
+		return invalidateProbeDemand(ctx, tx, previous, groupIDs)
 	})
 	if err == nil {
+		s.probes.invalidate(false)
 		signalBackground(s.autoWake)
 	}
 	return err
@@ -712,6 +713,7 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 				if candidate.Status == "egress_unavailable" {
 					snapshot, cause := s.siteEgressNode(ctx, tx, candidate.StationID)
 					upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snapshot.mode(), snapshot.id, snapshot.name
+					upstream.EndpointSnapshot = snapshot.requestEndpoint()
 					outcome = errors.Join(outcome, cause)
 					break
 				}
@@ -779,8 +781,7 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			upstream.CostSnapshot.GroupMultiplier = &value
 		}
 		var priceData []byte
-		err = tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(model)).Scan(&priceData)
-		if err == nil {
+		if err := tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(model)).Scan(&priceData); err == nil {
 			var p modelPrice
 			if err = json.Unmarshal(priceData, &p); err != nil {
 				return err
@@ -804,10 +805,21 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			return nil
 		}
 		upstream.Models, upstream.APIKey = selected.models, selected.apiKey
-		snap, err := s.siteEgressNode(ctx, tx, upstream.StationID)
+		snap := selected.egress
+		if snap.endpointID == 0 {
+			snap, err = s.siteEgressNode(ctx, tx, upstream.StationID)
+		}
 		upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snap.mode(), snap.id, snap.name
+		upstream.EndpointSnapshot = snap.requestEndpoint()
 		if err != nil {
 			return err
+		}
+		if snap.endpointID != 0 {
+			if snap.connectionID != connectionID {
+				return responses.ErrUnavailable
+			}
+			upstream.BaseURL = snap.baseURL
+			upstream.BeforeSend = s.checkRelaySend(upstream.StationID, groupID, model, snap, selected.credential)
 		}
 		upstream.Transport, err = stationNodeTransportSnapshot(snap.node, true)
 		if snap.auto {

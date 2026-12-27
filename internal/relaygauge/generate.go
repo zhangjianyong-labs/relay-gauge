@@ -42,7 +42,7 @@ func generate(ctx context.Context, task runTask, progress func(openai.Metrics)) 
 		return "", openai.Metrics{}, err
 	}
 	var routeObservation *routeTrip
-	if task.route.auto {
+	if task.route.auto && task.route.endpointID == task.endpoint.EndpointID {
 		routeObservation = &routeTrip{rt: transport}
 		transport = routeObservation
 	}

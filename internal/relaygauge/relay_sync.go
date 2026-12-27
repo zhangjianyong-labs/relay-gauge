@@ -475,6 +475,20 @@ type managedCheckpoint struct {
 func (s *relayService) syncRelayConnectionContext(ctx context.Context, job *relaySyncJob, connection relayConnection) ([]relaySyncResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	active, err := s.db.discoveryActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if active {
+		s.syncDiscovery(ctx, connection, nil)
+		review, err := s.db.reviewImport(ctx, connection, nil)
+		if err != nil {
+			return nil, err
+		}
+		if review != nil {
+			return nil, pausedEndpointImport
+		}
+	}
 	var session relayprotocol.Session
 	if err := json.Unmarshal(connection.Session, &session); err != nil {
 		return nil, relayprotocol.ErrUnauthorized
@@ -649,7 +663,7 @@ func (s *relayService) syncRelayGroup(ctx context.Context, protocol relayprotoco
 		return nil, err
 	}
 	checkpoint.KeyID, checkpoint.KeyName = key.ID, key.Name
-	models, err := protocol.Models(ctx, secret)
+	models, err := s.db.relayGroupCatalog(ctx, protocol, &input, secret)
 	if err != nil {
 		return nil, err
 	}

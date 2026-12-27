@@ -472,6 +472,9 @@ func saveGroupModelCache(ctx context.Context, tx *sql.Tx, groupID int64, baseURL
 	if err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM endpoint_stale_catalogs WHERE group_id=?`, groupID); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO station_group_models (group_id, base_url, models_json) VALUES (?, ?, ?)
 		ON DUPLICATE KEY UPDATE base_url = VALUES(base_url), models_json = VALUES(models_json)`, groupID, baseURL, encoded)
 	return err
@@ -750,6 +753,13 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			if err != nil {
 				return err
 			}
+			endpoint, safe, err := s.detectionEndpoint(ctx, tx, group.stationID, snap, group.baseURL, group.relay)
+			if err != nil {
+				return err
+			}
+			if snap.endpointID != 0 {
+				group.baseURL = endpoint.EndpointURL
+			}
 			egress, proxyName := snap.mode(), snap.name
 			result, err := tx.ExecContext(ctx, `INSERT INTO runs (station_id, station_name, base_url, model, created_at, status)
 				VALUES (?, ?, ?, ?, ?, 'running')`, group.stationID, group.station, group.baseURL, group.model, createdAt)
@@ -758,6 +768,9 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			}
 			runID, err := result.LastInsertId()
 			if err != nil {
+				return err
+			}
+			if err := saveRunEndpoint(ctx, tx, runID, snap.id, endpoint); err != nil {
 				return err
 			}
 			var priceJSON any
@@ -803,8 +816,8 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			runIDs = append(runIDs, runID)
 			tasks = append(tasks, runTask{
 				id: runID, stationID: group.stationID, groupID: group.groupID, baseURL: group.baseURL, model: group.model,
-				apiKey: apiKey, relay: group.relay, requestIDHeader: billingRequestIDHeader(group.provider),
-				route: snap, owner: s,
+				apiKey: apiKey, relay: safe, endpoint: endpoint, requestIDHeader: billingRequestIDHeader(group.provider),
+				route: snap, owner: s, credential: credentialVersion(group.sealed), automatic: automaticID != 0,
 				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle, autoRetries: autoRetries, autoGeneration: autoGeneration,
 			})
 		}

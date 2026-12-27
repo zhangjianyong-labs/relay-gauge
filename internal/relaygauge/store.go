@@ -88,6 +88,9 @@ type groupView struct {
 }
 
 type runView struct {
+	Endpoint    endpointHistory `json:"-"`
+	ProxyNodeID string          `json:"-"`
+
 	ID                int64   `json:"id"`
 	StationID         int64   `json:"station_id"`
 	StationName       string  `json:"station_name"`
@@ -124,6 +127,9 @@ type benchmarkState struct {
 }
 
 type runTask struct {
+	endpoint        endpointHistory
+	credential      [32]byte
+	automatic       bool
 	id              int64
 	stationID       int64
 	groupID         int64
@@ -141,6 +147,7 @@ type runTask struct {
 }
 
 type store struct {
+	endpointTasks     endpointTaskSet
 	workbench         workbenchMonitor
 	leaseConnectionID int64
 	cipher            cipher.AEAD
@@ -193,6 +200,7 @@ type store struct {
 	quoteHints               map[int64]quoteHint
 	proxyRefreshMu           sync.Mutex
 	probes                   probeScheduler
+	endpointCheck            func(context.Context, string) error
 	speedMu                  sync.Mutex
 	speedJobs                map[string]string
 	proxySubscriptionFetcher func(context.Context, string) ([]byte, error)
@@ -256,7 +264,7 @@ func (s *store) acquireLock(ctx context.Context, name string, waitSeconds int) e
 	return nil
 }
 
-func (s *store) start(ctx context.Context, database string) error {
+func (s *store) startWithConfig(ctx context.Context, database, dir string) error {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
@@ -277,6 +285,9 @@ func (s *store) start(ctx context.Context, database string) error {
 		return err
 	}
 	initializationLock, err := s.lockInitialization(ctx, database)
+	if err == nil && dir != "" {
+		err = s.initializeEndpointMode(ctx)
+	}
 	if err == nil {
 		err = s.initialize(ctx)
 	}
@@ -306,6 +317,23 @@ func (s *store) start(ctx context.Context, database string) error {
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
 		return err
+	}
+	if dir != "" {
+		configureFingerprintRunner(s)
+		if err := s.bootstrapWorkspacePassword(dir); err != nil {
+			s.close()
+			return err
+		}
+		if err := s.bootstrapCodexRelay(dir); err != nil {
+			s.close()
+			return err
+		}
+	}
+	if _, err := s.conn.ExecContext(ctx, `INSERT INTO endpoint_workers(node_id,instance_id) VALUES(?,?) ON DUPLICATE KEY UPDATE instance_id=VALUES(instance_id)`, s.nodeID, s.instanceID); err != nil {
+		return err
+	}
+	if dir != "" {
+		s.startEndpointUpgrade(dir)
 	}
 	s.group.Add(4)
 	go s.scheduleProbes()
@@ -425,6 +453,10 @@ func (s *store) initialize(ctx context.Context) error {
 			CONSTRAINT proxy_nodes_subscription_fk FOREIGN KEY (subscription_id) REFERENCES proxy_subscriptions (id) ON DELETE CASCADE
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		egressDDL,
+		endpointDiscoveryDDL,
+		endpointDDL, endpointMigrationDDL, endpointWorkerDDL, staleCatalogDDL,
+		endpointCatalogDDL,
+		`INSERT IGNORE INTO endpoint_migration (id,phase) VALUES(1,'legacy')`,
 		`CREATE TABLE IF NOT EXISTS station_proxy_bindings (
 			node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
 			station_id BIGINT NOT NULL,
@@ -553,6 +585,7 @@ func (s *store) initialize(ctx context.Context) error {
 			station_id BIGINT NOT NULL,
 			station_name TEXT NOT NULL
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		requestEndpointDDL, runEndpointDDL,
 		`CREATE TABLE IF NOT EXISTS codex_relay_request_egress (
 			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -1131,7 +1164,7 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 				WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
 			ELSE runs.status END, runs.error, run_detection.judgment, demand.reasons,
 			m.started_at_ms, m.last_output_at_ms, m.first_text_ms, m.duration_ms,
-			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json
+			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json, ep.snapshot, COALESCE(ep.proxy_node_id,'')
 			FROM runs JOIN run_groups ON runs.id = run_groups.run_id
 			LEFT JOIN generation_jobs ON generation_jobs.run_id = runs.id
 			LEFT JOIN pelican_demand_details demand ON demand.run_id = runs.id
@@ -1140,6 +1173,7 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
             LEFT JOIN run_generation_usage ru ON ru.run_id = runs.id
             LEFT JOIN run_generation_upstream_ids upstream ON upstream.run_id = runs.id
             LEFT JOIN run_request_details rd ON rd.run_id = runs.id
+            LEFT JOIN run_endpoints ep ON ep.run_id=runs.id
 			JOIN station_groups ON station_groups.id = run_groups.group_id AND station_groups.station_id = runs.station_id
 			LEFT JOIN relay_group_bindings ON relay_group_bindings.group_id = station_groups.id
 			WHERE (station_groups.active = 1 OR relay_group_bindings.group_id IS NOT NULL)`
@@ -1161,12 +1195,18 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 		var metrics openai.Metrics
 		var automatic sql.NullBool
 		var reasons []byte
+		var endpointJSON []byte
 		var priceJSON sql.NullString
 		if err := runs.Scan(&item.ID, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.Multiplier,
 			&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &reasons,
 			&started, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS,
-			&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON); err != nil {
+			&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON, &endpointJSON, &item.ProxyNodeID); err != nil {
 			return err
+		}
+		if len(endpointJSON) > 0 {
+			if err := json.Unmarshal(endpointJSON, &item.Endpoint); err != nil {
+				return err
+			}
 		}
 		if reasons != nil {
 			if err := json.Unmarshal(reasons, &item.PelicanReasons); err != nil {
@@ -1273,28 +1313,25 @@ func (s *store) startRuns(stationIDs []int64) ([]int64, error) {
 func (s *store) completeRun(task runTask) {
 	var html string
 	var metrics openai.Metrics
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var unavailable bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM relay_group_bindings
-			WHERE group_id = ? AND unavailable = 1)`, task.groupID).Scan(&unavailable); err != nil {
-			return err
-		}
-		if unavailable {
-			return errRelayGroupUnavailable
-		}
-		return nil
-	})
+	runCtx, release := s.watchEndpoint(s.ctx, task.endpoint.EndpointID)
+	defer release()
+	err := s.checkDetectionTarget(runCtx, task.endpoint, task.relay)
+	if err == nil {
+		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			return s.recheckPelican(ctx, tx, task)
+		})
+	}
 	if err != nil {
 		if !errors.Is(err, errRelayGroupUnavailable) {
 			err = errors.New("无法检查分组的访问状态，请重新生成。")
 		}
 	} else {
-		html, metrics, err = s.generateWithProgress(task)
+		html, metrics, err = s.generateWithProgress(runCtx, task)
 		for retry := 0; err != nil && retry < task.autoRetries && s.ctx.Err() == nil; retry++ {
-			if !s.prepareAutoPelicanRetry(task) {
+			if s.checkDetectionTarget(runCtx, task.endpoint, task.relay) != nil || !s.prepareAutoPelicanRetry(task) {
 				break
 			}
-			html, metrics, err = s.generateWithProgress(task)
+			html, metrics, err = s.generateWithProgress(runCtx, task)
 		}
 	}
 	status := "success"
@@ -1317,17 +1354,22 @@ func (s *store) completeRun(task runTask) {
 				return
 			}
 		}
-		if err := s.writeRun(task.id, status, output, message, metrics); err == nil {
+		if err := s.writeTaskRun(task, status, output, message, metrics); err == nil {
 			return
 		}
 	}
 	metrics.FailureKind = "save_failed"
-	if err := s.writeRun(task.id, "error", nil, "保存运行结果失败，请重新生成。", metrics); err != nil {
+	if err := s.writeTaskRun(task, "error", nil, "保存运行结果失败，请重新生成。", metrics); err != nil {
 		slog.Error("generation.result_write_failed", "event", "generation.result_write_failed", "run_id", task.id, "error", err.Error())
 	}
 }
 
 func (s *store) writeRun(id int64, status string, html, message any, metrics openai.Metrics) error {
+	return s.writeTaskRun(runTask{id: id}, status, html, message, metrics)
+}
+
+func (s *store) writeTaskRun(task runTask, status string, html, message any, metrics openai.Metrics) error {
+	id := task.id
 	outcome := status
 	timedOut := status == "timeout"
 	if timedOut {
@@ -1367,7 +1409,7 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 				return err
 			}
 		}
-		if err := finishPelicanRun(ctx, tx, id, outcome); err != nil {
+		if err := s.finishDetection(ctx, tx, task, outcome); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "UPDATE generation_jobs SET phase = 'finished' WHERE run_id = ?", id)

@@ -93,10 +93,11 @@ func SelectCandidates(latencies map[string]time.Duration, currentRoute string) m
 	return selected
 }
 
-// ShouldSwitch reports whether candidate is strictly faster than current.
+// ShouldSwitch requires both 20 ms and 10% improvement, inclusive.
 func ShouldSwitch(current, candidate time.Duration) bool {
-	if current <= 0 || candidate < 0 {
+	if candidate <= 0 || current <= candidate {
 		return false
 	}
-	return candidate < current
+	gain := current - candidate
+	return gain >= 20*time.Millisecond && gain >= 1+(current-1)/10
 }

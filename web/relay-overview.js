@@ -536,7 +536,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   function requestEgressLabel(item) {
     switch (item.egress_mode) {
       case "direct": return "直连";
-      case "proxy": return `代理 · ${item.proxy_name || "节点不可用"}`;
+      case "proxy": return `代理 · ${item.proxy_name || item.proxy_node_id || "未采集"}`;
       case "unselected": return "未选择线路";
       case "pending": return "等待路由";
       default: return "历史记录未采集";
@@ -904,10 +904,15 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         const effort = reasoningEffortLabel(item);
         model.append(element("small", "relay-request-effort", effort));
         model.title = `${item.model} · 思考强度 ${effort}`;
+        const egress = element("td", "relay-overview-recent-location", requestEgressLabel(item));
+        if (item.endpoint_url) {
+          egress.title = `${requestEgressLabel(item)} · ${item.instance_id || "未采集"} · ${item.endpoint_url}`;
+          egress.append(element("small", "relay-request-effort", item.endpoint_name || item.endpoint_url));
+        }
         cells = [
           time, model,
           element("td", "relay-overview-recent-location", requestRouteLabel(item)),
-          element("td", "relay-overview-recent-location", requestEgressLabel(item)),
+          egress,
           requestDurationCell(item.first_byte_ms, 5000),
           item.status === "running" ? element("td", "relay-overview-time", "进行中") : requestDurationCell(item.duration_ms, 60000),
           element("td", "relay-overview-time", requestCacheRate(item)), state,
@@ -2695,10 +2700,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const token = (value) => value == null ? missingUsage : countFormat.format(value);
     content.push(requestSection("基本信息", [
       ["协议", requestProtocol(item.protocol)], ["思考强度", reasoningEffortLabel(item)],
-      ["处理节点", item.node || (item.protocol ? "—" : "历史记录未采集")], ["请求时的站点", station],
+      ["处理节点", item.node || "历史记录未采集"], ["请求时的站点", station],
       ["请求时的分组", group], ["渠道顺序位置", item.route_position == null ? "历史未采集" : `第 ${item.route_position} 条`],
       ["自动切换", item.route_switched == null ? "历史未采集" : item.route_switched ? `是 · ${item.route_reason || "前序渠道不可用"}` : "否"],
-      ["出站方式", requestEgressLabel(item), true], ["开始时间", requestTime(item.started_at)],
+      ["运行实例", item.instance_id || "未采集"], ["出站方式", requestEgressLabel(item)],
+      ["API 端点", endpointLabel(item), true],
+      ["开始时间", requestTime(item.started_at)],
       ["首字时间", requestTime(item.first_byte_at)], ["结束时间", requestTime(item.finished_at)],
     ]), requestSection("Token 用量", [
       ["输入 Token", token(item.input_tokens)], ["缓存命中 Token", item.cached_tokens_status === "missing" && item.cached_tokens == null

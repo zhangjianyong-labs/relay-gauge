@@ -15,12 +15,13 @@ import (
 )
 
 type accessRequest struct {
-	Provider     string `json:"provider"`
-	ReuseOnly    bool   `json:"reuse_only"`
-	ConnectionID int64  `json:"connection_id"`
-	Address      string `json:"address"`
-	Token        string `json:"access_token"`
-	Force        bool   `json:"force_full"`
+	EndpointApproval *endpointApproval `json:"endpoint_approval,omitempty"`
+	Provider         string            `json:"provider"`
+	ReuseOnly        bool              `json:"reuse_only"`
+	ConnectionID     int64             `json:"connection_id"`
+	Address          string            `json:"address"`
+	Token            string            `json:"access_token"`
+	Force            bool              `json:"force_full"`
 }
 
 type accessView struct {
@@ -249,6 +250,26 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 	defer lock.release()
 	ctx, stop := lock.stationContext(ctx)
 	defer stop()
+	if c.StationID == 0 && (action == "save" || action == "sync") {
+		active, err := s.db.discoveryActive(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			review, err := s.db.reviewImport(ctx, c, in.EndpointApproval)
+			if err != nil {
+				return nil, err
+			}
+			if review != nil {
+				return map[string]any{"endpoint_review": review}, nil
+			}
+			approval := *in.EndpointApproval
+			if action == "save" {
+				approval.Revision++
+			}
+			c.EndpointApproval = &approval
+		}
+	}
 	deferred := false
 	err = s.changeSharedRelaySyncContext(ctx, func(ctx context.Context, tx *sql.Tx, job *relaySyncJob) error {
 		current, err := requireRelayConnectionMode(ctx, tx, c.ID, c.Revision, true)

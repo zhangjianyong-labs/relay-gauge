@@ -19,8 +19,11 @@
   <script src="/proxy-management.js" defer></script>
   <link rel="stylesheet" href="/official-prices.css">
   <script src="/official-prices.js" defer></script>
+  <script src="/probe-budget.js" defer></script>
   <script src="/workspace-settings.js" defer></script>
   <script src="/relay-quotes.js" defer></script>
+  <link rel="stylesheet" href="/station-endpoints.css">
+  <script src="/station-endpoints.js" defer></script>
   <script src="/review-reminders.js" defer></script>
   <script src="/notifications.js" defer></script>
   <script src="/feishu.js" defer></script>
@@ -294,6 +297,13 @@
           </table>
         </div>
       </section>
+      <details class="workspace-panel" id="endpoint-migration">
+        <summary>端点迁移与回滚检查</summary>
+        <p class="field-note">新库直接启用。旧库在部署确认、节点就绪且任务排空后自动激活。若仍未激活，请先核对部署和下方异常项。回滚检查不会恢复数据库。</p>
+        <p id="endpoint-migration-status" role="status"></p>
+        <div class="history-tools" id="endpoint-migration-actions"></div>
+        <ul id="endpoint-migration-list"></ul>
+      </details>
     </section>
     <section id="page-groups" hidden>
       <section class="history-panel" id="detection-groups" aria-labelledby="history-title">
@@ -564,6 +574,22 @@
     </form>
   </dialog>
 
+  <dialog class="modal" id="relay-endpoint-review" aria-labelledby="relay-endpoint-title">
+    <form method="dialog" class="relay-stack">
+      <h2 id="relay-endpoint-title">审核首次导入的 API 端点</h2>
+      <p id="relay-endpoint-station"></p>
+      <dl class="relay-gateway-hosts">
+        <dt>来源</dt><dd>本次导入的模型网关</dd>
+        <dt>完整基础地址</dt><dd id="relay-endpoint-address"></dd>
+      </dl>
+      <label><input type="checkbox" id="relay-endpoint-agree" required> 允许工作台向此地址发送本站分组专用 Key 读取模型目录；验证成功后启用并设为默认端点，可用于探测、检测和中转。授权在共库实例间共享，不含未来新增地址。</label>
+      <div class="modal-actions">
+        <button class="button button-outline button-small" value="cancel" formnovalidate autofocus>取消</button>
+        <button class="button button-primary button-small" value="approve">授权并验证</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="modal" id="browser-relay-gateway-dialog" aria-labelledby="browser-relay-gateway-title" aria-describedby="browser-relay-gateway-note">
     <form method="dialog" class="relay-stack">
       <div class="modal-header">
@@ -591,7 +617,8 @@
     <section class="station-dialog-panel" id="station-panel-connection" aria-labelledby="station-connection-title">
       <h3 id="station-connection-title">连接设置</h3>
       <div class="relay-stack" id="station-access-editor" hidden></div>
-      <p class="field-note">站点出口在「模型与接入」按运行实例和站点/渠道设置，此处仅管理连接状态。</p>
+      <div id="station-endpoints"></div>
+      <p class="field-note">站点出口在「模型与接入」按运行实例和站点/渠道设置。</p>
     </section>
   </dialog>
 

@@ -4,7 +4,9 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const source = readFileSync(join(__dirname, "relay-overview.js"), "utf8");
+const appSource = readFileSync(join(__dirname, "app.js"), "utf8");
+const source = appSource.slice(appSource.indexOf("function endpointLabel("), appSource.indexOf("function openPreview("))
+  + readFileSync(join(__dirname, "relay-overview.js"), "utf8");
 const settle = () => new Promise(setImmediate);
 const knownFailure = {
   id: "fail-1", model: "gpt-5", protocol: "responses", station_id: 2, station_name: "请求时的北站",
@@ -633,7 +635,7 @@ test("the active-request table shows live fields while historical details retain
 
 test("request egress labels distinguish direct, unselected, and uncaptured history", async () => {
   const rows = [
-    { ...recordedRequest, id: "direct", egress_mode: "direct", proxy_node_id: undefined, proxy_name: undefined },
+    { ...recordedRequest, id: "direct", instance_id: "worker-a", endpoint_name: "edge", endpoint_url: "https://edge.fixture.example/v1", egress_mode: "direct", proxy_node_id: undefined, proxy_name: undefined },
     { ...recordedRequest, id: "unselected", egress_mode: "unselected", proxy_node_id: undefined, proxy_name: undefined },
     { ...oldFailure, started_at: "2026-12-11T02:00:00Z" },
   ];
@@ -645,7 +647,10 @@ test("request egress labels distinguish direct, unselected, and uncaptured histo
   for (const [id, label] of [["direct", "直连"], ["unselected", "未选择线路"], ["old-fail", "历史记录未采集"]]) {
     assert.equal(row(id).children.find((cell) => cell["data-label"] === "出站方式")?.textContent, label);
     click(row(id), "查看详情");
-    assert.equal(requestDetails(page.dialog)["出站方式"], label);
+    const details = requestDetails(page.dialog);
+    assert.equal(details["出站方式"], label);
+    assert.equal(details["运行实例"], id === "direct" ? "worker-a" : "未采集");
+    assert.equal(details["API 端点"], id === "direct" ? "edge · https://edge.fixture.example/v1" : "未采集");
     click(page.dialog, "关闭");
   }
 });

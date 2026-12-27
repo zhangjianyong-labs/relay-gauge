@@ -117,6 +117,12 @@ func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte
 			return fmt.Errorf("创建夹具连接 ID 失败: %w", err)
 		}
 		connection.ID = fixture.ConnectionID
+		endpoint := stationEndpoint{StationID: connection.StationID, ConnectionID: connection.ID, AccountID: connection.AccountID,
+			BaseURL: connection.BaseURL, Sources: []string{"api"}, Status: "ready", Default: true,
+			Enabled: true, Authorized: true, Verified: true, ProbeAllowed: true}
+		if err := store.saveStationEndpoint(ctx, tx, &endpoint); err != nil {
+			return err
+		}
 		session, err := store.sealRelayValue("session", relaySessionIdentity(connection), []byte(`{}`))
 		if err != nil {
 			return err
@@ -197,8 +203,8 @@ func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte
 			return err
 		}
 		egress := siteEgress{StationID: fixture.StationID, StationName: marker, Mode: "fixed",
-			State: routeprobe.State{Current: fixture.ProxyID, Routes: map[string]*routeprobe.Route{
-				fixture.ProxyID: {Name: proxyName},
+			State: routeprobe.State{Current: fixture.ProxyID, EndpointID: endpoint.ID, Routes: map[string]*routeprobe.Route{
+				routeprobe.RouteKey(fixture.ProxyID, endpoint.ID): {Name: proxyName, EndpointID: endpoint.ID, EndpointURL: endpoint.BaseURL},
 			}}}
 		return store.writeEgress(ctx, tx, egress)
 	})

@@ -126,6 +126,60 @@ async function request(path, data, { signal, method = "POST", refresh = false } 
   return response.json();
 }
 
+byId("endpoint-migration")?.addEventListener("toggle", (event) => {
+  if (event.currentTarget.open) void endpointMigration();
+});
+
+async function endpointMigration(action) {
+  const status = byId("endpoint-migration-status");
+  const actions = byId("endpoint-migration-actions");
+  const list = byId("endpoint-migration-list");
+  if (actions.dataset.busy) return;
+  const input = action ? { action } : undefined;
+  if (action === "activate") {
+    if (!window.confirm("确认旧版已全部停机并隔离、无法重新接入，所有预期实例与后台执行者均已就绪，旧任务已排空？激活将切换共库全部实例，异常入口可能停止服务。")) return;
+    Object.assign(input, { old_stopped: true, old_fenced: true, workers_ready: true });
+  }
+  if (action === "freeze" && !window.confirm("确认已停止新流量？将冻结所有实例的端点与线路配置，直至恢复写入。")) return;
+  actions.dataset.busy = "1";
+  actions.replaceChildren();
+  list.replaceChildren();
+  status.textContent = "正在核对端点…";
+  function button(label, next) {
+    const control = element("button", "button button-outline button-small", label);
+    control.type = "button";
+    control.addEventListener("click", () => void endpointMigration(next));
+    actions.append(control);
+  }
+  try {
+    const { phase, stations } = await request("/api/endpoint-migration", input);
+    const phases = { legacy: "未迁移", prepared: "已准备，仍使用旧配置", active: "已激活", frozen: "已冻结" };
+    const labels = {
+      ready: "正常", local: "手动本地服务，仅原入口", duplicate: "跨站同址，仅原入口",
+      merged: "已合并", pending: "待确认", unsafe: "地址不安全或不能等价转换，请更正",
+      unreachable: "暂不可达，请重试", conflict: "请核对账号和地址绑定", revoked: "授权已撤销",
+    };
+    status.textContent = `${phases[phase]} · ${stations.length} 个站点` + (action === "check_rollback" ? " · 当前程序回滚检查通过（未执行回滚）" : "");
+    for (const item of stations) {
+      const target = item.default_id ? `默认端点 #${item.default_id}` : ["ready", "local", "duplicate"].includes(item.status) ? "拟用原入口" : "无可用默认端点";
+      const details = [`站点 #${item.station_id}`, target, labels[item.status] || "请核对端点设置"];
+      if (item.generation) details.push(`旧生成地址：${labels[item.generation] || "请核对设置"}${item.legacy_detection ? "（仅原检测）" : ""}`);
+      if (item.stale_catalogs) details.push(`${item.stale_catalogs} 份目录待刷新`);
+      list.append(element("li", "", details.join(" · ")));
+    }
+    if (phase === "legacy" || phase === "prepared") button("准备迁移", "prepare");
+    if (phase === "prepared") button("统一激活", "activate");
+    if (phase === "active") button("冻结写入", "freeze");
+    else button("检查程序回滚", "check_rollback");
+    if (phase === "frozen") button("恢复写入", "resume");
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    delete actions.dataset.busy;
+    button("刷新预览");
+  }
+}
+
 function dateLabel(value) {
   return value ? dateFormat.format(new Date(value)) : "";
 }
@@ -1854,7 +1908,8 @@ async function showRunDetails(run) {
     ["触发方式", run.automatic === true ? "自动鹈鹕测试" : run.automatic === false ? "手动检测" : "未采集"],
     ...(run.pelican_reasons?.length ? [["触发原因", pelicanReasonLabel(run.pelican_reasons)]] : []),
     ["分组标称倍率", run.group_multiplier == null ? "未采集" : `${run.group_multiplier}×`],
-    ["处理节点", run.node_name || "未采集"], ["出站方式", run.egress_mode === "proxy" ? `代理 · ${run.proxy_name || "节点"}` : run.egress_mode === "direct" ? "直连" : "未采集"],
+    ["运行实例", run.instance_id || "未采集"], ["API 端点", endpointLabel(run)],
+    ["处理节点", run.node_name || "未采集"], ["出站方式", run.egress_mode === "proxy" ? `代理 · ${run.proxy_name || run.proxy_node_id || "未采集"}` : run.egress_mode === "direct" ? "直连" : "未采集"],
     ["首字耗时", durationLabel(detailMetrics.first_text_ms)], ["总耗时", durationLabel(detailMetrics.duration_ms)],
     ["正文字符", detailMetrics.characters == null ? "—" : detailMetrics.characters.toLocaleString("zh-CN")],
     ["输入 Token", detailMetrics.input_tokens ?? "未采集"], ["缓存 Token", detailMetrics.cached_tokens ?? "未采集"],
@@ -1867,6 +1922,10 @@ async function showRunDetails(run) {
   ];
   content.replaceChildren(...fields.flatMap(([label, value]) => [element("dt", "", label), element("dd", "", String(value))]));
   dialog.showModal();
+}
+
+function endpointLabel(route) {
+  return [...new Set([route?.endpoint_name, route?.endpoint_url].filter(Boolean))].join(" · ") || "未采集";
 }
 
 function openPreview(run, nextReview) {
@@ -2446,7 +2505,14 @@ async function loadStateOnce(signal, force) {
 }
 
 async function changePersonalAccess(action, view, fields = {}) {
-  const result = await request("/api/relay/access/" + action, { connection_id: view.connection_id, ...fields });
+  const path = "/api/relay/access/" + action;
+  const data = { connection_id: view.connection_id, ...fields };
+  let result = await request(path, data);
+  if (result?.endpoint_review) {
+    const approval = await window.relaygaugeApproveEndpoint(result.endpoint_review);
+    result = await request(path, { ...data, endpoint_approval: approval });
+    if (result?.endpoint_review) throw new Error("连接发生变化，请重新核对端点。");
+  }
   await readRelaySync();
   if (view.provider === "nexotoken" && action !== "sync") window.relaygaugeRefreshQuoteStatus?.();
   return result;
@@ -2568,6 +2634,7 @@ function openStationForm(station, trigger = stationDialogReturnFocus) {
   subtitle.href = website || "#";
   subtitle.hidden = !website;
   renderAccessEditor(station);
+  window.relaygaugeStationEndpoints?.(byId("station-endpoints"), station);
   stationDialog.showModal();
   byId("station-panel-connection").scrollTop = 0;
 }
@@ -2583,6 +2650,7 @@ function closeStationDialog() {
 
 stationDialog.addEventListener("close", () => {
   byId("station-access-editor").replaceChildren();
+  byId("station-endpoints").replaceChildren();
   if (workspaceDataPage === "stations") renderStationList();
   if (stationDialogReturnFocus?.isConnected) stationDialogReturnFocus.focus({ preventScroll: true });
   stationDialogReturnFocus = null;

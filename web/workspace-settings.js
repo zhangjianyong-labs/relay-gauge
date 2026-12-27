@@ -323,81 +323,197 @@
     const probe = site.probe || {};
     const progress = probe.total ? ` · ${probe.done || 0}/${probe.total}` : "";
     if (site.probing || probe.status === "running") return `${probe.phase || "正在准备候选"}${progress}`;
-    if (probe.status === "waiting") return "本轮已完成，等待下一轮";
+    if (probe.status === "waiting") return `本轮已完成 · ${probe.reason || "等待下一轮"}`;
+    const status = {budget:"预算不足", changed:"配置变化", timeout:"本轮超时", unavailable:"无法比较"}[probe.status];
+    if (status) return `${status} · ${probe.reason || "等待下一轮"}`;
     if (probe.status === "failed") return `本轮失败 · ${probe.error || probe.reason || "运行错误"}`;
     if (probe.status === "cancelled") return `本轮已取消 · ${probe.reason || "任务被取消"}`;
     return "等待首轮探测";
   }
-  const currentName = site => site.current === "direct" ? "直连" :
-    egressData.nodes.find(node => node.id === site.current)?.name || "原节点";
-
-  function routeHealth(route) {
+  const currentKey = site => site.endpoint_id ? `${site.current}@${site.endpoint_id}` : site.current;
+  const rankingViews = new Map();
+  function routeName(site, key) {
+    if (!key) return "—";
+    const node = key.split("@")[0], route = site.routes?.[key];
+    const name = node === "direct" ? "直连" : egressData.nodes.find(n => n.id === node)?.name || route?.name || "原节点";
+    const endpoint = route?.endpoint_name || (key === currentKey(site) && site.endpoint_name);
+    return key.includes("@") ? `${name} × ${endpoint || "端点已移除"}` : name;
+  }
+  const currentName = site => routeName(site, currentKey(site));
+  function routeStatus(site, route) {
     if (route.removed) return "候选已移除";
-    if (route.until) return `${route.recovery_failed ? "恢复验证失败 · " : ""}暂停至 ${clock(route.until)}`;
-    if (!route.tested) return "尚无样本";
-    if (Date.now() - route.tested >= 300000) return "已过期";
-    return route.reason || "有效";
+    if (route.until) return "暂停";
+    if (route.missing) return "缺模型";
+    if (route.pending_coverage) return "待复验";
+    const ttl = site.endpoint_id ? Math.min(15, 2 * (site.budget?.minutes || 5)) : 5;
+    if (route.score && Date.now() - route.tested >= ttl * 60000) return "已过期";
+    if (route.score && (!site.endpoint_id || route.eligible)) return "合格";
+    if (route.groups?.length) return "待复验";
+    if (route.header) return "仅初筛";
+    if (route.screen_attempted || (!site.endpoint_id && route.screened)) return "初筛失败";
+    return "待轮换";
   }
 
-  function comparisonText(site, comparison) {
-    if (!comparison.tested_at) return "尚无历史比较结果";
-    if (!comparison.comparable) return `最近比较：${clock(comparison.tested_at)} · 本轮没有形成可比较结果，当前路线保持不变`;
-    const currentScore = comparison.current_score ? duration(comparison.current_score) : "无有效分数";
-    const bestScore = comparison.best_score ? duration(comparison.best_score) : "无有效分数";
-    const threshold = comparison.best === comparison.current ? "当前路线已是最快" : comparison.threshold_met ? "候选路线更快，已切换" : "本轮未切换路线";
-    return `最近比较：${clock(comparison.tested_at)} · 当前 ${routeName(site, comparison.current)} ${currentScore} · 最佳 ${routeName(site, comparison.best)} ${bestScore} · ${threshold}`;
+  function bestLabel(site) {
+    const stale = site.mode !== "auto" || site.probing || site.probe?.started_at > site.comparison?.tested_at;
+    return stale ? "上次排名最快" : "本轮最快";
+  }
+
+  function routeCard(site, key, number, expanded = false) {
+    const route = site.routes[key];
+    const rank = element("details", "eg-rank"), summary = element("summary");
+    rank.open = expanded;
+    const labels = [routeName(site, key)];
+    if (!site.blocked && key === currentKey(site)) labels.push("当前出口");
+    if (site.default_endpoint_id && site.default_endpoint_id === route.endpoint_id) labels.push("默认端点");
+    if (site.comparison?.best === key) labels.push(bestLabel(site));
+    const status = routeStatus(site, route);
+    summary.append(element("strong", "", duration(route.score)),
+      element("b", "", `${number && status === "合格" ? number + ". " : ""}${labels.join(" · ")}`),
+      element("small", "", `${status} · 初筛 ${duration(route.header)} · 连续失败 ${route.failures?.length || 0} 次`));
+    if (route.reason) summary.append(element("small", "", route.reason));
+    if (route.until) summary.append(element("small", "", `${route.recovery_failed ? "恢复验证失败 · " : ""}暂停至 ${clock(route.until)}`));
+    rank.append(summary);
+    for (const g of route.groups || []) {
+      const info = [g.name];
+      if (site.endpoint_id) info.push(g.required ? "必要分组" : "普通分组");
+      info.push(`${g.successes}/3 成功`, duration(g.score));
+      if (site.endpoint_id) {
+        info.push(g.common ? "共同分组 · 等权计分" : "不计分");
+        if (g.missing?.length) info.push(`缺模型：${g.missing.join("、")}`);
+        else if (g.required) info.push(g.successes >= 2 ? "在用模型已覆盖" : "在用模型未验证");
+        if (g.changed) info.push("目录有差异");
+        if (g.stale || route.tested && Date.now() - route.tested >= 86400000) info.push("目录待刷新");
+      }
+      if (g.reason) info.push(g.reason);
+      rank.append(element("p", "field-note", info.join(" · ")));
+    }
+    if (route.tested) rank.append(element("small", "", "最近探测：" + clock(route.tested)));
+    return rank;
+  }
+
+  function routeMatrix(site, routes, state) {
+    const wrap = element("div"), matrix = element("div", "eg-matrix"), selection = element("div");
+    const nodes = new Map(), endpoints = new Map();
+    for (const [key, r] of routes) {
+      if (!r.endpoint_id || r.removed) continue;
+      nodes.set(key.split("@")[0], r.name);
+      endpoints.set(r.endpoint_id, r.endpoint_name);
+    }
+    const row = label => {
+      const line = element("div", "eg-matrix-row");
+      line.append(element("b", "", label));
+      matrix.append(line);
+      return line;
+    };
+    const heading = row("出口 / 端点");
+    for (const name of endpoints.values()) heading.append(element("b", "", name));
+    for (const [node, name] of nodes) {
+      const line = row(name);
+      for (const ep of endpoints.keys()) {
+        const key = `${node}@${ep}`, r = site.routes[key];
+        if (!r) { line.append(element("span", "", "待轮换")); continue; }
+        const cell = routeButton(`${!site.blocked && key === currentKey(site) ? "当前 · " : ""}${routeStatus(site, r)} ${duration(r.score)}`, routeName(site, key), () => {
+          state.selected = key;
+          selection.replaceChildren(routeCard(site, key, null, true));
+        });
+        line.append(cell);
+      }
+    }
+    if (site.routes[state.selected]) selection.append(routeCard(site, state.selected, null, true));
+    wrap.append(matrix, selection);
+    return wrap;
+  }
+
+  function routeRanking(site) {
+    const panel = element("div");
+    const state = rankingViews.get(site.station_id) || {page:0, filter:"all"};
+    rankingViews.set(site.station_id, state);
+    const score = r => routeStatus(site, r) === "合格" ? r.score : Infinity;
+    const routes = Object.entries(site.routes).sort(([,a],[,b]) => score(a) - score(b));
+    function show() {
+      const tools = element("div", "eg-controls");
+      panel.replaceChildren(tools);
+      if (site.endpoint_id) {
+        tools.append(routeButton(state.matrix ? "组合排名" : "出口 × 端点矩阵", site.station_name, () => { state.matrix = !state.matrix; show(); }));
+        if (state.matrix) { panel.append(routeMatrix(site, routes, state)); return; }
+      }
+      const filter = element("select");
+      filter.setAttribute("aria-label", "筛选组合排名");
+      const kinds = {all:"全部组合", qualified:"合格", paused:"暂停", missing:"缺模型", pending:"待复验", screened:"仅初筛", failed:"初筛失败", waiting:"待轮换", expired:"已过期", removed:"候选已移除"};
+      for (const [value, label] of Object.entries(kinds)) filter.append(new Option(label, value));
+      filter.value = state.filter;
+      filter.addEventListener("change", () => { state.filter = filter.value; state.page = 0; show(); });
+      const visible = routes.filter(([,r]) => state.filter === "all" || routeStatus(site,r) === kinds[state.filter]);
+      const pages = Math.max(1, Math.ceil(visible.length / 10));
+      state.page = Math.min(state.page, pages - 1);
+      tools.append(filter);
+      if (pages > 1) {
+        const prev = routeButton("上一页", site.station_name, () => { state.page--; show(); });
+        const next = routeButton("下一页", site.station_name, () => { state.page++; show(); });
+        prev.disabled = state.page === 0;
+        next.disabled = state.page + 1 === pages;
+        tools.append(prev, element("small", "", `${state.page + 1} / ${pages}`), next);
+      }
+      if (!visible.length) panel.append(element("p", "field-note", "暂无匹配组合"));
+      const start = state.page * 10;
+      for (const [index,[key]] of visible.slice(start, start + 10).entries()) panel.append(routeCard(site, key, start + index + 1));
+    }
+    show();
+    return panel;
   }
 
   function egressDetails(site) {
     const detail = element("div", "eg-detail");
     const left = element("div"), right = element("div");
     detail.append(left, right);
+    const current = site.routes?.[currentKey(site)];
     left.append(element("strong", "", site.station_name + " · 所有分组和模型共用"),
-      element("p", "field-note", `${egressData.node} · ${site.blocked ? "暂无可用代理路线" : "当前出口：" + currentName(site)}`));
-    left.append(element("p", "field-note", site.mode === "auto"
-      ? "关闭探测后保留当前实际路线。"
-      : site.blocked
-        ? "当前路线已失效，请开启线路探测。"
-        : "自动探测关闭，当前路线保持不变；开启探测后由系统自动选路。"));
-    if (site.mode === "auto") {
-      const probe = site.probe || {};
-      const comparison = site.comparison || {};
-      const next = probe.status === "waiting" ? `下一轮：${clock(site.next)}` : probe.status === "running" ? "下一轮将在本轮完成后安排" : "下一轮将在状态恢复后安排";
-      left.append(element("p", "field-note", `${site.probing ? "探测中 · " : ""}${probeStateText(site)} · 北京时间`),
-        element("p", "field-note", `本轮开始：${clock(probe.started_at)} · 最近更新：${clock(probe.updated_at)} · ${next}`),
-        element("p", "eg-decision", comparisonText(site, comparison)),
-        element("p", "eg-decision", comparison.decision || site.decision || "等待首次可比较结果，之后有更快路线就会切换。"),
-        element("strong", "", "候选排名 · 共同分组等权平均"));
-      const routes = Object.entries(site.routes).sort(([,a],[,b]) => (a.score || Infinity) - (b.score || Infinity));
-      for (const [i, [id, route]] of routes.entries()) {
-        const rank = element("details", "eg-rank");
-        const summary = element("summary");
-        const selected = id === site.current && !site.blocked;
-        summary.append(element("b", "", `${route.score ? i + 1 + ". " : ""}${route.name}${selected ? " · 当前出口" : ""}`),
-          element("strong", "", duration(route.score)),
-          element("small", "", `${routeHealth(route)} · 初筛 ${duration(route.header)} · 连续失败 ${route.failures?.length || 0} 次`));
-        rank.append(summary);
-        for (const g of route.groups || []) rank.append(element("p", "field-note", `${g.name} · ${g.score ? duration(g.score) : "无成绩"} · ${g.successes}/3 成功 · ${g.reason}`));
-        if (route.tested) rank.append(element("small", "", "最近探测：" + clock(route.tested)));
-        left.append(rank);
-      }
-    } else {
-      left.append(element("p", "field-note", site.blocked ? "当前路线已失效，请开启线路探测。" : "自动探测关闭，当前路线保持不变。开启探测后，直连和本实例可用代理均参加选路。"));
+      element("p", site.blocked ? "eg-warning" : "eg-decision", `${egressData.node} · ${site.blocked ? `暂无可用代理路线 · 原组合：${currentName(site)}` : `实际组合：${currentName(site)} · 等权延迟 ${duration(current?.score)}`}`));
+    if (site.endpoint_id) {
+      left.append(element("p", "field-note", `默认端点：${site.default_endpoint_name || "无可用默认入口"} · 合格备用 ${site.backup_count || 0} · 暂停 ${site.paused_count || 0}`));
+      const last = site.last_switch;
+      left.append(element("small", "", last?.at ? `最近切换：${clock(last.at)} · ${last.message}` : "最近切换：暂无记录"));
+      const fault = site.history?.find(event => /站点异常|恢复|暂停/.test(event.message) && Date.now() - event.at < 600000);
+      if (fault) left.append(element("p", "field-note", `近期事件：${fault.message} · ${clock(fault.at)}`));
     }
+    const probe = site.probe || {}, comparison = site.comparison || {}, c = site.coverage;
+    const auto = site.mode === "auto";
+    if (auto) {
+      left.append(element("p", "field-note", `${site.probing ? "探测中 · " : ""}${probeStateText(site)} · 北京时间`));
+      right.append(element("p", "field-note", `开始：${clock(probe.started_at)} · 更新：${clock(probe.updated_at)} · 下轮：${clock(site.next)}`));
+    } else {
+      const inactive = site.locked ? "已锁定实际组合，不自动换线或恢复。" : "自动探测关闭。";
+      const blocked = site.locked ? "锁定组合已失效，本站停止转发。请核对授权或重新开启探测。" : "本站停止转发，请核对默认入口和出口。";
+      left.append(element("p", "field-note", site.blocked ? blocked : inactive));
+    }
+    if (auto || site.locked) {
+      if (comparison.comparable) left.append(element("strong", "", `${bestLabel(site)}：${routeName(site, comparison.best)} · ${duration(comparison.best_score)}`));
+      if (auto) left.append(element("p", "eg-decision", site.decision || comparison.decision || "等待首次完整选优，保留原可用路线。"));
+      left.append(element("strong", "", "候选排名 · 共同分组等权平均"));
+      if (site.endpoint_id && c) left.append(element("small", "", `${auto ? "本轮" : "上轮"}覆盖：初筛 ${c.screened}/${c.candidates} · 正式 ${c.compared} · 必要分组 ${c.required} · 共同分组 ${c.common} · 目录请求 ${c.requests}`));
+      left.append(routeRanking(site));
+      const admission = site.endpoint_id ? "必要分组须至少 2/3 次完整覆盖在用模型。" : "";
+      const switching = site.endpoint_id ? "正常换线须同时快至少 20 ms 和 10%，间隔至少一周期。" : "探测成绩有效期为 5 分钟。";
+      right.append(element("p", "field-note", `${admission}组内取有效首字节中位数，组间等权。目录可读不保证生成成功。${switching}`));
+    }
+    if (site.endpoint_id && window.renderProbeBudget) right.append(window.renderProbeBudget(site, request, readEgress));
     right.append(element("strong", "", "路线事件 · 北京时间"));
     if (!site.history?.length) right.append(element("p", "field-note", "暂无路线事件"));
     for (const event of site.history || []) {
       const line = element("p", "eg-event", event.message);
+      if (site.endpoint_id) {
+        const describe = pair => `${pair.name || "未采集"} × ${pair.endpoint_name || "未采集"} (#${pair.endpoint_id}) · ${pair.endpoint_url || "未采集"}`;
+        const pairs = [];
+        if (event.from) pairs.push(describe(event.from));
+        if (event.to && event.to.key !== event.from?.key) pairs.push(describe(event.to));
+        if (event.candidate) pairs.push(`候选：${describe(event.candidate)}`);
+        line.append(element("small", "", pairs.join(event.candidate ? " · " : " → ") || "组合未采集"));
+      }
       line.append(element("small", "", clock(event.at)));
       right.append(line);
     }
     return detail;
-  }
-
-  function routeName(site, id) {
-    if (!id) return "—";
-    if (id === "direct") return "直连";
-    return egressData.nodes.find(node => node.id === id)?.name || site.routes?.[id]?.name || id;
   }
 
   function renderEgress() {
@@ -413,7 +529,7 @@
       if (!site) { row.cell.textContent = "—"; continue; }
       const first = rendered.get(site.station_id);
       if (first) {
-        row.cell.append(element("span", "field-note", `与 ${first.model} 共用 ${currentName(site)}`),
+        row.cell.append(element("span", "field-note", `与 ${first.model} 共用 ${site.blocked ? "不可用" : currentName(site)}`),
           routeButton("查看共享设置", site.station_name, () => { expandedRoute = first.model; renderEgress(); }));
         continue;
       }
@@ -462,7 +578,8 @@
   async function saveEgress(site, mode, proxyID) {
     if (savingEgress) return;
     const candidates = egressData.nodes.filter(n => n.available && (mode === "auto" || n.id === proxyID));
-    if (mode === "auto" && !window.confirm(`为「${site.station_name}」所有分组开启探测？开启后立即通过直连和所有可用代理（含以后新增节点）执行首轮筛选，之后每 5 分钟刷新，再用分组凭据读取模型目录。不会生成模型请求。请仅使用可信代理。`)) return;
+    if (mode === "stop" && !window.confirm(`仅关闭本实例「${site.station_name}」的线路探测？所有分组和模型将锁定在 ${currentName(site)}。当前合格备用 ${site.backup_count || 0} 条，关闭后不自动切换或恢复，锁定组合失效将阻断本站转发。`)) return;
+    if (mode === "auto" && !window.confirm(`为「${site.station_name}」所有分组开启探测？开启后立即通过直连和所有可用代理（含以后新增节点）执行首轮筛选，之后每 ${site.budget?.minutes || 5} 分钟刷新，再用分组凭据读取模型目录。不会生成模型请求。请仅使用可信代理。`)) return;
     if (candidates.length && !proxyUI.confirmRisk(candidates)) return;
     savingEgress = true;
     egressRead++;

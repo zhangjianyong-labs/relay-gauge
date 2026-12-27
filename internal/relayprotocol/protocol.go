@@ -222,7 +222,11 @@ func (e *HTTPError) category() error {
 
 func (r *relayHTTP) request(ctx context.Context, method, path string, query url.Values, headers http.Header, cookies []*http.Cookie, input, output any) ([]*http.Cookie, error) {
 	if wait, ok := ctx.Value(requestPacingKey{}).(func(context.Context, string) error); ok {
-		if err := wait(ctx, path); err != nil {
+		pacePath := path
+		if strings.HasSuffix(path, "/models") {
+			pacePath = "/v1/models"
+		}
+		if err := wait(ctx, pacePath); err != nil {
 			return nil, err
 		}
 	}
@@ -307,11 +311,30 @@ func (r *relayHTTP) request(ctx context.Context, method, path string, query url.
 	return response.Cookies(), nil
 }
 
+// FetchCatalog preserves synchronization pacing and classified HTTP errors,
+// but targets the selected model endpoint rather than the management origin.
+func FetchCatalog(ctx context.Context, base, apiKey string, transport http.RoundTripper) ([]string, error) {
+	target, err := openai.ModelsEndpoint(base)
+	if err != nil {
+		return nil, ErrAddress
+	}
+	u, err := url.Parse(target)
+	if err != nil || !relayPublicURL(u) {
+		return nil, ErrAddress
+	}
+	r := relayHTTP{base: u, client: NewHTTPClient(transport)}
+	return r.models(ctx, apiKey, u.Path)
+}
+
 func (r *relayHTTP) Models(ctx context.Context, apiKey string) ([]string, error) {
+	return r.models(ctx, apiKey, "/v1/models")
+}
+
+func (r *relayHTTP) models(ctx context.Context, apiKey, path string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, openai.ModelsTimeout)
 	defer cancel()
 	var data json.RawMessage
-	if _, err := r.request(ctx, http.MethodGet, "/v1/models", nil, relayBearer(apiKey), nil, nil, &data); err != nil {
+	if _, err := r.request(ctx, http.MethodGet, path, nil, relayBearer(apiKey), nil, nil, &data); err != nil {
 		if errors.Is(err, ErrInsufficientBalance) {
 			return nil, ErrInsufficientBalance
 		}

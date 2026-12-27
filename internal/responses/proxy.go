@@ -40,9 +40,16 @@ var (
 	ErrUnconfigured       = errors.New("模型未配置中转分组。")
 )
 
+type EndpointSnapshot struct {
+	EndpointID, EndpointVersion, RouteVersion, SelectionVersion int64
+	EndpointName                                                string
+}
+
 type Upstream struct {
-	Observe         func(RequestRecord, bool) `json:"-"`
-	Health          func(HealthResult)        `json:"-"`
+	EndpointSnapshot
+	BeforeSend      func(context.Context) error `json:"-"`
+	Observe         func(RequestRecord, bool)   `json:"-"`
+	Health          func(HealthResult)          `json:"-"`
 	BaseURL         string
 	APIKey          string
 	Models          []string
@@ -110,6 +117,8 @@ type QuoteEvidence struct {
 const AccountGroupRate = "account_group_rate"
 
 type RequestRecord struct {
+	EndpointSnapshot
+	EndpointURL       string
 	CodexCLI          bool
 	ID                string
 	HTTPRequestID     string
@@ -398,6 +407,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
 	entry.RoutePosition, entry.RouteSwitched, entry.RouteReason = upstream.RoutePosition, upstream.RouteSwitched, upstream.RouteReason
 	entry.EgressMode, entry.ProxyNodeID, entry.ProxyName = upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName
+	entry.EndpointSnapshot, entry.EndpointURL = upstream.EndpointSnapshot, upstream.BaseURL
 	if entry.EgressMode == "" {
 		entry.EgressMode = "unselected"
 	}
@@ -470,6 +480,16 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			transport = p.transport
 		}
 	}
+	if upstream.BeforeSend != nil {
+		if err := upstream.BeforeSend(requestCtx); err != nil {
+			reason = relayFailureReason(err)
+			writeRelayLookupError(w, err, input.Model)
+			return
+		}
+	}
+	// A client idempotency header must not make this POST replayable on a
+	// pooled connection after an upstream disconnect.
+	request.GetBody = nil
 	if p.idleTimeout < p.totalTimeout {
 		idleWatch.start()
 	}

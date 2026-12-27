@@ -81,12 +81,18 @@ func (l *probeSlots) release() {
 }
 
 type probeResult struct {
-	complete  bool
-	routes    map[string]*routeprobe.Route
-	health    map[string]bool
-	recovered map[string]int
+	confirmed      map[string]map[int64][]string
+	status, reason string
+	coverage       routeprobe.Coverage
+	complete       bool
+	routes         map[string]*routeprobe.Route
+	health         map[string]bool
+	recovered      map[string]int
 }
 type sample struct {
+	models           []string
+	status           int
+	attempted        bool
 	elapsed          time.Duration
 	fault, uncertain bool
 	reason           string
@@ -104,6 +110,18 @@ func sampleFailure(err error) sample {
 	return sample{uncertain: true, reason: "连接中断"}
 }
 func (p *probeScheduler) sample(j *probeJob, id, key, base string) sample {
+	return p.requestSample(j, id, key, base, 0)
+}
+func (p *probeScheduler) requestSample(j *probeJob, id, key, base string, group int64) (out sample) {
+	var ep stationEndpoint
+	if j.inputs.joint {
+		node, endpointID := routeprobe.SplitRouteKey(id)
+		ep = j.inputs.endpoints[endpointID]
+		if ep.ID == 0 || !p.waitEndpoint(j.ctx, ep.ID) {
+			return sample{}
+		}
+		id, base = node, ep.BaseURL
+	}
 	if j.ctx.Err() != nil {
 		return sample{}
 	}
@@ -131,6 +149,23 @@ func (p *probeScheduler) sample(j *probeJob, id, key, base string) sample {
 	}
 	ctx, cancel := context.WithTimeout(j.ctx, 8*time.Second)
 	defer cancel()
+	if j.inputs.joint {
+		task, release := j.db.watchEndpoint(ctx, ep.ID)
+		defer release()
+		ctx = task
+		if err := j.db.checkEndpointTarget(ctx, ep.BaseURL); err != nil {
+			if ctx.Err() == nil && resolutionFailed(err) {
+				return sample{attempted: true, fault: true, reason: "端点解析失败"}
+			}
+			return sample{reason: "地址校验未通过"}
+		}
+		if err := j.checkSend(ctx, ep, id, group, key); err != nil {
+			return sample{reason: "授权、配置或地址校验变化"}
+		}
+		if ctx.Err() != nil {
+			return sample{}
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return sample{reason: "地址无效"}
@@ -151,6 +186,7 @@ func (p *probeScheduler) sample(j *probeJob, id, key, base string) sample {
 		rt = newProxyProbeTransport(node)
 	}
 	defer closeIdleConnections(rt)
+	defer func() { out.attempted = true }()
 	start := time.Now()
 	res, err := rt.RoundTrip(req)
 	elapsed := time.Since(start)
@@ -161,6 +197,9 @@ func (p *probeScheduler) sample(j *probeJob, id, key, base string) sample {
 		return sampleFailure(err)
 	}
 	defer res.Body.Close()
+	if j.inputs.joint && res.StatusCode == 429 {
+		p.delayEndpoint(ep.ID, res.Header.Get("Retry-After"))
+	}
 	if res.StatusCode == 407 {
 		return sample{fault: true, reason: "代理拒绝"}
 	}
@@ -168,7 +207,7 @@ func (p *probeScheduler) sample(j *probeJob, id, key, base string) sample {
 		return sample{elapsed: elapsed}
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return sample{uncertain: res.StatusCode >= 500, reason: fmt.Sprintf("HTTP %d", res.StatusCode)}
+		return sample{status: res.StatusCode, uncertain: res.StatusCode >= 500, reason: fmt.Sprintf("HTTP %d", res.StatusCode)}
 	}
 	var first [1]byte
 	if _, err = io.ReadFull(res.Body, first[:]); err != nil {
@@ -182,10 +221,11 @@ func (p *probeScheduler) sample(j *probeJob, id, key, base string) sample {
 	if len(rest) >= openai.MaxResponseBytes {
 		return sample{reason: "目录超限"}
 	}
-	if _, err = openai.ParseModels(append(first[:], rest...)); err != nil {
+	models, err := openai.ParseModels(append(first[:], rest...))
+	if err != nil || j.inputs.joint && len(models) == 0 {
 		return sample{reason: "目录无效"}
 	}
-	return sample{elapsed: elapsed}
+	return sample{elapsed: elapsed, models: models}
 }
 
 // Limit goroutines as well as live sockets. Each phase waits for all routes
@@ -221,6 +261,9 @@ type routeSamples struct {
 }
 
 func (p *probeScheduler) measure(j *probeJob) probeResult {
+	if j.inputs.joint {
+		return p.measureJoint(j)
+	}
 	out := probeResult{routes: map[string]*routeprobe.Route{}, health: map[string]bool{}, recovered: map[string]int{}}
 	var mu sync.Mutex
 	if len(j.recovery) > 0 {

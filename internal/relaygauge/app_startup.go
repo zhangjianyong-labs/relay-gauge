@@ -202,18 +202,11 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	if store.rankingDB != nil && store.rankingDB != db {
 		defer store.rankingDB.Close()
 	}
-	if err := store.start(startup, config.Target.Database); err != nil {
+	if err := store.startWithConfig(startup, config.Target.Database, dir); err != nil {
 		return err
 	}
 	defer store.close()
-	configureFingerprintRunner(store)
 	store.startRankingWorker()
-	if err := store.bootstrapWorkspacePassword(dir); err != nil {
-		return err
-	}
-	if err := store.bootstrapCodexRelay(dir); err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	store.group.Add(1)

@@ -29,6 +29,11 @@ type workbenchMonitor struct {
 
 func (s *store) workbenchWrite(parent context.Context, change string, action func(context.Context, *sql.Tx) error) error {
 	err := s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+		if change == configChanged {
+			if err := allowEndpointWrites(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err := action(ctx, tx); err != nil {
 			return err
 		}

@@ -101,7 +101,10 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     if auto_site["mode"] != "auto":
         fail(f"开启探测后的模式为 {auto_site['mode']!r}")
     detail.get_by_text("候选排名 · 共同分组等权平均", exact=True).wait_for()
-    detail.get_by_text("没有共同有效分组，等待下一轮", exact=True).wait_for()
+    endpoint_id = auto_site.get("endpoint_id")
+    if not endpoint_id:
+        fail("新库开启探测后没有实际端点")
+    detail.get_by_text("缺少合格组合或共同有效分组，未更新排名").wait_for()
 
     if detail.locator('select[aria-label="固定站点出口"]').count() != 0:
         fail("详情仍显示手动固定路线选择器")
@@ -122,8 +125,9 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     if "与 gpt-5.5 共用" not in second_row.inner_text():
         fail(f"刷新后同站两条模型路由没有共同显示出口: {second_row.inner_text()!r}")
     data, persisted = site_data(page, station_id)
-    if persisted["mode"] != "fixed" or persisted["current"] != proxy_id:
-        fail("刷新后的 API 状态没有保留关闭探测前的路线")
+    if (persisted["mode"] != "fixed" or persisted["current"] != proxy_id
+            or persisted.get("endpoint_id") != endpoint_id or not persisted.get("locked")):
+        fail("刷新后的 API 状态没有锁定关闭探测前的代理与端点")
     final_state = api.get("api/state").json()
     if len(final_state.get("runs") or []) != initial_runs:
         fail("页面验收期间运行作品数量发生变化")
