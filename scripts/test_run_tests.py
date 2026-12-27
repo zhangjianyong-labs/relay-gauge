@@ -1541,6 +1541,12 @@ echo 本机升级回归通过
         self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept", "python_tests")))
         command = ("affected", "--base", self.base)
         result, report = self.reported(*command, "--preflight")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["preflight"]["deploy_tools"]["status"], "fail")
+        for name in run_tests.runner_preflight.DEPLOY_TOOLS:
+            if not (self.tools / name).exists():
+                (self.tools / name).symlink_to(shutil.which(name))
+        result, report = self.reported(*command, "--preflight")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("deploy_local", report["planned_stages"])
         result, report = self.reported(*command, "--formal")

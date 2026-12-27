@@ -107,6 +107,11 @@ install_binary() {
 systemctl --user is-active --quiet "$tunnel" || fail "$tunnel 未运行。请保持数据库隧道在线。"
 [[ -f $config_dir/mysql.json && -f $config_dir/master-key ]] || fail "缺少数据库配置或主密钥文件。"
 
+stop_local() {
+  stop_for_replacement "$service" "$RELAYGAUGE_LOCAL_PORT" --user || return 1
+  if pgrep -x relaygauge >/dev/null; then return 1; else [[ $? == 1 ]]; fi
+}
+
 if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
   exec 9>"$target_dir/.relaygauge-deploy.lock"
@@ -120,16 +125,12 @@ if [[ $mode == --rollback ]]; then
   timing_phase 保存当前版本
   if [[ $current_was_healthy == true ]]; then save_release "$target" "$current_digest"; fi
   timing_phase 停止服务
-  systemctl --user stop "$service" || fail "无法停止本机候选服务。"
-  listeners=$(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") || fail '无法检查监听端口。'
-  if [[ -n $listeners ]]; then
-    fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程，保持停止，拒绝回滚。"
-  fi
+  stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝回滚。'
   timing_phase 安装回滚版本
   install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
-  if ! systemctl --user start "$service" || ! { timing_phase 等待服务就绪; wait_ready; }; then
-    systemctl --user stop "$service" >/dev/null 2>&1 || true
+  if ! start_rollback "$config_dir" "$service" --user || ! { timing_phase 等待服务就绪; wait_ready; }; then
+    stop_local || fail '回滚失败且无法确认服务已停止，请人工核对。'
     fail "回滚版本未通过健康检查，服务已停止。目标程序已恢复为回滚版本。"
   fi
   timing_phase 更新版本记录
@@ -207,17 +208,19 @@ rollback_deploy() {
   if [[ $rollback_on_exit == true ]]; then
     timing_phase 自动回滚 "$status"
     local recovery_status=1
-    systemctl --user stop "$service" >/dev/null 2>&1 || true
-    if ! remove_proof || ! rollback_allowed "$config_dir"; then
+    if ! stop_local; then
+      echo '无法确认候选已停止，拒绝替换程序，请人工核对。' >&2
+    elif ! remove_proof || ! rollback_allowed "$config_dir"; then
       echo '存在未撤销的升级确认，拒绝启动回滚版本。' >&2
     elif ! install_binary "$(release_path "$previous")" "$previous"; then
       echo "候选部署失败，恢复程序文件失败，请检查 $target。" >&2
-    elif systemctl --user start "$service" >/dev/null 2>&1 && wait_ready; then
+    elif start_rollback "$config_dir" "$service" --user >/dev/null 2>&1 && wait_ready; then
       recovery_status=0
       echo "候选部署失败，已自动恢复并启动健康版本 $previous。" >&2
+    elif stop_local; then
+      echo '无法启动或验证回滚程序，服务已停止。' >&2
     else
-      systemctl --user stop "$service" >/dev/null 2>&1 || true
-      echo "候选部署失败，健康版本文件已恢复，但服务未通过健康检查并保持停止。" >&2
+      echo '回滚失败且无法确认服务已停止，请人工核对。' >&2
     fi
     timing_finish "$recovery_status"
   else
@@ -234,14 +237,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 timing_phase 停止服务
-systemctl --user stop "$service" || fail "无法停止本机服务。"
-listeners=$(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") || fail '无法检查监听端口。'
-[[ -z $listeners ]] || fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程。"
-if pgrep -x relaygauge >/dev/null; then
-  fail "本机仍有 relaygauge 进程。"
-else
-  [[ $? == 1 ]] || fail '无法检查残留进程。'
-fi
+stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝替换程序。'
 if [[ $mode == --upgrade ]]; then
   timing_phase 验证隔离并备份
   upgrade_step backup

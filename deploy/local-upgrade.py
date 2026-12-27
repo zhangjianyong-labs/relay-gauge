@@ -33,6 +33,18 @@ def digest(path):
     return result.hexdigest()
 
 
+def config_manifest(directory):
+    result = {}
+    optional = ('access-password', 'service-nodes.json')
+    for name in ('mysql.json', 'master-key', 'node-id', *optional):
+        path = directory / name
+        if name in optional and not os.path.lexists(path):
+            continue
+        require(not path.is_symlink() and path.is_file(), '必需配置缺失或文件类型异常')
+        result[name] = digest(path)
+    return result
+
+
 # Mirror endpointJobsDrained. This read-only poll is not a fence; the server
 # repeats the check under lock at activation. Refuse unknown legacy schemas.
 BUSY = """SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('queued','running')) OR
@@ -48,6 +60,7 @@ BUSY = """SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('queued','
 class Upgrade:
     def __init__(self, config, work):
         self.config, self.work = config, work
+        self.files = config_manifest(config)
         self.gate = Path(os.environ['RELAYGAUGE_UPGRADE_GATE'])
         self.root = Path(os.environ['RELAYGAUGE_BACKUP_DIR'])
         cnf = Path(os.environ['RELAYGAUGE_BACKUP_CNF'])
@@ -88,16 +101,16 @@ class Upgrade:
         self.objects = self.query("""SELECT 'table',table_name FROM information_schema.tables
  WHERE table_schema=DATABASE() UNION ALL SELECT 'trigger',trigger_name FROM information_schema.triggers
  WHERE trigger_schema=DATABASE() ORDER BY 1,2""").splitlines()
-        self.binding = [self.identity, self.node, digest(config / 'mysql.json'), digest(config / 'master-key')]
+        self.binding = [self.identity, self.node, self.files]
 
-    def query(self, sql):
+    def query(self, sql, timeout=20):
         return subprocess.run(['mysql', *self.options, '--connect-timeout=5', '-BN', self.database, '-e', sql],
                               check=True, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True, timeout=20).stdout.rstrip('\n')
+                              text=True, timeout=timeout).stdout.rstrip('\n')
 
     def control(self, action):
-        return subprocess.run([self.gate, action], check=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=60).stdout
+        return subprocess.run(['timeout', '-k', '10s', '60s', self.gate, action], check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
     def phase(self):
         if 'table\tendpoint_migration' not in self.objects:
@@ -109,9 +122,15 @@ class Upgrade:
         (self.work / 'binding').write_text(json.dumps(self.binding))
         self.control('pause')
         deadline = time.monotonic() + 120
-        while self.query(BUSY) != '0':
-            require(time.monotonic() < deadline, '等待现有任务排空超时')
-            time.sleep(2)
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, '等待现有任务排空超时')
+            busy = self.query(BUSY, timeout=min(20, remaining))
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, '等待现有任务排空超时')
+            if busy == '0':
+                return
+            time.sleep(min(2, remaining))
 
     def fence(self):
         proof = json.loads(self.control('fenced'))
@@ -155,18 +174,16 @@ class Upgrade:
         phase = self.phase()
         require(phase in ('legacy', 'prepared', 'active'), '迁移冻结或状态未知')
         directory = Path(tempfile.mkdtemp(prefix='upgrade-', dir=self.root))
-        for name in ('mysql.json', 'master-key', 'node-id', 'access-password', 'service-nodes.json'):
-            path = self.config / name
-            if os.path.lexists(path):
-                require(not path.is_symlink() and path.is_file(), '配置文件类型异常')
-                shutil.copyfile(path, directory / name)
-                require(digest(path) == digest(directory / name), '配置备份不一致')
+        for name in self.files:
+            shutil.copyfile(self.config / name, directory / name, follow_symlinks=False)
+        require(config_manifest(directory) == self.files, '配置备份不一致')
         self.dump(directory / 'database.sql.gz')
-        checks = {p.name: digest(p) for p in directory.iterdir()}
+        checks = {**self.files, 'database.sql.gz': digest(directory / 'database.sql.gz')}
         (directory / 'SHA256SUMS').write_text(''.join(f'{v}  {k}\n' for k, v in checks.items()))
         subprocess.run(['sha256sum', '--check', '--status', 'SHA256SUMS'], cwd=directory, check=True)
         self.fence()
         require(self.phase() == phase, '备份期间迁移状态已改变')
+        require(config_manifest(self.config) == self.files, '备份期间配置已改变')
         (directory / 'COMPLETE').touch(exist_ok=False)
         print('备份校验通过，备份编号：' + directory.name)
         if phase != 'active':

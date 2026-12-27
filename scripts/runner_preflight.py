@@ -267,10 +267,26 @@ def launch_chromium(sync_playwright, root, version):
             context.close()
 
 
+# systemctl, mysql, mysqldump, curl, ss, pgrep and go are synthetic fixtures.
+DEPLOY_TOOLS = ("bash", "flock", "timeout", "awk", "sha256sum", "date", "install", "mktemp", "mkfifo", "cmp",
+                "chmod", "cp", "mkdir", "mv", "rm", "cat", "touch", "find", "grep", "tail", "wc", "paste", "sleep")
+
+
+def deploy_tools():
+    missing = [tool for tool in DEPLOY_TOOLS if not shutil.which(tool)]
+    if missing:
+        return dict(reason="缺少模拟部署工具：" + "、".join(missing))
+    if not output("timeout", "-k", "1s", "2s", "date", "+%s%3N").isdigit():
+        return dict(reason="模拟部署需要支持毫秒计时的 date 和支持 -k 的 timeout")
+    return {}
+
+
 def probes(args, selection, env):
     plan = scope(args.mode, selection)
     yield "python", python_version, "请使用 Python 3.9+ 并补齐标准库"
     yield "git", git_version, "请在 PATH 中准备 Git（选测和编排器自测）"
+    if selection and selection.get("deploy_local"):
+        yield "deploy_tools", deploy_tools, "请在 PATH 中准备 coreutils、flock 等模拟部署依赖"
     if selection and GITLEAKS_SUITES.keys() & set(selection["python_tests"]):
         yield "gitleaks", gitleaks, "请按 docs/deployment.md 在 PATH 中准备 Gitleaks 8.30.1"
     if plan["node"]:

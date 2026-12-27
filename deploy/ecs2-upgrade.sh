@@ -225,16 +225,12 @@ if [[ $mode == --rollback ]]; then
   timing_phase 保存当前版本
   if [[ $current_was_healthy == true ]]; then save_release "$binary" "$current_digest"; fi
   timing_phase 停止服务
-  systemctl stop "$unit" || fail "无法停止 MC 服务。"
-  listeners=$(ss -H -lnt "sport = :$mc_port") || fail '无法检查监听端口。'
-  if [[ -n $listeners ]]; then
-    fail "$mc_port 端口仍有监听进程，保持停止，拒绝回滚。"
-  fi
+  stop_for_replacement "$unit" "$mc_port" || fail '无法确认 MC 服务及端口已停止，拒绝回滚。'
   timing_phase 安装回滚版本
   install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
-  if ! systemctl start "$unit" || ! { timing_phase 等待服务就绪; wait_ready; }; then
-    systemctl stop "$unit" >/dev/null 2>&1 || true
+  if ! start_rollback "$config" "$unit" || ! { timing_phase 等待服务就绪; wait_ready; }; then
+    stop_for_replacement "$unit" "$mc_port" || fail '回滚失败且无法确认 MC 已停止。'
     fail "回滚版本未通过健康检查，MC 服务已停止。目标程序已恢复为回滚版本。"
   fi
   timing_phase 更新版本记录
@@ -262,15 +258,17 @@ cleanup_deploy() {
   if [[ $deployment_complete != true && $status -ne 0 ]]; then
     timing_phase 自动回滚 "$status"
     local recovery_status=1
-    systemctl stop "$unit" >/dev/null 2>&1 || true
     reload_proxy >/dev/null 2>&1 || true
-    if rollback_allowed "$config" && install_binary "$(release_path "$old_digest")" "$old_digest" &&
-        systemctl start "$unit" >/dev/null 2>&1 && wait_ready; then
+    if ! stop_for_replacement "$unit" "$mc_port"; then
+      echo '无法确认 MC 候选已停止，拒绝替换程序，请人工核对。' >&2
+    elif rollback_allowed "$config" && install_binary "$(release_path "$old_digest")" "$old_digest" &&
+        start_rollback "$config" "$unit" >/dev/null 2>&1 && wait_ready; then
       recovery_status=0
       echo "ECS2 候选部署失败，已自动恢复 MC 健康版本 $old_digest。" >&2
-    else
-      systemctl stop "$unit" >/dev/null 2>&1 || true
+    elif stop_for_replacement "$unit" "$mc_port"; then
       echo "ECS2 候选部署失败，无法安全恢复，MC 服务保持停止。" >&2
+    else
+      echo '回滚失败且无法确认 MC 已停止，请人工核对。' >&2
     fi
     timing_finish "$recovery_status"
   else

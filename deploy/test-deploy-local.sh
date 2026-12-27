@@ -36,6 +36,8 @@ case "$*" in
   *is-active*fixture-db-tunnel.service*) exit 0 ;;
   *is-active*) [[ $(cat state) == active ]] ;;
   *' stop '*)
+    if [[ -e stop-fails && -e unexpected && -s pid ]] && cmp -s relaygauge candidate; then exit 1; fi
+    if [[ -e add-proof ]]; then touch endpoint-upgrade.json; fi
     if [[ -s pid ]]; then kill "$(cat pid)"; rm pid; fi
     echo inactive >state ;;
   *' start '*)
@@ -167,6 +169,7 @@ echo "$1" >>"$fixture/events"
 case "$1" in
   pause) [[ $(cat "$fixture/state") == active ]] ;;
   fenced) [[ $(cat "$fixture/state") == inactive && ! -e $fixture/unfenced ]]
+          if [[ -e $fixture/remove-key ]]; then rm -f "$fixture/master-key"; fi
           printf '{"database_id":"%032d","nodes":["%032d"],"old_fenced":true}\n' 2 1 ;;
   resume) [[ ! -e $fixture/endpoint-upgrade.json && $(cat "$fixture/state") == active ]] ;;
   *) exit 1 ;;
@@ -184,12 +187,14 @@ case "$*" in
     if [[ -f $fixture/unexpected ]]; then printf '%032d\n' 3; else printf '%032d\n' 1; fi
     fi ;;
   *'SELECT phase'*) if [[ -f $fixture/frozen ]]; then echo frozen; elif [[ -f $fixture/activated ]]; then echo active; else echo legacy; fi ;;
-  *'generation_jobs'*) echo 0 ;;
+  *'generation_jobs'*) echo poll >>"$fixture/events"
+    if [[ -e $fixture/busy ]]; then rm "$fixture/busy"; echo 1; else echo 0; fi ;;
   *) exit 1 ;;
 esac
 MYSQL
 cat >"$fixture/mysqldump" <<'DUMP'
 #!/bin/bash
+if [[ -e $fixture/change-key ]]; then echo replaced >"$fixture/master-key"; fi
 printf 'CREATE TABLE `endpoint_workers` (\n);\nCREATE TABLE `endpoint_migration` (\n);\n'
 printf 'CREATE TABLE `relaygauge_database_identity` (\n);\n'
 if [[ ! -f $fixture/empty ]]; then printf 'INSERT INTO `relaygauge_database_identity` VALUES (1,\x27%032d\x27);\n' 2; fi
@@ -202,6 +207,11 @@ run 1 --upgrade
 run 1 --rollback
 [[ -e $fixture/endpoint-upgrade.json && ! -e $fixture/events ]]
 rm "$fixture/endpoint-upgrade.json"
+touch "$fixture/add-proof"
+run 1 --rollback
+[[ -f $fixture/endpoint-upgrade.json && $(cat "$fixture/state") == inactive ]]
+rm "$fixture/endpoint-upgrade.json" "$fixture/add-proof"
+systemctl --user start relaygauge.service
 touch "$fixture/shared-account"
 run 1 --upgrade
 [[ ! -e $fixture/events ]]
@@ -216,6 +226,15 @@ run 1 --upgrade
 [[ $(cat "$fixture/state") == inactive ]]
 systemctl --user start relaygauge.service
 rm "$fixture/unfenced"
+for change in remove-key change-key; do
+  touch "$fixture/$change"
+  run 1 --upgrade
+  [[ ! -e $fixture/activated && ! -e $fixture/endpoint-upgrade.json && $(cat "$fixture/state") == inactive ]]
+  [[ -z $(find "$fixture/backups" -name COMPLETE) ]]
+  rm "$fixture/$change"
+  : >"$fixture/master-key"
+  systemctl --user start relaygauge.service
+done
 touch "$fixture/partial"
 run 1 --upgrade
 [[ ! -e $fixture/endpoint-upgrade.json && ! -e $fixture/activated ]]
@@ -233,7 +252,10 @@ run 1 --upgrade
 [[ ! -e $fixture/activated && ! -e $fixture/endpoint-upgrade.json ]]
 [[ $(cat "$fixture/state") == active && $(tail -1 "$fixture/events") != resume ]]
 rm "$fixture/reject"
+: >"$fixture/events"
+touch "$fixture/busy"
 run 0 --upgrade
+[[ $(paste -sd, "$fixture/events") == pause,poll,poll,fenced,poll,fenced,poll,proof,resume ]]
 [[ -e $fixture/activated && ! -e $fixture/endpoint-upgrade.json ]]
 [[ $(tail -1 "$fixture/events") == resume ]]
 [[ $(find "$fixture/backups" -name COMPLETE | wc -l) == 2 ]]
@@ -244,4 +266,10 @@ run 1 --upgrade
 rm "$fixture/unexpected"
 run 0 --upgrade
 [[ $(tail -1 "$fixture/events") == resume && $(grep -c '^proof$' "$fixture/events") == 1 ]]
+# A live candidate that fails to stop must not be overwritten by rollback.
+printf next >>"$fixture/candidate"
+touch "$fixture/unexpected" "$fixture/stop-fails"
+run 1 --upgrade
+cmp "$fixture/candidate" "$target"
+[[ $(cat "$fixture/state") == active && $(tail -1 "$fixture/events") != resume ]]
 echo '本机部署回归通过'

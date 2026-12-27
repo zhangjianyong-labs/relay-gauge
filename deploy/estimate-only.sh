@@ -15,6 +15,23 @@ rollback_allowed() {
   [[ ! -e $1/endpoint-upgrade.json && ! -L $1/endpoint-upgrade.json ]]
 }
 
+# Both deployment modes must confirm the candidate exited before replacing it.
+stop_for_replacement() {
+  local unit_name=$1 port=$2 pid listeners
+  shift 2
+  systemctl "$@" stop "$unit_name" || return 1
+  pid=$(systemctl "$@" show "$unit_name" --property=MainPID --value) || return 1
+  [[ $pid == 0 ]] || return 1
+  listeners=$(ss -H -lnt "sport = :$port") || return 1
+  [[ -z $listeners ]]
+}
+
+start_rollback() {
+  local directory=$1 unit_name=$2
+  shift 2
+  rollback_allowed "$directory" && systemctl "$@" start "$unit_name"
+}
+
 # Bootstrap with a separately rehearsed build when the installed version is not eligible.
 load_safe_previous() {
   if [[ -n ${RELAYGAUGE_SAFE_ROLLBACK_SHA256:-} ]]; then
