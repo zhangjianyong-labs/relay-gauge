@@ -93,7 +93,7 @@ var buildWorkbench = sync.OnceValues(func() (string, error) {
 	}
 	workbenchBuildDir = dir
 	bin := filepath.Join(dir, "relaygauge")
-	build := exec.Command("go", "build", "-o", bin, "./cmd/relaygauge")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, "./cmd/relaygauge")
 	build.Dir = "../.."
 	if output, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build workbench: %w\n%s", err, output)
