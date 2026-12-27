@@ -67,6 +67,7 @@ def submit_one(page, outcome):
 def check_usage(container):
     expect(container).to_contain_text('请求 3 次 · 成功 3 次')
     expect(container).to_contain_text('估算费用合计：0.00198 USD')
+    container.locator('.fp-result-sampling > summary').click()
     expect(container).to_contain_text('分组倍率：2')
     questions = container.locator('.preview-fingerprint-question')
     expect(questions).to_have_count(3)
@@ -94,6 +95,8 @@ def check_work(page, target, work, cycle):
     result = find('#preview-fingerprint-result')
     expect(result).to_contain_text('本轮结论：不匹配 · 已采纳')
     expect(result).to_contain_text('当时避让中')
+    measured = result.locator('.fp-result-value').inner_text()
+    assert measured.endswith('%')
     check_usage(result)
     assert find('#preview-dialog').evaluate('node => node.scrollWidth <= node.clientWidth')
     find('#preview-fingerprint-combination').click()
@@ -101,6 +104,9 @@ def check_work(page, target, work, cycle):
     rows = find('#fp-runs .fp-run')
     expect(rows).to_have_count(4 * cycle + 2)
     expect(rows.first).to_contain_text('作品旁证')
+    expect(rows.first.locator('.fp-run-percent')).to_have_text(measured)
+    expect(rows.first.locator('.fp-run-percent')).to_be_visible()
+    expect(rows.first.locator('.fp-run-leader')).to_contain_text('mimo-v2.6-pro')
     expect(rows.nth(1)).to_contain_text('手动')
     run = history(page, target)[0]
     assert run['source'] == 'work' and run['work_id'] == work
@@ -110,7 +116,11 @@ def check_work(page, target, work, cycle):
     expect(result).to_contain_text('当时避让中')
     find('#preview-fingerprint-combination').click()
     expect(rows).to_have_count(4 * cycle + 2)
-    return run['id']
+    find('#fp-history-source').select_option('work')
+    find('#fp-filter').click()
+    expect(rows).to_have_count(cycle + 1)
+    expect(rows.first).to_contain_text('作品旁证')
+    return run['id'], measured
 
 
 def check_origin(page, origin):
@@ -121,13 +131,15 @@ def check_origin(page, origin):
     fits(page)
 
 
-def check_avoidance(page, origin):
+def check_avoidance(page, origin, measured):
     find = page.locator
     find('#fp-recovery').click()
     queue = find('#fp-targets .fp-queue-item[aria-pressed=true]')
     expect(queue).to_have_count(1)
     expect(queue).to_contain_text(PRIMARY)
     detail = find('#fp-detail > .fp-run')
+    expect(detail.locator('.fp-run-percent')).to_be_visible()
+    expect(detail.locator('.fp-run-percent')).to_have_text(measured)
     expect(detail).to_contain_text(f'避让依据 #{origin}')
     expect(detail).to_contain_text(f'避让证据 #{origin}')
     expect(detail).to_contain_text('已用 0/4 轮')
@@ -151,10 +163,32 @@ def check_avoidance(page, origin):
     lines = find('#codex-relay-models .route-channel-line')
     primary = lines.filter(has_text=PRIMARY)
     expect(primary).to_contain_text('指纹：避让中')
-    expect(primary).to_contain_text('人工：未评审')
+    expect(primary).to_contain_text('人工：过关')
     expect(lines.filter(has_text=BACKUP)).to_contain_text('当前首选')
     primary.get_by_text(f'指纹证据 #{origin}', exact=True).click()
     check_origin(page, origin)
+
+
+def check_failed_latest(page, origin):
+    # View a failed follow-up without running or persisting another paid round.
+    url = '/api/model-fingerprint/policy'
+    snapshot = page.request.get(url).json()
+    target, = [t for t in snapshot['targets'] if t.get('last_run_id') == origin]
+    assert target['avoiding'] and target['affecting_run_id'] == origin
+    target.update(last_run_id=origin + 1, last_status='error', last_verdict='error',
+                  last_source='manual', last_result={'requested_reason': 'error'})
+    page.route('**' + url, lambda route: route.fulfill(json=snapshot), times=1)
+    page.locator('#fp-auto').click()
+    heading = page.get_by_text(f'{STATION} · {PRIMARY} · {MODEL}', exact=True)
+    row = page.locator('#fp-targets > .fp-run').filter(has=heading)
+    expect(row).to_have_count(1)
+    expect(row.locator('.fp-status')).to_contain_text('避让中')
+    latest = row.locator('.fp-latest')
+    expect(latest).to_contain_text('失败')
+    expect(latest).to_contain_text('未采纳')
+    expect(latest).not_to_contain_text('%')
+    expect(latest).not_to_contain_text('首位')
+    fits(page)
 
 
 def check_recovery(page, cycle):
@@ -170,7 +204,10 @@ def check_recovery(page, cycle):
     detail.get_by_text('立即复测', exact=True).click()
     row = submit_one(page, '恢复匹配 2 次')
     expect(row).to_contain_text('当时未避让')
-    row.locator('summary').first.click()
+    measured = row.locator('.fp-run-percent')
+    expect(measured).to_be_visible()
+    row.get_by_text('本轮明细', exact=True).click()
+    expect(row.locator('.fp-result-value')).to_have_text(measured.inner_text())
     check_usage(row)
     fits(page)
     find('#fp-auto').click()
@@ -202,7 +239,7 @@ def check_trace(page, origin, cycle):
     check_origin(page, origin)
 
 
-def check_flow(page):
+def prepare_reviewed_work(page):
     stations = page.request.get('/api/state').json()['stations']
     station, = [s for s in stations if s['name'] == STATION]
     group, = [g for g in station['groups'] if g['name'] == PRIMARY]
@@ -212,6 +249,16 @@ def check_flow(page):
     work_id, = work.json()['ids']
     page.wait_for_function("""async id => (await (await fetch('/api/state')).json()).runs
         .some(r => r.id === id && r.status === 'success')""", arg=work_id, timeout=30000)
+    assert page.request.post(f'/api/runs/{work_id}/judgment', data={'judgment': 'pass'}).ok
+    return target, work_id
+
+
+def check_judgment(page, work_id):
+    current = page.request.get('/api/workbench/review', params={'id': work_id}).json()['current']
+    assert current['id'] == work_id and current['judgment'] == 'pass'
+
+
+def check_flow(page, target, work_id):
     issued = page.request.post('/api/codex/key/issue', data={})
     assert issued.ok
     key = issued.json()['client_key']
@@ -220,8 +267,9 @@ def check_flow(page):
         page.set_viewport_size({'width': width, 'height': 800})
         primary_group(page).locator('.history-group-fingerprint').click()
         submit_one(page, '连续异常 1 次')
-        origin = check_work(page, target, work_id, cycle)
-        check_avoidance(page, origin)
+        origin, measured = check_work(page, target, work_id, cycle)
+        check_avoidance(page, origin, measured)
+        check_failed_latest(page, origin)
         relay(page, key, 'fixture-second')
         check_recovery(page, cycle)
         relay(page, key, 'fixture-first')
@@ -239,6 +287,67 @@ def check_flow(page):
             assert all(q['completed'] and q['sent'] and q['estimate_usd'] == '0.00066' for q in result['questions'])
         print(f'模型指纹跨入口 {width}px：分组、作品、独立复测、路由切换与恢复、通知和请求追溯通过')
     assert page.request.post('/api/codex/key/revoke', data={}).ok
+
+
+def check_settings(page, fingerprint, pelican):
+    find = page.locator
+    for saved, enabled, expected in [('fp-saved', 'fp-enabled', fingerprint),
+                                     ('auto-pelican-saved', 'auto-pelican-enabled', pelican)]:
+        expect(find('#' + saved)).to_have_text('已开启' if expected else '已关闭')
+        expect(find('#' + enabled)).to_be_checked(checked=expected)
+    assert find('#detection-timeout-dialog').evaluate('node => node.scrollWidth <= node.clientWidth')
+
+
+def restore_settings(page, fingerprint, pelican, *, groups=False):
+    page.reload()
+    navigate(page, 'groups' if groups else 'fingerprint')
+    page.locator('#detection-timeout-open' if groups else '#fp-settings').click()
+    check_settings(page, fingerprint, pelican)
+
+
+def save_fingerprint(page, enabled):
+    find = page.locator
+    find('#fp-enabled').set_checked(enabled)
+    find('#fp-save').click()
+    expect(find('#fp-apply')).to_be_disabled()
+    find('#fp-ack').check()
+    with page.expect_response(lambda r: r.url.split('?')[0].endswith('/api/model-fingerprint/policy')
+                              and r.request.method == 'POST') as saved:
+        find('#fp-apply').click()
+    assert saved.value.ok, f'保存指纹策略失败：HTTP {saved.value.status}'
+    expect(find('#fp-saved')).to_have_text('已开启' if enabled else '已关闭')
+
+
+def check_switches(page, work_id):
+    find = page.locator
+    policy = page.request.get('/api/model-fingerprint/policy').json()['quality_policy']
+    find('#fp-settings').click()
+    check_settings(page, False, False)
+    find('#auto-pelican-enabled').check()
+    find('#detection-timeout-save').click()
+    check_settings(page, False, True)
+    restore_settings(page, False, True, groups=True)
+    find('#fp-enabled').check()
+    find('#fp-save').click()
+    expect(find('#fp-apply')).to_be_disabled()
+    expect(find('#fp-approval-detail')).to_contain_text('最多 24 轮')
+    fits(page)
+    find('#fp-dismiss').click()
+    expect(find('#fp-saved')).to_contain_text('已关闭')
+    restore_settings(page, False, True)
+    check_judgment(page, work_id)
+    save_fingerprint(page, True)
+    restore_settings(page, True, True)
+    find('#auto-pelican-enabled').uncheck()
+    find('#detection-timeout-save').click()
+    check_settings(page, True, False)
+    restore_settings(page, True, False)
+    check_judgment(page, work_id)
+    find('#detection-timeout-close').click()
+    find('#fp-auto').click()
+    expect(find('#fp-policy-title')).to_contain_text('已开启')
+    expect(find('#fp-expense')).to_contain_text('今日指纹请求 7 次')
+    assert page.request.get('/api/model-fingerprint/policy').json()['quality_policy'] == policy
 
 
 def login(browser, port):
@@ -290,7 +399,9 @@ with sync_playwright() as pw:
     find('#fp-submit').click()
     expect(find('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
     page.set_viewport_size({'width': 320, 'height': 800})
-    find('#fp-runs summary').first.click()
+    expect(find('#fp-runs .fp-run-score').get_by_text('未收录', exact=True)).to_be_visible()
+    find('#fp-runs').get_by_text('本轮明细', exact=True).click()
+    expect(find('#fp-runs .fp-result-value')).to_have_text('未收录')
     complete = find('#fp-runs details').filter(has_text='完整候选排名').last
     complete.locator('summary').click()
     expect(complete.locator('p')).to_have_count(89)
@@ -308,16 +419,11 @@ with sync_playwright() as pw:
     expect(find('#fp-policy-title')).to_contain_text('已关闭')
     expect(find('#fp-expense')).to_contain_text('今日指纹请求 7 次')
     expect(find('#fp-metrics')).to_contain_text('0/30')
-    find('#fp-settings summary').click()
-    expect(find('#fp-enabled')).not_to_be_checked()
-    find('#fp-enabled').check()
-    find('#fp-save').click()
-    expect(find('#fp-apply')).to_be_disabled()
-    expect(find('#fp-approval-detail')).to_contain_text('最多 24 轮')
-    fits(page)
-    find('#fp-ack').check()
-    find('#fp-apply').click()
-    expect(find('#fp-policy-title')).to_contain_text('已开启')
+    peer = login(browser, sys.argv[1])
+    target, work_id = prepare_reviewed_work(peer)
+    peer.close()
+    check_judgment(page, work_id)
+    check_switches(page, work_id)
     fits(page)
     page.set_viewport_size({'width': 1366, 'height': 800})
     find('#fp-recovery').click()
@@ -326,15 +432,13 @@ with sync_playwright() as pw:
     page.close()
     page = login(browser, sys.argv[1])
     find = page.locator
-    check_flow(page)
+    check_flow(page, target, work_id)
     find('#fp-auto').click()
-    expect(find('#fp-settings')).to_be_visible()
-    find('#fp-settings summary').click()
-    find('#fp-enabled').uncheck()
-    find('#fp-save').click()
-    find('#fp-ack').check()
-    find('#fp-apply').click()
-    expect(find('#fp-policy-title')).to_contain_text('已关闭')
+    find('#fp-settings').click()
+    check_settings(page, True, False)
+    save_fingerprint(page, False)
+    restore_settings(page, False, False)
+    check_judgment(page, work_id)
     assert len(page.request.get('/api/model-fingerprint/history').json()['runs']) == 11
     browser.close()
     print('独立模型指纹：工作台真实接口、模拟上游、费用确认、刷新进度、仅重测失败、窄屏及开关不回放通过')

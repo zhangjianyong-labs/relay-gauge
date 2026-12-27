@@ -807,7 +807,8 @@ function createHistoryRow() {
   const conclusion = element("p", "detection-conclusion");
   const workEmpty = element("p", "field-note", "该模型暂无作品");
   const buttons = element("div", "history-model-actions");
-  buttons.append(generate);
+  const costNote = element("small", "field-note", "生成或重试每次最多 1 次请求，费用未知，可能收费。");
+  buttons.append(costNote, generate);
   const feedback = element("p", "history-row-feedback");
   feedback.setAttribute("role", "status");
   feedback.hidden = true;
@@ -830,7 +831,7 @@ function createHistoryRow() {
   node.append(label, content);
 
   const row = {
-    node, ...input, defaultNote, saveDefault, generate, conclusion, workEmpty, feedback,
+    node, ...input, defaultNote, saveDefault, generate, costNote, conclusion, workEmpty, feedback,
     empty, track, actions, more, collapse, cards: new Map(), limit: historyPageSize, target: null,
   };
   enableModelPicker(row, value => {
@@ -1005,7 +1006,7 @@ function renderGenerationControls(row) {
   row.saveDefault.hidden = !editable || !model || model === current;
   row.saveDefault.disabled = Boolean(locked || !valid || row.saveDefault.hidden);
   row.saveDefault.textContent = row.saving ? "正在保存…" : "设为默认";
-  row.generate.hidden = !editable;
+  row.costNote.hidden = row.generate.hidden = !editable;
   row.generate.disabled = Boolean(locked || !valid);
   row.generate.textContent = row.busy ? (pending?.run?.status === "submitting" ? "正在提交…" : "任务进行中…") : "生成";
   row.generate.setAttribute("aria-label", `生成动画 · ${title}`);
@@ -1139,6 +1140,7 @@ function createHistoryGroup() {
   const unavailable = element("span", "relay-unavailable-badge", "不可用");
   const multiplier = element("strong", "history-ranking-value");
   const source = element("span", "history-ranking-source");
+  const declared = element("span", "history-ranking-declared");
   const samples = element("span", "history-ranking-samples");
   const ranking = element("p", "history-ranking");
   const requests = element("button", "button button-text button-small", "查看请求");
@@ -1192,12 +1194,12 @@ function createHistoryGroup() {
   const quote = element("button", "button button-text button-small");
   quote.type = "button";
   quote.addEventListener("click", () => window.relaygaugeSyncQuote?.(group.requestGroup.station_id));
-  ranking.append(multiplier, source, samples, quote);
+  ranking.append(multiplier, declared, source, samples, quote);
   actions.append(requests, detect, fingerprint);
   header.append(identity, ranking, metrics, latest, actions);
   node.append(header, models);
   const group = {
-    node, station, name, unavailable, ranking, multiplier, source, samples, quote, models, toggle, detect, fingerprint,
+    node, station, name, unavailable, ranking, multiplier, declared, source, samples, quote, models, toggle, detect, fingerprint,
     metrics, metricValues, cacheCoverage, requests, judgment, passed, latestButton, latestFrame, latestModel, latestTime, latestWork,
   };
   fingerprint.addEventListener("click", () => openWorkspaceFingerprint({ target: group.row.target }));
@@ -1728,12 +1730,11 @@ function renderHistoryGroup(group, details, configured, model, website, refresh)
   group.unavailable.title = configured?.relay_unavailable ? "远端分组已下架或撤销访问权限，立即更新后可恢复" : "";
   const rankedMultiplier = parseMultiplier(details.multiplier);
   group.multiplier.textContent = rankedMultiplier === null ? "—" : `×${rankingNumberFormat.format(rankedMultiplier)}`;
-  group.multiplier.title = rankedMultiplier === null ? "暂无有效样本" : `计算倍率 ${rankedMultiplier}×${details.ranking_cache_rate == null ? "" : ` · 缓存率 ${(details.ranking_cache_rate * 100).toFixed(1)}%`}`;
+  group.multiplier.title = rankedMultiplier === null ? "暂无有效样本" : `估算有效倍率 ${rankedMultiplier}×${details.ranking_cache_rate == null ? "" : ` · 缓存率 ${(details.ranking_cache_rate * 100).toFixed(1)}%`}`;
   group.ranking.hidden = Boolean(details.directory_only) || (!details.source && details.declared_multiplier == null);
-  group.source.textContent = rankedMultiplier === null && details.declared_multiplier != null ? "标称倍率 · 暂无有效样本" : rankedMultiplier === null ? "缺少报价" : `计算倍率 · 80% 基准${details.ranking_cache_rate == null ? "" : ` · 样本缓存率 ${formatRelayPercent(details.ranking_cache_rate)}`}`;
-  if (group.declared) group.declared.remove();
-  group.declared = element("span", "history-ranking-declared", details.declared_multiplier == null ? "标称倍率 —" : `标称倍率 ×${rankingNumberFormat.format(details.declared_multiplier)}`);
-  group.ranking.insertBefore(group.declared, group.samples);
+  group.source.textContent = rankedMultiplier === null && details.declared_multiplier != null ? "暂无有效样本，按标称倍率排序" : rankedMultiplier === null ? "缺少报价" : `计算倍率 · 80% 基准${details.ranking_cache_rate == null ? "" : ` · 样本缓存率 ${formatRelayPercent(details.ranking_cache_rate)}`}`;
+  group.multiplier.hidden = rankedMultiplier === null && details.declared_multiplier != null;
+  group.declared.textContent = details.declared_multiplier == null ? "标称倍率 —" : `标称倍率 ×${rankingNumberFormat.format(details.declared_multiplier)}`;
   group.samples.textContent = details.total === undefined ? "" : `有效样本 ${details.estimated_count ?? 0} / ${details.total} 笔`;
   group.samples.hidden = details.total === undefined;
   group.requests.hidden = details.total === undefined;
@@ -2528,6 +2529,8 @@ async function changePersonalAccess(action, view, fields = {}) {
   return result;
 }
 
+const deferredAccessSyncMessage = "令牌已保存，同步暂停。可在本站「继续同步」或在顶部「继续更新」剩余批次。";
+
 async function syncPersonalAccess(view, rowID, force) {
   if (startingAccessSyncs.has(view.connection_id)) return;
   startingAccessSyncs.add(view.connection_id);
@@ -2616,7 +2619,7 @@ function renderAccessEditor(station) {
         if (action !== "verify") input.value = "";
         const currentFeedback = editor.dataset.connection === String(view.connection_id) && editor.querySelector('[role="status"]');
         if (currentFeedback) {
-          if (result?.sync_deferred) currentFeedback.textContent = "令牌已保存。可在暂停站点行点击「继续同步」，或在顶部点击「继续更新」恢复剩余批次。";
+          if (result?.sync_deferred) currentFeedback.textContent = deferredAccessSyncMessage;
           else if (action === "remove") currentFeedback.textContent = "已移除令牌，已恢复扩展同步。";
           else if (action === "verify") currentFeedback.textContent = nexo ? "账号和分组验证通过。专用 Key 权限将在同步时按需检查。" : "账号和读取权限验证通过。创建和查看完整密钥权限将在同步时检查。";
           else currentFeedback.textContent = "已保存，正在同步。";
@@ -2631,7 +2634,7 @@ function renderAccessEditor(station) {
     row.append(button);
   }
   const help = element("p", "field-note", byId(nexo ? "relay-nexo-help" : "relay-access-help").textContent);
-  editor.replaceChildren(element("h4", "", title), status, row, ...(nexo ? [option] : []), help, feedback);
+  editor.replaceChildren(element("h4", "", title), status, help, ...(nexo ? [option] : []), row, feedback);
 }
 
 function openStationForm(station, trigger = stationDialogReturnFocus) {

@@ -1,4 +1,4 @@
-"""使用隔离 Chromium 验收本地站点共享出口和关闭探测后的路线保留。"""
+"""使用隔离 Chromium 验收本地站点共享出口、关闭探测后的路线保留及工作台关键提示。"""
 import json
 import os
 import sys
@@ -47,6 +47,76 @@ def post_and_json(page, action):
     return response.json()
 
 
+def check_workspace_guidance(page, station_name):
+    page.get_by_role("button", name="修改 gpt-5.5 的路由", exact=True).click()
+    route = page.locator("#route-dialog")
+    for width in (375, 1440):
+        page.set_viewport_size({"width": width, "height": 850})
+        assert route.evaluate("el => el.scrollWidth <= el.clientWidth")
+        for text in ("实际渠道", "避让", "同档", "跳过冻结", "暂停转发", "新请求"):
+            assert text in route.inner_text(), text
+    page.locator("#route-cancel").click()
+
+    page.get_by_role("button", name="全部分组").click()
+    groups = page.locator("#page-groups")
+    groups.get_by_text("标称倍率 ×1", exact=True).first.wait_for()
+    for width in (1440, 375):
+        page.set_viewport_size({"width": width, "height": 850})
+        summary = groups.inner_text()
+        assert "估算有效倍率" in summary and "按标称倍率排序" in summary
+        formula = groups.get_by_text("输入 Token 加权", exact=False)
+        formula.wait_for(state="hidden")
+        toggle = groups.get_by_text("倍率怎么算", exact=True)
+        if width == 1440:
+            toggle.press("Enter")
+        else:
+            toggle.tap()
+        formula.wait_for()
+        assert "80%" in groups.inner_text()
+        toggle.press("Enter")
+        formula.wait_for(state="hidden")
+
+    groups.get_by_role("button", name=f"检测 · {station_name} · {station_name} alpha", exact=True).tap()
+    groups.get_by_role("button", name="生成动画").first.wait_for()
+    for text in ("最多 1 次请求", "费用未知", "可能收费"):
+        assert text in groups.inner_text(), text
+
+    page.locator("#menu").tap()
+    page.get_by_role("button", name="中转站", exact=True).tap()
+    page.get_by_role("button", name="导入中转站", exact=True).tap()
+    panel = page.locator("#browser-relay-panel")
+    assert "专用 Key" in panel.inner_text() and "开发者模式" not in panel.inner_text()
+    panel.get_by_text("扩展安装与导入步骤").tap()
+    assert "开发者模式" in panel.inner_text()
+    panel.get_by_label("接入方式").select_option("personal")
+    assert "开发者模式" not in panel.inner_text() and "查看完整密钥" in panel.inner_text()
+
+    # 仅模拟首次审核，不向官网发送令牌，也不确认或写入端点。
+    review = dict(name="合成站", origin="https://long-station-name-for-narrow-screen.example", base_url="https://api.example/v1")
+    page.route("**/api/relay/access/save", lambda route: route.fulfill(json={"endpoint_review": review}))
+    panel.get_by_label("站点地址").fill(review["origin"])
+    panel.get_by_label("个人访问令牌").fill("fixture")
+    panel.get_by_role("button", name="验证并导入").tap()
+    dialog = page.locator("#relay-endpoint-review")
+    dialog.wait_for()
+    for width in (375, 1440):
+        page.set_viewport_size({"width": width, "height": 850})
+        for text in (review["origin"], review["base_url"], "跨域", "专用 Key", "模型目录", "共库", "默认端点", "中转"):
+            assert text in dialog.inner_text(), text
+        assert not dialog.get_by_role("checkbox").is_checked()
+        assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+    dialog.get_by_role("button", name="取消").click()
+    panel.get_by_text("未授权", exact=False).wait_for()
+
+    page.get_by_role("button", name="代理管理", exact=True).click()
+    page.locator("#proxy-add").click()
+    proxy = page.get_by_role("dialog")
+    assert "整份校验" in proxy.inner_text() and "Base64" not in proxy.inner_text()
+    proxy.get_by_text("订阅格式").press("Enter")
+    assert "Base64" in proxy.inner_text() and "Mihomo" in proxy.inner_text()
+    page.keyboard.press("Escape")
+
+
 fixture_path = sys.argv[1]
 fixture = read_fixture(fixture_path)
 station_id = fixture["station_id"]
@@ -65,7 +135,7 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     initial_runs = len(state.json().get("runs") or [])
 
     context = playwright.chromium.launch_persistent_context(
-        Path(tmp) / "profile", channel="chromium", headless=True,
+        Path(tmp) / "profile", channel="chromium", headless=True, has_touch=True,
         args=["--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
     )
     context.add_cookies(api.storage_state()["cookies"])
@@ -128,10 +198,11 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     if (persisted["mode"] != "fixed" or persisted["current"] != proxy_id
             or persisted.get("endpoint_id") != endpoint_id or not persisted.get("locked")):
         fail("刷新后的 API 状态没有锁定关闭探测前的代理与端点")
+    check_workspace_guidance(page, station_name)
     final_state = api.get("api/state").json()
     if len(final_state.get("runs") or []) != initial_runs:
         fail("页面验收期间运行作品数量发生变化")
-    print("本地页面验收通过：两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线；未生成作品")
+    print("本地页面验收通过：两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线、桌面及窄屏工作台提示；未生成作品")
     chromium_version = context.browser.version
     context.close()
     api.dispose()

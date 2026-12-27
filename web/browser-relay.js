@@ -22,7 +22,7 @@
   const resumeKey = "relaygauge-browser-relay-progress";
   const labels = {
     login_required: "请在已打开的官网标签页完成登录，工作台会继续读取。",
-    permission_required: "请在浏览器扩展授权页允许访问此官网。授权页已关闭或权限已撤销时，可重新打开授权页。",
+    permission_required: "请打开扩展授权页，允许访问此官网。",
     not_ready: "正在等待官网分组页面加载。",
     key_page_required: "请在官网打开「API 密钥」，再重新读取分组。",
     tab_closed: "官网标签页已关闭，请重新打开。",
@@ -43,7 +43,7 @@
     key_pending: "官网尚未确认已创建的专用 Key。请重新读取分组。",
     key_secret_missing: "官网已有专用 Key，当前连接缺少可复用的原文。",
     key_unusable: "官网的专用 Key 当前不可用。",
-    key_verification_required: "官网要求使用安全密码验证此 Key。请在官网打开对应 Key 并完成验证，再回到这里重试。",
+    key_verification_required: "请在官网用安全密码验证此 Key，再回到这里重试。",
     key_verification_setup_required: "请先在官网设置安全密码，再打开对应 Key 完成验证并回到这里重试。",
     key_required: "此组需要官网专用 Key。",
     site_api_unavailable: "暂无法读取官网接口，请稍后重试。",
@@ -194,7 +194,10 @@
   }
 
   const siteTools = byId("relay-site-tools");
+  const install = byId("browser-relay-install");
+  const installGuide = byId("relay-install-guide");
   function useStationRow() {
+    install.append(installGuide);
     panel.hidden = true;
     panel.open = false;
     panelOpen = true;
@@ -226,6 +229,9 @@
     else if (address.readOnly && address.value === nexoOrigin) address.value = "";
     byId("relay-access-label").textContent = nexo ? "NexoToken 全局访问令牌" : "个人访问令牌";
     token.placeholder = nexo ? "粘贴 NexoToken 全局访问令牌" : "粘贴 New API 个人访问令牌";
+    byId("relay-browser-help").hidden = personal;
+    installGuide.hidden = personal;
+    install.hidden = personal || siteTools.hidden;
     byId("relay-access-help").hidden = nexo;
     byId("relay-nexo-help").hidden = !nexo;
     byId("relay-access-reuse-label").hidden = !nexo;
@@ -292,7 +298,7 @@
       closePanel();
       await readRelaySync();
       if (nexo) window.relaygaugeRefreshQuoteStatus?.();
-      if (result?.sync_deferred) showActionMessage("令牌已保存。可在暂停站点行点击「继续同步」，或在顶部点击「继续更新」恢复剩余批次。");
+      if (result?.sync_deferred) showActionMessage(deferredAccessSyncMessage);
     } catch (error) {
       feedback.textContent = error.message;
     } finally {
@@ -303,6 +309,7 @@
 
   function resetPanel() {
     siteTools.hidden = true;
+    installGuide.open = false;
     editConnection = undefined;
     method.value = "browser";
     updateMethod();
@@ -310,6 +317,7 @@
     window.clearTimeout(pollTimer);
     if (reconnecting) reportImport({ active: false });
     panel.append(siteTools);
+    addressForm.append(installGuide);
     if (session) void send("close").catch(() => {});
     rememberSession(false);
     session = snapshot = pending = connectionID = siteID = targetStationID = stationListRead = undefined;
@@ -357,7 +365,8 @@
     resetPanel();
     showPanel();
     siteTools.hidden = false;
-    byId("browser-relay-install").hidden = false;
+    install.hidden = false;
+    installGuide.open = true;
   };
   window.relaygaugeRetryRelayImport = (value) => startAddressImport(value);
 
@@ -441,7 +450,7 @@
   function refreshControls() {
     addressForm.hidden = Boolean(siteID || session);
     byId("browser-relay-saved").hidden = addressForm.hidden || !shortcuts.childElementCount;
-    byId("browser-relay-install").hidden = !siteID || extensionReady;
+    install.hidden = !siteID || extensionReady;
     byId("browser-relay-connect-actions").hidden = !siteID || !extensionReady;
     progress.hidden = true;
     retryPermission.hidden = !permissionRequired;
@@ -933,9 +942,12 @@
       const view = await call("status");
       const source = (view.source || "暂无").replace("public:", "公开配置 · ").replace("extension:", "登录扩展 · ");
       const last = view.last_valid ? new Date(view.last_valid).toLocaleString() : "暂无";
-      summary.textContent = `端点发现：${labels[view.status]}。来源：${source}。最近有效：${last}。待确认 ${view.pending || 0} 项。` +
-        (view.conflict ? "来源或站点归属存在冲突，请核对地址。" : "") + (view.pending ? "请逐址审核后验证。" : "") +
-        "发现不触发分组同步，也不代表同步成功。";
+      summary.textContent = `端点发现：${labels[view.status]}` + (view.pending ? ` · 待确认 ${view.pending} 项，请逐址审核` : "") +
+        (view.conflict ? " · 来源或站点归属冲突，请核对地址" : "");
+      const details = element("details", "workspace-help");
+      details.append(element("summary", "", "发现来源与时间"),
+        element("p", "", `${source} · 最近有效：${last}。发现端点不会同步分组，也不代表同步成功。`));
+      box.append(details);
       if (view.origin) button(controls, "通过已登录扩展发现", async () => {
         const hello = await send("hello");
         if (hello.version !== bridgeVersion || !hello.endpoint_discovery || !hello.batch_sync_parallel) {
@@ -1015,7 +1027,7 @@
         action.href = "https://www.nexotoken.net/?view=apikeys";
         action.target = "_blank";
         action.rel = "noopener noreferrer";
-        actions.push(action, element("span", "field-note", "官网完成安全密码验证后，回到工作台点击「重新读取分组」。工作台不会收集安全密码。"));
+        actions.push(action, element("span", "field-note", "验证后请重新读取分组。工作台不收集安全密码。"));
       }
       if (row.conflictID && !pending) {
         const confirm = element("button", "button button-outline button-small", `${row.name}：确认合并同名分组`);
@@ -1535,7 +1547,7 @@
 
   function confirmGateway(official, gateway) {
     byId("browser-relay-official-host").textContent = official.host;
-    byId("browser-relay-gateway-host").textContent = gateway.host;
+    byId("browser-relay-gateway-host").textContent = gateway.origin + gateway.pathname;
     return new Promise((resolve) => {
       gatewayDialog.returnValue = "";
       gatewayDialog.addEventListener("close", () => resolve(gatewayDialog.returnValue === "confirm"), { once: true });

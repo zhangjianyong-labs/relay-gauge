@@ -723,22 +723,21 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       void refreshRequests({ refresh: true });
     }) : null;
     if (refresh) actions.append(refresh);
-    const node = panel(page === "overview" ? "正在请求" : "中转请求", actions);
+    const node = panel(page === "overview" ? "正在请求" : "已结束的请求", actions);
     const content = element("div");
     const paging = element("div");
-    const footer = element("div", "relay-overview-footer");
-    footer.append(page === "overview" ? activeCoverage
-      : element("p", "field-note", "查看已结束的中转请求，可按状态筛选并打开单笔详情。"));
+    node.append(content, paging);
     if (page === "overview") {
+      const footer = element("div", "relay-overview-footer");
       const links = element("div", "relay-actions");
       links.append(button("查看全部请求", () => showPage("requests"), "text"),
         button("查看渠道统计", () => {
           showPage("channels");
           void readChannelStats(true);
         }, "text"));
-      footer.append(links);
+      footer.append(activeCoverage, links);
+      node.append(footer);
     }
-    node.append(content, paging, footer);
     return { page, limit, node, content, paging, all, failures, nodeScope, refresh, buttons: new Map(), table: null, pageNumber: 1, total: 0 };
   }
 
@@ -957,7 +956,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       view.records ? "" : view.reading ? (view.page === "overview" ? "正在读取在途请求…" : "正在读取中转请求…") : "";
     const rows = view.records;
     if (view.page === "overview") {
-      activeCoverage.textContent = "显示当前节点仍在处理的 Responses 和 Chat Completions 请求。";
+      activeCoverage.textContent = "当前节点 · Responses 和 Chat Completions";
       if (rows) metricValues.get("active").textContent = countFormat.format(rows.length);
     }
     const active = document.activeElement;
@@ -2799,7 +2798,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         [calc.warning === "cache_usage_missing" ? "全部输入" : "未缓存输入", part(calc.uncached, calc.input_price, calc.input_amount), true],
         ["缓存输入", item.cached_tokens == null ? "未取得" : part(item.cached_tokens, calc.cache_price ?? calc.input_price, calc.cache_amount), true],
         ["输出费用", part(item.output_tokens, calc.output_price, calc.output_amount), true],
-        ["排名基准", "计算倍率以 80% 输入缓存率为基准，结合该分组历史缓存率和官方价格；没有计算样本时按标称倍率排序。", true],
+        ["排名基准", "估算有效倍率以 80% 输入缓存率为基准，无有效样本按标称倍率排序。", true],
       ];
       if (calc.original != null) breakdown.push(["原估算", calc.original + " " + unit], ["重算时间", requestTime(calc.calculated_at)]);
       content.push(requestSection("估算明细", breakdown, true));
@@ -2850,7 +2849,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       buttons.push(button("查看请求当时的分组", () => renderHistoricalGroup(item)));
     }
     buttons.push(button("查看模型当前路由", () => followRoute(item), "primary"));
-    content.push(element("p", "field-note", "首字以收到上游响应体的第一个字节为准，包括流式创建事件。输出速度按整次请求耗时计算。"));
+    content.push(requestSection("耗时与速度说明", [
+      ["首字计时终点", "收到上游响应体的首字节，包括流式创建事件。"],
+      ["速度公式", "输出 Token 数 ÷ 整次请求耗时（含首字等待）。"],
+    ], true));
     displayDetails("请求详情", content, buttons);
   }
 

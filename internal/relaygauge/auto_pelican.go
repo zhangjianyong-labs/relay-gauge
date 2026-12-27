@@ -20,6 +20,7 @@ type autoPelicanSettings struct {
 	passSlowdownSet  bool
 	pendingLimitSet  bool
 	recoverySet      bool
+	expected         *autoPelicanSettings // Present only for an automatic-only update.
 }
 
 const maxAutoPelicanRetryCount = 10
@@ -70,6 +71,13 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 	previous, err := lockAutoPelican(ctx, tx)
 	if err != nil {
 		return err
+	}
+	if settings.expected != nil {
+		current := previous
+		current.Generation = 0 // Internal counter, not part of the editor snapshot.
+		if current != *settings.expected {
+			return validationError("鹈鹕设置已变化，请重新打开设置核对。")
+		}
 	}
 	if !settings.enabledSet {
 		settings.Enabled = previous.Enabled

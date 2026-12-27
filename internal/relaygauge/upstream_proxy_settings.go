@@ -135,6 +135,9 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 		if legacyURL != proxyURL {
 			return validationError("旧版代理配置作为回滚快照保留，请在代理管理中添加或选择代理端点。")
 		}
+		if auto != nil && auto.expected != nil {
+			return saveAutoPelican(ctx, tx, *auto)
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO detection_timeout_settings
 			(node_id, total_timeout_ms, idle_timeout_ms) VALUES (?, ?, ?)
 			ON DUPLICATE KEY UPDATE total_timeout_ms = VALUES(total_timeout_ms), idle_timeout_ms = VALUES(idle_timeout_ms)`,

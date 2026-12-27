@@ -21,6 +21,8 @@
   <script src="/official-prices.js" defer></script>
   <script src="/probe-budget.js" defer></script>
   <link rel="stylesheet" href="/model-fingerprint.css">
+  <link rel="stylesheet" href="/fingerprint-result.css">
+  <link rel="stylesheet" href="/auto-detection.css">
   <script src="/model-fingerprint.js" defer></script>
   <script src="/workspace-settings.js" defer></script>
   <script src="/relay-quotes.js" defer></script>
@@ -102,24 +104,24 @@
     <p class="sr-only" id="loading-status" role="status">正在读取工作台</p>
 
     <section id="page-overview" hidden>
-      <header class="intro"><div><h1 class="sr-only" tabindex="-1">中转概览</h1><p class="page-description">查看实时运行状态、时段请求用量和估算费用。</p></div></header>
+      <h1 class="sr-only" tabindex="-1">中转概览</h1>
       <div id="relay-overview"></div>
     </section>
     <section id="page-channels" hidden>
-      <header class="intro"><div><h1 tabindex="-1">渠道统计</h1><p class="page-description">按请求当时使用的站点和分组查看实际表现。</p></div></header>
+      <header class="intro"><h1 tabindex="-1">渠道统计</h1></header>
       <div id="relay-channels"></div>
     </section>
     <section id="page-channel-requests" hidden>
-      <header class="intro"><div><h1 tabindex="-1">渠道请求明细</h1><p class="page-description">查看所选渠道中的请求并追溯单笔详情。</p></div></header>
+      <header class="intro"><h1 tabindex="-1">渠道请求明细</h1></header>
       <div id="relay-channel-requests"></div>
     </section>
     <section id="page-requests" hidden>
-      <header class="intro"><div><h1 tabindex="-1">请求统计</h1><p class="page-description">查看最近的中转请求，按状态筛选并追溯单笔详情。</p></div></header>
+      <header class="intro"><h1 tabindex="-1">请求统计</h1></header>
       <div id="relay-requests"></div>
     </section>
     <section id="page-official-prices" hidden>
       <header class="intro">
-        <div><h1 tabindex="-1">官方价目表</h1><p class="page-description">核查官方标准价格，确认价格变更并追溯补算依据。</p></div>
+        <h1 tabindex="-1">官方价目表</h1>
         <div class="official-price-actions">
           <button class="button button-outline button-small" id="official-prices-proxy" type="button" disabled>代理配置</button>
           <button class="button button-primary button-small" id="official-prices-sync" type="button" disabled>立即核查</button>
@@ -130,7 +132,7 @@
     </section>
     <section id="page-proxies" hidden>
       <header class="intro">
-        <div><h1 tabindex="-1">代理管理</h1><p class="page-description">通过 Cloudflare 测试节点，结果 5 分钟内有效。站点出口请前往「模型与接入」设置。</p></div>
+        <div><h1 tabindex="-1">代理管理</h1><p class="page-description">Cloudflare 测速 · 结果 5 分钟内有效 · 站点出口在「模型与接入」设置</p></div>
         <div class="px-row">
           <button class="button button-outline button-small" id="proxy-management-refresh" type="button">刷新列表</button>
           <button class="button button-primary button-small" id="proxy-add" type="button">＋ 添加代理</button>
@@ -142,7 +144,7 @@
     </section>
     <section id="page-fingerprint" hidden>
       <header class="intro">
-        <div><h1 tabindex="-1">模型指纹检测</h1><p class="page-description">行为相似度不能证明模型身份、换模或能力下降。指纹不改变人工判断，自动检测开启时有效结果可能影响选路。</p></div>
+        <div><h1 tabindex="-1">模型指纹检测</h1><p class="page-description">指纹只比较库内样本，不能证明模型身份或能力下降。</p></div>
         <button type="button" class="button button-outline" id="fp-refresh">刷新</button>
       </header>
       <details class="workspace-panel fp-library">
@@ -153,7 +155,8 @@
       <div class="fp-bar fp-tabs">
         <button type="button" class="button" id="fp-new">发起检测</button>
         <button type="button" class="button" id="fp-records">检测历史</button>
-        <button type="button" class="button" id="fp-auto">自动降智检测与路由避让</button>
+        <button type="button" class="button" id="fp-auto">检测概览</button>
+        <button type="button" class="button button-outline" id="fp-settings" aria-haspopup="dialog">自动检测</button>
         <button type="button" class="button" id="fp-recovery">避让与恢复</button>
         <button type="button" class="button button-text" id="fp-last" hidden>返回批次进度</button>
       </div>
@@ -171,7 +174,7 @@
           <h2>请求模型</h2>
           <div id="fp-models" class="fp-stack"></div>
           <div><button class="button button-outline button-small" type="button" id="fp-add">＋ 添加模型</button></div>
-          <p class="field-note">按第一个模型重新选择分组，仅生成清单，不发起检测。</p>
+          <p class="field-note">按第一个模型筛选，不发起检测。</p>
           <div class="fp-bar">
             <button type="button" class="button button-outline button-small" id="fp-untested">未检测</button>
             <button type="button" class="button button-outline button-small" id="fp-suspect">疑似降智</button>
@@ -182,10 +185,10 @@
         </section>
         <section class="workspace-panel fp-stack">
           <h2 id="fp-plan-title">核对清单</h2>
-          <p class="field-note">分组目录内默认选中，目录外请逐项勾选。特征库未收录的模型也可检测，仅供相似度参考。</p>
+          <p class="field-note">目录外请手动勾选。未收录的模型仅供参考。</p>
           <div class="fp-list" id="fp-plan"></div>
           <label>每目标轮数　<select id="fp-rounds" class="input-small"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3">3 轮</option></select></label>
-          <p class="field-note">每轮最多 3 题，独立评分。同组串行，关闭页面后继续，不自动重试。</p>
+          <p class="field-note">每轮回答三道不同的题，合并评分一次。失败即停，不重试。</p>
           <p class="fp-warning" id="fp-cost" role="status"></p>
           <button class="button button-primary" type="button" id="fp-submit" disabled>开始检测</button>
         </section>
@@ -194,13 +197,17 @@
         <div class="fp-bar">
           <select id="fp-history-group" class="input-small" aria-label="历史分组"></select>
           <input type="search" id="fp-history-model" placeholder="请求模型 ID（精确匹配）" aria-label="历史请求模型">
+          <select id="fp-history-source" class="input-small" aria-label="检测来源"><option value="">全部来源</option></select>
           <button type="button" class="button button-outline" id="fp-filter">查询</button>
           <button type="button" class="button button-quiet" id="fp-all">全部历史</button>
         </div>
         <h2 id="fp-history-title">检测历史</h2>
         <p class="field-note" id="fp-progress" role="status"></p>
         <div class="fp-bar" id="fp-batch-actions"></div>
-        <p class="fp-warning">实际模型可能未收录。排名只比较本轮与库内样本，不能证明模型身份、换模或能力下降。各轮独立，不合并概率，不跨版本比较分数。</p>
+        <details class="field-note">
+          <summary>如何读懂库内概率？</summary>
+          <p>主数字是所测模型在本轮全部候选中的概率。首位是其他模型时另列。各轮独立评分，不跨版本比较分数。</p>
+        </details>
         <div id="fp-runs"></div>
         <div class="fp-bar" id="fp-pages"></div>
       </section>
@@ -210,20 +217,10 @@
           <div class="fp-metrics" id="fp-metrics"></div>
           <p class="field-note" id="fp-expense"></p>
           <p class="field-note" id="fp-routing"></p>
-          <details id="fp-settings">
-            <summary>设置自动检测与判定规则</summary>
-            <div class="fp-stack fp-settings-body">
-              <label class="fp-check"><input type="checkbox" id="fp-enabled"><span>开启自动降智检测与路由避让</span></label>
-              <label>业务范围　<select id="fp-clients"><option value="codex">仅 Codex CLI</option><option value="all">全部符合条件的中转业务</option></select></label>
-              <p class="field-note">仅自动检测已收录、校准有效的路由组合。首次使用或过期时随业务触发；按成功次数触发受冷却限制。闲置时不做普通检测，复核与恢复可独立运行。</p>
-              <div id="fp-fields" class="fp-stack"></div>
-              <p class="field-note">每轮完整三题才可判定。以第一候选未舍入的库内置信度与阈值比较；低置信度和技术失败不改变连续计数。证据窗口从首条有效证据起算。</p>
-              <p class="fp-warning" id="fp-budget-preview"></p>
-              <div class="fp-bar">
-                <button type="button" class="button button-primary" id="fp-save">核对并保存设置</button>
-                <button type="button" class="button button-quiet" id="fp-reset">撤销修改</button>
-              </div>
-            </div>
+          <details class="field-note">
+            <summary>额度与判定规则</summary>
+            <p>每日额度按上海时间重置，手动检测不占自动额度。估算不是账单或金额上限。</p>
+            <p id="fp-thresholds"></p>
           </details>
         </section>
         <section class="workspace-panel fp-stack">
@@ -273,7 +270,7 @@
     </section>
     <section id="page-models" hidden>
       <header class="intro">
-        <div><h1 tabindex="-1">模型与接入</h1><p class="page-description">同站点的分组与模型共用当前实例的出口。站点管理同步使用直连。</p></div>
+        <div><h1 tabindex="-1">模型与接入</h1><p class="page-description">本实例同站共用出口，站点同步走直连。</p></div>
         <button class="button button-outline button-small" id="return-to-request" type="button" hidden>返回请求详情</button>
       </header>
       <p class="action-message" id="codex-relay-message" role="status" hidden></p>
@@ -306,7 +303,7 @@
         <div id="route-blank" class="route-blank" hidden>
           <span class="route-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h5a4 4 0 0 1 4 4v5M3 18h8m-3-3 3 3-3 3"/></svg></span>
           <h3>还没有模型路由</h3>
-          <p>选择一个模型，为它绑定一个已过关的分组。</p>
+          <p>请先绑定已过关的分组。</p>
           <button class="button button-primary" id="route-add-empty" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
         </div>
       </section>
@@ -325,7 +322,7 @@
             <button class="button button-outline" id="codex-key-issue" type="button" disabled>生成 Key</button>
             <button class="button button-outline" id="codex-key-revoke" type="button" disabled>撤销 Key</button>
           </div>
-          <small id="codex-key-legacy" hidden>旧版仅保存了 Key 的摘要，无法查看原文。当前 Key 仍可使用。轮换后可查看新 Key，所有客户端都需要更新。</small>
+          <small id="codex-key-legacy" hidden>旧 Key 仍有效，仅存摘要。轮换后可查看新 Key，所有客户端都须更新。</small>
           <div class="route-heading" id="codex-new-key" hidden>
             <input id="codex-key-value" aria-label="当前客户端 Key" readonly spellcheck="false" autocomplete="off">
             <button class="button button-outline" id="codex-key-copy" type="button">复制 Key</button>
@@ -345,7 +342,7 @@
     </section>
     <section id="page-stations" hidden>
       <header class="intro">
-        <div><h1 tabindex="-1">中转站</h1><p class="page-description">管理上游站点、同步分组和配置连接方式。</p></div>
+        <h1 tabindex="-1">中转站</h1>
         <div class="history-tools">
           <span class="field-note" id="relay-extension-version" role="status">正在检测扩展…</span>
           <a class="button button-outline" href="/browser-extension.zip">下载浏览器扩展</a>
@@ -355,7 +352,7 @@
       </header>
       <section class="workspace-panel relay-import-panel" id="browser-relay-panel" aria-labelledby="browser-relay-title" hidden>
         <header class="station-list-heading relay-import-heading">
-          <div><h2 id="browser-relay-title">导入中转站</h2><p class="field-note">导入进度和结果显示在站点列表中。</p></div>
+          <h2 id="browser-relay-title">导入中转站</h2>
           <button class="button button-quiet button-small" id="browser-relay-close" type="button">收起</button>
         </header>
         <p class="sr-only" id="browser-relay-message" role="status" aria-live="polite" hidden></p>
@@ -369,6 +366,7 @@
                 <option value="nexotoken">NexoToken 全局访问令牌</option>
               </select>
             </div>
+            <p class="field-note" id="relay-browser-help">扩展经授权访问官网，读取分组并复用或创建专用 Key，供工作台验证模型和转发请求。</p>
             <label for="browser-relay-address">站点地址</label>
             <div class="relay-address-row">
               <input id="browser-relay-address" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="官网、站内页面或网关地址">
@@ -376,13 +374,13 @@
             </div>
             <div class="relay-stack" id="relay-access-import" hidden>
               <label id="relay-access-label" for="relay-access-token">个人访问令牌</label>
+              <p class="field-note" id="relay-access-help">仅填写可信的 HTTPS 官网，服务端将向其发送令牌。需查看个人资料、查看和编辑 API 密钥、查看完整密钥权限。保存后自动同步并复用或创建专用 Key。</p>
+              <p class="field-note" id="relay-nexo-help" hidden>在「个人中心 → 管理令牌」生成。服务端仅向 NexoToken 官网发送令牌，保存后自动核价和同步，优先复用本地绑定，按需读取或创建专用 Key。</p>
+              <label id="relay-access-reuse-label" class="relay-reuse-option" hidden><input id="relay-access-reuse-only" type="checkbox">仅复用本地专用 Key，不读取官网 Key 明文或创建 Key</label>
               <div class="relay-address-row">
                 <input id="relay-access-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 New API 个人访问令牌">
                 <button class="button button-primary button-small" id="relay-access-submit" type="submit">验证并导入</button>
               </div>
-              <p class="field-note" id="relay-access-help">请使用可信的 HTTPS 官网地址。需要个人资料查看、API 密钥查看、编辑和查看完整密钥权限。保存后自动同步，只复用或创建工作台专用 Key。</p>
-              <p class="field-note" id="relay-nexo-help" hidden>在 NexoToken 官网「个人中心 → 管理令牌」生成全局访问令牌。保存后由服务端核价和同步，优先复用本地绑定，按需读取或创建工作台专用 Key。</p>
-              <label id="relay-access-reuse-label" class="relay-reuse-option" hidden><input id="relay-access-reuse-only" type="checkbox">仅复用本地专用 Key，不读取官网 Key 明文或创建 Key</label>
               <p class="field-note" id="relay-access-feedback" role="status"></p>
             </div>
           </form>
@@ -393,7 +391,11 @@
         </div>
         <div class="relay-stack" id="relay-site-tools" hidden>
           <section class="relay-stack" id="browser-relay-install" hidden>
-            <p class="field-note">下载并解压扩展。打开 Chrome 或 Edge 的扩展管理页，启用开发者模式，选择「加载已解压的扩展程序」，然后返回这里。</p>
+            <details class="workspace-help" id="relay-install-guide">
+              <summary>扩展安装与导入步骤</summary>
+              <p>下载并解压扩展，在 Chrome 或 Edge 的扩展管理页开启开发者模式，选择「加载已解压的扩展程序」。</p>
+              <p>返回工作台，填写官网、站内页面或网关地址。识别后在站点列表查看进度，按提示授权并登录官网。</p>
+            </details>
             <div class="relay-actions">
               <a class="button button-outline button-small" href="/browser-extension.zip">下载浏览器扩展</a>
               <button class="button button-outline button-small" id="browser-relay-detect" type="button">检测扩展</button>
@@ -413,7 +415,7 @@
       </section>
       <section class="workspace-panel" aria-labelledby="station-list-title">
         <div class="station-list-heading">
-          <div><h2 id="station-list-title">上游站点 <span id="station-count"></span></h2><p class="field-note">查看站点分组、出站方式和最近更新结果与时间。</p></div>
+          <h2 id="station-list-title">上游站点 <span id="station-count"></span></h2>
           <div class="station-list-tools">
             <div class="station-result-filters" id="station-result-filters" role="group" aria-label="筛选站点更新结果"></div>
             <div class="station-list-filters">
@@ -442,9 +444,17 @@
     <section id="page-groups" hidden>
       <section class="history-panel" id="detection-groups" aria-labelledby="history-title">
         <header class="intro groups-intro">
-          <div><h1 id="history-title" tabindex="-1">全部分组</h1><p class="page-description">以 80% 缓存命中率为基准折算计算倍率，越低越便宜。实际缓存率恰为 80% 时计算倍率等于标称倍率；暂无计算样本时按标称倍率排序。</p></div>
+          <div>
+            <h1 id="history-title" tabindex="-1">全部分组</h1>
+            <p class="page-description">估算有效倍率越低越便宜；无有效样本按标称倍率排序，无报价排最后。</p>
+            <details class="workspace-help">
+              <summary>倍率怎么算</summary>
+              <p>估算有效倍率（计算倍率）＝ 最新标称倍率 × 按样本缓存率计算的官方费用 ÷ 按 80% 缓存率计算的官方费用。</p>
+              <p>样本缓存率按成功请求的有效输入 Token 加权。两项费用使用同一批样本，保留模型价格、长上下文档位和实际输出费用。缓存率为 80% 时，两种倍率相等。</p>
+            </details>
+          </div>
           <div class="history-tools groups-actions">
-            <button class="button button-outline button-small" id="detection-timeout-open" type="button" aria-haspopup="dialog">鹈鹕测试设置</button>
+            <button class="button button-outline button-small" id="detection-timeout-open" type="button" aria-haspopup="dialog">自动检测与鹈鹕时限</button>
             <button class="button button-outline button-small" id="detection-prompt" type="button" aria-haspopup="dialog" disabled>查看固定题目</button>
             <button class="button button-outline button-small" id="default-model-open" type="button" disabled>默认检测模型</button>
             <button class="button button-outline button-small" id="detection-back" type="button" hidden>返回</button>
@@ -476,7 +486,7 @@
           <button class="button button-outline button-small" id="history-ranking-retry" type="button" hidden>重新读取排名</button>
         </div>
         <div class="history-columns" aria-hidden="true">
-          <span>站点 / 分组</span><span title="按 80% 缓存率基准折算，缺少计算样本时使用标称倍率">计算倍率 ↑ · 标称倍率</span>
+          <span>站点 / 分组</span><span>估算有效倍率 ↑ · 标称倍率</span>
           <span>成功率</span><span>首字耗时</span><span>完整耗时</span>
           <span>输出速度</span><span>缓存命中率</span><span>检测结果</span><span>操作</span>
         </div>
@@ -555,7 +565,8 @@
           <button class="button button-outline" id="route-reselect" type="button">重新选择</button>
         </div>
         <div>
-          <div class="route-heading"><h3>渠道顺序</h3><small>从上到下依次尝试，冻结渠道会自动跳过</small></div>
+          <div class="route-heading"><h3>渠道顺序</h3><small>同档从上到下，跳过冻结渠道</small></div>
+          <p class="field-note">实际渠道受质量策略和避让影响。严格模式下无符合条件的渠道时将暂停转发。</p>
           <div id="route-draft-list" class="route-draft-list"></div>
           <button class="button button-outline button-small" id="route-add-channel" type="button">添加所选渠道</button>
           <div class="route-heading"><h3>可添加分组</h3><small>全部历史 · 仅显示已过关分组</small></div>
@@ -566,7 +577,7 @@
               <div id="route-candidates"></div>
               <p class="route-empty" id="route-no-match" hidden>没有匹配的过关分组。</p>
             </div>
-            <small class="rate-note">按最新报价重算该模型全部历史有效请求，估算费用合计除以官方标准费用合计，倍率越低越便宜。缺少报价或有效样本的分组排在末尾。</small>
+            <small class="rate-note">按该模型的估算有效倍率升序，缺少有效样本按标称倍率排序，无报价排最后。</small>
           </div>
           <div class="route-empty" id="route-no-groups" hidden>
             <h3 id="route-empty-title"></h3>
@@ -574,11 +585,11 @@
             <button class="button button-outline" id="route-detect" type="button">去检测</button>
           </div>
         </div>
-        <small id="route-change-note">保存后，新请求使用新分组，已开始的请求继续由原分组处理。</small>
+        <small id="route-change-note">保存后仅影响新请求，在途请求不变。</small>
       </div>
       <div id="route-delete" hidden>
         <p>确认删除 <strong class="mono" id="route-delete-model"></strong> 到「<span id="route-delete-group"></span>」的路由？</p>
-        <p class="muted">该模型将从客户端模型目录移除。新请求将返回未配置路由，已开始的请求不受影响。</p>
+        <p class="muted">模型将从客户端目录移除，新请求将因无路由失败，在途请求不受影响。</p>
       </div>
       <p class="action-message" id="route-feedback" role="status" hidden></p>
       <footer>
@@ -595,13 +606,13 @@
       <h2 id="notification-settings-title">通知设置</h2>
       <button class="button button-quiet button-small" type="button" data-close>关闭</button>
     </div>
-    <p class="field-note">站内通知始终保留。桌面通知还需扩展授权，飞书还需配置机器人。</p>
+    <p class="field-note">站内通知始终保留 · 桌面需扩展授权 · 飞书需配置机器人</p>
     <form id="review-reminder-form" aria-label="待评审作品补提醒" novalidate>
       <label><input id="review-reminder-enabled" type="checkbox" disabled>待评审作品补提醒</label>
       <label>生成后
         <span class="settings-input-unit"><input id="review-reminder-interval" type="number" min="1" max="1440" step="1" required disabled aria-label="补提醒间隔（分钟）"><span>分钟</span></span>
       </label>
-      <p class="field-note">仅当同一站点、分组和模型仍在使用，且作品仍是最新、尚未评审时，再提醒一次。已读不影响补提醒。</p>
+      <p class="field-note">仅当该站点、分组和模型仍在使用，且作品仍是最新、未评审时补提醒一次，已读也会提醒。</p>
       <div class="modal-actions">
         <span id="review-reminder-status" class="action-message" role="status"></span>
         <button id="review-reminder-save" class="button button-outline button-small" type="submit" disabled>保存补提醒</button>
@@ -612,7 +623,7 @@
     <form id="notification-feishu" aria-label="飞书通知"></form>
     <form id="feishu-robot" aria-label="飞书群自定义机器人" autocomplete="off">
       <strong>飞书群自定义机器人</strong>
-      <p class="field-note">仅发送文字。保存机器人后，评审链接使用当前工作台入口，仍需登录。自动发送需另行启用上方飞书订阅。</p>
+      <p class="field-note">仅发送文字。保存后评审链接使用当前入口，仍需登录。自动发送须另开飞书订阅。</p>
       <div class="relay-stack">
         <label for="feishu-webhook">Webhook 地址</label>
         <input id="feishu-webhook" type="password" spellcheck="false" autocomplete="new-password" disabled>
@@ -621,6 +632,7 @@
         <label id="feishu-clear-label" hidden><input type="checkbox" id="feishu-clear">移除已保存的签名密钥</label>
       </div>
       <p class="field-note" id="feishu-origin"></p>
+      <p class="field-note">即使未开启订阅，测试也会向已保存的机器人发送一条消息。</p>
       <p class="action-message" id="feishu-result" role="status"></p>
       <div class="modal-actions">
         <button class="button button-quiet button-small" type="button" id="feishu-remove" disabled>移除机器人</button>
@@ -650,16 +662,90 @@
 
   <dialog class="modal" id="detection-timeout-dialog" aria-labelledby="detection-timeout-title">
     <div class="modal-header">
-      <h2 id="detection-timeout-title">鹈鹕测试设置</h2>
+      <h2 id="detection-timeout-title">自动检测</h2>
       <button class="button button-quiet button-small" type="button" id="detection-timeout-close">关闭</button>
     </div>
-    <p class="settings-node-identity" id="workspace-node-identity"></p>
-    <form id="detection-timeout-form">
-      <section class="settings-section" aria-labelledby="detection-settings-title">
+    <p class="field-note">两项独立保存，额外请求分别计费，同站同组串行。全部关闭仍可手动检测、查看历史。</p>
+    <div class="auto-detection-grid">
+      <section class="settings-section" aria-labelledby="fp-settings-title">
         <div class="settings-section-heading">
-          <div><h3 id="detection-settings-title">检测生成时限</h3><p>仅影响保存后开始的检测生成任务。</p></div>
-          <span class="settings-section-icon" aria-hidden="true">◷</span>
+          <h3 id="fp-settings-title" tabindex="-1">自动指纹检测</h3>
+          <strong id="fp-saved" role="status"></strong>
         </div>
+        <p>随业务采样，无需鹈鹕作品。异常按质量策略影响新请求，关闭后忽略指纹限制，重开可能恢复避让。</p>
+        <fieldset id="fp-editor" hidden>
+          <label class="auto-pelican-toggle"><input type="checkbox" id="fp-enabled">开启自动指纹检测</label>
+          <details id="fp-advanced">
+            <summary>触发、额度与判定规则</summary>
+            <div class="fp-stack fp-settings-body">
+              <label>业务范围<select id="fp-clients"><option value="codex">仅 Codex CLI</option><option value="all">全部符合条件的中转业务</option></select></label>
+              <p class="field-note">只检测已收录、校准有效的路由组合。首次使用或过期后再用时触发，按成功次数触发受冷却限制。复核与恢复无流量也可运行。</p>
+              <div id="fp-fields" class="fp-stack"></div>
+              <p class="field-note">三题完整才判定。按首位候选未舍入的库内概率比较阈值。低于阈值或技术失败不改变连续计数。证据窗口从首条有效证据起算。</p>
+            </div>
+          </details>
+          <p class="fp-warning" id="fp-budget-preview"></p>
+          <div class="fp-bar">
+            <button type="button" class="button button-primary" id="fp-save">核对并保存指纹设置</button>
+            <button type="button" class="button button-quiet" id="fp-reset">撤销修改</button>
+          </div>
+        </fieldset>
+        <p class="action-message is-error" id="fp-settings-message" role="status" hidden></p>
+      </section>
+      <section class="settings-section" aria-labelledby="auto-pelican-title">
+        <div class="settings-section-heading">
+          <h3 id="auto-pelican-title" tabindex="-1">自动鹈鹕测试</h3>
+          <strong id="auto-pelican-saved" role="status"></strong>
+        </div>
+        <p>按站点、分组和模型生成作品，需人工评审。关闭后保留已有人工结论。</p>
+        <form id="detection-timeout-form">
+          <fieldset id="auto-pelican-editor" hidden>
+            <label class="auto-pelican-toggle"><input id="auto-pelican-enabled" type="checkbox">开启自动鹈鹕测试</label>
+            <details id="auto-pelican-advanced">
+              <summary>触发、重试与评审规则</summary>
+              <div class="fp-stack fp-settings-body">
+                <div class="settings-timeout-fields">
+                  <label for="auto-pelican-validity" id="auto-pelican-validity-field">检测有效期
+                    <span class="settings-input-unit"><input id="auto-pelican-validity" type="number" min="5" max="1440" step="1" required><span>分钟</span></span>
+                  </label>
+                  <label for="auto-pelican-request-threshold" id="auto-pelican-request-threshold-field">基础请求阈值
+                    <span class="settings-input-unit"><input id="auto-pelican-request-threshold" type="number" min="1" max="4294967295" step="1" required><span>次</span></span>
+                  </label>
+                  <label for="auto-pelican-cooldown" id="auto-pelican-cooldown-field">最小冷却时间
+                    <span class="settings-input-unit"><input id="auto-pelican-cooldown" type="number" min="1" max="120" step="1" required><span>分钟</span></span>
+                  </label>
+                  <label for="auto-pelican-retry-count">失败后最多重试
+                    <span class="settings-input-unit"><input id="auto-pelican-retry-count" aria-describedby="auto-pelican-retry-note" type="number" min="0" max="10" step="1" required><span>次</span></span>
+                  </label>
+                </div>
+                <small class="field-note" id="auto-pelican-retry-note">失败或超时后可重试 0–10 次，不含首次。新安装默认 3 次（推荐）。升级保留原值，包括 0（不重试）。</small>
+                <small class="field-note" id="auto-pelican-validity-note">有效期 5–1440 分钟，冷却 1 分钟至有效期，从最近生成成功时起算。Codex CLI 首次使用或过期后再用即检测。冷却内达标，冷却后下次使用再测。</small>
+                <div id="auto-pelican-review-fields">
+                  <div class="settings-timeout-fields">
+                    <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
+                    <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
+                    <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
+                  </div>
+                  <small class="field-note">不过关后可自动复测，最多 3 个任务，含各自重试。生成后等你评审，重开不补额度。</small>
+                  <small class="field-note">降频：连过 3–5 次阈值翻倍，6 次起为 4 倍，不过关重置。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>
+                </div>
+                <small class="field-note">关闭后停止累计、排队和重试，当前尝试可完成。重开保留进度。</small>
+              </div>
+            </details>
+            <p class="fp-warning" id="auto-pelican-cost"></p>
+            <div class="fp-bar">
+              <button class="button button-primary" id="detection-timeout-save" type="submit">保存鹈鹕设置</button>
+              <button class="button button-quiet" id="auto-pelican-reset" type="button">撤销修改</button>
+            </div>
+          </fieldset>
+          <p class="action-message" id="detection-timeout-message" role="status" hidden></p>
+        </form>
+      </section>
+    </div>
+    <details id="pelican-timeouts" class="settings-section">
+      <summary>鹈鹕生成时限（当前节点，含手动检测）</summary>
+      <form id="pelican-timeout-form" class="fp-stack fp-settings-body">
+        <p class="field-note" id="workspace-node-identity"></p>
         <div class="settings-timeout-fields">
           <label for="detection-total-timeout">总时限
             <span class="settings-input-unit"><input id="detection-total-timeout" type="number" min="1" max="60" step="1" required><span>分钟</span></span>
@@ -669,43 +755,10 @@
           </label>
         </div>
         <small class="field-note">心跳会重置无流计时。范围分别为 1–60 分钟和 10–600 秒。</small>
-      </section>
-      <section class="settings-section" aria-labelledby="auto-pelican-title">
-        <div class="settings-section-heading">
-          <div><h3 id="auto-pelican-title">自动鹈鹕测试</h3><p>为符合条件的站点、分组和模型组合生成测试图，可能产生费用。</p></div>
-        </div>
-        <div class="settings-timeout-fields">
-          <label class="auto-pelican-toggle"><input id="auto-pelican-enabled" type="checkbox">全局启用</label>
-          <label for="auto-pelican-validity" id="auto-pelican-validity-field">检测有效期
-            <span class="settings-input-unit"><input id="auto-pelican-validity" type="number" min="5" max="1440" step="1" required><span>分钟</span></span>
-          </label>
-          <label for="auto-pelican-request-threshold" id="auto-pelican-request-threshold-field">基础请求阈值
-            <span class="settings-input-unit"><input id="auto-pelican-request-threshold" type="number" min="1" max="4294967295" step="1" required><span>次</span></span>
-          </label>
-          <label for="auto-pelican-cooldown" id="auto-pelican-cooldown-field">最小冷却时间
-            <span class="settings-input-unit"><input id="auto-pelican-cooldown" type="number" min="1" max="120" step="1" required><span>分钟</span></span>
-          </label>
-          <label for="auto-pelican-retry-count">失败后最多重试
-            <span class="settings-input-unit"><input id="auto-pelican-retry-count" type="number" min="0" max="10" step="1" required><span>次</span></span>
-          </label>
-        </div>
-        <small class="field-note" id="auto-pelican-validity-note">有效期为 5–1440 分钟，冷却为 1 分钟至有效期，均从最近一次成功生成起算。首次使用或过期后，Codex CLI 选定渠道即并行检测，不等待评审。即使业务失败也可能产生检测费用。成功请求按站点、分组、模型分别累计；冷却内达标，冷却结束后下次使用再测。</small>
-        <div id="auto-pelican-review-fields">
-          <div class="settings-timeout-fields">
-            <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
-            <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
-            <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
-          </div>
-          <small class="field-note">人工判不过关后，即使没有流量也可自动复测。每份恢复计划最多 3 个任务，每个任务按设置重试，生成成功后等待评审。关闭再开启不会补回额度。</small>
-          <small class="field-note">开启降频后，连续过关 3–5 次时请求阈值加倍，6 次起为 4 倍，不过关后恢复基础值。开启待评审限制后，最新作品未评审时仍累计请求，只暂停数量触发，过期仍可复测。</small>
-        </div>
-        <small class="field-note">自动任务失败或超时后可重试 0–10 次，不含首次。新安装默认且推荐 3 次，升级保留原值，0 表示不重试。关闭后停止累计并取消排队任务，当前尝试可完成，但不再重试。重新开启或修改阈值保留进度，下一笔请求再判断。</small>
-      </section>
-      <p class="action-message" id="detection-timeout-message" role="status" hidden></p>
-      <div class="modal-actions">
-        <button class="button button-primary" id="detection-timeout-save" type="submit">保存</button>
-      </div>
-    </form>
+        <div class="fp-bar"><button class="button button-outline" id="pelican-timeout-save" type="submit">保存时限</button></div>
+        <p class="action-message" id="pelican-timeout-message" role="status" hidden></p>
+      </form>
+    </details>
   </dialog>
 
   <dialog class="modal" id="relay-endpoint-review" aria-labelledby="relay-endpoint-title">
@@ -716,7 +769,8 @@
         <dt>来源</dt><dd>本次导入的模型网关</dd>
         <dt>完整基础地址</dt><dd id="relay-endpoint-address"></dd>
       </dl>
-      <label><input type="checkbox" id="relay-endpoint-agree" required> 允许工作台向此地址发送本站分组专用 Key 读取模型目录；验证成功后启用并设为默认端点，可用于探测、检测和中转。授权在共库实例间共享，不含未来新增地址。</label>
+      <p>验证通过后启用为默认端点，可用于探测、检测和中转。</p>
+      <label class="relay-reuse-option"><input type="checkbox" id="relay-endpoint-agree" required> 允许所有共库实例向此地址发送本站分组专用 Key 读取模型目录，不含新增地址。</label>
       <div class="modal-actions">
         <button class="button button-outline button-small" value="cancel" formnovalidate autofocus>取消</button>
         <button class="button button-primary button-small" value="approve">授权并验证</button>
@@ -729,11 +783,11 @@
       <div class="modal-header">
         <h2 id="browser-relay-gateway-title">确认跨域模型网关</h2>
       </div>
-      <p class="field-note" id="browser-relay-gateway-note">请在官网核对模型网关。确认后，工作台将使用专用 Key 请求该网关，验证可用后保存绑定。</p>
+      <p class="field-note" id="browser-relay-gateway-note">请先向官网核对地址。工作台会向该网关发送专用 Key，验证通过后保存绑定。</p>
       <dl class="relay-gateway-hosts">
         <dt>官网域名</dt>
         <dd id="browser-relay-official-host"></dd>
-        <dt>模型网关域名</dt>
+        <dt>模型网关地址</dt>
         <dd id="browser-relay-gateway-host"></dd>
       </dl>
       <div class="modal-actions">
@@ -752,7 +806,7 @@
       <h3 id="station-connection-title">连接设置</h3>
       <div class="relay-stack" id="station-access-editor" hidden></div>
       <div id="station-endpoints"></div>
-      <p class="field-note">站点出口在「模型与接入」按运行实例和站点/渠道设置。</p>
+      <p class="field-note">各实例的站点出口在「模型与接入」设置。</p>
     </section>
   </dialog>
 
@@ -807,7 +861,8 @@
       <details id="preview-fingerprint-details">
         <summary>模型指纹旁证 · <span id="preview-fingerprint-status">未运行</span></summary>
         <div class="preview-fingerprint-body">
-          <p class="preview-fingerprint-warning">最多 3 次额外请求，可能产生费用。自动检测开启时，有效旁证可能影响选路。实际模型可能未收录。排名只比较本轮新请求与库内样本，不能证明模型身份或原作品来源，也不改变作品判断。各轮独立，不合并投票，不跨版本比较分数。</p>
+          <p class="preview-fingerprint-warning">最多 3 次额外请求，可能产生费用。开启自动指纹检测后可能影响选路。</p>
+          <p class="field-note">实际模型可能未收录。旁证不能确认原作品来源，不改变人工评审。</p>
           <details id="preview-fingerprint-catalog">
             <summary id="preview-fingerprint-library">内置特征库</summary>
             <p id="preview-fingerprint-models"></p>
@@ -815,9 +870,9 @@
           <dl class="preview-fingerprint-snapshot">
             <div><dt>目标分组</dt><dd id="preview-fingerprint-group">—</dd></div>
             <div><dt>请求模型</dt><dd id="preview-fingerprint-model">—</dd></div>
-            <div><dt>当前采样路线预览</dt><dd id="preview-fingerprint-route">—</dd></div>
-            <div><dt>所选轮次的评分包</dt><dd id="preview-fingerprint-package">—</dd></div>
-            <div><dt>新请求（路线与版本提交时冻结）</dt><dd>最多 3 次 · Responses · low · 4096 Token</dd></div>
+            <div><dt>当前采样路线</dt><dd id="preview-fingerprint-route">—</dd></div>
+            <div><dt>本轮评分包</dt><dd id="preview-fingerprint-package">—</dd></div>
+            <div><dt>提交时固定路线与版本</dt><dd>Responses · low · 4096 Token</dd></div>
           </dl>
           <div class="preview-fingerprint-actions">
             <button class="button button-outline button-small" id="preview-fingerprint-start" type="button">发起旁证</button>

@@ -297,7 +297,7 @@ func TestGenerationFingerprintWholeBatchCancelAndRotatedKeyMySQL(t *testing.T) {
 
 func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	owner, db := openRelayTestStore(t)
-	// Only meter HTTP reads on borrowed sessions, not background schedulers.
+	// Only meter reads on dedicated test sessions, not background schedulers.
 	config := preflightTestTarget(t, db)
 	config.meter = new(dbtraffic.Meter)
 	pool, err := config.openPool(false, true)
@@ -330,7 +330,7 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,source_egress_json,sampling_egress_json,parameters_json,price_json,question_set_sha256,package_version,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,status,error,finished_at)
 	WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<300)
 	SELECT UUID(),1,IF(n=1,1,2),IF(n=300,'gpt-5-MINI','gpt-5-mini'),'batch','fixture','','{}','{}','{}','{}','','fixture',1,1,1,
-	IF(n=299,'success','error'),IF(n=1,'模型指纹运行已取消。',NULL),CURRENT_TIMESTAMP(3) FROM seq ORDER BY n`)
+	CASE n WHEN 299 THEN 'success' WHEN 298 THEN 'queued' ELSE 'error' END,IF(n=1,'模型指纹运行已取消。',NULL),IF(n=298,NULL,CURRENT_TIMESTAMP(3)) FROM seq ORDER BY n`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,8 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO model_fingerprint_batch_runs SELECT id,?,1 FROM model_fingerprint_runs`, batch)
-	exec(`UPDATE model_fingerprint_runs SET result_json='{"questions":[{"completed":true}],"estimate_usd":"0.007","candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":0.6},{"id":"other","probability":0.4}]}' WHERE status='success'`)
+	exec(`UPDATE model_fingerprint_runs SET result_json='{"questions":[{"completed":true}],"estimate_usd":"0.007","candidate_count":4,"calibration":"calibrated","requested_match":"exact","requested_rank":4,
+	"ranking":[{"id":"first","rank":1,"probability":0.6},{"id":"other","rank":2,"probability":0.2},{"id":"third","rank":3,"probability":0.116},{"id":"gpt-5-mini","rank":4,"probability":0.084}]}' WHERE status='success'`)
 	type summary struct {
 		Unchanged bool                 `json:"unchanged"`
 		Version   string               `json:"version"`
@@ -370,13 +371,61 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	}
 	run := all.Runs[1]
 	var result struct {
-		Completed   int
-		First       string
-		Probability float64
-		Estimate    string `json:"estimate_usd"`
+		Completed            int
+		First                string
+		Probability          float64
+		Estimate             string   `json:"estimate_usd"`
+		RequestedMatch       string   `json:"requested_match"`
+		RequestedRank        int      `json:"requested_rank"`
+		RequestedProbability *float64 `json:"requested_probability"`
 	}
 	if json.Unmarshal(run.Result, &result) != nil || result.Completed != 1 || result.First != "first" || result.Probability != 0.6 || result.Estimate != "0.007" || bytes.Contains(run.Result, []byte("other")) || string(run.Parameters) != "null" {
 		t.Fatal("summary lost cost or calibrated leader, or included detail")
+	}
+	if result.RequestedMatch != "exact" || result.RequestedRank != 4 || result.RequestedProbability == nil || *result.RequestedProbability != 0.084 || bytes.Contains(run.Result, []byte("questions")) {
+		t.Fatal("summary should distinguish the fourth-ranked requested model from the leader without including questions")
+	}
+	// The overview must project the same finished summaries, even with a
+	// queued run and a newer failure for a differently cased model ID.
+	w := httptest.NewRecorder()
+	(&benchmarkHandler{store: owner, workspace: owner}).getAuthenticated(w, httptest.NewRequest("GET", "/api/model-fingerprint/policy", nil))
+	var overview struct {
+		Targets []struct {
+			ID     int64           `json:"last_run_id"`
+			Result json.RawMessage `json:"last_result"`
+		} `json:"targets"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &overview) != nil || len(overview.Targets) != 3 {
+		t.Fatalf("unexpected fingerprint overview: HTTP %d, %d targets", w.Code, len(overview.Targets))
+	}
+	// Isolate the projection from BEGIN/COMMIT and the overview's unrelated reads.
+	conn, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected := make(map[detectionTarget]fingerprintManagementTarget)
+	err = inTransaction(t.Context(), conn, func(ctx context.Context, tx *sql.Tx) error {
+		config.meter.Drain()
+		if err := addFingerprintLatest(ctx, tx, projected); err != nil {
+			return err
+		}
+		if got := config.meter.Drain().Total.SQL; got != 1 {
+			t.Errorf("latest projection issued %d statements, want one for all targets", got)
+		}
+		return nil
+	})
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []fingerprintRunView{all.Runs[299], all.Runs[0], run} {
+		row := projected[detectionTarget{want.StationID, want.GroupID, want.Model}]
+		if row.LastRunID != want.ID || !bytes.Equal(row.LastResult, want.Result) {
+			t.Errorf("latest projection disagrees with history for %s run #%d", want.Status, want.ID)
+		}
+		if got := overview.Targets[i]; got.ID != want.ID || !bytes.Equal(got.Result, want.Result) {
+			t.Errorf("overview disagrees with history for %s run #%d", want.Status, want.ID)
+		}
 	}
 	read(query+"&known="+all.Version, 200, &unchanged, 1)
 	if len(unchanged.Runs) != 0 || !unchanged.Unchanged || unchanged.Version != "" || len(unchanged.IDs) != 0 {
@@ -403,17 +452,98 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	if !ordinary.HasMore || len(ordinary.Runs) != 100 {
 		t.Fatal("ordinary summary lost cursor")
 	}
+	if !bytes.Equal(ordinary.Runs[1].Result, run.Result) {
+		t.Fatal("ordinary history and batch summaries disagree")
+	}
 	var detail fingerprintHistoryPage
 	read(fmt.Sprintf("run_id=%d", run.ID), 200, &detail, 2)
 	if len(detail.Runs) != 1 || detail.Runs[0].ID != run.ID || !bytes.Contains(detail.Runs[0].Result, []byte("other")) || string(detail.Runs[0].Parameters) != "{}" {
 		t.Fatal("exact detail incomplete")
+	}
+
+	// A finished round replaces only its queued snapshot, including an actual zero.
+	exec(`UPDATE model_fingerprint_runs SET status='success',finished_at=CURRENT_TIMESTAMP(3),result_json='{"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"other","probability":1},{"id":"gpt-5-mini","probability":0}]}' WHERE id=?`, all.IDs[2])
+	var finished summary
+	read(query+"&known="+action.Version, 200, &finished, 3)
+	var zero fingerprintResultSummary
+	if len(finished.Runs) != 1 || finished.Runs[0].ID != all.IDs[2] || json.Unmarshal(finished.Runs[0].Result, &zero) != nil || zero.RequestedMatch != "exact" || zero.RequestedRank != 2 || zero.RequestedProbability == nil || *zero.RequestedProbability != 0 {
+		t.Fatal("legacy exact ID with zero probability lost in incremental response")
+	}
+
+	const ranked = `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":0.916},{"id":"gpt-5-mini","probability":0.084}]`
+	const other = `"candidate_count":1,"calibration":"calibrated","ranking":[{"id":"gpt-5-MINI","display_name":"gpt-5-mini","probability":1}]`
+	cases := []struct {
+		name, fields, match         string
+		rank                        int
+		probability, leader, reason string
+	}{
+		{"leader", `"requested_match":"exact","requested_rank":1,"candidate_count":1,"calibration":"calibrated","ranking":[{"id":"gpt-5-mini","probability":1}]`, "exact", 1, "1", "1", ""},
+		{"legacy exact", ranked, "exact", 2, "0.084", "0.916", ""},
+		{"legacy alias", other, "", 0, "", "1", "insufficient_history"},
+		{"outside", other + `,"requested_match":"not_in_reference","requested_rank":-1`, "not_in_reference", -1, "", "1", "not_in_reference"},
+		{"wrong rank", ranked + `,"requested_match":"exact","requested_rank":1`, "", 0, "", "0.916", "insufficient_history"},
+		{"contradictory", ranked + `,"requested_match":"not_in_reference","requested_rank":-1`, "", 0, "", "0.916", "insufficient_history"},
+		{"no calibration", `"candidate_count":1,"calibration":"unavailable","ranking":[{"id":"gpt-5-mini"}]`, "exact", 1, "", "", "uncalibrated"},
+		{"partial", `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":1},{"id":"gpt-5-mini"}]`, "exact", 2, "", "", "invalid_distribution"},
+		{"bad total", `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":1},{"id":"gpt-5-mini","probability":0.1}]`, "exact", 2, "", "", "invalid_distribution"},
+		{"duplicate", `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"gpt-5-mini","probability":1},{"id":"gpt-5-mini","probability":0}]`, "", 0, "", "", "insufficient_history"},
+		{"wrong position", `"candidate_count":1,"calibration":"calibrated","ranking":[{"id":"gpt-5-mini","rank":2,"probability":1}]`, "", 0, "", "", "insufficient_history"},
+	}
+	for i, c := range cases {
+		exec(`UPDATE model_fingerprint_runs SET status='success', result_json=? WHERE id=?`, "{"+c.fields+"}", all.IDs[i+3])
+	}
+	var results summary
+	read(query+"&known="+finished.Version, 200, &results, 3)
+	if len(results.Runs) != len(cases) {
+		t.Fatal("unexpected number of changed summaries")
+	}
+	for i, c := range cases {
+		var got struct {
+			Match       string          `json:"requested_match"`
+			Rank        int             `json:"requested_rank"`
+			Probability json.RawMessage `json:"requested_probability"`
+			Leader      json.RawMessage `json:"probability"`
+			Reason      string          `json:"requested_reason"`
+		}
+		if json.Unmarshal(results.Runs[i].Result, &got) != nil || got.Match != c.match || got.Rank != c.rank || string(got.Probability) != c.probability || string(got.Leader) != c.leader || got.Reason != c.reason {
+			t.Errorf("%s: incorrect requested or leader summary", c.name)
+		}
+	}
+	for _, item := range []fingerprintRunView{all.Runs[0], all.Runs[299]} {
+		var got struct {
+			Reason string `json:"requested_reason"`
+		}
+		if json.Unmarshal(item.Result, &got) != nil || got.Reason != item.Status {
+			t.Errorf("expected %s reason for unscored round", item.Status)
+		}
+	}
+
+	// A linked work takes precedence over its initiator, even if the work is gone.
+	exec(`UPDATE model_fingerprint_runs SET initiator='manual' WHERE id IN (?,?)`, all.IDs[0], all.IDs[1])
+	exec(`UPDATE model_fingerprint_runs SET source_work_id=42 WHERE id=?`, all.IDs[0])
+	var work, manual, firstPage, nextPage, same summary
+	read("source=work", 200, &work, 2)
+	read(query+"&source=manual", 200, &manual, 3)
+	if len(work.Runs) != 1 || work.Runs[0].Source != "work" || len(manual.Runs) != 1 || manual.Runs[0].ID != run.ID {
+		t.Fatal("history must filter by displayed source")
+	}
+	read("view=summary&source=batch", 200, &firstPage, 3)
+	if len(firstPage.IDs) != 100 || firstPage.IDs[0] != all.IDs[2] || !firstPage.HasMore {
+		t.Fatal("unexpected first page for batch source")
+	}
+	pageQuery := fmt.Sprintf("view=summary&source=batch&before_id=%d", firstPage.IDs[99])
+	read(pageQuery, 200, &nextPage, 3)
+	read(pageQuery+"&known="+nextPage.Version, 200, &same, 1)
+	if len(nextPage.IDs) != 100 || nextPage.IDs[0] != all.IDs[102] || !same.Unchanged {
+		t.Fatal("source filter lost on next page or incremental read")
 	}
 }
 
 func TestFingerprintHistoryViewValidation(t *testing.T) {
 	s := &store{}
 	h := benchmarkHandler{store: s, workspace: s}
-	for _, query := range []string{"view=latest", "view=latest&model=gpt-5&before_id=2", "view=unknown", "run_id=0", "run_id=1&view=summary", "known=x", "view=summary&known=x"} {
+	for _, query := range []string{"view=latest", "view=latest&model=gpt-5&before_id=2", "view=unknown", "run_id=0", "run_id=1&view=summary", "known=x", "view=summary&known=x",
+		"source=unknown", "view=summary&source=WORK", "run_id=1&source=manual", "view=latest&model=gpt-5&source=batch"} {
 		w := httptest.NewRecorder()
 		h.getFingerprintWorkspace(w, httptest.NewRequest("GET", "/api/model-fingerprint/history?"+query, nil))
 		if w.Code != 400 {

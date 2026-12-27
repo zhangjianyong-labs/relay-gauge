@@ -4,11 +4,11 @@
   const passwordDialog = byId("workspace-password-dialog");
   const passwordForm = byId("workspace-password-form");
   const passwordMessage = byId("workspace-password-message");
-  const detectionTimeoutDialog = byId("detection-timeout-dialog");
-  const detectionTimeoutForm = byId("detection-timeout-form");
-  const detectionTimeoutMessage = byId("detection-timeout-message");
-  const detectionTimeoutOpen = byId("detection-timeout-open");
-  const detectionTimeoutSave = byId("detection-timeout-save");
+  const detectionSettingsDialog = byId("detection-timeout-dialog");
+  const pelicanForm = byId("detection-timeout-form");
+  const pelicanMessage = byId("detection-timeout-message");
+  const detectionSettingsOpen = byId("detection-timeout-open");
+  const pelicanSave = byId("detection-timeout-save");
   const relayMessage = byId("codex-relay-message");
   const returnButton = byId("return-to-request");
   const relayRetry = byId("codex-relay-retry");
@@ -753,7 +753,7 @@
     }
     if (plan.state === "exhausted") {
       const restart = routeButton("重启恢复计划", label, () => {
-        if (!window.confirm(`为「${label}」重启恢复计划？30 分钟后可自动复测，重新获得 3 个任务额度。每个任务可能重试并产生费用。`)) return;
+        if (!window.confirm(`为「${label}」重启恢复计划？30 分钟后可自动复测，重新获得 3 个任务额度。含重试最多 33 次额外请求，可能收费。`)) return;
         void runRelayAction(async () => {
           await request("/api/codex/quality/recovery/restart", { ...target, confirm: true });
           applyRouteOverview(await request(routesPath));
@@ -1442,78 +1442,189 @@
     byId("route-endpoint-url").value = baseURL.value;
     byId("route-endpoint-dialog").showModal();
   });
-  let detectionSettingsOpener;
-  const autoEnabled = byId("auto-pelican-enabled");
-  const autoValidity = byId("auto-pelican-validity");
-  const autoCooldown = byId("auto-pelican-cooldown");
-  const autoPassSlowdown = byId("auto-pelican-pass-slowdown");
-  const autoPendingLimit = byId("auto-pelican-pending-limit");
-  const autoRecovery = byId("auto-pelican-recovery-enabled");
-  const syncCooldownLimit = () => { autoCooldown.max = autoValidity.value; };
-  autoValidity.addEventListener("input", syncCooldownLimit);
-  const autoRequestThreshold = byId("auto-pelican-request-threshold");
-  const autoRetryCount = byId("auto-pelican-retry-count");
-  const autoSettings = () => ({
-    auto_pelican_enabled: autoEnabled.checked,
-    auto_pelican_validity_minutes: Number(autoValidity.value),
-    auto_pelican_cooldown_minutes: Number(autoCooldown.value),
-    auto_pelican_request_threshold: Number(autoRequestThreshold.value),
-    auto_pelican_retry_count: Number(autoRetryCount.value),
-    auto_pelican_pass_slowdown: autoPassSlowdown.checked,
-    auto_pelican_pending_limit: autoPendingLimit.checked,
-    auto_pelican_recovery_enabled: autoRecovery.checked,
-  });
-  // The settings API requires the original rollback snapshot on every save.
-  let legacyProxyURL;
-  let savedAuto;
-  detectionTimeoutOpen.addEventListener("click", (event) => {
+  const autoEditor = byId("auto-pelican-editor");
+  const autoSaved = byId("auto-pelican-saved");
+  const autoReset = byId("auto-pelican-reset");
+  const timeoutSave = byId("pelican-timeout-save");
+  const timeoutMessage = byId("pelican-timeout-message");
+  const totalTimeout = byId("detection-total-timeout");
+  const idleTimeout = byId("detection-idle-timeout");
+  const pelicanNumbers = {
+    auto_pelican_validity_minutes: byId("auto-pelican-validity"),
+    auto_pelican_cooldown_minutes: byId("auto-pelican-cooldown"),
+    auto_pelican_request_threshold: byId("auto-pelican-request-threshold"),
+    auto_pelican_retry_count: byId("auto-pelican-retry-count"),
+  };
+  const pelicanSwitches = {
+    auto_pelican_enabled: byId("auto-pelican-enabled"),
+    auto_pelican_pass_slowdown: byId("auto-pelican-pass-slowdown"),
+    auto_pelican_pending_limit: byId("auto-pelican-pending-limit"),
+    auto_pelican_recovery_enabled: byId("auto-pelican-recovery-enabled"),
+  };
+  const pelicanFields = { ...pelicanNumbers, ...pelicanSwitches };
+  const workspacePath = "/api/workspace-settings";
+  let detectionSettingsOpener, detectionRead, savedWorkspace, savingWorkspace;
+
+  function pelicanChanges() {
+    const changes = {};
+    for (const [key, field] of Object.entries(pelicanFields)) {
+      const value = key in pelicanSwitches ? field.checked : Number(field.value);
+      if (value !== savedWorkspace[key]) changes[key] = value;
+    }
+    return changes;
+  }
+
+  function previewPelican() {
+    if (!savedWorkspace) return;
+    pelicanFields.auto_pelican_cooldown_minutes.max = pelicanFields.auto_pelican_validity_minutes.value;
+    const incomplete = Object.values(pelicanNumbers).some(field => field.value === "");
+    const dirty = incomplete || Object.keys(pelicanChanges()).length > 0;
+    autoSaved.textContent = (savedWorkspace.auto_pelican_enabled ? "已开启" : "已关闭") + (dirty ? " · 有未保存修改" : "");
+    autoReset.disabled = !dirty;
+    pelicanSave.disabled = incomplete || !dirty;
+    const retries = pelicanNumbers.auto_pelican_retry_count.value;
+    const limit = retries && Number.isInteger(Number(retries)) && retries >= 0 && retries <= 10 ?
+      `每个任务最多 ${Number(retries) + 1} 次额外请求（含重试）。` : "重试次数须为 0～10 的整数。";
+    byId("auto-pelican-cost").textContent = limit + "即使业务失败也可能计费，恢复检测可在无流量时运行。";
+    setMessage(pelicanMessage);
+  }
+
+  function resetPelican() {
+    for (const [key, field] of Object.entries(pelicanFields)) {
+      if (key in pelicanSwitches) field.checked = savedWorkspace[key];
+      else field.value = String(savedWorkspace[key]);
+    }
+    previewPelican();
+  }
+
+  function timeoutDraft() {
+    return { total_timeout_ms: Math.round(Number(totalTimeout.value) * 60000), idle_timeout_ms: Math.round(Number(idleTimeout.value) * 1000) };
+  }
+
+  function sameTimeouts(a, b) {
+    return a?.total_timeout_ms === b.total_timeout_ms && a.idle_timeout_ms === b.idle_timeout_ms;
+  }
+
+  function previewTimeouts() {
+    if (!savedWorkspace || savingWorkspace) return;
+    timeoutSave.disabled = sameTimeouts(timeoutDraft(), savedWorkspace.detection_timeouts);
+    setMessage(timeoutMessage);
+  }
+
+  function showWorkspaceSettings(settings) {
+    if (typeof settings?.proxy_url !== "string" || !Number.isSafeInteger(settings.detection_timeouts?.total_timeout_ms) ||
+        !Number.isSafeInteger(settings.detection_timeouts.idle_timeout_ms) ||
+        Object.keys(pelicanNumbers).some(key => !Number.isSafeInteger(settings[key])) ||
+        Object.keys(pelicanSwitches).some(key => typeof settings[key] !== "boolean")) {
+      throw new Error("鹈鹕设置不完整。");
+    }
+    savedWorkspace = settings;
+    byId("workspace-node-identity").textContent = `${settings.node_name} · 节点 ID ${settings.node_id_short}`;
+    totalTimeout.value = settings.detection_timeouts.total_timeout_ms / 60000;
+    idleTimeout.value = settings.detection_timeouts.idle_timeout_ms / 1000;
+    resetPelican();
+    autoEditor.hidden = autoEditor.disabled = totalTimeout.disabled = idleTimeout.disabled = false;
+    timeoutSave.disabled = true;
+    byId("pelican-timeouts").hidden = false;
+  }
+
+  async function openDetectionSettings(event) {
     detectionSettingsOpener = event.currentTarget;
     adminMenu.open = false;
-    detectionTimeoutDialog.showModal();
-    setMessage(detectionTimeoutMessage);
-    detectionTimeoutSave.disabled = true;
-    void request("/api/workspace-settings", undefined, { method: "GET" }).then((settings) => {
-      byId("workspace-node-identity").textContent = `${settings.node_name} · 节点 ID ${settings.node_id_short}`;
-      legacyProxyURL = settings.proxy_url;
-      byId("detection-total-timeout").value = settings.detection_timeouts.total_timeout_ms / 60000;
-      byId("detection-idle-timeout").value = settings.detection_timeouts.idle_timeout_ms / 1000;
-      autoEnabled.checked = settings.auto_pelican_enabled ?? false;
-      autoValidity.value = String(settings.auto_pelican_validity_minutes ?? 120);
-      autoCooldown.value = String(settings.auto_pelican_cooldown_minutes ?? 15);
-      autoPassSlowdown.checked = settings.auto_pelican_pass_slowdown ?? true;
-      autoPendingLimit.checked = settings.auto_pelican_pending_limit ?? true;
-      autoRecovery.checked = settings.auto_pelican_recovery_enabled ?? true;
-      autoRequestThreshold.value = String(settings.auto_pelican_request_threshold ?? 200);
-      autoRetryCount.value = String(settings.auto_pelican_retry_count ?? 3);
-      syncCooldownLimit();
-      savedAuto = autoSettings();
-      detectionTimeoutSave.disabled = false;
-    }).catch((error) => {
-      setMessage(detectionTimeoutMessage, error.message, true);
-    });
-  });
-  byId("detection-timeout-close").addEventListener("click", () => detectionTimeoutDialog.close());
-  detectionTimeoutDialog.addEventListener("close", () => detectionSettingsOpener?.focus());
-  detectionTimeoutForm.addEventListener("submit", (event) => {
+    detectionRead?.abort();
+    const { signal } = detectionRead = new AbortController();
+    fingerprints ??= createModelFingerprint();
+    void fingerprints.openSettings(signal);
+    savedWorkspace = null;
+    autoSaved.textContent = "读取中…";
+    autoEditor.hidden = true;
+    byId("auto-pelican-advanced").open = false;
+    byId("pelican-timeouts").open = false;
+    byId("pelican-timeouts").hidden = true;
+    setMessage(timeoutMessage);
+    setMessage(pelicanMessage);
+    pelicanSave.disabled = true;
+    detectionSettingsDialog.showModal();
+    byId(detectionSettingsOpener === detectionSettingsOpen ? "auto-pelican-title" : "fp-settings-title").focus();
+    try {
+      if (savingWorkspace) await savingWorkspace.catch(() => {});
+      if (signal.aborted) return;
+      const settings = await request(workspacePath, undefined, { method: "GET", signal });
+      if (!signal.aborted) showWorkspaceSettings(settings);
+    } catch (error) {
+      if (signal.aborted) return;
+      autoSaved.textContent = "读取失败";
+      setMessage(pelicanMessage, `${error.message} 请重新打开设置。`, true);
+    }
+  }
+
+  async function updateWorkspace(expected, changes, timeouts, signal) {
+    // This API has no revision and requires both timeouts and the rollback snapshot even for a toggle.
+    const current = await request(workspacePath, undefined, { method: "GET", signal });
+    const matches = (settings, auto, limits) => settings?.node_id_short === expected.node_id_short &&
+      settings.proxy_url === expected.proxy_url && sameTimeouts(settings.detection_timeouts, limits) &&
+      Object.keys(pelicanFields).every(key => settings[key] === auto[key]);
+    if (!matches(current, expected, expected.detection_timeouts)) throw new Error("鹈鹕设置已变化。");
+    if (signal.aborted || !detectionSettingsDialog.open) return;
+    const body = { ...changes, proxy_url: current.proxy_url, ...timeouts };
+    if (Object.keys(changes).length) {
+      body.expected_auto_pelican = Object.fromEntries(Object.keys(pelicanFields).map(key => [key, expected[key]]));
+    }
+    const saved = await request(workspacePath, body);
+    if (!matches(saved, { ...expected, ...changes }, timeouts)) throw new Error("鹈鹕设置已变化。");
+    return saved;
+  }
+
+  async function saveWorkspaceSettings(event) {
     event.preventDefault();
-    detectionTimeoutSave.disabled = true;
-    detectionTimeoutMessage.hidden = true;
-    const auto = autoSettings();
-    const changes = Object.entries(auto).filter(([key, value]) => value !== savedAuto[key]);
-    void request("/api/workspace-settings", {
-      ...Object.fromEntries(changes),
-      proxy_url: legacyProxyURL,
-      total_timeout_ms: Number(byId("detection-total-timeout").value) * 60000,
-      idle_timeout_ms: Number(byId("detection-idle-timeout").value) * 1000,
-    }).then(() => {
-      savedAuto = auto;
-      setMessage(detectionTimeoutMessage, "工作台设置已保存。");
-      detectionTimeoutSave.disabled = false;
-    }).catch((error) => {
-      setMessage(detectionTimeoutMessage, error.message, true);
-      detectionTimeoutSave.disabled = false;
-    });
+    if (!savedWorkspace || savingWorkspace) return;
+    const pelican = event.currentTarget === pelicanForm;
+    const changes = pelican ? pelicanChanges() : {};
+    if (pelican && !Object.keys(changes).length) return;
+    const { signal } = detectionRead;
+    const feedback = pelican ? pelicanMessage : timeoutMessage;
+    const timeouts = pelican ? savedWorkspace.detection_timeouts : timeoutDraft();
+    if (!pelican && sameTimeouts(timeouts, savedWorkspace.detection_timeouts)) return;
+    autoEditor.disabled = totalTimeout.disabled = idleTimeout.disabled = timeoutSave.disabled = true;
+    setMessage(feedback, "保存中…");
+    try {
+      savingWorkspace = updateWorkspace(savedWorkspace, changes, timeouts, signal);
+      const saved = await savingWorkspace;
+      if (signal.aborted || !detectionSettingsDialog.open) return;
+      savedWorkspace = saved;
+      if (pelican) resetPelican();
+      setMessage(feedback, pelican ? "鹈鹕设置已保存。" : "生成时限已保存。仅影响新任务。");
+    } catch (error) {
+      if (signal.aborted) return;
+      savedWorkspace = null;
+      autoSaved.textContent = "保存未确认";
+      pelicanSave.disabled = true;
+      setMessage(feedback, `保存未确认：${error.message} 请重新打开设置核对。`, true);
+    } finally {
+      savingWorkspace = null;
+      if (!signal.aborted) {
+        autoEditor.disabled = totalTimeout.disabled = idleTimeout.disabled = !savedWorkspace;
+        timeoutSave.disabled = !savedWorkspace || sameTimeouts(timeoutDraft(), savedWorkspace.detection_timeouts);
+      }
+    }
+  }
+
+  byId("fp-settings").addEventListener("click", openDetectionSettings);
+  detectionSettingsOpen.addEventListener("click", openDetectionSettings);
+  byId("detection-timeout-close").addEventListener("click", () => detectionSettingsDialog.close());
+  detectionSettingsDialog.addEventListener("close", () => {
+    if (detectionSettingsDialog.open) return;
+    detectionRead.abort();
+    detectionSettingsOpener?.focus();
   });
+  for (const field of Object.values(pelicanFields)) {
+    field.addEventListener("input", previewPelican);
+    field.addEventListener("change", previewPelican);
+  }
+  for (const field of [totalTimeout, idleTimeout]) field.addEventListener("input", previewTimeouts);
+  autoReset.addEventListener("click", resetPelican);
+  pelicanForm.addEventListener("submit", saveWorkspaceSettings);
+  byId("pelican-timeout-form").addEventListener("submit", saveWorkspaceSettings);
   byId("route-endpoint-close").addEventListener("click", () => byId("route-endpoint-dialog").close());
   copyField("codex-config-copy", byId("codex-config-example"), "Codex 配置");
   copyField("codex-key-copy", keyValue, "客户端 Key");

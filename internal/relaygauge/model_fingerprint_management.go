@@ -14,16 +14,17 @@ import (
 
 type fingerprintManagementTarget struct {
 	fpState
-	LastStatus        string     `json:"last_status,omitempty"`
-	LastSource        string     `json:"last_source,omitempty"`
-	LastFinishedAt    *time.Time `json:"last_finished_at,omitempty"`
-	RunningRecoveryID int64      `json:"running_recovery_id,omitempty"`
-	Available         bool       `json:"available"`
-	Supported         bool       `json:"supported"`
-	TargetUsed        int        `json:"target_used"`
-	Reason            string     `json:"reason"`
-	OverrideUntil     string     `json:"override_until,omitempty"`
-	Judgment          string     `json:"judgment,omitempty"`
+	LastResult        json.RawMessage `json:"last_result,omitempty"`
+	LastStatus        string          `json:"last_status,omitempty"`
+	LastSource        string          `json:"last_source,omitempty"`
+	LastFinishedAt    *time.Time      `json:"last_finished_at,omitempty"`
+	RunningRecoveryID int64           `json:"running_recovery_id,omitempty"`
+	Available         bool            `json:"available"`
+	Supported         bool            `json:"supported"`
+	TargetUsed        int             `json:"target_used"`
+	Reason            string          `json:"reason"`
+	OverrideUntil     string          `json:"override_until,omitempty"`
+	Judgment          string          `json:"judgment,omitempty"`
 }
 type fingerprintManagement struct {
 	Policy        fingerprintPolicy             `json:"policy"`
@@ -133,7 +134,8 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
  FROM model_fingerprint_runs WHERE finished_at IS NOT NULL
  UNION ALL SELECT id,1 FROM model_fingerprint_runs WHERE status='running' AND initiator='recovery'
  ) SELECT r.station_id,r.group_id,r.model,r.id,r.status,IF(r.source_work_id IS NULL,r.initiator,'work'),r.finished_at,
- COALESCE(st.reason,r.error,''),COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.decision,'$.verdict')),''),'ignored')
+ COALESCE(st.reason,r.error,''),COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.decision,'$.verdict')),''),'ignored'),
+ `+fingerprintResultSummarySQL+`
  FROM latest l JOIN model_fingerprint_runs r ON r.id=l.id
  LEFT JOIN model_fingerprint_evidence e ON e.run_id=r.id
  LEFT JOIN model_fingerprint_stops st ON st.run_id=r.id WHERE l.pos=1`)
@@ -145,8 +147,9 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
 		var t detectionTarget
 		var id int64
 		var status, source, reason, verdict string
+		var result json.RawMessage
 		var finished *time.Time
-		if err := rows.Scan(&t.StationID, &t.GroupID, &t.Model, &id, &status, &source, &finished, &reason, &verdict); err != nil {
+		if err := rows.Scan(&t.StationID, &t.GroupID, &t.Model, &id, &status, &source, &finished, &reason, &verdict, &result); err != nil {
 			return err
 		}
 		row := targets[t]
@@ -156,6 +159,10 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
 		} else {
 			row.LastRunID, row.LastVerdict = id, verdict
 			row.LastStatus, row.LastSource, row.LastFinishedAt = fingerprintHistoryStatus(status, reason), source, finished
+			row.LastResult, err = summarizeFingerprintResult(result, t.Model, row.LastStatus)
+			if err != nil {
+				return err
+			}
 		}
 		targets[t] = row
 	}
@@ -192,12 +199,7 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 		if err != nil {
 			return err
 		}
-		view.PausedModels = []string{}
-		if !p.Enabled && quality.Policy == qualityStrict {
-			next := quality
-			next.FingerprintEnabled = true
-			view.PausedModels = newlyPausedModels(routes, quality, next)
-		}
+		view.PausedModels = fingerprintPausedModels(routes, quality)
 		for _, route := range routes {
 			for _, c := range route.Channels {
 				if c.StationID == 0 {
@@ -232,8 +234,112 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 	return view, err
 }
 
+type fingerprintAffectedTarget struct {
+	detectionTarget
+	AffectingRunID int64 `json:"affecting_run_id"`
+}
+
+type fingerprintSettingsTarget struct {
+	fingerprintAffectedTarget
+	Available bool `json:"available"`
+	Avoiding  bool `json:"avoiding"`
+}
+
+type fingerprintSettingsView struct {
+	Policy        fingerprintPolicy           `json:"policy"`
+	QualityPolicy string                      `json:"quality_policy"`
+	PausedModels  []string                    `json:"paused_models"`
+	Targets       []fingerprintSettingsTarget `json:"targets"`
+}
+
+func fingerprintPausedModels(routes []responsesRoute, current codexQualitySettings) []string {
+	if current.FingerprintEnabled || current.Policy != qualityStrict {
+		return []string{}
+	}
+	next := current
+	next.FingerprintEnabled = true
+	return newlyPausedModels(routes, current, next)
+}
+
+// The editor and the locked confirmation must use the same route snapshot rules.
+// Neither needs history, quota usage or per-question costs.
+func (s *store) fingerprintSwitchPreview(ctx context.Context, tx *sql.Tx, p fingerprintPolicy) (fingerprintSettingsView, error) {
+	view := fingerprintSettingsView{Policy: p, Targets: []fingerprintSettingsTarget{}}
+	quality, err := readCodexQuality(ctx, tx)
+	if err != nil {
+		return view, err
+	}
+	routes, err := s.savedQualityRoutes(ctx, tx)
+	if err != nil {
+		return view, err
+	}
+	view.QualityPolicy = quality.Policy
+	view.PausedModels = fingerprintPausedModels(routes, quality)
+	for _, route := range routes {
+		for _, c := range route.Channels {
+			if c.Status == "available" && c.FingerprintAvoiding {
+				id := detectionTarget{c.StationID, c.GroupID, route.Model}
+				view.Targets = append(view.Targets, fingerprintSettingsTarget{
+					fingerprintAffectedTarget: fingerprintAffectedTarget{id, c.FingerprintRunID}, Available: true, Avoiding: true,
+				})
+			}
+		}
+	}
+	return view, nil
+}
+
+type fingerprintPolicyChange struct {
+	Policy        fingerprintPolicy           `json:"policy"`
+	Confirmed     bool                        `json:"confirmed"`
+	Paused        []string                    `json:"paused_models"`
+	QualityPolicy string                      `json:"quality_policy"`
+	Affected      []fingerprintAffectedTarget `json:"affected_targets"`
+}
+
+func (s *store) checkFingerprintSwitch(ctx context.Context, tx *sql.Tx, current fingerprintPolicy, change fingerprintPolicyChange) error {
+	var paused []string
+	if change.Affected == nil { // Legacy confirmations only included the pause list.
+		var err error
+		paused, err = s.fingerprintRouteImpact(ctx, tx, change.Policy.Enabled)
+		if err != nil {
+			return err
+		}
+	} else {
+		view, err := s.fingerprintSwitchPreview(ctx, tx, current)
+		if err != nil {
+			return err
+		}
+		if view.QualityPolicy != change.QualityPolicy {
+			return validationError("全局质量策略已变化，请刷新后重新确认。")
+		}
+		paused = view.PausedModels
+		affected := make(map[fingerprintAffectedTarget]bool, len(view.Targets))
+		for _, target := range view.Targets {
+			affected[target.fingerprintAffectedTarget] = true
+		}
+		for _, target := range change.Affected {
+			if !affected[target] {
+				return validationError("避让组合已变化，请刷新后重新确认。")
+			}
+			delete(affected, target)
+		}
+		if len(affected) != 0 {
+			return validationError("避让组合已变化，请刷新后重新确认。")
+		}
+	}
+	if !slices.Equal(paused, change.Paused) {
+		return validationError("可能停转的模型已变化，请刷新后重新确认。")
+	}
+	return nil
+}
+
 func (s *store) saveFingerprintPolicy(next fingerprintPolicy, confirmed bool, paused []string) error {
-	if !confirmed {
+	return s.applyFingerprintPolicy(fingerprintPolicyChange{Policy: next, Confirmed: confirmed, Paused: paused})
+}
+
+func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
+	next := change.Policy
+	if !change.Confirmed {
 		return validationError("请确认自动检测费用及选路影响。")
 	}
 	if err := next.validate(); err != nil {
@@ -255,12 +361,8 @@ func (s *store) saveFingerprintPolicy(next fingerprintPolicy, confirmed bool, pa
 		}
 		next.Revision++
 		if p.Enabled != next.Enabled {
-			impact, err := s.fingerprintRouteImpact(ctx, tx, next.Enabled)
-			if err != nil {
+			if err := s.checkFingerprintSwitch(ctx, tx, p, change); err != nil {
 				return err
-			}
-			if !slices.Equal(impact, paused) {
-				return validationError("可能停转的模型已变化，请刷新后重新确认。")
 			}
 			cycle++
 		}
@@ -436,10 +538,23 @@ type fingerprintActionView struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func (h *benchmarkHandler) fingerprintManagement(w http.ResponseWriter, path string, data map[string]json.RawMessage) {
+func (h *benchmarkHandler) fingerprintManagement(w http.ResponseWriter, path string, data map[string]json.RawMessage, settingsOnly bool) {
 	s, ok := h.store.(*store)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "自动检测暂不可用。")
+		return
+	}
+	if settingsOnly {
+		var view fingerprintSettingsView
+		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			p, _, _, err := readFingerprintPolicy(ctx, tx)
+			if err != nil {
+				return err
+			}
+			view, err = s.fingerprintSwitchPreview(ctx, tx, p)
+			return err
+		})
+		writeStoreResult(w, 200, view, err)
 		return
 	}
 	if data != nil {
@@ -453,16 +568,12 @@ func (h *benchmarkHandler) fingerprintManagement(w http.ResponseWriter, path str
 			writeStoreResult(w, 200, map[string]bool{"saved": true}, err)
 			return
 		}
-		var in struct {
-			Policy    fingerprintPolicy `json:"policy"`
-			Paused    []string          `json:"paused_models"`
-			Confirmed bool              `json:"confirmed"`
-		}
-		if decodeFingerprintInput(data, &in) != nil {
+		var in fingerprintPolicyChange
+		if decodeFingerprintInput(data, &in) != nil || (data["quality_policy"] != nil || data["affected_targets"] != nil) && (in.QualityPolicy == "" || in.Affected == nil) {
 			writeError(w, 400, "检测策略参数无效。")
 			return
 		}
-		if err := s.saveFingerprintPolicy(in.Policy, in.Confirmed, in.Paused); err != nil {
+		if err := s.applyFingerprintPolicy(in); err != nil {
 			writeStoreResult(w, 400, nil, err)
 			return
 		}
