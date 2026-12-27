@@ -32,7 +32,7 @@ func TestModelCatalogCapabilities(t *testing.T) {
 	}
 	want := []string{"gpt-6.3-astra", "gpt-5.5", "gpt-6.2-sol"}
 	if len(catalog.Models) != len(want) {
-		t.Fatal(w.Body.String())
+		t.Fatalf("catalog models=%d, want %d", len(catalog.Models), len(want))
 	}
 	for i, m := range catalog.Models {
 		wantDefault := json.RawMessage(nil)
@@ -42,7 +42,7 @@ func TestModelCatalogCapabilities(t *testing.T) {
 			wantVerbosity = "medium"
 		}
 		if m.Slug != want[i] || m.Priority != i || string(m.Default) != string(wantDefault) || m.DefaultVerbosity != wantVerbosity || m.Levels == nil || m.Truncation.Mode != "tokens" || m.Truncation.Limit != 10000 {
-			t.Fatalf("unexpected metadata: %+v", m)
+			t.Fatalf("unexpected catalog metadata at index %d for %s", i, want[i])
 		}
 		wantWindow, wantMax := 272000, 272000
 		switch m.Slug {
@@ -78,8 +78,10 @@ func TestModelCatalogRejectsUnknownSlug(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	writeResponsesModels(w, []string{"gpt-6.3-astra", "gpt-6.3-astra-custom"}, "0.180.0", profileStable)
-	if w.Code != 503 || !strings.Contains(w.Body.String(), "model_catalog_metadata_missing") || !strings.Contains(w.Body.String(), "gpt-6.3-astra-custom") {
-		t.Fatalf("unknown model catalog response = %d %s", w.Code, w.Body)
+	missing := strings.Contains(w.Body.String(), "model_catalog_metadata_missing")
+	alias := strings.Contains(w.Body.String(), "gpt-6.3-astra-custom")
+	if w.Code != 503 || !missing || !alias {
+		t.Fatalf("unknown model catalog: status=%d missing=%t alias=%t", w.Code, missing, alias)
 	}
 }
 

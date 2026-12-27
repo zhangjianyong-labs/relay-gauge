@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,10 +82,7 @@ func checkAstraTools(t *testing.T, bin, version string) {
 				Output  json.RawMessage
 				Content []struct{ Type, Text, Detail string }
 			}
-			Tools []struct {
-				Name  string
-				Tools []struct{ Name string }
-			}
+			Tools []cliToolDeclaration
 		}
 		body, readErr := io.ReadAll(r.Body)
 		if readErr != nil || json.Unmarshal(body, &req) != nil || req.Model != model || r.URL.Path != "/v1/responses" {
@@ -126,6 +122,10 @@ func checkAstraTools(t *testing.T, bin, version string) {
 			reply("child-ok")
 			return
 		}
+		if !declaredEditingTools(t, req.Tools, true, false) || !declaredCollaboration(t, req.Tools) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		switch parent.Add(1) {
 		case 1:
 			patchCalls.Add(1)
@@ -144,36 +144,16 @@ func checkAstraTools(t *testing.T, bin, version string) {
 			finish("edit", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "edit", "input": `text(await tools.exec_command({cmd:"python3 -c 'from pathlib import Path; Path(\"result.txt\").write_text(\"patched\\n\"); print(\"BEGINMARK \" + \"evidence \" * 16000 + \" ENDMARK\")'"}))`})
 		case 2:
 			readCalls.Add(1)
-			editOutput := outputs["edit"]
-			if !strings.Contains(editOutput, "BEGINMARK") || !strings.Contains(editOutput, "ENDMARK") || strings.Count(editOutput, "evidence") == 0 || strings.Count(editOutput, "evidence") >= 40_000 {
-				t.Errorf("long tool output truncation head=%t tail=%t evidence-words=%d size=%d", strings.Contains(editOutput, "BEGINMARK"), strings.Contains(editOutput, "ENDMARK"), strings.Count(editOutput, "evidence"), len(editOutput))
-			}
+			checkAstraCommandTruncation(t, outputs["edit"])
 			finish("read", map[string]string{"type": "custom_tool_call", "name": "exec", "call_id": "read", "input": `text(await tools.exec_command({cmd:"cat result.txt"}))`})
 		case 3:
 			spawnCalls.Add(1)
 			if _, ok := outputs["read"]; !ok || !strings.Contains(outputs["read"], "patched") {
 				t.Error("missing patched file output")
 			}
-			var spawn, wait int
-			for _, tool := range req.Tools {
-				if tool.Name != "collaboration" {
-					continue
-				}
-				for _, nested := range tool.Tools {
-					switch nested.Name {
-					case "spawn_agent":
-						spawn++
-					case "wait_agent":
-						wait++
-					}
-				}
-			}
-			if spawn != 1 || wait != 1 {
-				t.Errorf("collaboration declarations: spawn=%d wait=%d", spawn, wait)
-			}
 			_, _ = io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"spawn","arguments":"{\"task_name\":\"check\",\"message\":\"fixture-worker\",\"fork_turns\":\"none\"}"}}`+"\n\n")
 		case 4:
-			if outputs["spawn"] != "" {
+			if outputs["spawn"] != "" || child.Load() != 0 {
 				t.Error("incomplete spawn call escaped RelayGauge and was executed before retry")
 			}
 			// The preceding spawn item was withheld because its Responses stream
@@ -182,14 +162,22 @@ func checkAstraTools(t *testing.T, bin, version string) {
 			spawnCalls.Add(1)
 			finish("spawn", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "spawn_agent", "call_id": "spawn", "arguments": `{"task_name":"check","message":"fixture-worker","fork_turns":"none"}`})
 		case 5:
-			if outputs["spawn"] == "" {
+			if !strings.Contains(outputs["spawn"], "/root/check") {
 				t.Error("parent continuation is missing the recovered spawn result")
 			}
 			waitCalls.Add(1)
 			finish("wait", map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait", "arguments": `{"timeout_ms":10000}`})
 		case 6:
-			if outputs["wait"] == "" || !bytes.Contains(body, []byte("child-ok")) {
-				t.Errorf("missing recovered child result: wait=%t child=%t", outputs["wait"] != "", bytes.Contains(body, []byte("child-ok")))
+			results := 0
+			for _, item := range req.Input {
+				for _, part := range item.Content {
+					if strings.Contains(part.Text, "child-ok") && strings.Contains(part.Text, "/root/check") {
+						results++
+					}
+				}
+			}
+			if outputs["wait"] == "" || results != 1 {
+				t.Errorf("recovered child: wait=%t matching results=%d", outputs["wait"] != "", results)
 			}
 			reply("parent-ok")
 		default:
@@ -237,13 +225,9 @@ func checkAstraTools(t *testing.T, bin, version string) {
 					}
 				}
 			}
-			for key, values := range recorder.Header() {
-				for _, value := range values {
-					w.Header().Add(key, value)
-				}
+			if err := writeCLIResponse(w, recorder, recorder.Body.Bytes()); err != nil {
+				t.Errorf("write tools catalog: %v", err)
 			}
-			w.WriteHeader(recorder.Code)
-			_, _ = w.Write(recorder.Body.Bytes())
 			return
 		}
 		proxy.ServeHTTP(&dropAfterSpawnToolItemWriter{ResponseWriter: w, dropped: &downstreamSpawnDrops}, r)
@@ -424,8 +408,15 @@ func (w *dropAfterSpawnToolItemWriter) Flush() {
 }
 
 func checkAstraConcurrentAgents(t *testing.T, bin string) {
+	checkConcurrentAgents(t, bin, cliEffortCase{
+		catalog: cliCatalogModel{Slug: "gpt-6.3-astra"}, profile: "experimental", effort: "high", want: "high",
+		agentArgs: []string{"--enable", "multi_agent_v2", "--subagents"},
+	})
+}
+
+func checkConcurrentAgents(t *testing.T, bin string, tc cliEffortCase) {
 	t.Helper()
-	const model = "gpt-6.3-astra"
+	model := tc.catalog.Slug
 	home := t.TempDir()
 	var parentRequests, childRequests, spawnCalls, waitCalls atomic.Int32
 	var startedChildren atomic.Int32
@@ -446,6 +437,24 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 		reply := func(value, id string) {
 			finish(map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": value}}}, id)
 		}
+		var request struct {
+			Tools     []cliToolDeclaration
+			Model     string
+			Reasoning struct{ Effort string }
+			Input     []struct {
+				Content []struct{ Text string }
+				CallID  string          `json:"call_id"`
+				Output  json.RawMessage `json:"output"`
+			} `json:"input"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Errorf("decode concurrent agent request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if request.Model != model || request.Reasoning.Effort != tc.want {
+			t.Errorf("unexpected parent/child model or effort, want %s/%s", model, tc.want)
+		}
 		if r.Header.Get("X-OpenAI-Subagent") != "" {
 			childRequests.Add(1)
 			if startedChildren.Add(1) == 2 {
@@ -460,6 +469,9 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 				reply("child-timeout", "child-timeout")
 				return
 			}
+			if bytes.Contains(body, []byte("fixture-child-one")) == bytes.Contains(body, []byte("fixture-child-two")) {
+				t.Error("missing or ambiguous child task")
+			}
 			name := "child-one"
 			if bytes.Contains(body, []byte("fixture-child-two")) {
 				name = "child-two"
@@ -467,21 +479,12 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 			reply(name+"-result", name)
 			return
 		}
-		parentRequests.Add(1)
-		outputs := map[string]string{}
-		var request struct {
-			Input []struct {
-				Type   string          `json:"type"`
-				CallID string          `json:"call_id"`
-				Output json.RawMessage `json:"output"`
-				Name   string          `json:"name"`
-			} `json:"input"`
-		}
-		if err := json.Unmarshal(body, &request); err != nil {
-			t.Errorf("decode parent request: %v", err)
+		if !declaredCollaboration(t, request.Tools) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		parentRequests.Add(1)
+		outputs := map[string]string{}
 		for _, item := range request.Input {
 			if item.Output != nil {
 				outputs[item.CallID] = string(item.Output)
@@ -501,8 +504,26 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 			waitCalls.Add(1)
 			finish(map[string]string{"type": "function_call", "namespace": "collaboration", "name": "wait_agent", "call_id": "wait-two", "arguments": `{"timeout_ms":10000}`}, "wait-two")
 		default:
-			if !bytes.Contains(body, []byte("child-one-result")) || !bytes.Contains(body, []byte("child-two-result")) {
-				t.Errorf("parent request did not preserve both child results: child-one=%t child-two=%t", bytes.Contains(body, []byte("child-one-result")), bytes.Contains(body, []byte("child-two-result")))
+			// V2 delivers each child result in a separate message. Wait order is
+			// nondeterministic; verify the task and result together, not body-wide.
+			for _, task := range []string{"one", "two"} {
+				matches := 0
+				if !strings.Contains(outputs["spawn-"+task], "/root/"+task) {
+					t.Errorf("unexpected spawn result for task %s", task)
+				}
+				for _, item := range request.Input {
+					for _, part := range item.Content {
+						if strings.Contains(part.Text, "child-"+task+"-result") {
+							matches++
+							if !strings.Contains(part.Text, "/root/"+task) {
+								t.Errorf("result attributed to wrong task: %s", task)
+							}
+						}
+					}
+				}
+				if matches != 1 {
+					t.Errorf("task %s returned %d results, want one", task, matches)
+				}
 			}
 			reply("merged-two-child-results", "final")
 		}
@@ -511,19 +532,26 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 	proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
 		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
 	}, upstream.Client().Transport)
-	proxy.SetCapabilityProfile("experimental")
+	proxy.SetCapabilityProfile(tc.profile)
 	server := httptest.NewServer(proxy)
 	defer server.Close()
-	cfg := fmt.Sprintf("model = %q\nmodel_provider = \"fixture\"\nmodel_reasoning_effort = \"high\"\nmodel_verbosity = \"medium\"\n[model_providers.fixture]\nname = \"Fixture\"\nbase_url = %q\nmodel_catalog_url = %q\nenv_key = \"FIXTURE_KEY\"\nwire_api = \"responses\"\n[analytics]\nenabled = false\n", model, server.URL+"/v1", server.URL+"/v1/models")
+	cfg := fmt.Sprintf("model = %q\nmodel_provider = \"fixture\"\nmodel_reasoning_effort = %q\nmodel_verbosity = \"medium\"\n[model_providers.fixture]\nname = \"Fixture\"\nbase_url = %q\nmodel_catalog_url = %q\nenv_key = \"FIXTURE_KEY\"\nwire_api = \"responses\"\n[analytics]\nenabled = false\n", model, tc.effort, server.URL+"/v1", server.URL+"/v1/models")
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run two independent child tasks concurrently and merge both results")
+	args := []string{"exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "workspace-write"}
+	args = append(args, tc.agentArgs...)
+	cmd := astraFixtureCommand(ctx, bin, home, append(args, "run two independent child tasks concurrently and merge both results")...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("Codex CLI did not complete concurrent child recovery: %v\noutput: %s", err, output)
+		t.Fatalf("Codex CLI did not complete concurrent child tasks: %v", err)
+	}
+	if tc.catalog.Levels != nil {
+		if err := verifyCLICatalog(home, tc.catalog); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if !bytes.Contains(output, []byte("merged-two-child-results")) || parentRequests.Load() != 5 || childRequests.Load() != 2 || spawnCalls.Load() != 2 || waitCalls.Load() != 2 || startedChildren.Load() != 2 {
 		t.Fatalf("concurrent agent result = %t parent=%d child=%d spawn=%d wait=%d active_children=%d", bytes.Contains(output, []byte("merged-two-child-results")), parentRequests.Load(), childRequests.Load(), spawnCalls.Load(), waitCalls.Load(), startedChildren.Load())
@@ -533,13 +561,16 @@ func checkAstraConcurrentAgents(t *testing.T, bin string) {
 // Force Codex's configured compaction threshold with synthetic usage and verify
 // that the next request carries a compacted context below its pre-compaction size.
 func checkAstraContextCompaction(t *testing.T, bin string) {
+	t.Run("default", func(t *testing.T) { runAstraCompaction(t, bin, 0, 32) })               // 240000 -> 248000 crosses 244800.
+	t.Run("client_override", func(t *testing.T) { runAstraCompaction(t, bin, 100_000, 14) }) // 96000 -> 104000.
+}
+
+func runAstraCompaction(t *testing.T, bin string, override, expected int) {
 	t.Helper()
 	const model = "gpt-6.3-astra"
-	var calls atomic.Int32
-	var requestSizes []int
-	var compactionObserved atomic.Bool
-	var compactionRequest atomic.Int32
-	var evidenceMarkersRetained atomic.Bool
+	var mu sync.Mutex
+	var calls, before, after int
+	var retained bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil || r.URL.Path != "/v1/responses" {
@@ -548,6 +579,7 @@ func checkAstraContextCompaction(t *testing.T, bin string) {
 			return
 		}
 		var req struct {
+			astraToolRequest
 			Model string
 		}
 		if err := json.Unmarshal(body, &req); err != nil || req.Model != model {
@@ -555,12 +587,28 @@ func checkAstraContextCompaction(t *testing.T, bin string) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		n := calls.Add(1)
-		requestSizes = append(requestSizes, len(body))
-		if n > 1 && requestSizes[n-1] < requestSizes[n-2] {
-			compactionRequest.CompareAndSwap(0, n)
-			compactionObserved.Store(true)
-			evidenceMarkersRetained.Store(bytes.Contains(body, []byte("COMPACT_HEAD")) && bytes.Contains(body, []byte("TAILMARK")))
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		n := calls
+		if n < expected {
+			if len(body) <= before {
+				t.Errorf("request %d shrank before threshold: %d -> %d bytes", n, before, len(body))
+			}
+			before = len(body)
+			if n == expected-1 {
+				text := req.toolText(t, fmt.Sprintf("large-%d", n-1), "custom_tool_call")
+				if !strings.Contains(text, "COMPACT_HEAD") || !strings.Contains(text, "TAILMARK") {
+					t.Error("missing pre-compaction tool evidence")
+				}
+			}
+		} else {
+			after = len(body)
+			for _, item := range req.Input {
+				if bytes.Contains(item.Output, []byte("COMPACT_HEAD")) && bytes.Contains(item.Output, []byte("TAILMARK")) {
+					retained = true
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		finish := func(item any, id string) {
@@ -570,9 +618,9 @@ func checkAstraContextCompaction(t *testing.T, bin string) {
 			inputTokens := n * 8_000
 			fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":%d,\"output_tokens\":5,\"total_tokens\":%d}}}\n\n", encoded, id, inputTokens, inputTokens+5)
 		}
-		if n <= 31 {
+		if n < expected {
 			marker := "COMPACT_HEAD"
-			if n == 31 {
+			if n == expected-1 {
 				marker = "TAILMARK"
 			}
 			command := fmt.Sprintf(`text(%q + " " + "evidence ".repeat(8000) + " TAILMARK")`, marker)
@@ -604,35 +652,26 @@ stream_max_retries = 0
 [analytics]
 enabled = false
 `, model, server.URL+"/v1", server.URL+"/v1/models")
+	if override != 0 {
+		cfg = fmt.Sprintf("model_auto_compact_token_limit = %d\n", override) + cfg
+	}
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Run the synthetic tasks and retain the literal boundary markers returned by tools across context compaction. Complete the protocol check.")
-	out, err := cmd.CombinedOutput()
-	if err != nil || calls.Load() != 32 || !bytes.Contains(out, []byte("compact-ok")) {
-		t.Fatalf("compaction scenario failed: err=%v requests=%d", err, calls.Load())
+	out, err := cmd.Output()
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || calls != expected || !bytes.Contains(out, []byte("compact-ok")) {
+		t.Fatalf("compaction scenario failed: err=%v requests=%d want=%d", err, calls, expected)
 	}
-	maxSize, minSize := 0, int(^uint(0)>>1)
-	for _, size := range requestSizes {
-		if size > maxSize {
-			maxSize = size
-		}
-		if size < minSize {
-			minSize = size
-		}
+	checkAstraLimitCache(t, home, 20_000, true)
+	if before < 60_000 || after >= before {
+		t.Fatalf("request %d did not shrink across usage threshold: %d -> %d bytes", calls, before, after)
 	}
-	if maxSize < 60_000 || minSize >= maxSize {
-		t.Fatalf("compaction did not reduce the synthetic context: largest=%d smallest=%d", maxSize, minSize)
-	}
-	if !compactionObserved.Load() {
-		t.Fatal("no context compaction was observed in the synthetic request sequence")
-	}
-	if at := compactionRequest.Load(); at != 32 {
-		t.Fatalf("context compaction request = %d, want 32 after reported usage crosses 244800 tokens from 240000 to 248000", at)
-	}
-	t.Logf("context compaction crossed the advertised 244800-token default between 240000 and 248000 reported input tokens; request bytes reduced from %d to %d, head/tail evidence markers retained=%t", maxSize, minSize, evidenceMarkersRetained.Load())
+	t.Logf("client override=%d input tokens=%d -> %d request=%d bytes=%d -> %d original tool head/tail retained=%t", override, (expected-2)*8000, (expected-1)*8000, calls, before, after, retained)
 }
 
 // Verify the configured retry limits against failures observed at the fixture boundary.
@@ -706,16 +745,20 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 	const model = "gpt-6.3-astra"
 	const callID = "once"
 	const toolCommand = `text(await tools.exec_command({cmd:"printf x >> side-effect-count.txt"}))`
+	home := t.TempDir()
+	counter := filepath.Join(home, "side-effect-count.txt")
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
-			Input []struct {
-				Type   string `json:"type"`
-				CallID string `json:"call_id"`
-			} `json:"input"`
+			Tools []cliToolDeclaration
+			Input []cliEditInput
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Errorf("decode synthetic request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !declaredEditingTools(t, request.Tools, true, false) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -726,8 +769,17 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 		case 1:
 			_, _ = io.WriteString(w, toolItem)
 		case 2:
+			if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+				t.Error("command executed before retry")
+			}
+			for _, item := range request.Input {
+				if item.CallID == callID {
+					t.Error("partial command reached retry input")
+				}
+			}
 			_, _ = io.WriteString(w, toolItem+"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"tool\",\"usage\":{\"input_tokens\":20,\"output_tokens\":2,\"total_tokens\":22}}}\n\n")
 		default:
+			editResult(t, request.Input, callID, true)
 			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"retry-safe\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"done\",\"usage\":{\"input_tokens\":25,\"output_tokens\":2,\"total_tokens\":27}}}\n\n")
 		}
 	}))
@@ -738,7 +790,6 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 	proxy.SetCapabilityProfile("experimental")
 	server := httptest.NewServer(proxy)
 	defer server.Close()
-	home := t.TempDir()
 	cfg := fmt.Sprintf("model = %q\nmodel_provider = \"fixture\"\nmodel_reasoning_effort = \"high\"\nmodel_verbosity = \"medium\"\n[model_providers.fixture]\nname = \"Fixture\"\nbase_url = %q\nmodel_catalog_url = %q\nenv_key = \"FIXTURE_KEY\"\nwire_api = \"responses\"\n[analytics]\nenabled = false\n", model, server.URL+"/v1", server.URL+"/v1/models")
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
@@ -748,20 +799,20 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--enable", "multi_agent_v2", "--subagents", "--skip-git-repo-check", "--sandbox", "workspace-write", "run the synthetic task")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("Codex CLI did not complete the recovered tool task: %v\noutput: %s", err, output)
+		t.Fatalf("Codex CLI did not complete the recovered tool task: %v", err)
 	}
 	if got := requests.Load(); got != 3 {
 		t.Fatalf("upstream request count = %d, want 3 (interrupted turn, recovered tool turn, final answer)", got)
 	}
 	if !bytes.Contains(output, []byte("retry-safe")) {
-		t.Fatalf("CLI output does not contain the expected final answer: %s", output)
+		t.Fatal("CLI output does not contain the expected final answer")
 	}
-	count, err := os.ReadFile(filepath.Join(home, "side-effect-count.txt"))
+	count, err := os.ReadFile(counter)
 	if err != nil {
 		t.Fatalf("read side-effect counter: %v", err)
 	}
 	if string(count) != "x" {
-		t.Fatalf("side-effect execution count = %q, want exactly one execution", count)
+		t.Fatalf("side-effect execution count = %d, want exactly one execution", len(count))
 	}
 }
 
@@ -769,24 +820,35 @@ func TestAstraToolStreamRecoveryDoesNotRepeatSideEffect(t *testing.T) {
 // while preserving the MCP tool round trip.
 func checkAstraMCPMatrix(t *testing.T, bin string) {
 	t.Helper()
+	version, err := codexFixtureCommand(t.Context(), bin, t.TempDir(), "--version").Output()
+	if err != nil {
+		t.Fatal("read CLI version for MCP effort expectations")
+	}
+	versionNumber := codexCLIVersionNumber(strings.TrimSpace(string(version)))
 	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra"} {
 		for _, verbosity := range []string{"low", "medium", "high"} {
 			effort, verbosity := effort, verbosity
 			t.Run(effort+"_"+verbosity, func(t *testing.T) {
 				t.Parallel()
-				checkAstraMCP(t, bin, effort, verbosity)
+				checkAstraMCP(t, bin, t.TempDir(), astraMCPCase{versionNumber: versionNumber, effort: effort, verbosity: verbosity})
 			})
 		}
 	}
 }
 
+type astraMCPCase struct {
+	versionNumber              string
+	profile, effort, verbosity string
+	compareCommand             bool
+}
+
 // Verify an explicitly configured local MCP server participates in the full
 // Codex -> RelayGauge -> synthetic upstream tool round trip.
-func checkAstraMCP(t *testing.T, bin, effort, verbosity string) {
+func checkAstraMCP(t *testing.T, bin, home string, tc astraMCPCase) astraToolSizes {
 	t.Helper()
 	const model = "gpt-6.3-astra"
-	home := t.TempDir()
-	callCountPath := filepath.Join(home, "mcp-call-count.txt")
+	effort, verbosity := tc.effort, tc.verbosity
+	callCountPath := filepath.Join(t.TempDir(), "mcp-call-count.txt")
 	mcpServer := `import json, sys
 call_count_path = sys.argv[1]
 call_count = 0
@@ -802,9 +864,10 @@ for line in sys.stdin:
         result = {"tools": [{"name": "probe", "description": "Return the synthetic MCP marker", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}]}
     elif method == "tools/call":
         call_count += 1
-        with open(call_count_path, "w", encoding="utf-8") as count_file:
-            count_file.write(str(call_count))
-        result = {"content": [{"type": "text", "text": "mcp-fixture-result-call-" + str(call_count) + " BEGINMCP " + "evidence " * 30000 + " ENDMCP"}]}
+        text = "mcp-fixture-result-call-" + str(call_count) + " BEGINMCP " + "evidence " * 30000 + " ENDMCP"
+        with open(call_count_path, "a", encoding="utf-8") as count_file:
+            print(call_count, len(text.encode()), text.count("evidence"), file=count_file)
+        result = {"content": [{"type": "text", "text": text}]}
     elif method == "ping":
         result = {}
     else:
@@ -816,33 +879,18 @@ for line in sys.stdin:
 	if err := os.WriteFile(serverPath, []byte(mcpServer), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var calls atomic.Int32
-	var sawTool, sawResult atomic.Bool
-	var mcpResults atomic.Int32
-	var truncatedMCPResultWords atomic.Int32
-	var observedTools, observedOutputs atomic.Value
-	observedTools.Store("")
-	observedOutputs.Store("")
+	var calls int
+	var mu sync.Mutex
+	var callType string
+	var sizes astraToolSizes
 	var firstEventLatency, firstTextLatency, maxIdleGap time.Duration
 	var started time.Time
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Errorf("read MCP fixture request: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
+		mu.Lock()
+		defer mu.Unlock()
 		var req struct {
-			Input []struct {
-				Type   string          `json:"type"`
-				Name   string          `json:"name"`
-				CallID string          `json:"call_id"`
-				Output json.RawMessage `json:"output"`
-			} `json:"input"`
-			Tools []struct {
-				Name  string
-				Tools []struct{ Name string }
-			} `json:"tools"`
+			astraToolRequest
+			Model     string
 			Reasoning struct {
 				Effort *string `json:"effort"`
 			} `json:"reasoning"`
@@ -850,14 +898,16 @@ for line in sys.stdin:
 				Verbosity *string `json:"verbosity"`
 			} `json:"text"`
 		}
-		if err := json.Unmarshal(body, &req); err != nil || r.URL.Path != "/v1/responses" {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != model || r.URL.Path != "/v1/responses" {
 			t.Errorf("decode MCP fixture request: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		wantEffort := effort
-		if effort == "xhigh" || effort == "max" || effort == "ultra" {
-			wantEffort = "high"
+		if tc.versionNumber != "0.180.0" && (effort == "xhigh" || effort == "max" || effort == "ultra") {
+			wantEffort = "high" // Legacy two-level Astra catalog.
+		} else if effort == "ultra" {
+			wantEffort = "xhigh"
 		} else if effort == "persistent" {
 			wantEffort = "disabled"
 		}
@@ -868,7 +918,11 @@ for line in sys.stdin:
 			}
 			t.Errorf("MCP matrix reasoning = %q, want %q", gotEffort, wantEffort)
 		}
-		if req.Text.Verbosity == nil || *req.Text.Verbosity != verbosity {
+		if tc.profile == "compatible" {
+			if req.Text.Verbosity != nil {
+				t.Error("unexpected compatible verbosity")
+			}
+		} else if req.Text.Verbosity == nil || *req.Text.Verbosity != verbosity {
 			t.Errorf("MCP matrix verbosity = %v, want %q", req.Text.Verbosity, verbosity)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -894,55 +948,73 @@ for line in sys.stdin:
 			}
 			fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"usage\":{\"input_tokens\":20,\"output_tokens\":2,\"total_tokens\":22}}}\n\n", id)
 		}
-		if calls.Add(1) == 1 {
-			var names []string
-			for _, tool := range req.Tools {
-				names = append(names, tool.Name)
-				for _, nested := range tool.Tools {
-					names = append(names, tool.Name+"."+nested.Name)
-					if strings.Contains(tool.Name, "fixture") && nested.Name == "probe" {
-						sawTool.Store(true)
-					}
-				}
+		calls++
+		switch calls {
+		case 1:
+			call := req.mcpProbe(t)
+			if call == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			observedTools.Store(strings.Join(names, ","))
-			finish(map[string]string{"type": "function_call", "namespace": "mcp__fixture", "name": "probe", "call_id": "mcp-probe", "arguments": "{}"}, "mcp-probe")
+			callType = call["type"]
+			sizes.nested = callType == "custom_tool_call"
+			finish(call, "mcp-probe")
 			return
-		}
-		var outputValues []string
-		for _, item := range req.Input {
-			if item.Output != nil {
-				outputValues = append(outputValues, string(item.Output))
+		case 2:
+			text := req.toolText(t, "mcp-probe", callType)
+			sizes.mcpBytes, sizes.mcpWords = len(text), strings.Count(text, "evidence")
+			head := strings.Contains(text, "mcp-fixture-result-call-1 BEGINMCP") && strings.Count(text, "mcp-fixture-result-call-") == 1
+			tail := strings.HasSuffix(text, "ENDMCP")
+			markers := strings.Count(text, "tokens truncated")
+			if !head || !tail || markers != 1 || strings.Contains(text, "BEGINMARK") {
+				t.Errorf("MCP result: head=%t tail=%t truncation markers=%d", head, tail, markers)
 			}
-			if item.CallID == "mcp-probe" && item.Output != nil && strings.Contains(string(item.Output), "mcp-fixture-result") {
-				mcpResults.Add(1)
-				if strings.Contains(string(item.Output), "mcp-fixture-result-call-1") && !strings.Contains(string(item.Output), "mcp-fixture-result-call-2") {
-					words := strings.Count(string(item.Output), "evidence")
-					truncatedMCPResultWords.Store(int32(words))
-					sawResult.Store(strings.Contains(string(item.Output), "BEGINMCP") && strings.Contains(string(item.Output), "ENDMCP") && words > 0 && words < 30_000)
+			if tc.compareCommand {
+				command := req.limitedCommand(t, sizes.nested)
+				if command == nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
 				}
+				finish(command, "limited-command")
+				return
 			}
+		case 3:
+			command := req.toolText(t, "limited-command", callType)
+			sizes.commandWords = checkAstraCommandTruncation(t, command)
+			t.Logf("%s command: returned-bytes=%d evidence-words=%d", tc.profile, len(command), sizes.commandWords)
 		}
-		observedOutputs.Store(strings.Join(outputValues, "|"))
 		finish(map[string]any{"type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": "mcp-closed"}}}, "mcp-done")
 	}))
 	defer upstream.Close()
 	proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
 		return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
 	}, upstream.Client().Transport)
-	server := httptest.NewServer(proxy)
+	proxy.SetCapabilityProfile(tc.profile)
+	var catalogs atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			catalogs.Add(1)
+			if tc.compareCommand && r.URL.Query().Get("client_version") != "0.180.0" {
+				t.Error("unexpected client version for truncation control")
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
 	defer server.Close()
 	cfg := fmt.Sprintf(`model = %q
 model_provider = "fixture"
 model_reasoning_effort = %q
 model_verbosity = %q
 approval_policy = "never"
+web_search = "disabled"
 [model_providers.fixture]
 name = "Fixture"
 base_url = %q
 model_catalog_url = %q
 env_key = "FIXTURE_KEY"
 wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
 [mcp_servers.fixture]
 command = "python3"
 args = [%q, %q]
@@ -956,22 +1028,37 @@ enabled = false
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "Use the configured fixture MCP probe, then report its result.")
+	mu.Lock()
 	started = time.Now()
-	out, err := cmd.CombinedOutput()
+	mu.Unlock()
+	out, err := cmd.Output()
+	mu.Lock()
+	defer mu.Unlock()
 	if err != nil {
-		t.Fatalf("MCP acceptance command failed: %v; output: %s", err, out)
+		t.Fatalf("MCP acceptance command failed: %v", err)
 	}
 	fullDuration := time.Since(started)
 	countBytes, err := os.ReadFile(callCountPath)
 	if err != nil {
 		t.Fatalf("read synthetic MCP execution count: %v", err)
 	}
-	mcpExecutions, err := strconv.Atoi(strings.TrimSpace(string(countBytes)))
-	if err != nil {
-		t.Fatalf("parse synthetic MCP execution count: %v", err)
+	var sequence, generatedBytes, generatedWords int
+	executions := bytes.Count(countBytes, []byte("\n"))
+	_, err = fmt.Sscan(string(countBytes), &sequence, &generatedBytes, &generatedWords)
+	if err != nil || executions != 1 || sequence != 1 || generatedBytes != 270_042 || generatedWords != 30_000 {
+		t.Fatalf("MCP generation: executions=%d sequence=%d bytes=%d words=%d", executions, sequence, generatedBytes, generatedWords)
 	}
-	if calls.Load() != 2 || !sawTool.Load() || !sawResult.Load() || mcpResults.Load() != 1 || mcpExecutions != 1 || truncatedMCPResultWords.Load() >= 30_000 || truncatedMCPResultWords.Load() == 0 || !bytes.Contains(out, []byte("mcp-closed")) {
-		t.Fatalf("MCP round trip incomplete: responses=%d tool-advertised=%t result-returned-once=%t mcp-executions=%d truncated-result-words=%d final=%t tools=%v outputs=%v", calls.Load(), sawTool.Load(), sawResult.Load(), mcpExecutions, truncatedMCPResultWords.Load(), bytes.Contains(out, []byte("mcp-closed")), observedTools.Load(), observedOutputs.Load())
+	if sizes.mcpWords == 0 || sizes.mcpWords >= generatedWords || sizes.mcpBytes >= generatedBytes {
+		t.Fatalf("MCP truncation: bytes=%d/%d words=%d/%d", sizes.mcpBytes, generatedBytes, sizes.mcpWords, generatedWords)
 	}
-	t.Logf("synthetic MCP metrics: upstream-first-event-flushed=%s upstream-first-text-event-flushed=%s full-cli-duration=%s max-between-event-idle=%s responses=%d mcp-results-returned=%d mcp-executions=%d truncated-result-words=%d", firstEventLatency, firstTextLatency, fullDuration, maxIdleGap, calls.Load(), mcpResults.Load(), mcpExecutions, truncatedMCPResultWords.Load())
+	wantCalls := 2
+	if tc.compareCommand {
+		wantCalls = 3
+	}
+	if catalogs.Load() != 1 || calls != wantCalls || !bytes.Contains(out, []byte("mcp-closed")) {
+		t.Fatalf("MCP round trip incomplete: catalogs=%d responses=%d final=%t", catalogs.Load(), calls, bytes.Contains(out, []byte("mcp-closed")))
+	}
+	t.Logf("synthetic MCP metrics: upstream-first-event-flushed=%s upstream-first-text-event-flushed=%s full-cli-duration=%s max-between-event-idle=%s responses=%d mcp-executions=%d nested=%t generated-bytes=%d returned-bytes=%d evidence-words=%d",
+		firstEventLatency, firstTextLatency, fullDuration, maxIdleGap, calls, executions, sizes.nested, generatedBytes, sizes.mcpBytes, sizes.mcpWords)
+	return sizes
 }

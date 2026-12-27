@@ -2612,6 +2612,16 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(selected["go_regex"], [run_tests.FILTERS["billing"]])
         self.assertTrue(selected["needs_mysql"])
 
+    def test_embedded_catalog_selects_responses_with_or_without_generator(self):
+        for snapshot in ("models.json", "astra.json"):
+            for scripts in ([], ["scripts/codex-catalog.py"]):
+                with self.subTest(snapshot=snapshot, scripts=scripts):
+                    selected = self.select(f"internal/responses/catalog/{snapshot}", *scripts)
+                    self.assertTrue(selected["go"])
+                    self.assertEqual(selected["go_packages"], {"./internal/responses"})
+                    self.assertFalse(selected["needs_mysql"])
+                    self.assertFalse(selected["go_regex"])
+
     def test_standalone_go_package_change_runs_that_package(self):
         selected = self.select("internal/responses/proxy.go")
         self.assertEqual(selected["go_packages"], {"./internal/responses"})

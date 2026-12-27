@@ -17,7 +17,18 @@ var astra struct {
 	Fields   map[string]any
 }
 
+//go:embed catalog/models.json
+var codexCatalogJSON []byte
+
+var codexCatalog struct {
+	Version string
+	Models  map[string]map[string]any
+}
+
 func init() {
+	if err := json.Unmarshal(codexCatalogJSON, &codexCatalog); err != nil {
+		panic(err)
+	}
 	if err := json.Unmarshal(astraJSON, &astra); err != nil {
 		panic(err)
 	}
@@ -64,11 +75,16 @@ func contextCapabilityFor(model string) (contextCapabilityDiagnostic, bool) {
 }
 
 func toolOutputTruncationLimit(model, version string, profile capabilityProfile) int {
-	const auditedLimit = 10_000
-	if model == "gpt-6.3-astra" && profile == profileExperimental && slices.Contains(astra.Versions, version) {
-		return 20_000
+	// All pinned models use 10000 tokens, also the compatibility default.
+	// Adding an Astra client to the metadata snapshot does not by itself
+	// approve the larger experimental output budget.
+	if profile == profileExperimental && model == "gpt-6.3-astra" && slices.Contains(astra.Versions, version) {
+		switch version {
+		case "0.179.0", "0.180.0":
+			return 20_000
+		}
 	}
-	return auditedLimit
+	return 10_000
 }
 
 var codexModelContexts = map[string]codexModelContext{
@@ -107,7 +123,6 @@ func modelCatalogEntry(model string, priority int, version string, profile capab
 		"base_instructions": "",
 		"support_verbosity": false, "supports_reasoning_summary_parameter": false,
 		"context_window": context.contextWindow, "max_context_window": context.maxContextWindow,
-		"truncation_policy":            map[string]any{"mode": "tokens", "limit": toolOutputTruncationLimit(model, version, profile)},
 		"experimental_supported_tools": []string{},
 	}
 	// Advertise only profile-approved request options for the exact model slug.
@@ -119,10 +134,55 @@ func modelCatalogEntry(model string, priority int, version string, profile capab
 		entry["support_verbosity"] = true
 		entry["default_verbosity"] = "medium"
 		entry["default_reasoning_level"] = "high"
-		if profile == profileExperimental && slices.Contains(astra.Versions, version) {
+		// Keep the legacy experiment, except messages for the unlisted Persistent mode.
+		if profile == profileExperimental && version == "0.179.0" && slices.Contains(astra.Versions, version) {
 			maps.Copy(entry, astra.Fields)
+			messages := maps.Clone(astra.Fields["model_messages"].(map[string]any))
+			delete(messages, "persistent_instructions")
+			delete(messages, "persistent_turn_budget")
+			entry["model_messages"] = messages
 		}
+	}
+	// Updating the source tag alone does not approve a new client runtime.
+	if version == "0.180.0" && version == codexCatalog.Version && profile != profileCompatible {
+		applyCatalogCapabilities(entry, codexCatalog.Models[model], model)
 	}
 	entry["truncation_policy"] = map[string]any{"mode": "tokens", "limit": toolOutputTruncationLimit(model, version, profile)}
 	return entry, true
+}
+
+// Snapshot fields are read-only. Review each group independently before publishing it.
+func applyCatalogCapabilities(entry, fields map[string]any, model string) {
+	displayReviews[model].apply(entry, fields)
+	copyCatalogFields(entry, fields, "supported_reasoning_levels", "default_reasoning_level",
+		"multi_agent_version", "multi_agent_reasoning_effort")
+	applyToolCapabilities(entry, fields, model)
+	applyPersistentCapabilities(entry, fields, model)
+}
+
+func applyPersistentCapabilities(entry, fields map[string]any, model string) {
+	if model != "gpt-6.3-astra" {
+		return
+	}
+	copyCatalogMessages(entry, fields, "persistent_instructions", "persistent_turn_budget")
+}
+
+// Merge only reviewed message keys, without mutating shared snapshots or other groups.
+func copyCatalogMessages(entry, fields map[string]any, keys ...string) {
+	existing, _ := entry["model_messages"].(map[string]any)
+	messages := maps.Clone(existing)
+	if messages == nil {
+		messages = make(map[string]any)
+	}
+	reviewed, _ := fields["model_messages"].(map[string]any)
+	copyCatalogFields(messages, reviewed, keys...)
+	entry["model_messages"] = messages
+}
+
+func copyCatalogFields(entry, fields map[string]any, keys ...string) {
+	for _, key := range keys {
+		if value, ok := fields[key]; ok {
+			entry[key] = value
+		}
+	}
 }

@@ -631,3 +631,95 @@ func waitCapture(t *testing.T, done <-chan struct{}) {
 type readerFunc func([]byte) (int, error)
 
 func (fn readerFunc) Read(p []byte) (int, error) { return fn(p) }
+
+func TestResponsesImageCapabilityRejection(t *testing.T) {
+	const input = `{"model":"gpt-5.5","input":[{"content":[{"type":"input_text"},{"type":"input_image","detail":"original"}]}]}`
+	for _, tc := range []struct {
+		param    string
+		status   int
+		rejected bool
+	}{
+		{"detail", 422, true},
+		{"input_image.detail", 422, true},
+		{"input[0].content[1].detail", 400, true},
+		{"input.0.content.1.detail", 422, true},
+		{"input[0].content[0].detail", 422, false},
+		{"input[0].content[1].image_url", 400, false},
+		{"input[0].content[1].detail", 429, false},
+	} {
+		reply := `{"error":{"param":"` + tc.param + `","message":"fixture-only"},"usage":{"output_tokens":12}}`
+		w := httptest.NewRecorder()
+		reads := 0
+		h := captureProxy(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			body := readerFunc(func(p []byte) (int, error) {
+				reads++
+				if tc.status == 429 && !w.Flushed {
+					t.Error("unrelated HTTP error waited for upstream body")
+				}
+				return copy(p, reply), io.EOF
+			})
+			return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(body)}, nil
+		}))
+		var record responses.RequestRecord
+		h.SetRecorder(func(update responses.RequestRecord) error { record = update; return nil })
+		h.ServeHTTP(w, responsesRequest(t.Context(), input))
+		wantCode := "upstream_error"
+		if tc.rejected {
+			wantCode = "upstream_capability_rejected"
+		}
+		var response struct{ Error struct{ Code string } }
+		if reads != 1 || record.ReceivedBytes != int64(len(reply)) || w.Code != tc.status ||
+			strings.Contains(w.Body.String(), "fixture-only") || strings.Contains(record.Error, "fixture-only") ||
+			json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Error.Code != wantCode {
+			t.Errorf("%s: HTTP %d, reads=%d, want rejection=%t with sanitized error", tc.param, w.Code, reads, tc.rejected)
+		}
+		assertUsageValue(t, "output", record.OutputTokens, "12")
+	}
+}
+
+func TestResponsesRejectionSampleLimits(t *testing.T) {
+	const limit = 64 << 10
+	const reply = `{"error":{"param":"reasoning.effort"}}`
+	for _, tc := range []string{"oversized", "stalled", "pipe", "invalid"} {
+		t.Run(tc, func(t *testing.T) {
+			var n int
+			h := captureProxy(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				var body io.Reader
+				switch tc {
+				case "oversized":
+					// The prefix alone looks valid. Do not trust a clipped document.
+					body = strings.NewReader(reply + strings.Repeat(" ", limit) + "trailing")
+				case "pipe":
+					// A streaming transport can require Close to release its reader.
+					reader, writer := io.Pipe()
+					t.Cleanup(func() { _ = writer.Close() })
+					// Backstop: do not let a failed assertion hang this test.
+					timer := time.AfterFunc(time.Second, func() { _ = writer.Close() })
+					t.Cleanup(func() { timer.Stop() })
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: reader}, nil
+				case "stalled":
+					body = readerFunc(func([]byte) (int, error) { <-req.Context().Done(); return 0, req.Context().Err() })
+				case "invalid":
+					body = strings.NewReader(reply + "trailing")
+				}
+				counted := readerFunc(func(p []byte) (int, error) {
+					read, err := body.Read(p)
+					n += read
+					return read, err
+				})
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(counted)}, nil
+			}))
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			w := httptest.NewRecorder()
+			started := time.Now()
+			h.ServeHTTP(w, responsesRequest(ctx, `{"model":"gpt-5","reasoning":{"effort":"low"}}`))
+			if time.Since(started) >= time.Second {
+				t.Error("rejection waited for the upstream to finish")
+			}
+			if n > limit || ctx.Err() != nil || w.Code != 400 || !strings.Contains(w.Body.String(), "upstream_error") {
+				t.Fatalf("unbounded or misclassified sample: bytes=%d status=%d context=%v", n, w.Code, ctx.Err())
+			}
+		})
+	}
+}
