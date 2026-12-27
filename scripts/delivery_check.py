@@ -599,10 +599,11 @@ def pr_commits(pr):
 
 
 UNRESOLVED = re.compile(
-    r"(?:未|没(?:有)?|不)(?:全部|能|完全|能全部|实际)?(?:通过|完成|成功|验证|验收|测试|运行|执行|跑|结束|成立|属实)"
+    r"(?:未|没(?:有)?|不)(?:全部|能|完全|能全部|实际)?(?:通过|完成|成功|覆盖|验证|验收|测试|运行|执行|跑|结束|成立|属实)"
     r"|(?:仅|只)(?:有|通过|完成|执行)?了?(?:一|少|大)?部分|部分(?:用例|测试|检查|验证|回归)?(?:通过|成功)"
-    r"|待(?:确认|验收|验证|测试|复核|人工|上线|办|执行|补充|处理)|仍需|尚需|未解决|阻塞|撤销|撤回|作废|否定"
-    r"|不认可|(?:结论|结果|验收|记录|证据)(?:已)?(?:无效|有误|错误|失效)"
+    r"|待(?:跑|确认|验收|验证|测试|复核|人工|上线|办|执行|补充|处理)|仍需|尚需|未解决|阻塞|撤销|撤回|作废|否定"
+    r"|不认可|(?:结论|结果|验收|记录|证据)(?:已)?(?:无效|有误|错误|失效|不正确)"
+    r"|失败用例数\s*(?:为|[：:])?\s*[1-9]|(?:验收|测试|回归|检查|CI)\s*(?:取消|跳过)、(?!跳过和)"
     r"|(?:已|被)(?:取消|跳过)|(?:取消|跳过)(?:用例\s*[：:]|(?!、|和|用例|场景|状态))"
     r"|等待|预计|[?？]|失败(?!即停|用例|场景|回滚)|\b(?:failed|pending|blocked|skipped)\b", re.IGNORECASE)
 
@@ -610,14 +611,30 @@ UNRESOLVED = re.compile(
 CHANGE = re.compile(r"(?:改动|变更|修改|实现|修复|新增|摘要|交付内容|改动摘要|变更摘要)\s*[：:]")
 CONDITIONAL = re.compile(r"如果|假如|若|当(?!前|天|日|时)|只要|除非")
 TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
-VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|affected|full|race|accept|\bCI)"
+VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|失败恢复流程验证|affected|full|race|accept|\bCI)"
                       r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?=$|[\s，。；、：！,.;:!（(])", re.IGNORECASE)
 
 
+# Match feature names only in a test subject or an explicit coverage list.
+# Keep the rest of the text intact so later corrections still block delivery.
+TEST_SUBJECT = re.compile(
+    r"(?:^|(?<=[：:，。；、])|(?<=覆盖))[ \t]*"
+    r"(?:(取消)保存功能测试|请求(取消)功能测试|(失败)恢复流程验证)通过", re.MULTILINE)
+COVERED_CANCEL = re.compile(
+    r"(?:^|(?<=[：:，。；]))[ \t]*覆盖[：:]?[ \t]*(?:[^。；\n]*?[、，][ \t]*)?(取消)保存(?=[、，。；和及\n]|$)", re.MULTILINE)
+CONDITION_AFTER = re.compile(r"(?:通过|成功)[，,\s]*才(?:可|能|允许)")
+CONDITION_LINE = re.compile(r"(?:如果|若|满足)[^。；\n]*条件[：:]?\s*\n")
+
+
 def has_unresolved(text):
-    if UNRESOLVED.search(text):
+    subjects = {match.start(match.lastindex) for pattern in (TEST_SUBJECT, COVERED_CANCEL)
+                for match in pattern.finditer(text)}
+    if any(match.start() not in subjects for match in UNRESOLVED.finditer(text)):
         return True
-    return any(passed != total for line in text.splitlines() if VERIFIED.search(line)
+    if CONDITION_AFTER.search(text) or CONDITION_LINE.search(text):
+        return True
+    return any(passed != total for line in text.splitlines()
+               if VERIFIED.search(line) or re.search(r"通过|更正|实际|仅|只", line)
                for passed, total in TEST_COUNTS.findall(line))
 
 
