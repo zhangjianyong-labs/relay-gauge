@@ -429,7 +429,7 @@ const proxyUI = (() => {
         el(
           "p",
           "px-empty",
-          state.nodes.length ? "没有匹配的节点，请调整筛选条件。" : "暂无节点，添加订阅或外部 HTTP 代理即可开始。",
+          state.nodes.length ? "没有匹配的节点。" : "暂无节点，可添加订阅或外部 HTTP 代理。",
         ),
       );
     else content.append(pager(nodes.length, pages));
@@ -659,7 +659,7 @@ const proxyUI = (() => {
       el(
         "p",
         "field-note",
-        "Cloudflare · 延迟为 3 次独立 HTTPS 请求中成功样本的中位数，下载仅计算响应体传输速度。",
+        "Cloudflare · 延迟取 3 次 HTTPS 请求中成功样本的中位数，下载速度只计响应体。",
       ),
     );
     if (!job && n.available)
@@ -675,7 +675,7 @@ const proxyUI = (() => {
       );
   }
   function subscriptions(panel) {
-    if (!state.subscriptions.length) panel.append(el("p", "px-empty", "暂无订阅，点击「添加代理」导入。"));
+    if (!state.subscriptions.length) panel.append(el("p", "px-empty", "暂无订阅。"));
     for (const s of state.subscriptions) {
       const item = el("article", "px-sub");
       const text = el("div", "px-stack");
@@ -793,16 +793,14 @@ const proxyUI = (() => {
         field("名称", title),
         field(external ? "HTTP 代理地址" : sub ? "替换 HTTPS 订阅地址" : "HTTPS 订阅地址", url),
       );
-      form.append(
-        el(
-          "small",
-          "field-note",
-          external
-            ? "支持无认证的 MM / Mihomo HTTP 代理端口。"
-            : "支持 Mihomo YAML（HTTP、SOCKS5）、逐行 URI 和 Base64 列表（含 VLESS）。整份校验通过后更新。",
-        ),
-      );
-      if (!external) form.append(field("自动刷新", period));
+      if (external) {
+        form.append(el("small", "field-note", "仅支持无认证的 MM / Mihomo HTTP 代理端口。"));
+      } else {
+        const formats = el("details", "workspace-help");
+        formats.append(el("summary", "", "订阅格式"),
+          el("p", "", "Mihomo YAML（HTTP、SOCKS5）、逐行 URI 或 Base64 列表（含 VLESS）。"));
+        form.append(el("small", "field-note", "整份校验通过后更新，刷新失败保留原节点。"), formats, field("自动刷新", period));
+      }
       error.textContent = "";
       submit.textContent = external ? "添加端点" : sub ? "保存修改" : "保存并立即刷新";
       form.append(error, submit);
@@ -850,7 +848,7 @@ const proxyUI = (() => {
         tab = external ? "nodes" : "subs";
         const failed = saved?.status === "error";
         message(
-          failed ? "订阅已保存，刷新失败。请查看失败原因并重试，无需重复添加。" : "代理配置已保存。",
+          failed ? "订阅已保存，刷新失败，请重试刷新。" : "代理配置已保存。",
           failed,
         );
         d.close();

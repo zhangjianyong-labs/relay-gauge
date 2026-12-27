@@ -217,7 +217,7 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 	switch path {
 	case "/feishu.js":
 		writeAsset(w, path[1:], "text/javascript")
-	case "/notifications.css", "/official-prices.css", "/app.css", "/model-fingerprint.css", "/relay-overview.css", "/workspace-theme.css":
+	case "/notifications.css", "/official-prices.css", "/app.css", "/model-fingerprint.css", "/fingerprint-result.css", "/auto-detection.css", "/relay-overview.css", "/workspace-theme.css":
 		writeAsset(w, path[1:], "text/css")
 	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/model-fingerprint.js", "/proxy-management.js", "/probe-budget.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
 		writeAsset(w, path[1:], "text/javascript")
@@ -324,7 +324,7 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		state, err := h.store.state()
 		writeStoreResult(w, http.StatusOK, state, err)
 	case "/api/model-fingerprint/policy":
-		h.fingerprintManagement(w, "", nil)
+		h.fingerprintManagement(w, "", nil, r.URL.Query().Get("view") == "settings")
 	case "/api/model-fingerprint/history", "/api/model-fingerprint/targets":
 		h.getFingerprintWorkspace(w, r)
 	case "/api/model-fingerprint/runs":
@@ -755,6 +755,22 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			}
 			auto.RetryCount, auto.retryCountSet = *retries, true
 		}
+		if raw, ok := data["expected_auto_pelican"]; ok {
+			names := []string{"auto_pelican_enabled", "auto_pelican_validity_minutes", "auto_pelican_cooldown_minutes",
+				"auto_pelican_pass_slowdown", "auto_pelican_pending_limit", "auto_pelican_recovery_enabled", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
+			var fields map[string]json.RawMessage
+			if expectedFields == 3 || json.Unmarshal(raw, &fields) != nil || len(fields) != len(names) || json.Unmarshal(raw, &auto.expected) != nil {
+				writeError(w, http.StatusBadRequest, "自动鹈鹕设置快照无效。")
+				return
+			}
+			for _, name := range names {
+				if fields[name] == nil || string(fields[name]) == "null" {
+					writeError(w, http.StatusBadRequest, "自动鹈鹕设置快照不完整。")
+					return
+				}
+			}
+			expectedFields++
+		}
 		if len(data) != expectedFields || json.Unmarshal(data["proxy_url"], &proxyURL) != nil ||
 			json.Unmarshal(data["total_timeout_ms"], &view.TotalTimeoutMS) != nil ||
 			json.Unmarshal(data["idle_timeout_ms"], &view.IdleTimeoutMS) != nil {
@@ -880,7 +896,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	case "/api/detection/runs":
 		h.startDetection(w, data)
 	case "/api/model-fingerprint/policy", "/api/model-fingerprint/action":
-		h.fingerprintManagement(w, path, data)
+		h.fingerprintManagement(w, path, data, false)
 	case "/api/model-fingerprint/batches", "/api/model-fingerprint/batches/cancel":
 		h.postFingerprintBatch(w, path, data)
 	case "/api/model-fingerprint/runs":

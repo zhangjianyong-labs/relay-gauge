@@ -196,7 +196,8 @@ def check_fingerprint(context, width):
     assert not submitted
     start.click()
     find("#preview-fingerprint-cancel").click()
-    result.get_by_text("模型指纹运行已取消。").wait_for()
+    result.get_by_text("已取消 · 本轮未得到排名").wait_for()
+    assert not result.locator(".fp-result-value").count()
     assert start.inner_text() == "再次发起旁证"
     start.click()
     choices.nth(1).wait_for()
@@ -218,21 +219,26 @@ def check_fingerprint(context, width):
     find("#preview-previous").click()
     opened(group["model"])
     summary.click()
-    result.get_by_text("第 1 名 · alpha", exact=True).wait_for()
+    result.get_by_text("首位 · alpha", exact=True).wait_for()
     start.click()
     choices.nth(2).wait_for()
     complete(history[-1], "delta")
     page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-    result.get_by_text("第 1 名 · delta", exact=True).wait_for()
+    result.get_by_text("首位 · delta", exact=True).wait_for()
     assert "alpha" in choices.nth(1).inner_text() and "delta" in choices.nth(2).inner_text()
     choices.nth(1).click()
-    assert "alpha" in result.inner_text() and "fixture-42" in result.inner_text()
-    assert "第 4 名" in result.inner_text() and "%" not in result.inner_text()
+    target = result.locator(".fp-result-target")
+    assert group["model"] in target.inner_text() and "第 4 名" in target.inner_text()
+    assert target.locator(".fp-result-value").inner_text() == "10.00%"
+    leader = result.locator(".preview-fingerprint-ranking li").first
+    assert "alpha" in leader.inner_text() and "40.00%" in leader.inner_text()
     warning = find(".preview-fingerprint-warning")
-    assert "原作品来源" in warning.inner_text()
-    assert warning.bounding_box()["y"] < result.locator("strong").first.bounding_box()["y"]
-    result.locator("summary").click()
-    assert "40.00%" in result.inner_text() and "0.003 USD" in result.inner_text()
+    assert "费用" in warning.inner_text() and "原作品来源" in details.inner_text()
+    assert warning.bounding_box()["y"] < target.bounding_box()["y"]
+    result.locator(".fp-result-ranking > summary").click()
+    assert "分数 5" in result.inner_text()
+    result.locator(".fp-result-sampling > summary").click()
+    assert "fixture-42" in result.inner_text() and "0.003 USD" in result.inner_text()
     assert find("#preview-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
     assert len(set(submitted)) == len(submitted) == 3 and judgments == [(8, "pass")]
     assert not reads["api/state"]

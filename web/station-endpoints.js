@@ -48,7 +48,10 @@
     }
 
     function showReview(box, rows, target = {}) {
-      box.replaceChildren(note(`${station.name} · 仅向勾选的地址发送本站分组凭据读取模型目录。验证通过后可用于探测、检测与中转；不代表已取得全站资格。`));
+      box.replaceChildren(
+        note(`${station.name} · 允许所有共库实例向勾选的地址发送分组凭据，读取模型目录。`),
+        note('验证通过后可用于探测、检测与中转，不代表已取得全站资格。'),
+      );
       const choices = [];
       const submit = button('授权并验证', () => run(async () => {
         const results = [];
@@ -158,7 +161,7 @@
       const header = element('div', 'endpoint-row');
       const pending = view.endpoints.filter(e => e.status === 'pending').length;
       header.append(element('h4', '', '站点 API 端点'), element('span', 'endpoint-badge', `待确认 ${pending}`), button('刷新端点', () => run(load)), button('手动添加', () => add(editor), true));
-      panel.replaceChildren(header, note('默认仅用于初始入口，不加权也不自动回退。停用或删除默认端点前，请先另选默认。'), discovery, message, editor);
+      panel.replaceChildren(header, note('默认端点只作初始入口，不加权、不自动回退。停用或删除前须另选默认。'), discovery, message, editor);
       if (view.blocked) panel.append(element('strong', 'endpoint-cross', '本实例当前组合不可用，已停止发送。'));
       for (const e of view.endpoints) if (e.status !== 'ignored') panel.append(card(view, e));
       window.relaygaugeEndpointDiscovery?.(discovery, station, () => run(load), view.endpoints);

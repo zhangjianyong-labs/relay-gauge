@@ -392,7 +392,7 @@ test("the overview shows local in-flight requests while request statistics keeps
   page.showPage("overview");
   await settle();
   assert.equal(requestButtons(page.overview).length, 12);
-  assert.match(text(page.overview), /显示当前节点仍在处理的 Responses 和 Chat Completions 请求/);
+  assert.match(text(page.overview), /当前节点.*Responses.*Chat Completions/);
   assert.doesNotMatch(text(page.overview), /只看失败/);
   assert.equal(page.eventSources[0].url.searchParams.get("scope"), "current");
   assert.equal(page.eventSources[0].url.pathname, "/api/codex/active-requests/events");
@@ -400,6 +400,7 @@ test("the overview shows local in-flight requests while request statistics keeps
   click(page.overview, "查看全部请求");
   await settle();
   assert.equal(page.nav.at(-1).page, "requests");
+  assert.ok(nodes(page.list).some(node => node.tagName === "h2" && node.textContent.includes("已结束")));
   assert.equal(requestButtons(page.list).length, 10);
   assert.match(text(page.list), /1–10 \/ 共 23 条/);
   click(page.list, "只看失败");

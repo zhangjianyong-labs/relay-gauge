@@ -23,7 +23,7 @@ function createModelFingerprint() {
   let hasDraft = false;
   let useDefault = true;
   let visit, presetRead, historyRead, historyTimer, historySnapshot, filter, management;
-  const policyView = createFingerprintPolicyView({ fp, api, get, key, groupName, button, message, showHistory, historyPage, runSummary, openWork,
+  const policyView = createFingerprintPolicyView({ fp, api, get, key, groupName, button, message, showHistory, historyPage, runSummary, renderRunDetail, appendScore, showManagement, openWork,
     renderLibrary, retest: target => open({ target }) });
   let cursors = [];
 
@@ -168,7 +168,11 @@ function createModelFingerprint() {
     const { targets, rounds, confirmed } = plan();
     const count = targets.length;
     const blocked = !library?.enabled ? "特征库未就绪或已停用。" : count > 100 ? "一次最多 100 个目标。" : "";
-    fp("cost").textContent = `${count} 个目标 × ${rounds} 轮，最多 ${count * rounds * 3} 次额外请求。费用未知，失败或取消仍可能计费。手动不占自动额度；自动检测开启时，有效结果可能触发或解除避让，影响选路。${blocked}`;
+    fp("cost").textContent = [
+      `${count} 个目标 × ${rounds} 轮，最多 ${count * rounds * 3} 次额外请求。费用未知，失败或取消仍可能计费。`,
+      "手动不占自动额度。自动指纹检测开启时，有效结果可能触发或解除避让，影响选路。",
+      blocked,
+    ].filter(Boolean).join(" ");
     fp("submit").textContent = busy ? "正在提交…" : confirmed ? "核对费用并确认" : "开始检测";
     fp("submit").disabled = Boolean(blocked || !count || busy || presetRead || ![1, 2, 3].includes(rounds));
   }
@@ -347,8 +351,12 @@ function createModelFingerprint() {
     fp("history-group").replaceChildren(...[...options].map(([id, name]) => new Option(name, id)));
     fp("history-group").value = String(params.group_id || "");
     fp("history-model").value = params.model || "";
+    fp("history-source").replaceChildren(new Option("全部来源", ""),
+      ...Object.entries(detectionView.fingerprintSources).map(([value, label]) => new Option(label, value)));
+    fp("history-source").value = params.source || "";
     fp("history-title").textContent = params.batch_id ? `批次进度 · ${params.batch_id}` :
-      [params.group_id && options.get(params.group_id), params.model, params.before_id ? `截至 #${params.before_id - 1} 的历史` : "检测历史"].filter(Boolean).join(" · ");
+      [params.group_id && options.get(params.group_id), params.model, params.source && detectionView.fingerprintSourceLabel(params.source),
+        params.before_id ? `截至 #${params.before_id - 1} 的历史` : "检测历史"].filter(Boolean).join(" · ");
     fp("progress").textContent = "正在读取历史…";
     fp("batch-actions").replaceChildren();
     fp("pages").replaceChildren();
@@ -356,17 +364,20 @@ function createModelFingerprint() {
     void refreshHistory();
   }
 
+  let workSequence = 0;
   async function openWork(run, signal = visit.signal) {
     const origin = filter;
+    const sequence = ++workSequence;
+    const current = () => sequence === workSequence && !signal.aborted && filter === origin && visit;
     try {
       const work = await get(`/api/runs/${run.work_id}/details`, signal);
-      if (signal.aborted || filter !== origin || !visit) return;
+      if (!current()) return;
       if (work.id !== run.work_id || key(work) !== key(run) || work.status !== "success") {
         throw new Error("关联作品已失效。");
       }
       openPreview(work);
     } catch (error) {
-      if (!signal.aborted && filter === origin && visit) message(error.message + " 指纹历史仍保留。", true);
+      if (current()) message(error.message + " 指纹历史仍保留。", true);
     }
   }
 
@@ -384,31 +395,71 @@ function createModelFingerprint() {
     }
   }
 
-  function runSummary(run, timeline = false) {
-    const row = element("article", timeline ? "fp-event" : "fp-run");
-    row.dataset.runId = String(run.id);
-    const head = element("div", "fp-bar");
+  function appendScore(head, model, result) {
+    const score = element("div", "fp-run-score");
+    const value = detectionView.formatFingerprintProbability(result?.requested_probability);
+    score.append(element("span", "field-note", "所测模型 · 库内概率"),
+      element("strong", value ? "fp-run-percent" : "", value || detectionView.fingerprintProbabilityReason(result?.requested_reason)));
+    if (result?.requested_rank > 0) score.append(element("span", "field-note", `第 ${result.requested_rank} 名`));
+    head.append(score);
+    if (result?.first && result.first !== model) {
+      const leader = element("div", "fp-run-leader");
+      leader.append(element("span", "", `本轮首位 · ${result.first}`),
+        element("span", "", detectionView.formatFingerprintProbability(result.probability) || "概率不可用"));
+      head.append(leader);
+    }
+  }
+
+  function appendRunFacts(run, row, container, timeline) {
     const result = detectionView.fingerprintResultData(run);
-    const source = detectionView.fingerprintSourceLabel(run.source);
-    const status = active(run) && run.cancel_requested ? "正在取消" : fingerprintRunStatus(run.status);
-    const progress = run.status === "running" ? ` · 已完成 ${result?.completed || 0}/3 题` : "";
-    head.append(element("strong", "", timeline ? `#${run.id}` : `${groupName(run)} · ${run.model}`), element("span", "fp-status", status + progress));
     const { cost } = detectionView.fingerprintCost(run, result);
-    const facts = [!timeline && `#${run.id}`, dateLabel(run.created_at), run.started_at && `开始 ${dateLabel(run.started_at)}`,
-      run.finished_at && `结束 ${dateLabel(run.finished_at)}`, source, run.round && `第 ${run.round} 轮`, run.package_version];
+    const facts = [!timeline && `#${run.id}`, timeline && dateLabel(run.created_at), run.started_at && `开始 ${dateLabel(run.started_at)}`,
+      run.finished_at && `结束 ${dateLabel(run.finished_at)}`, timeline && detectionView.fingerprintSourceLabel(run.source),
+      timeline && run.round && `第 ${run.round} 轮`, run.package_version];
     const note = element("p", "field-note");
     row.updateElapsed = () => {
       note.textContent = [...facts, detectionView.fingerprintElapsed(run), `估算费用 ${cost}`].filter(Boolean).join(" · ");
     };
     row.updateElapsed();
-    row.append(head, note);
-    if (run.error) row.append(element("p", "fp-error", run.error));
-    if (run.status === "success" && result?.first) {
-      const confidence = Number.isFinite(result.probability) ? `${(result.probability * 100).toFixed(2)}%` : "不可用";
-      row.append(element("p", "", `本轮首位 · ${result.first} · 库内置信度 ${confidence}`));
+    container.append(note);
+    if (run.error) container.append(element("p", "fp-error", run.error));
+    if (timeline && run.status === "success") appendScore(container, run.model, result);
+    detectionView.renderFingerprintEvidence(run, container);
+  }
+
+  function runSummary(run, timeline = false) {
+    const row = element("article", timeline ? "fp-event" : "fp-run");
+    row.dataset.runId = String(run.id);
+    const head = element("div", timeline ? "fp-bar" : "fp-run-heading");
+    const result = detectionView.fingerprintResultData(run);
+    const completed = result?.completed || 0;
+    let status = fingerprintRunStatus(run.status);
+    if (active(run) && run.cancel_requested) status = "正在取消";
+    else if (run.status === "running") status = completed >= 3 ? "评分中" : `采样中 · 第 ${completed + 1}/3 题`;
+    const target = element("div", "fp-run-target");
+    target.append(element("strong", "", timeline ? `#${run.id}` : run.model));
+    if (!timeline) target.append(element("span", "field-note", groupName(run)));
+    head.append(target, element("span", failed(run) ? "fp-status fp-alert" : "fp-status", status));
+    row.append(head);
+    if (timeline) {
+      appendRunFacts(run, row, row, true);
+    } else {
+      const when = element("div", "fp-run-when field-note");
+      const source = detectionView.fingerprintSourceLabel(run.source);
+      when.append(element("span", "", dateLabel(run.created_at)), element("span", "", run.round ? `${source} · 第 ${run.round} 轮` : source));
+      head.append(when);
+      if (run.status === "success") appendScore(head, run.model, result);
     }
-    detectionView.renderFingerprintEvidence(run, row);
     return row;
+  }
+
+  async function renderRunDetail(run, container, signal) {
+    const page = await get(api + "history?run_id=" + run.id, signal);
+    if (signal.aborted) return;
+    const detail = page.runs?.[0];
+    if (page.runs?.length !== 1 || detail?.id !== run.id || key(detail) !== key(run)) throw new Error("未找到对应轮次。");
+    container.className = "preview-fingerprint-result";
+    detectionView.renderFingerprintResult(detail, container);
   }
 
   function renderRun(run, canCancel) {
@@ -425,6 +476,7 @@ function createModelFingerprint() {
     if (canCancel) actions.append(button("取消目标", () => cancel(batch_id, run), "outline"));
     const details = element("details");
     details.append(element("summary", "", "本轮明细"));
+    appendRunFacts(run, row, details, false);
     const container = element("div", "preview-fingerprint-result");
     async function loadDetail() {
       if (!details.open || row.detailRead) return;
@@ -432,11 +484,7 @@ function createModelFingerprint() {
       container.textContent = "正在读取明细…";
       details.append(container);
       try {
-        const page = await get(api + "history?run_id=" + run.id, signal);
-        if (signal.aborted) return;
-        const detail = page.runs?.[0];
-        if (detail?.id !== run.id || key(detail) !== key(run)) throw new Error("未找到对应轮次。");
-        detectionView.renderFingerprintResult(detail, container);
+        await renderRunDetail(run, container, signal);
       } catch (error) {
         if (signal.aborted) return;
         row.detailRead = null;
@@ -614,6 +662,7 @@ function createModelFingerprint() {
   fp("filter").addEventListener("click", () => {
     const params = {};
     if (fp("history-group").value) params.group_id = Number(fp("history-group").value);
+    if (fp("history-source").value) params.source = fp("history-source").value;
     if (fp("history-model").value.trim()) params.model = fp("history-model").value.trim();
     showHistory(params);
   });
@@ -623,11 +672,11 @@ function createModelFingerprint() {
   document.addEventListener("visibilitychange", () => {
     if (visit && filter) void refreshHistory();
   });
-  return { open, leave };
+  return { open, leave, openSettings: policyView.openSettings };
 }
 
 // Read the control plane only on demand. A failed read must never turn into editable defaults.
-function createFingerprintPolicyView({ fp, api, get, key, groupName, button, message, showHistory, historyPage, runSummary, openWork, renderLibrary, retest }) {
+function createFingerprintPolicyView({ fp, api, get, key, groupName, button, message, showHistory, historyPage, runSummary, renderRunDetail, appendScore, showManagement, openWork, renderLibrary, retest }) {
   const fields = [
     ["触发条件", [
       ["validity_minutes", "有效期（分钟）", 5, 1440], ["success_threshold", "成功请求数（次）", 1, 1000000],
@@ -644,6 +693,10 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
   ];
   const inputs = new Map();
   const dialog = fp("approval");
+  // The shared confirmation must also work when the fingerprint page is hidden.
+  document.body.append(dialog);
+  let editing;
+  const qualityLabels = { strict: "严格模式", prefer_pass: "优先过关", notify_only: "仅提醒，不改变选路" };
   const ordinaryLimit = p => Math.floor(p.daily_limit * (100 - p.reserve_percent) / 100);
   const lastRound = t => t.plan_limit > 0 && t.plan_used >= t.plan_limit;
   const exhausted = t => t.avoiding && !t.running_recovery_id && (t.plan_end === "exhausted" || (!t.plan_id && lastRound(t)));
@@ -667,8 +720,64 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     fp("fields").append(section);
   }
 
+  function checkedSettings(data) {
+    const p = data?.policy;
+    if (!Number.isSafeInteger(p?.revision) || typeof p.enabled !== "boolean" || typeof p.all_clients !== "boolean" ||
+        [...inputs.keys()].some(key => !Number.isSafeInteger(p[key])) || !Object.hasOwn(qualityLabels, data.quality_policy) ||
+        !Array.isArray(data.targets) || !Array.isArray(data.paused_models)) {
+      throw new Error("指纹策略不完整。");
+    }
+    return data;
+  }
+
+  async function readSettings(signal) {
+    if (writing) await writing.catch(() => {});
+    if (!signal.aborted) return checkedSettings(await get(api + "policy?view=settings", signal));
+  }
+
+  async function savePolicy(change) {
+    const overview = read;
+    let confirmed;
+    try {
+      writing = request(change.path, change.data);
+      const data = checkedSettings(await writing);
+      const sent = change.data.policy;
+      const p = data.policy;
+      if (p.revision !== sent.revision + 1 || Object.keys(sent).some(k => k !== "revision" && p[k] !== sent[k])) {
+        throw new Error("指纹策略已变化。");
+      }
+      confirmed = data;
+      return data;
+    } finally {
+      writing = null;
+      // A newer reader waits for this write and fetches its own snapshot. Never retry an uncertain POST.
+      if (overview && overview === read && !overview.signal.aborted) void refresh(null, undefined, confirmed);
+    }
+  }
+
+  async function openSettings(signal, change) {
+    editing = null;
+    fp("editor").hidden = true;
+    fp("save").disabled = true;
+    if (!change) fp("advanced").open = false;
+    fp("saved").textContent = change ? "保存中…" : "读取中…";
+    fp("settings-message").hidden = true;
+    try {
+      const data = change ? await savePolicy(change) : await readSettings(signal);
+      if (signal.aborted) return;
+      editing = { ...data, signal };
+      fp("editor").hidden = false;
+      reset();
+    } catch (error) {
+      if (signal.aborted) return;
+      fp("saved").textContent = change ? "保存未确认" : "读取失败";
+      fp("settings-message").textContent = `${error.message} 请重新打开设置核对。`;
+      fp("settings-message").hidden = false;
+    }
+  }
+
   function reset() {
-    const p = snapshot.policy;
+    const p = editing.policy;
     fp("enabled").checked = p.enabled;
     fp("clients").value = p.all_clients ? "all" : "codex";
     for (const [name, input] of inputs) input.value = String(p[name]);
@@ -680,7 +789,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
   }
 
   function preview() {
-    const old = snapshot.policy;
+    const old = editing.policy;
     const p = { revision: old.revision, enabled: fp("enabled").checked, all_clients: fp("clients").value === "all" };
     let error = "";
     for (const [, items] of fields) {
@@ -691,30 +800,42 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       }
     }
     if (p.cooldown_minutes > p.validity_minutes) error ||= "数量冷却不能超过有效期。";
-    const stopped = p.enabled !== old.enabled && snapshot.paused_models?.length ? `切换后可能暂停转发：${snapshot.paused_models.join("、")}。` : "";
+    const stopped = p.enabled !== old.enabled && editing.paused_models.length ? `切换后可能暂停转发：${editing.paused_models.join("、")}。` : "";
     fp("budget-preview").textContent = error || stopped + budget(p);
-    fp("save").disabled = Boolean(error) || Object.keys(p).every(name => p[name] === old[name]);
+    const dirty = Boolean(error) || Object.keys(p).some(name => p[name] !== old[name]);
+    fp("saved").textContent = (old.enabled ? "已开启" : "已关闭") + (dirty ? " · 有未保存修改" : "");
+    fp("save").disabled = Boolean(error) || !dirty;
+    fp("reset").disabled = !dirty;
     return p;
   }
 
   function confirmPolicy() {
     const p = preview();
     if (fp("save").disabled) return;
-    const old = snapshot.policy;
+    const old = editing.policy;
     const changes = fields.flatMap(([, items]) => items.filter(([name]) => p[name] !== old[name])
       .map(([name, label]) => `${label}：${old[name]} → ${p[name]}`));
-    const notes = [`${p.enabled ? "开启" : "关闭"}自动检测 · ${p.all_clients ? "全部符合条件的中转业务" : "仅 Codex CLI"}`, ...changes];
+    const quality = qualityLabels[editing.quality_policy];
+    const notes = [`${p.enabled ? "开启" : "关闭"}自动指纹检测 · ${p.all_clients ? "全部符合条件的中转业务" : "仅 Codex CLI"}`,
+      `全局质量策略：${quality || "未知"}（不修改）。`, ...changes];
+    const change = { policy: p, confirmed: true, paused_models: editing.paused_models };
     if (old.enabled !== p.enabled) {
       notes.push(p.enabled ? "不扫描历史。已有避让将按质量策略生效；普通检测等待业务使用，未暂停的恢复计划可能继续。" :
         "停止累计与后续自动请求，已发题仍可能计费。清除未完成的连续计数和待复核需求，保留避让记录但不再据此选路。手动结果只留历史。");
-      const affected = snapshot.targets.filter(t => t.avoiding && t.available);
+      const affected = editing.targets.filter(t => t.avoiding && t.available);
+      change.quality_policy = editing.quality_policy;
+      change.affected_targets = affected.map(({ station_id, group_id, model, affecting_run_id }) =>
+        ({ station_id, group_id, model, affecting_run_id }));
       if (affected.length) {
-        const effect = snapshot.quality_policy === "notify_only" ? "仅提醒，不改变选路" :
+        const effect = editing.quality_policy === "notify_only" ? "仅提醒，不改变选路" :
           p.enabled ? "将按质量策略处理" : "不再受指纹限制，可能重新参与选路";
         notes.push(`当前可用渠道中有 ${affected.length} 个避让组合，${effect}：`);
-        for (const t of affected) notes.push(`${groupName(t)} · ${t.model}（避让依据 #${t.affecting_run_id}）`);
+        // The groups entry can open this dialog before the fingerprint catalogue has ever loaded.
+        const labels = new Map(stations.flatMap(station => stationGroups(station).map(group =>
+          [historyGroupKey({ station_id: station.id, group_id: group.id }), `${station.name} · ${group.name}`])));
+        for (const t of affected) notes.push(`${labels.get(historyGroupKey(t)) || groupName(t)} · ${t.model}（避让依据 #${t.affecting_run_id}）`);
       }
-      const stopped = snapshot.paused_models || [];
+      const stopped = editing.paused_models;
       notes.push(stopped.length ? `切换后可能暂停转发：${stopped.join("、")}` : "当前未预计切换后有模型暂停转发。");
     }
     if (["confidence_percent", "mismatch_threshold", "recovery_threshold"].some(name => p[name] !== old[name])) {
@@ -722,7 +843,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     }
     if (p.window_hours !== old.window_hours) notes.push("按新窗口检查未完成证据，不追溯重算。");
     notes.push("保留历史、普通成功请求进度和今日已用额度。", budget(p));
-    confirmChange("保存自动检测设置", notes, { policy: p, confirmed: true, paused_models: snapshot.paused_models || [] });
+    confirmChange("保存指纹设置", notes, change);
   }
 
   function state(t) {
@@ -735,11 +856,29 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     return t.last_run_id || t.last_valid_ms ? "无法确定" : "未检测";
   }
 
+  function indexChannels(routes) {
+    if (!routes) return null;
+    const index = new Map();
+    for (const route of routes) {
+      const list = route.channels || [];
+      let preference;
+      if (route.group_id) {
+        const original = list.find(c => c.group_id === route.group_id);
+        const selected = list.find(c => c.group_id === route.selected_group_id);
+        preference = `原首选：${original ? groupName(original) : "未知"} · 新请求首选：${selected ? groupName(selected) : "未选中"}`;
+      }
+      for (const channel of list) {
+        index.set(key({ ...channel, model: route.model }), { ...channel, preference, paused: route.quality_status === "paused" });
+      }
+    }
+    return index;
+  }
+
   function impact(t) {
     const channel = channels?.get(key(t));
     const until = channel?.fingerprint_override_until || t.override_until;
     const facts = [channel?.impact || (channels ? "不在当前路由中" : "路由信息暂不可用，请刷新核对"),
-      channel?.quality_status === "paused" && "模型已暂停转发", (channel?.judgment || t.judgment) === "fail" && "人工评审不过关",
+      channel?.paused && "模型已暂停转发", (channel?.judgment || t.judgment) === "fail" && "人工评审不过关",
       channel?.override_until && `人工放行至 ${dateLabel(channel.override_until)}`, until && `指纹放行至 ${dateLabel(until)}`];
     if (!snapshot.policy.enabled && t.avoiding) facts.push("保留避让记录但不影响选路");
     return facts.filter(Boolean).join(" · ");
@@ -798,14 +937,24 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     return `${dateLabel(due)} 后使用，或成功次数达标${cooldown > Date.now() ? `且冷却至 ${dateLabel(cooldown)}` : ""}`;
   }
 
-  function evidence(t) {
+  function latestRound(t) {
+    if (!t.last_run_id) return "最近一轮：暂无记录";
+    const scored = t.last_status === "success";
+    const ranking = !scored ? "无排名" : t.last_result?.first ? "有排名" : "排名依据不足";
+    const adopted = ["match", "mismatch"].includes(t.last_verdict);
+    return [`最近一轮 #${t.last_run_id} ${detectionView.fingerprintVerdict(t.last_verdict)}`, fingerprintRunStatus(t.last_status),
+      t.last_source && detectionView.fingerprintSourceLabel(t.last_source), dateLabel(t.last_finished_at), ranking, adopted ? "已采纳" : "未采纳",
+    ].filter(Boolean).join(" · ");
+  }
+
+  function progress(t) {
     const p = snapshot.policy;
-    const last = t.last_run_id ? [
-      `#${t.last_run_id} ${detectionView.fingerprintVerdict(t.last_verdict)}`, fingerprintRunStatus(t.last_status),
-      t.last_source && detectionView.fingerprintSourceLabel(t.last_source), dateLabel(t.last_finished_at),
-    ].filter(Boolean).join(" · ") : "暂无记录";
-    const progress = t.avoiding ? `避让依据 #${t.affecting_run_id} · 恢复匹配 ${t.matches}/${p.recovery_threshold}` : `连续异常 ${t.mismatches}/${p.mismatch_threshold}`;
-    return `最近一轮 ${last} · ${progress}` + (t.since_ms ? ` · 证据起点 ${dateLabel(t.since_ms)}` : "");
+    const count = t.avoiding ? `避让依据 #${t.affecting_run_id} · 恢复匹配 ${t.matches}/${p.recovery_threshold}` : `连续异常 ${t.mismatches}/${p.mismatch_threshold}`;
+    return count + (t.since_ms ? ` · 证据起点 ${dateLabel(t.since_ms)}` : "");
+  }
+
+  function evidence(t) {
+    return `${latestRound(t)} · ${progress(t)}`;
   }
 
   function action(t, name, title) {
@@ -828,14 +977,28 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     const row = element("article", "fp-run");
     const head = element("div", "fp-bar");
     head.append(element("strong", "", `${groupName(t)} · ${t.model}`), element("span", t.avoiding || suspect(t) ? "fp-status fp-alert" : "fp-status", state(t)));
-    row.append(head, element("p", "", `路由影响：${impact(t)}`), element("p", "field-note", evidence(t)),
+    const latest = element("div", "fp-latest");
+    latest.append(element("span", "field-note", latestRound(t)));
+    if (t.last_status === "success") appendScore(latest, t.model, t.last_result);
+    row.append(head, element("p", "", `新请求：${impact(t)}`), latest);
+    const more = element("details", "fp-target-more");
+    more.open = recovery;
+    more.append(element("summary", "", "判定依据与检测计划"), element("p", "", progress(t)),
       element("p", "field-note", `最近有效检测 ${dateLabel(t.last_valid_ms) || "无"} · 成功请求 ${t.successes}/${p.success_threshold} · 今日自动 ${t.target_used}/${p.target_limit} 轮`));
-    if (t.avoiding) row.append(element("p", "", detectionView.fingerprintPlan(t)));
-    row.append(element("p", "", `${t.running_recovery_id ? "当前检测" : "下次检测"}：${schedule(t)}`));
-    const actions = element("div", "fp-bar");
+    const preference = channels?.get(key(t))?.preference;
+    if (preference) more.append(element("p", "", preference));
+    if (t.avoiding) more.append(element("p", "", detectionView.fingerprintPlan(t)));
+    more.append(element("p", "", `${t.running_recovery_id ? "当前检测" : "下次检测"}：${schedule(t)}`));
     const history = { group_id: t.group_id, model: t.model };
-    actions.append(button("立即复测", () => retest(t), "outline"), button("组合历史", () => showHistory(history)));
+    const primary = element("div", "fp-bar");
+    if (!recovery && t.last_run_id) primary.append(button("排查详情", () => showManagement("recovery", t), "outline"));
+    primary.append(button("立即复测", () => retest(t), "outline"), button("组合历史", () => showHistory(history)));
+    const actions = element("div", "fp-bar");
     if (t.last_run_id) actions.append(button(`最近一轮 #${t.last_run_id}`, () => showHistory({ ...history, before_id: t.last_run_id + 1 })));
+    if (t.effective_run_id && t.effective_run_id !== t.last_run_id && ["match", "mismatch"].includes(t.effective_verdict)) {
+      actions.append(button(`最近有效判定 #${t.effective_run_id} · ${detectionView.fingerprintVerdict(t.effective_verdict)}`,
+        () => showHistory({ ...history, before_id: t.effective_run_id + 1 })));
+    }
     if (t.avoiding && t.affecting_run_id) actions.append(button(`避让证据 #${t.affecting_run_id}`, () => showHistory({ ...history, before_id: t.affecting_run_id + 1 })));
     if (channels?.has(key(t))) actions.append(button("查看路由", () => openWorkspaceRoute(t.model)));
     if (t.avoiding && [t.station_id, t.group_id, t.last_run_id, t.affecting_run_id].every(id => Number.isSafeInteger(id) && id > 0)) {
@@ -846,11 +1009,15 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       addOverride(actions, t);
       add("release", "人工解除");
     }
-    row.append(actions);
+    more.append(actions);
+    row.append(primary, more);
     return row;
   }
 
+  const failedRound = t => ["error", "timeout"].includes(t.last_status);
+  const needsReview = t => t.avoiding || suspect(t) || failedRound(t);
   const states = new Map([
+    ["最近失败", failedRound],
     ["避让中", t => t.avoiding], ["恢复观察中", observing], ["计划额度耗尽", exhausted], ["人工暂停", t => t.paused],
     ["不可用", t => !t.available], ["未收录或校准不可用", t => snapshot.ready && !t.supported],
     ["待测", waiting], ["疑似降智", suspect], ["未检测", t => state(t) === "未检测"],
@@ -879,6 +1046,22 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     } catch (error) {
       if (!signal.aborted) content.textContent = `通知依据读取失败，请刷新：${error.message}`;
     }
+  }
+
+  function questionRecords(run, signal) {
+    const section = element("div");
+    const load = button("查看逐题记录", async () => {
+      load.disabled = true;
+      try {
+        await renderRunDetail(run, section, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        load.disabled = false;
+        section.replaceChildren(element("span", "fp-error", error.message), load);
+      }
+    });
+    section.append(load);
+    return section;
   }
 
   function showTimeline(target) {
@@ -912,6 +1095,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
         for (const run of records) {
           if (key(run) !== key(target)) continue;
           const row = runSummary(run, true);
+          if (["error", "timeout", "cancelled"].includes(run.status)) row.append(questionRecords(run, signal));
           row.append(button(`查看第 #${run.id} 轮`, () => showHistory({ ...params, before_id: run.id + 1 })));
           entries.append(row);
         }
@@ -942,6 +1126,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     const stage = exhausted(t) ? "计划额度耗尽" : t.paused ? "人工暂停" : t.running_recovery_id ? "执行中" : "";
     item.append(element("strong", "", groupName(t)), element("span", "", t.model),
       element("span", "fp-status", [state(t), stage].filter(Boolean).join(" · ")));
+    if (t.last_status) item.append(element("span", "field-note", `最近一轮 · ${fingerprintRunStatus(t.last_status)}`));
     return item;
   }
 
@@ -949,7 +1134,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     const station = fp("station").value, model = fp("model").value;
     const accepts = states.get(fp("state").value);
     const filtered = snapshot.targets.filter(t => focusTarget ? key(t) === key(focusTarget) :
-      (!recovery || t.avoiding) && (!station || String(t.station_id) === station) && (!model || t.model === model) && (!accepts || accepts(t)));
+      (!recovery || needsReview(t)) && (!station || String(t.station_id) === station) && (!model || t.model === model) && (!accepts || accepts(t)));
     const list = fp("targets");
     timelineRead?.abort();
     fp("detail").hidden = true;
@@ -978,10 +1163,8 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
 
   function render() {
     const { policy: p, targets, used, ordinary, requests, estimate_usd, unknown_costs, quality_policy } = snapshot;
-    const quality = { strict: "严格模式", prefer_pass: "优先过关", notify_only: "仅提醒，不改变选路" }[quality_policy];
+    const quality = qualityLabels[quality_policy];
     fp("policy-title").textContent = `自动检测${p.enabled ? "已开启" : "已关闭"} · ${p.all_clients ? "全部中转业务" : "仅 Codex CLI"}`;
-    fp("settings").hidden = recovery;
-    reset();
     const counts = recovery ? ["避让中", "恢复观察中", "计划额度耗尽", "人工暂停"] : ["待测", "疑似降智", "避让中"];
     const metrics = [["今日自动轮数", `${used}/${p.daily_limit}`], ["全局剩余", `${Math.max(0, p.daily_limit - used)} 轮`],
       ["普通已用 / 上限", `${ordinary}/${ordinaryLimit(p)}`], ...counts.map(name => [name, targets.filter(states.get(name)).length])];
@@ -990,15 +1173,16 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       cell.append(element("span", "field-note", label), element("strong", "", value));
       return cell;
     }));
-    fp("expense").textContent = `今日指纹请求 ${requests} 次 · 已知估算 ${estimate_usd || "0"} USD · 未知费用 ${unknown_costs} 笔。估算不是账单或金额上限。每日额度按上海时间重置，手动检测不占自动额度。`;
-    fp("routing").textContent = `质量策略：${quality || "未知"} · 置信度 ≥${p.confidence_percent}% · ${p.window_hours} 小时内连续异常 ${p.mismatch_threshold} 次避让，连续匹配 ${p.recovery_threshold} 次恢复。` +
+    fp("expense").textContent = `今日指纹请求 ${requests} 次 · 已知估算 ${estimate_usd || "0"} USD · 未知费用 ${unknown_costs} 笔。`;
+    fp("thresholds").textContent = `首位置信度 ≥${p.confidence_percent}% · ${p.window_hours} 小时内连续异常 ${p.mismatch_threshold} 次避让，连续匹配 ${p.recovery_threshold} 次恢复。`;
+    fp("routing").textContent = `质量策略：${quality || "未知"}。` +
       (p.enabled ? "" : "已保留的避让不参与选路，手动结果只留历史。") + (channels ? "" : "路由影响读取失败，请刷新。");
-    fp("target-title").textContent = recovery ? "避让与恢复" : "组合检测进度";
-    const visible = targets.filter(t => !recovery || t.avoiding || (focusTarget && key(t) === key(focusTarget)));
+    fp("target-title").textContent = recovery ? "异常排查 · 避让与恢复" : "组合概览";
+    const visible = targets.filter(t => !recovery || needsReview(t) || (focusTarget && key(t) === key(focusTarget)));
     const stationNames = new Map(stations.map(station => [station.id, station.name]));
     options("station", "全部站点", new Map(visible.map(t => [String(t.station_id), stationNames.get(t.station_id) || `站点 #${t.station_id}`])));
     options("model", "全部模型", new Map(visible.map(t => [t.model, t.model])));
-    options("state", "全部状态", new Map([...states.keys()].filter(name => !recovery || counts.includes(name) || ["不可用", "未收录或校准不可用"].includes(name)).map(name => [name, name])));
+    options("state", "全部状态", new Map([...states.keys()].filter(name => !recovery || counts.includes(name) || ["疑似降智", "最近失败", "不可用", "未收录或校准不可用"].includes(name)).map(name => [name, name])));
     renderTargets();
     fp("management").hidden = false;
   }
@@ -1006,8 +1190,11 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
   function leave() {
     read?.abort();
     timelineRead?.abort();
-    if (dialog.open) dialog.close();
-    approval = snapshot = null;
+    if (!approval?.data.policy) {
+      if (dialog.open) dialog.close();
+      approval = null;
+    }
+    snapshot = null;
     fp("management").hidden = true;
   }
 
@@ -1021,26 +1208,24 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     selectedKey = null;
     clearFilters();
     focusTarget = target;
-    fp("settings").open = false;
     return refresh(null, initialPackage);
   }
 
-  async function refresh(change, initialPackage) {
+  async function refresh(change, initialPackage, savedPolicy) {
     leave();
     const { signal } = read = new AbortController();
     message(change ? "正在提交…" : "正在读取自动检测信息…");
     let saved = false;
     try {
-      let result;
       // Never abort or replay a write on navigation. A returning reader waits for it to finish.
       if (change) {
         writing = request(change.path, change.data);
-        try { result = await writing; } finally { writing = null; }
+        try { await writing; } finally { writing = null; }
         saved = true;
       } else if (writing) await writing.catch(() => {});
       if (signal.aborted) return;
       const [data, routing, pkg] = await Promise.all([
-        change?.data.policy ? result : get(api + "policy", signal),
+        savedPolicy || get(api + "policy", signal),
         get("/api/codex/routes", signal).catch(() => null),
         initialPackage === undefined ? get(api + "package", signal).catch(() => null) : initialPackage,
       ]);
@@ -1048,8 +1233,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       if (!Number.isSafeInteger(data?.policy?.revision)) throw new Error("缺少有效的策略版本。");
       renderLibrary(pkg);
       snapshot = { ...data, ready: Boolean(pkg?.enabled), targets: data.targets || [] };
-      channels = routing?.routes ? new Map(routing.routes.flatMap(route => (route.channels || []).map(channel =>
-        [key({ ...channel, model: route.model }), { ...channel, quality_status: route.quality_status }]))) : null;
+      channels = indexChannels(routing?.routes);
       render();
       message(saved ? `已${change.title}。` : "");
     } catch (error) {
@@ -1060,7 +1244,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
   }
 
   function confirmChange(title, notes, data) {
-    if (!snapshot || writing || dialog.open) return;
+    if (!(data.policy ? editing : snapshot) || writing || dialog.open) return;
     const path = data.policy ? api + "policy" : data.action ? api + "action" : "/api/codex/quality/override";
     approval = { title, path, data };
     fp("approval-title").textContent = title;
@@ -1084,6 +1268,11 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
 
   fp("apply").addEventListener("click", () => {
     if (!checkApproval() || writing) return;
+    if (approval.data.policy) {
+      dialog.close();
+      void openSettings(editing.signal, approval);
+      return;
+    }
     if (approval.data.action === "release") approval.data.reason = fp("release-reason").value;
     void refresh(approval);
   });
@@ -1099,5 +1288,5 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     focusTarget = null;
     renderTargets();
   });
-  return { load, refresh, leave };
+  return { load, refresh, leave, openSettings };
 }

@@ -71,6 +71,7 @@ function browser({ extension, backend = async () => ({ results: [] }), resumed, 
     run: (signal = new AbortController().signal, target = task, parallel = false) => window.relaygaugeBrowserBatch(target, {
       job_id: "job-1", owner: "owner-1", signal, parallel,
     }),
+    openInstallGuide: window.relaygaugeOpenRelayImportPanel,
     syncStation: (stationID, force) => window.relaygaugeSyncRelayStation(stationID, force),
     readQuotes: window.relaygaugeReadQuotes,
     discovery: window.relaygaugeEndpointDiscovery,
@@ -247,6 +248,19 @@ async function clickNexoShortcut(app) {
   await new Promise(setImmediate);
   assert.equal(app.nodes.get("browser-relay-close").disabled, false);
 }
+
+test("安装说明入口直接展开步骤，切换到令牌时隐藏扩展提示和安装操作", () => {
+  const app = browser();
+  app.openInstallGuide();
+  const guide = app.nodes.get("relay-install-guide");
+  assert.equal(guide.open, true);
+  const method = app.nodes.get("relay-import-method");
+  method.value = "personal";
+  method.listeners.change();
+  assert.equal(guide.hidden, true);
+  assert.equal(app.nodes.get("browser-relay-install").hidden, true);
+  assert.equal(app.nodes.get("relay-browser-help").hidden, true);
+});
 
 test("a station-row sync opens the matching imported-site shortcut without requiring a second selection", async () => {
   const app = browser({ extension: nexoExtension, backend(path) {
@@ -1957,9 +1971,12 @@ test("NexoToken settings explain a deferred sync and refresh quote status after 
   app.context.renderAccessEditor({id:1});
   const editor = app.nodes.get("station-access-editor");
   editor.querySelector = () => editor.children.at(-1);
-  const [token, , save] = editor.children[2].children;
+  const controls = editor.children.find(row => row.children.some(child => child.type === "password"));
+  const option = editor.children.find(row => row.children.some(child => child.type === "checkbox"));
+  assert.ok(editor.children.indexOf(option) < editor.children.indexOf(controls));
+  const [token, , save] = controls.children;
   token.value = "nexo_pat_fixture";
-  editor.children[3].children[0].checked = true;
+  option.children[0].checked = true;
   await save.listeners.click();
   assert.equal(calls[0].data.reuse_only, true);
   assert.equal(token.value, "");
@@ -2065,6 +2082,18 @@ test("manual endpoint discovery uses public data first and does not sync or requ
   await find(box, "发现端点").listeners.click();
   assert.deepEqual(app.backendCalls.map(c => c.data.action), ["status", "discover"]);
   assert.equal(refreshed, 1);
+});
+
+test("端点发现直接显示待确认和冲突，来源与上次有效时间按需查看", async () => {
+  const app = browser({ backend: () => ({ status: "partial", pending: 2, conflict: true, source: "public:api_base_url" }) });
+  const box = node();
+  await app.discovery(box, { id: 8 }, () => assert.fail("只查看状态"));
+  const items = box.children.flatMap(item => item.children);
+  const summary = items.filter(item => item.tag !== "details").map(item => item.textContent).join(" ");
+  assert.match(summary, /部分清单.*待确认 2.*冲突/);
+  assert.doesNotMatch(summary, /api_base_url/);
+  const details = items.find(item => item.tag === "details");
+  assert.match(details.children.map(item => item.textContent).join(" "), /公开配置.*api_base_url.*最近有效/);
 });
 
 test("Sub2API sync negotiates endpoint evidence without treating old extensions as empty inventories", async () => {
