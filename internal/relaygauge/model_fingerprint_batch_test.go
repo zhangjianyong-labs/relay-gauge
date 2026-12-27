@@ -330,7 +330,7 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,source_egress_json,sampling_egress_json,parameters_json,price_json,question_set_sha256,package_version,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,status,error,finished_at)
 	WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<300)
 	SELECT UUID(),1,IF(n=1,1,2),IF(n=300,'gpt-5-MINI','gpt-5-mini'),'batch','fixture','','{}','{}','{}','{}','','fixture',1,1,1,
-	IF(n=299,'success','error'),IF(n=1,'模型指纹运行已取消。',NULL),CURRENT_TIMESTAMP(3) FROM seq ORDER BY n`)
+	CASE n WHEN 299 THEN 'success' WHEN 298 THEN 'queued' ELSE 'error' END,IF(n=1,'模型指纹运行已取消。',NULL),IF(n=298,NULL,CURRENT_TIMESTAMP(3)) FROM seq ORDER BY n`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,8 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO model_fingerprint_batch_runs SELECT id,?,1 FROM model_fingerprint_runs`, batch)
-	exec(`UPDATE model_fingerprint_runs SET result_json='{"questions":[{"completed":true}],"estimate_usd":"0.007","candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":0.6},{"id":"other","probability":0.4}]}' WHERE status='success'`)
+	exec(`UPDATE model_fingerprint_runs SET result_json='{"questions":[{"completed":true}],"estimate_usd":"0.007","candidate_count":4,"calibration":"calibrated","requested_match":"exact","requested_rank":4,
+	"ranking":[{"id":"first","rank":1,"probability":0.6},{"id":"other","rank":2,"probability":0.2},{"id":"third","rank":3,"probability":0.116},{"id":"gpt-5-mini","rank":4,"probability":0.084}]}' WHERE status='success'`)
 	type summary struct {
 		Unchanged bool                 `json:"unchanged"`
 		Version   string               `json:"version"`
@@ -370,13 +371,19 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	}
 	run := all.Runs[1]
 	var result struct {
-		Completed   int
-		First       string
-		Probability float64
-		Estimate    string `json:"estimate_usd"`
+		Completed            int
+		First                string
+		Probability          float64
+		Estimate             string   `json:"estimate_usd"`
+		RequestedMatch       string   `json:"requested_match"`
+		RequestedRank        int      `json:"requested_rank"`
+		RequestedProbability *float64 `json:"requested_probability"`
 	}
 	if json.Unmarshal(run.Result, &result) != nil || result.Completed != 1 || result.First != "first" || result.Probability != 0.6 || result.Estimate != "0.007" || bytes.Contains(run.Result, []byte("other")) || string(run.Parameters) != "null" {
 		t.Fatal("summary lost cost or calibrated leader, or included detail")
+	}
+	if result.RequestedMatch != "exact" || result.RequestedRank != 4 || result.RequestedProbability == nil || *result.RequestedProbability != 0.084 || bytes.Contains(run.Result, []byte("questions")) {
+		t.Fatal("summary should distinguish the fourth-ranked requested model from the leader without including questions")
 	}
 	read(query+"&known="+all.Version, 200, &unchanged, 1)
 	if len(unchanged.Runs) != 0 || !unchanged.Unchanged || unchanged.Version != "" || len(unchanged.IDs) != 0 {
@@ -403,10 +410,70 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	if !ordinary.HasMore || len(ordinary.Runs) != 100 {
 		t.Fatal("ordinary summary lost cursor")
 	}
+	if !bytes.Equal(ordinary.Runs[1].Result, run.Result) {
+		t.Fatal("ordinary history and batch summaries disagree")
+	}
 	var detail fingerprintHistoryPage
 	read(fmt.Sprintf("run_id=%d", run.ID), 200, &detail, 2)
 	if len(detail.Runs) != 1 || detail.Runs[0].ID != run.ID || !bytes.Contains(detail.Runs[0].Result, []byte("other")) || string(detail.Runs[0].Parameters) != "{}" {
 		t.Fatal("exact detail incomplete")
+	}
+
+	// A finished round replaces only its queued snapshot, including an actual zero.
+	exec(`UPDATE model_fingerprint_runs SET status='success',finished_at=CURRENT_TIMESTAMP(3),result_json='{"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"other","probability":1},{"id":"gpt-5-mini","probability":0}]}' WHERE id=?`, all.IDs[2])
+	var finished summary
+	read(query+"&known="+action.Version, 200, &finished, 3)
+	var zero fingerprintResultSummary
+	if len(finished.Runs) != 1 || finished.Runs[0].ID != all.IDs[2] || json.Unmarshal(finished.Runs[0].Result, &zero) != nil || zero.RequestedMatch != "exact" || zero.RequestedRank != 2 || zero.RequestedProbability == nil || *zero.RequestedProbability != 0 {
+		t.Fatal("legacy exact ID with zero probability lost in incremental response")
+	}
+
+	const ranked = `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":0.916},{"id":"gpt-5-mini","probability":0.084}]`
+	const other = `"candidate_count":1,"calibration":"calibrated","ranking":[{"id":"gpt-5-MINI","display_name":"gpt-5-mini","probability":1}]`
+	cases := []struct {
+		name, fields, match         string
+		rank                        int
+		probability, leader, reason string
+	}{
+		{"leader", `"requested_match":"exact","requested_rank":1,"candidate_count":1,"calibration":"calibrated","ranking":[{"id":"gpt-5-mini","probability":1}]`, "exact", 1, "1", "1", ""},
+		{"legacy exact", ranked, "exact", 2, "0.084", "0.916", ""},
+		{"legacy alias", other, "", 0, "", "1", "insufficient_history"},
+		{"outside", other + `,"requested_match":"not_in_reference","requested_rank":-1`, "not_in_reference", -1, "", "1", "not_in_reference"},
+		{"wrong rank", ranked + `,"requested_match":"exact","requested_rank":1`, "", 0, "", "0.916", "insufficient_history"},
+		{"contradictory", ranked + `,"requested_match":"not_in_reference","requested_rank":-1`, "", 0, "", "0.916", "insufficient_history"},
+		{"no calibration", `"candidate_count":1,"calibration":"unavailable","ranking":[{"id":"gpt-5-mini"}]`, "exact", 1, "", "", "uncalibrated"},
+		{"partial", `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":1},{"id":"gpt-5-mini"}]`, "exact", 2, "", "", "invalid_distribution"},
+		{"bad total", `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"first","probability":1},{"id":"gpt-5-mini","probability":0.1}]`, "exact", 2, "", "", "invalid_distribution"},
+		{"duplicate", `"candidate_count":2,"calibration":"calibrated","ranking":[{"id":"gpt-5-mini","probability":1},{"id":"gpt-5-mini","probability":0}]`, "", 0, "", "", "insufficient_history"},
+		{"wrong position", `"candidate_count":1,"calibration":"calibrated","ranking":[{"id":"gpt-5-mini","rank":2,"probability":1}]`, "", 0, "", "", "insufficient_history"},
+	}
+	for i, c := range cases {
+		exec(`UPDATE model_fingerprint_runs SET status='success', result_json=? WHERE id=?`, "{"+c.fields+"}", all.IDs[i+3])
+	}
+	var results summary
+	read(query+"&known="+finished.Version, 200, &results, 3)
+	if len(results.Runs) != len(cases) {
+		t.Fatal("unexpected number of changed summaries")
+	}
+	for i, c := range cases {
+		var got struct {
+			Match       string          `json:"requested_match"`
+			Rank        int             `json:"requested_rank"`
+			Probability json.RawMessage `json:"requested_probability"`
+			Leader      json.RawMessage `json:"probability"`
+			Reason      string          `json:"requested_reason"`
+		}
+		if json.Unmarshal(results.Runs[i].Result, &got) != nil || got.Match != c.match || got.Rank != c.rank || string(got.Probability) != c.probability || string(got.Leader) != c.leader || got.Reason != c.reason {
+			t.Errorf("%s: incorrect requested or leader summary", c.name)
+		}
+	}
+	for _, item := range []fingerprintRunView{all.Runs[0], all.Runs[299]} {
+		var got struct {
+			Reason string `json:"requested_reason"`
+		}
+		if json.Unmarshal(item.Result, &got) != nil || got.Reason != item.Status {
+			t.Errorf("expected %s reason for unscored round", item.Status)
+		}
 	}
 }
 

@@ -194,56 +194,123 @@ func fingerprintHistoryChanges(ctx context.Context, tx *sql.Tx, q fingerprintHis
 	return changed, rows.Err()
 }
 
-// Keep candidate text, question details and admission snapshots out of list
+// Keep candidate metadata, question details and admission snapshots out of list
 // reads. Validate probabilities across the entire ranking, not just its leader.
 const fingerprintResultSummarySQL = `IF(r.result_json IS NULL,'null',JSON_OBJECT(
  'estimate_usd',JSON_EXTRACT(r.result_json,'$.estimate_usd'), 'send_unknown',JSON_EXTRACT(r.result_json,'$.send_unknown'),
- 'completed',JSON_EXTRACT(r.result_json,'$.questions[*].completed'), 'first',JSON_EXTRACT(r.result_json,'$.ranking[0].id'),
+ 'completed',JSON_EXTRACT(r.result_json,'$.questions[*].completed'), 'ids',JSON_EXTRACT(r.result_json,'$.ranking[*].id'),
+ 'requested_match',JSON_EXTRACT(r.result_json,'$.requested_match'), 'requested_rank',JSON_EXTRACT(r.result_json,'$.requested_rank'),
  'count',JSON_EXTRACT(r.result_json,'$.candidate_count'), 'size',JSON_LENGTH(r.result_json,'$.ranking'),
+ 'ranks',JSON_EXTRACT(r.result_json,'$.ranking[*].rank'),
  'calibration',JSON_EXTRACT(r.result_json,'$.calibration'), 'probabilities',JSON_EXTRACT(r.result_json,'$.ranking[*].probability')))`
 
 type fingerprintResultSummary struct {
-	Estimate    *string  `json:"estimate_usd"`
-	SendUnknown bool     `json:"send_unknown,omitempty"`
-	Completed   int      `json:"completed"`
-	First       string   `json:"first,omitempty"`
-	Probability *float64 `json:"probability,omitempty"`
+	Estimate             *string  `json:"estimate_usd"`
+	SendUnknown          bool     `json:"send_unknown,omitempty"`
+	Completed            int      `json:"completed"`
+	First                string   `json:"first,omitempty"`
+	Probability          *float64 `json:"probability,omitempty"`
+	RequestedMatch       string   `json:"requested_match,omitempty"`
+	RequestedRank        int      `json:"requested_rank,omitempty"`
+	RequestedProbability *float64 `json:"requested_probability,omitempty"`
+	RequestedReason      string   `json:"requested_reason,omitempty"`
 }
 
-func summarizeFingerprintResult(raw json.RawMessage) (json.RawMessage, error) {
+func summarizeFingerprintResult(raw json.RawMessage, model, status string) (json.RawMessage, error) {
 	var data struct {
-		Estimate           *string `json:"estimate_usd"`
-		SendUnknown        bool    `json:"send_unknown"`
-		Completed          []bool
-		First, Calibration string
-		Count, Size        int
-		Probabilities      []*float64
+		Estimate       *string `json:"estimate_usd"`
+		SendUnknown    bool    `json:"send_unknown"`
+		Completed      []bool
+		IDs            []string
+		Ranks          []int
+		RequestedMatch string `json:"requested_match"`
+		RequestedRank  int    `json:"requested_rank"`
+		Calibration    string
+		Count, Size    int
+		Probabilities  json.RawMessage
 	}
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, err
-	}
+	err := json.Unmarshal(raw, &data)
 	result := fingerprintResultSummary{Estimate: data.Estimate, SendUnknown: data.SendUnknown}
 	for _, done := range data.Completed {
 		if done {
 			result.Completed++
 		}
 	}
-	if data.Size > 0 && data.Size == data.Count {
-		result.First = data.First
-		if data.Calibration == "calibrated" && len(data.Probabilities) == data.Size {
-			var sum float64
-			for _, p := range data.Probabilities {
-				if p == nil || *p < 0 || *p > 1 {
-					return json.Marshal(result)
-				}
-				sum += *p
-			}
-			if math.Abs(sum-1) <= 1e-9 {
-				result.Probability = data.Probabilities[0]
-			}
+	if status != "success" {
+		result.RequestedReason = status
+		return json.Marshal(result)
+	}
+	result.RequestedReason = "insufficient_history"
+	if err != nil || data.Size <= 0 || data.Size != data.Count || len(data.IDs) != data.Size || len(data.Ranks) != 0 && len(data.Ranks) != data.Size {
+		return json.Marshal(result)
+	}
+	// Older runs may omit ranks and membership. Only the saved ID order
+	// can fill those gaps, never aliases, response names or the current package.
+	seen := make(map[string]bool, data.Size)
+	rank := 0
+	for i, id := range data.IDs {
+		if strings.TrimSpace(id) == "" || seen[id] || len(data.Ranks) != 0 && data.Ranks[i] != i+1 {
+			return json.Marshal(result)
+		}
+		seen[id] = true
+		if id == model {
+			rank = i + 1
+		}
+	}
+	result.First = data.IDs[0]
+	probabilities := fingerprintSummaryProbabilities(data.Calibration, data.Size, data.Probabilities)
+	if probabilities != nil {
+		result.Probability = probabilities[0]
+	}
+	switch data.RequestedMatch {
+	case "not_in_reference":
+		if rank == 0 && (data.RequestedRank == -1 || data.RequestedRank == 0) {
+			result.RequestedMatch, result.RequestedRank = "not_in_reference", -1
+			result.RequestedReason = "not_in_reference"
+		}
+		return json.Marshal(result)
+	case "exact":
+		if data.RequestedRank != rank {
+			return json.Marshal(result)
+		}
+	case "":
+		if data.RequestedRank != 0 && data.RequestedRank != rank {
+			return json.Marshal(result)
+		}
+	default:
+		return json.Marshal(result)
+	}
+	if rank > 0 {
+		result.RequestedMatch, result.RequestedRank = "exact", rank
+		switch {
+		case probabilities != nil:
+			result.RequestedProbability = probabilities[rank-1]
+			result.RequestedReason = ""
+		case data.Calibration == "unavailable":
+			result.RequestedReason = "uncalibrated"
+		case data.Calibration == "calibrated":
+			result.RequestedReason = "invalid_distribution"
 		}
 	}
 	return json.Marshal(result)
+}
+
+func fingerprintSummaryProbabilities(calibration string, size int, raw json.RawMessage) []*float64 {
+	var probabilities []*float64
+	if calibration != "calibrated" || json.Unmarshal(raw, &probabilities) != nil || len(probabilities) != size {
+		return nil
+	}
+	var sum float64
+	for _, p := range probabilities {
+		if p == nil || *p < 0 || *p > 1 {
+			return nil
+		}
+		sum += *p
+	}
+	if math.Abs(sum-1) > 1e-9 {
+		return nil
+	}
+	return probabilities
 }
 
 func scanFingerprintHistory(ctx context.Context, tx *sql.Tx, query string, args []any, page *fingerprintHistoryPage, q fingerprintHistoryQuery) error {
@@ -264,14 +331,14 @@ func scanFingerprintHistory(ctx context.Context, tx *sql.Tx, query string, args 
 			&run.CancelRequested, &run.BatchID, &run.Round, &run.Source, &run.Decision, &run.WorkAvailable); err != nil {
 			return err
 		}
-		if q.Summary && string(run.Result) != "null" {
-			run.Result, err = summarizeFingerprintResult(run.Result)
+		if run.Error != nil {
+			run.Status = fingerprintHistoryStatus(run.Status, *run.Error)
+		}
+		if q.Summary {
+			run.Result, err = summarizeFingerprintResult(run.Result, run.Model, run.Status)
 			if err != nil {
 				return err
 			}
-		}
-		if run.Error != nil {
-			run.Status = fingerprintHistoryStatus(run.Status, *run.Error)
 		}
 		// Queue cancellation/timeout can finish without the runner's decision
 		// transaction. Preserve the admission-time threshold, if one exists.
