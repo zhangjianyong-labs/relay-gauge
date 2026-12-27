@@ -2258,7 +2258,7 @@ async function fingerprintPreview(history) {
 test("旁证新提交只预览当前入口路线，不复用历史路线", async () => {
   for (const history of [[], [savedFingerprint()]]) {
     const page = await fingerprintPreview(history);
-    assert.equal(page.node("preview-fingerprint-route").textContent, "直连 · 节点 current");
+    assert.equal(page.node("preview-fingerprint-route").textContent, "直连 · 节点 current · 实例 未采集 · API 端点 未采集");
     if (history.length) assert.match(page.node("preview-fingerprint-result").textContent, /本轮采样路线：代理 sample/);
     assert.equal(page.fingerprintSubmissions.length, 0);
   }
@@ -2298,12 +2298,13 @@ test("旁证失败仍显示两次路线、请求设置、逐题事实及未知�
   const record = savedFingerprint();
   record.status = "error";
   record.error = "有效数字不足。";
+  Object.assign(record.sampling_route, { instance_id: "worker-b", endpoint_url: "https://sample.fixture.example/v1" });
   record.result.questions.pop();
   record.result.questions[0].estimate_usd = "0.001";
   Object.assign(record.result.questions[1], { completed: false, status: "insufficient_numbers", parsed: 171, output_tokens: null });
   const page = await fingerprintPreview([record]);
   const text = page.node("preview-fingerprint-result").textContent;
-  for (const label of ["有效数字不足", "请求 2 次", "成功 1 次", "估算费用合计：未知", "作品路线：直连", "采样路线：代理 sample", "store=false", "响应模型：未返回", "0.001 USD", "解析 171", "最低 172", "输出 未知", "不能据此判定换模"]) assert.ok(text.includes(label), label);
+  for (const label of ["有效数字不足", "请求 2 次", "成功 1 次", "估算费用合计：未知", "作品路线：直连", "采样路线：代理 sample", "实例 worker-b · API 端点 https://sample.fixture.example/v1", "store=false", "响应模型：未返回", "0.001 USD", "解析 171", "最低 172", "输出 未知", "不能据此判定换模"]) assert.ok(text.includes(label), label);
   assert.doesNotMatch(text, /alpha|%|第 1 名/);
 });
 

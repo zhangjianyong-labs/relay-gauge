@@ -52,10 +52,9 @@ type httpStore interface {
 	saveDetectionTimeoutSettings(detectionTimeoutSettings) (detectionTimeoutSettings, error)
 	saveStationGenerationURL(int64, string) (string, error)
 	saveGroupGPTModel(int64, int64, string) (groupView, error)
-	saveGroupModels(int64, int64, string, string, []string) error
+	refreshGroupModels(context.Context, modelsRequest) ([]string, error)
 	startRuns([]int64) ([]int64, error)
 	startGroupRuns([]RunTarget) ([]int64, error)
-	lookupGroupCredentials(int64, int64, string) (string, bool, error)
 	preview(int64) (string, error)
 }
 
@@ -220,8 +219,12 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		writeAsset(w, path[1:], "text/javascript")
 	case "/notifications.css", "/official-prices.css", "/app.css", "/relay-overview.css", "/workspace-theme.css":
 		writeAsset(w, path[1:], "text/css")
-	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
+	case "/notifications.js", "/official-prices.js", "/app.js", "/detection.js", "/proxy-management.js", "/probe-budget.js", "/workspace-settings.js", "/browser-relay.js", "/relay-quotes.js", "/relay-overview.js":
 		writeAsset(w, path[1:], "text/javascript")
+	case "/station-endpoints.js":
+		writeAsset(w, path[1:], "text/javascript")
+	case "/station-endpoints.css":
+		writeAsset(w, path[1:], "text/css")
 	case "/review-reminders.js":
 		writeAsset(w, "review-reminders.js", "text/javascript")
 	case "/browser-extension.zip":
@@ -242,6 +245,8 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		}
 		settings, err := settingsStore.workspaceSettings()
 		writeStoreResult(w, http.StatusOK, settings, err)
+	case "/api/endpoint-migration":
+		h.endpointMigration(w, r, nil)
 	case "/api/site-egress":
 		h.egress(w, nil)
 	case "/api/proxy-management":
@@ -418,6 +423,8 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 				if run.ID == id {
 					writeJSON(w, http.StatusOK, struct {
 						runView
+						endpointHistory
+						ProxyNodeID       string `json:"proxy_node_id,omitempty"`
 						Automatic         *bool  `json:"automatic"`
 						NodeName          string `json:"node_name"`
 						EgressMode        string `json:"egress_mode"`
@@ -429,7 +436,7 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 						OutputAmount      string `json:"output_amount,omitempty"`
 						Currency          string `json:"currency,omitempty"`
 						EstimateNote      string `json:"estimate_note,omitempty"`
-					}{run, run.Automatic, run.NodeName, run.EgressMode, run.ProxyName, run.UpstreamRequestID, run.EstimateAmount, run.InputAmount, run.CacheAmount, run.OutputAmount, run.Currency, run.EstimateNote})
+					}{run, run.Endpoint, run.ProxyNodeID, run.Automatic, run.NodeName, run.EgressMode, run.ProxyName, run.UpstreamRequestID, run.EstimateAmount, run.InputAmount, run.CacheAmount, run.OutputAmount, run.Currency, run.EstimateNote})
 					return
 				}
 			}
@@ -546,6 +553,8 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch path {
+	case "/api/endpoint-discovery":
+		h.endpointDiscovery(w, r, data)
 	case "/api/relay/quotes/check", "/api/relay/quotes/browser/claim", "/api/relay/quotes/browser/finish":
 		if h.relay == nil || h.relay.db == nil {
 			writeError(w, 503, "中转站连接暂不可用。")
@@ -827,8 +836,14 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeStoreResult(w, http.StatusOK, view, err)
+	case "/api/endpoint-migration":
+		h.endpointMigration(w, r, data)
+	case "/api/probe-budget":
+		h.probeBudget(w, data)
 	case "/api/site-egress":
 		h.egress(w, data)
+	case "/api/station-endpoints":
+		h.stationEndpointAction(w, r, data)
 	case "/api/proxy/bindings", "/api/station-upstream-proxy", "/api/proxy/probe-target", "/api/proxy/probe/channel", "/api/proxy/probe/node":
 		writeError(w, 410, "旧绑定已停用，请在模型与接入设置站点出站。")
 	case "/api/station-generation-url":
@@ -1026,42 +1041,13 @@ func (h *benchmarkHandler) models(w http.ResponseWriter, r *http.Request, data m
 		writeError(w, http.StatusBadRequest, "请选择已保存的分组。")
 		return
 	}
-	apiKey, useRelayTransport, err := h.store.lookupGroupCredentials(input.StationID, input.GroupID, input.BaseURL)
-	if err != nil {
-		writeStoreResult(w, http.StatusOK, nil, err)
-		return
-	}
-
-	transport := http.DefaultTransport
-	if useRelayTransport {
-		transport = safeRelayTransport
-	}
-	if proxyStore, ok := h.store.(interface {
-		stationTransport(int64, bool) (http.RoundTripper, error)
-	}); ok {
-		transport, err = proxyStore.stationTransport(input.StationID, useRelayTransport)
-		if err != nil {
-			writeStoreResult(w, http.StatusOK, nil, err)
-			return
-		}
-	}
-	models, err := fetchModelsWithTransport(r.Context(), input.BaseURL, apiKey, transport)
-	if t, ok := transport.(*catalogTrip); ok && r.Context().Err() == nil {
-		t.finish(err == nil)
-	}
-	if err != nil {
+	models, err := h.store.refreshGroupModels(r.Context(), input)
+	var upstream catalogFetchError
+	if errors.As(err, &upstream) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	if len(models) == 0 {
-		writeJSON(w, http.StatusOK, map[string][]string{"models": models})
-		return
-	}
-	if err := h.store.saveGroupModels(input.StationID, input.GroupID, input.BaseURL, apiKey, models); err != nil {
-		writeStoreResult(w, http.StatusOK, nil, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string][]string{"models": models})
+	writeStoreResult(w, http.StatusOK, map[string][]string{"models": models}, err)
 }
 
 func (h *benchmarkHandler) preview(w http.ResponseWriter, r *http.Request, rawID string) {

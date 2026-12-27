@@ -63,6 +63,10 @@ func browserRelayInputURL(rawLink string) (*url.URL, error) {
 }
 
 func discoverBrowserRelay(ctx context.Context, rawLink string, client *http.Client) browserRelayDiscovery {
+	return identifyBrowserRelay(ctx, rawLink, client, nil)
+}
+
+func identifyBrowserRelay(ctx context.Context, rawLink string, client *http.Client, endpoints *store) browserRelayDiscovery {
 	endpoint, err := browserRelayInputURL(rawLink)
 	if err != nil {
 		return browserRelayDiscovery{Status: browserRelayUnknown, Reason: err.Error()}
@@ -127,8 +131,11 @@ func discoverBrowserRelay(ctx context.Context, rawLink string, client *http.Clie
 		// api_base_url is the public setting for a consumer-facing API base.
 		// New API's server_address also serves general site functions.
 		if declared := subSettings.String("api_base_url"); strings.TrimSpace(declared) != "" {
-			_, declaredGateway, err := relayprotocol.ImportURLs(declared)
-			if err != nil {
+			_, declaredGateway, _ := relayprotocol.ImportURLs(declared)
+			if endpoints != nil {
+				declaredGateway = endpoints.checkedGateway(ctx, declared)
+			}
+			if declaredGateway == "" {
 				result.Status, result.Gateway = browserRelayUnsupported, ""
 				result.Reason = "官网声明的模型网关超出了当前支持的公开 HTTPS 地址范围。"
 				break

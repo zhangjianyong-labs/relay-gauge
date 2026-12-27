@@ -57,8 +57,9 @@
   }
 
   function fingerprintRouteLabel(route) {
-    const mode = route?.mode === "direct" ? "直连" : route?.mode === "proxy" ? "代理 " + (route.name || "未采集") : "未采集";
-    return route?.node_name ? mode + " · 节点 " + route.node_name : mode;
+    const mode = route?.mode === "direct" ? "直连" : route?.mode === "proxy" ? "代理 " + (route.name || route.node_id || "未采集") : "未采集";
+    const node = route?.node_name && route.node_name !== route.instance_id ? ` · 节点 ${route.node_name}` : "";
+    return `${mode}${node} · 实例 ${route?.instance_id || "未采集"} · API 端点 ${endpointLabel(route)}`;
   }
 
   function fingerprintResultData(run) {

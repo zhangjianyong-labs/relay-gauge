@@ -46,9 +46,10 @@ func browserRelaySiteForConnection(connection relayConnection) (browserRelaySite
 
 func genericSiteFromURLs(id, origin, gateway string) (browserRelaySite, bool) {
 	panel, err := relayprotocol.PanelOrigin(origin)
-	_, canonicalGateway, gatewayErr := relayprotocol.ImportURLs(gateway)
+	canonicalGateway, gatewayErr := normalizeEndpointBase(gateway)
+	_, publicErr := relayprotocol.PanelOrigin(gateway)
 	if !genericBrowserSiteID(id) || err != nil || panel != origin ||
-		gatewayErr != nil || gateway != canonicalGateway {
+		publicErr != nil || gatewayErr != nil || gateway != canonicalGateway {
 		return browserRelaySite{}, false
 	}
 	return browserRelaySite{id, id + "-generic-browser", id, origin, gateway, origin + "/v1", origin, ""}, true
@@ -77,7 +78,7 @@ func (s *relayService) browserRelayDiscover(ctx context.Context, address, sessio
 		return browserRelayDiscovery{}, err
 	}
 	for _, site := range sites {
-		gatewayOrigin, _, _ := relayprotocol.ImportURLs(site.Gateway)
+		gatewayOrigin, _ := relayprotocol.PanelOrigin(site.Gateway)
 		if site.Origin != origin && gatewayOrigin != origin {
 			continue
 		}
@@ -89,7 +90,21 @@ func (s *relayService) browserRelayDiscover(ctx context.Context, address, sessio
 	if saved.StationID != 0 {
 		address = saved.Origin
 	}
-	result := discoverBrowserRelay(ctx, address, nil)
+	active, err := s.db.discoveryActive(ctx)
+	if err != nil {
+		return browserRelayDiscovery{}, err
+	}
+	var result browserRelayDiscovery
+	if active && saved.StationID != 0 {
+		// An alias identifies the saved panel, not a new credential destination.
+		// Read fresh gateway declarations separately, even if the extension is absent.
+		_, _ = s.endpointDiscovery(ctx, endpointDiscoveryInput{StationID: saved.StationID, Action: "discover"})
+		result = browserRelayDiscovery{Status: browserRelaySupported, SiteID: saved.SiteID, Origin: saved.Origin, Gateway: saved.Gateway, Name: saved.Name, Version: saved.Version}
+	} else if active {
+		result = identifyBrowserRelay(ctx, address, s.oauth.client, s.db)
+	} else {
+		result = discoverBrowserRelay(ctx, address, nil)
+	}
 	if saved.StationID != 0 && result.Status == browserRelayUnknown && result.TemporarilyUnavailable {
 		result = browserRelayDiscovery{Status: browserRelayVerifyLogin, SiteID: saved.SiteID,
 			Origin: saved.Origin, Gateway: saved.Gateway, Name: saved.Name, Version: saved.Version}
@@ -152,7 +167,7 @@ func (s *relayService) genericBrowserSite(input browserRelayRequest) (browserRel
 		site.name = proof.Name
 	}
 	site.version = proof.Version
-	gatewayOrigin, _, _ := relayprotocol.ImportURLs(site.gateway)
+	gatewayOrigin, _ := relayprotocol.PanelOrigin(site.gateway)
 	if gatewayOrigin != site.origin && !input.CrossConfirmed {
 		if proof.StationID == 0 {
 			return browserRelaySite{}, validationError("请先确认官网和跨域模型网关。")
@@ -221,6 +236,9 @@ func (s *relayService) verifyOtherGatewayGroups(ctx context.Context, protocol re
 		if err != nil {
 			return nil, err
 		}
+		if active, err := s.db.discoveryActive(ctx); err != nil || active {
+			return nil, endpointChanged
+		}
 		models, err := protocol.Models(ctx, secret)
 		if err != nil || !slices.Contains(filterGPTModels(models), group.Model) {
 			return nil, validationError("新网关无法验证已有分组「" + group.Name + "」的当前 GPT 模型，原网关已保留。")
@@ -231,6 +249,9 @@ func (s *relayService) verifyOtherGatewayGroups(ctx context.Context, protocol re
 }
 
 func (s *store) updateBrowserGateway(ctx context.Context, tx *sql.Tx, connection relayConnection, input relayGroupInput, currentURL string) error {
+	if active, err := s.endpointsActive(ctx, tx); err != nil || active {
+		return endpointChanged
+	}
 	site, ok := genericSiteFromURLs(strings.TrimSuffix(connection.Provider, "-generic-browser"), connection.PanelURL, input.BrowserGateway)
 	if !ok {
 		return relayConnectionChanged

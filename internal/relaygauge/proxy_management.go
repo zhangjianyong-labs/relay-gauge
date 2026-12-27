@@ -218,6 +218,9 @@ func (s *store) createProxySubscription(ctx context.Context, input proxySubscrip
 	defer s.proxyRefreshMu.Unlock()
 	var id int64
 	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := allowEndpointWrites(ctx, tx); err != nil {
+			return err
+		}
 		result, err := tx.ExecContext(ctx, `INSERT INTO proxy_subscriptions
 			(node_id, name, url_ciphertext, auto_refresh_hours, status) VALUES (?, ?, ?, ?, 'pending')`,
 			s.nodeID, input.Name, sealed, input.AutoRefreshHours)
@@ -370,7 +373,12 @@ func (s *store) scheduleProxySubscriptions() {
 }
 
 func (s *store) proxyPoolChange(change func(context.Context, *sql.Tx) error) error {
-	err := s.transaction(change)
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := allowEndpointWrites(ctx, tx); err != nil {
+			return err
+		}
+		return change(ctx, tx)
+	})
 	if err == nil {
 		s.probes.invalidate(true)
 		signalBackground(s.autoWake)
@@ -710,6 +718,9 @@ func (s *store) updateProxySubscription(parent context.Context, id int64, input 
 	s.proxyRefreshMu.Lock()
 	defer s.proxyRefreshMu.Unlock()
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := allowEndpointWrites(ctx, tx); err != nil {
+			return err
+		}
 		var found int64
 		if err := tx.QueryRowContext(ctx, "SELECT id FROM proxy_subscriptions WHERE id=? AND node_id=? FOR UPDATE", id, s.nodeID).Scan(&found); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {

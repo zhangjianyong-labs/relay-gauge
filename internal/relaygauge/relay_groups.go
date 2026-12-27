@@ -73,6 +73,24 @@ func (s *relayService) groupAction(ctx context.Context, action string, protocol 
 		}
 	}
 
+	if action == "import" || action == "models" {
+		active, err := s.db.discoveryActive(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			if action == "import" {
+				s.syncDiscovery(ctx, connection, nil)
+			}
+			review, err := s.db.reviewImport(ctx, connection, input.EndpointApproval)
+			if err != nil {
+				return nil, err
+			}
+			if review != nil {
+				return map[string]any{"endpoint_review": review}, nil
+			}
+		}
+	}
 	snapshot, err := s.relayGroupSnapshot(ctx, protocol, connection, session)
 	if err != nil {
 		return nil, err
@@ -410,7 +428,7 @@ func (s *relayService) queryRelayModels(ctx context.Context, protocol relayproto
 	if err != nil {
 		return nil, err
 	}
-	models, err := protocol.Models(ctx, key)
+	models, err := s.importModels(ctx, protocol, &relayGroupInput{ConnectionID: connection.ID, Revision: connection.Revision, LocalGroupID: binding.LocalGroupID, initial: input.EndpointApproval}, key)
 	if errors.Is(err, relayprotocol.ErrModelKeyRejected) {
 		return nil, validationError("中转站拒绝用该测试 Key 查询模型，请检查权限。")
 	}
@@ -433,6 +451,7 @@ func (s *relayService) importRelayGroups(ctx context.Context, protocol relayprot
 		input, err := snapshot.resolveSelection(selection, group, connection.Provider == "sub2api")
 		if err == nil {
 			input.ConnectionID, input.Revision = connection.ID, connection.Revision
+			input.initial = request.EndpointApproval
 			var saved groupView
 			saved, result, err = s.importRelayGroup(ctx, protocol, session, input, selection.KeyID, snapshot.bindings[group.ID].RemoteKeyID)
 			if result.OK {
@@ -459,6 +478,9 @@ func (s *relayService) importRelayGroups(ctx context.Context, protocol relayprot
 			return nil, err
 		}
 		connection.StationID = saved.StationID
+		if active, _ := s.db.discoveryActive(ctx); active {
+			s.syncDiscovery(ctx, saved, nil)
+		}
 	}
 	return map[string]any{"station_id": connection.StationID, "results": results}, nil
 }
@@ -501,7 +523,7 @@ func (s *relayService) importRelayGroup(ctx context.Context, protocol relayproto
 			return groupView{}, result, err
 		}
 	}
-	models, err := protocol.Models(ctx, key)
+	models, err := s.importModels(ctx, protocol, &input, key)
 	if err != nil {
 		if errors.Is(err, relayprotocol.ErrModelKeyRejected) || errors.Is(err, relayprotocol.ErrRejected) {
 			return groupView{}, result, err

@@ -72,12 +72,14 @@ func TestSelectCandidatesKeepsAllFastAndFillsToSix(t *testing.T) {
 	}
 }
 
-func TestShouldSwitchWhenCandidateIsFaster(t *testing.T) {
-	if !routeprobe.ShouldSwitch(100*time.Millisecond, 99*time.Millisecond) {
-		t.Fatal("any faster candidate should switch")
-	}
-	if routeprobe.ShouldSwitch(100*time.Millisecond, 100*time.Millisecond) {
-		t.Fatal("equal score should keep the current route")
+func TestNormalSwitchRequiresBothImprovements(t *testing.T) {
+	for _, tc := range []struct {
+		current, candidate time.Duration
+		want               bool
+	}{{100, 81, false}, {300, 280, false}, {200, 180, true}, {200, 200, false}, {100, 0, false}} {
+		if got := routeprobe.ShouldSwitch(tc.current*time.Millisecond, tc.candidate*time.Millisecond); got != tc.want {
+			t.Errorf("%d → %d ms: switch=%v", tc.current, tc.candidate, got)
+		}
 	}
 }
 
@@ -163,7 +165,60 @@ func TestStationRoundAndEventRetention(t *testing.T) {
 		t.Fatal("history not bounded")
 	}
 	s.Prune(now.Add(30 * 24 * time.Hour))
-	if len(s.History) != 0 {
+	if len(s.History) != 0 || s.LastSwitch.At != 0 {
 		t.Fatal("expired history retained")
+	}
+}
+
+func TestJointRoundsKeepCurrentUntilBothThresholdsAndCooldown(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	s := routeprobe.State{Current: "direct", EndpointID: 2, Budget: routeprobe.Budget{Minutes: 3}, Routes: map[string]*routeprobe.Route{"direct@1": {}, "direct@2": {}}}
+	round := func(after time.Duration, first, second time.Duration, want int64) {
+		t.Helper()
+		at := now.Add(after)
+		s.Apply(at, map[string]*routeprobe.Route{
+			"direct@1": {EndpointID: 1, Eligible: true, Tested: at.UnixMilli(), Score: first * time.Millisecond},
+			"direct@2": {EndpointID: 2, Eligible: true, Tested: at.UnixMilli(), Score: second * time.Millisecond},
+		}, nil, true)
+		if s.Current != "direct" || s.EndpointID != want || s.Blocked {
+			t.Fatalf("at %v got %s, want endpoint %d", after, s.CurrentKey(), want)
+		}
+	}
+	round(0, 200, 201, 1)
+	round(time.Minute, 200, 100, 1)
+	round(3*time.Minute, 200, 181, 1)
+	round(4*time.Minute, 200, 180, 2)
+	round(7*time.Minute, 100, 100, 2)
+	if s.Comparison.Best != "direct@2" {
+		t.Fatal("tie did not prefer current")
+	}
+}
+
+func TestJointRankingLifetimeAndFaultSwitch(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	for _, tc := range []struct{ minutes, lifetime int }{{3, 6}, {10, 15}} {
+		s := routeprobe.State{Current: "direct", EndpointID: 1, Chosen: true, Budget: routeprobe.Budget{Minutes: tc.minutes}, Routes: map[string]*routeprobe.Route{"direct@1": {}, "direct@2": {}}}
+		score := func(id int64, ms int) *routeprobe.Route {
+			return &routeprobe.Route{EndpointID: id, Name: "直连", EndpointName: "测试端点", Eligible: true, Tested: now.UnixMilli(), Score: time.Duration(ms) * time.Millisecond}
+		}
+		// A cancelled round cannot change the score, selection or health.
+		s.Apply(now, map[string]*routeprobe.Route{"direct@1": score(1, 100), "direct@2": score(2, 110)}, nil, true)
+		s.Apply(now, map[string]*routeprobe.Route{"direct@2": score(2, 50)}, map[string]bool{"direct@1": false}, false)
+		if s.EndpointID != 1 || s.Routes["direct@2"].Score != 110*time.Millisecond || len(s.Routes["direct@1"].Failures) > 0 {
+			t.Fatal("partial round affected selection")
+		}
+		expiry := now.Add(time.Duration(tc.lifetime) * time.Minute)
+		if !s.Ranked("direct@2", expiry.Add(-time.Millisecond)) || s.Ranked("direct@2", expiry) || s.Blocked {
+			t.Fatal("invalid lifetime for backup or expired working route")
+		}
+		// A third failure in the same published round must not suppress its comparison.
+		s.Observe("direct@1", false, expiry)
+		s.Observe("direct@1", false, expiry)
+		r := score(2, 115)
+		r.Tested = expiry.UnixMilli()
+		s.Apply(expiry, map[string]*routeprobe.Route{"direct@1": {EndpointID: 1}, "direct@2": r}, map[string]bool{"direct@1": false, "direct@2": true}, true)
+		if s.EndpointID != 2 || s.Comparison.Best != "direct@2" || !s.Comparison.Switched || s.LastSwitch.At != expiry.UnixMilli() || s.LastNormalAt != 0 {
+			t.Fatal("fault switch lost comparison or imposed optimization cooldown")
+		}
 	}
 }

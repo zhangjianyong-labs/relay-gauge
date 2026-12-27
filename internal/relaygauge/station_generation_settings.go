@@ -22,6 +22,11 @@ func (s *store) saveStationGenerationURL(stationID int64, rawURL string) (string
 		}
 	}
 	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
+		if active, err := s.endpointsActive(ctx, tx); err != nil {
+			return err
+		} else if active {
+			return validationError("请通过站点端点管理调整旧生成地址。")
+		}
 		var connectionID int64
 		err := tx.QueryRowContext(ctx, "SELECT id FROM relay_connections WHERE station_id = ? FOR UPDATE", stationID).Scan(&connectionID)
 		if errors.Is(err, sql.ErrNoRows) {

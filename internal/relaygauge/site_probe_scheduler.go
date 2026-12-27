@@ -20,22 +20,33 @@ type probeGroup struct {
 	name, key, baseURL string
 }
 type probeInputs struct {
-	base, fingerprint string
-	groups            []probeGroup
-	nodes             map[string]*proxysub.Node
+	compatibility                    int64
+	joint, frozen                    bool
+	endpoints                        map[int64]stationEndpoint
+	targets                          []routeprobe.Target
+	base, fingerprint, qualification string
+	groups                           []probeGroup
+	nodes                            map[string]*proxysub.Node
 }
 
 // Node IDs include the connection parameters, not the display name or the
 // randomized encryption nonce. Never put credentials in a snapshot or event.
 func (s *store) probeInputs(ctx context.Context, tx *sql.Tx, id int64, lock bool) (probeInputs, error) {
-	in := probeInputs{nodes: map[string]*proxysub.Node{routeprobe.Direct: nil}}
+	return s.probeInputsForNode(ctx, tx, id, lock, s.nodeID, true)
+}
+
+func (s *store) probeInputsForNode(ctx context.Context, tx *sql.Tx, id int64, lock bool, node string, credentials bool) (probeInputs, error) {
+	in := probeInputs{groups: []probeGroup{}, nodes: map[string]*proxysub.Node{routeprobe.Direct: nil}}
 	suffix := ""
 	if lock {
 		suffix = " FOR SHARE"
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT base_url FROM stations WHERE id=?"+suffix, id).Scan(&in.base); err != nil {
+	var phase string
+	if err := tx.QueryRowContext(ctx, "SELECT s.base_url,m.phase FROM stations s JOIN endpoint_migration m ON m.id=1 WHERE s.id=?"+suffix, id).Scan(&in.base, &phase); err != nil {
 		return in, err
 	}
+	in.frozen = phase == "frozen"
+	in.joint = phase == "active" || in.frozen
 	hash := sha256.New()
 	fmt.Fprintf(hash, "%q", in.base)
 	rows, err := tx.QueryContext(ctx, `SELECT g.id,g.name,k.ciphertext,COALESCE(m.base_url,st.base_url) FROM station_groups g JOIN stations st ON st.id=g.station_id JOIN station_group_secrets k ON k.group_id=g.id LEFT JOIN station_group_models m ON m.group_id=g.id AND BINARY m.base_url=BINARY st.base_url LEFT JOIN relay_group_bindings b ON b.group_id=g.id WHERE g.station_id=? AND g.active=1 AND COALESCE(b.unavailable,0)=0 AND (m.group_id IS NULL OR BINARY m.base_url=BINARY st.base_url) ORDER BY g.id`+suffix, id)
@@ -49,19 +60,29 @@ func (s *store) probeInputs(ctx context.Context, tx *sql.Tx, id int64, lock bool
 		if err = rows.Scan(&g.id, &g.name, &sealed, &g.baseURL); err != nil {
 			return in, err
 		}
-		g.key, err = s.decryptGroupKey(g.id, sealed)
-		if err != nil {
-			return in, err
+		if credentials {
+			g.key, err = s.decryptGroupKey(g.id, sealed)
+			if err != nil {
+				return in, err
+			}
 		}
-		fmt.Fprintf(hash, "|%d:%q:%q:%x", g.id, g.name, g.baseURL, sha256.Sum256([]byte(g.key)))
-		if g.key != "" {
+		if in.joint {
+			fmt.Fprintf(hash, "|%d:%x", g.id, sha256.Sum256(sealed))
+		} else {
+			fmt.Fprintf(hash, "|%d:%q:%q:%x", g.id, g.name, g.baseURL, sha256.Sum256([]byte(g.key)))
+		}
+		if g.key != "" || !credentials {
 			in.groups = append(in.groups, g)
 		}
 	}
 	if err = rows.Err(); err != nil {
 		return in, err
 	}
-	nodes, err := tx.QueryContext(ctx, `SELECT id,name,type,server,port,tls,secret_ciphertext,source_type,COALESCE(proxy_url,'') FROM proxy_nodes WHERE node_id=? AND available=1 ORDER BY id`+suffix, s.nodeID)
+	columns := "id,name"
+	if credentials {
+		columns += ",type,server,port,tls,secret_ciphertext,source_type,COALESCE(proxy_url,'')"
+	}
+	nodes, err := tx.QueryContext(ctx, `SELECT `+columns+` FROM proxy_nodes WHERE node_id=? AND available=1 ORDER BY id`+suffix, node)
 	if err != nil {
 		return in, err
 	}
@@ -71,10 +92,14 @@ func (s *store) probeInputs(ctx context.Context, tx *sql.Tx, id int64, lock bool
 		var n proxysub.Node
 		var sealed []byte
 		var source string
-		if err = nodes.Scan(&n.ID, &n.Name, &n.Type, &n.Server, &n.Port, &n.TLS, &sealed, &source, &n.ProxyURL); err != nil {
+		fields := []any{&n.ID, &n.Name}
+		if credentials {
+			fields = append(fields, &n.Type, &n.Server, &n.Port, &n.TLS, &sealed, &source, &n.ProxyURL)
+		}
+		if err = nodes.Scan(fields...); err != nil {
 			return in, err
 		}
-		if source != "external" {
+		if credentials && source != "external" {
 			c, err := s.proxyCredentials(n.ID, sealed)
 			if err != nil {
 				return in, err
@@ -84,11 +109,21 @@ func (s *store) probeInputs(ctx context.Context, tx *sql.Tx, id int64, lock bool
 		fmt.Fprintf(pool, "|%s", n.ID)
 		in.nodes[n.ID] = &n
 	}
+	if err := nodes.Err(); err != nil {
+		return in, err
+	}
+	if err := s.jointInputs(ctx, tx, id, lock, &in, hash); err != nil {
+		return in, err
+	}
 	hash.Write(pool.Sum(nil))
 	in.fingerprint = fmt.Sprintf("%x", hash.Sum(nil))
-	return in, nodes.Err()
+	return in, nil
 }
 func (e *siteEgress) resetInputs(in probeInputs, now time.Time) {
+	if in.joint {
+		e.resetJoint(in, now)
+		return
+	}
 	if e.fingerprint != "" {
 		e.Version++
 		e.Log(now, "配置取消 · 分组、凭据或候选变化，重新探测")
@@ -122,6 +157,12 @@ func (e *siteEgress) resetInputs(in probeInputs, now time.Time) {
 }
 
 type probeJob struct {
+	db                    *store
+	state                 routeprobe.State
+	regular               routeprobe.Budget
+	early                 bool
+	started               time.Time
+	limit                 int
 	priority              int
 	ctx                   context.Context
 	cancel                context.CancelFunc
@@ -133,6 +174,7 @@ type probeJob struct {
 	progress              func(string, int, int)
 }
 type probeScheduler struct {
+	retry              map[int64]time.Time
 	mu                 sync.Mutex
 	jobs               map[int64]*probeJob
 	wake               chan struct{}
@@ -275,11 +317,14 @@ func (s *store) scheduleProbes() {
 						_ = s.markProbeStatus(j, "failed", "保存探测结果失败")
 					}
 				} else {
-					reason := "探测任务被取消"
+					status, reason := "cancelled", "探测任务被取消"
+					if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+						status, reason = "timeout", "已达到本轮时间上限，保留原排名"
+					}
 					if s.ctx.Err() != nil {
 						reason = "服务重启导致任务中断"
 					}
-					_ = s.markProbeStatus(j, "cancelled", reason)
+					_ = s.markProbeStatus(j, status, reason)
 				}
 				p.mu.Lock()
 				delete(p.jobs, id)
@@ -329,7 +374,7 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error)
 					e.Log(now, "候选移除 · 固定节点不可用")
 					dirty = true
 				}
-				if !missing && e.Blocked {
+				if !missing && e.Blocked && e.EndpointID == 0 {
 					e.Blocked = false
 					e.Log(now, "固定节点已恢复可用")
 					dirty = true
@@ -344,9 +389,19 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error)
 		if err != nil {
 			return err
 		}
+		if in.frozen {
+			if active != nil {
+				active.cancel()
+			}
+			return nil
+		}
 		if e.fingerprint != in.fingerprint {
 			e.resetInputs(in, now)
 			dirty = true
+		}
+		if in.joint {
+			job, deadline = s.nextJoint(&e, in, active, now)
+			return s.writeEgress(ctx, tx, e)
 		}
 		paused := map[string]bool{}
 		var recovery []string
@@ -411,12 +466,17 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error)
 		return nil, time.Time{}, err
 	}
 	if job != nil {
-		job.ctx, job.cancel = context.WithCancel(s.ctx)
+		if job.inputs.joint {
+			job.ctx, job.cancel = context.WithDeadline(s.ctx, job.started.Add(job.state.Budget.Period()*4/5))
+		} else {
+			job.ctx, job.cancel = context.WithCancel(s.ctx)
+		}
 	}
 	return job, deadline, nil
 }
 func (s *store) finishProbe(j *probeJob, result probeResult, now time.Time) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	var changed bool
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		e, err := s.readEgress(ctx, tx, j.station, true)
 		if err != nil {
 			return err
@@ -426,6 +486,10 @@ func (s *store) finishProbe(j *probeJob, result probeResult, now time.Time) erro
 		}
 		in, err := s.probeInputs(ctx, tx, j.station, true)
 		if err != nil {
+			return err
+		}
+		if j.inputs.joint {
+			changed, err = s.finishJoint(ctx, tx, &e, j, in, result, now)
 			return err
 		}
 		if j.ctx.Err() != nil || in.fingerprint != j.inputs.fingerprint {
@@ -453,4 +517,8 @@ func (s *store) finishProbe(j *probeJob, result probeResult, now time.Time) erro
 		e.Probe.Reason = "等待下一轮探测"
 		return s.writeEgress(ctx, tx, e)
 	})
+	if err == nil && changed {
+		s.signalWorkbench()
+	}
+	return err
 }

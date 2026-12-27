@@ -62,6 +62,52 @@ func TestNewTransportRejectsInvalidURLWithSharedError(t *testing.T) {
 	}
 }
 
+func TestPublicTargetRejectsInterfaceAddresses(t *testing.T) {
+	interfaces := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("2600::42"), Mask: net.CIDRMask(64, 128)},
+			&net.IPNet{IP: net.ParseIP("1.2.3.4").To4(), Mask: net.CIDRMask(24, 32)},
+		}, nil
+	}
+	for _, host := range []string{"relay.example", "1.2.3.4", "::ffff:1.2.3.4", "2600::42"} {
+		t.Run(host, func(t *testing.T) {
+			lookup := func(_ context.Context, _, name string) ([]netip.Addr, error) {
+				if host != "relay.example" || name != "relay.example." {
+					t.Fatalf("unexpected DNS lookup: %s", name)
+				}
+				return []netip.Addr{netip.MustParseAddr("2600::43"), netip.MustParseAddr("::ffff:1.2.3.4")}, nil
+			}
+			ips, err := resolvePublicTarget(context.Background(), host, lookup, interfaces)
+			if err != ErrAddress || len(ips) != 0 {
+				t.Fatalf("public target = %v, %v; want no addresses and ErrAddress", ips, err)
+			}
+		})
+	}
+}
+
+func TestPublicTargetRequiresInterfaceAddresses(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		local   []net.Addr
+		err     error
+		wantErr error
+	}{
+		{"enumeration failed", nil, errors.New("unavailable"), ErrUnavailable},
+		{"empty result", nil, nil, ErrUnavailable},
+		{"invalid address", []net.Addr{&net.IPNet{}}, nil, ErrUnavailable},
+		{"mapped interface", []net.Addr{&net.IPAddr{IP: net.ParseIP("::ffff:1.2.3.4")}}, nil, ErrAddress},
+		{"same subnet", []net.Addr{&net.IPNet{IP: net.ParseIP("1.2.3.5"), Mask: net.CIDRMask(24, 32)}}, nil, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			interfaces := func() ([]net.Addr, error) { return test.local, test.err }
+			ips, err := resolvePublicTarget(context.Background(), "1.2.3.4", nil, interfaces)
+			if err != test.wantErr || (err == nil) != (len(ips) == 1) {
+				t.Fatalf("public target = %v, %v; want error %v", ips, err, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestDialUsesOnlyValidatedIPs(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -70,6 +116,8 @@ func TestDialUsesOnlyValidatedIPs(t *testing.T) {
 		wantErr   error
 	}{
 		{name: "public", addresses: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, want: "1.1.1.1:443"},
+		{name: "empty DNS answer", wantErr: ErrUnavailable},
+		{name: "invalid DNS answer", addresses: []netip.Addr{{}}, wantErr: ErrUnavailable},
 		{name: "mixed", addresses: []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("::ffff:10.0.0.1")}, wantErr: ErrAddress},
 		{name: "IPv6 private", addresses: []netip.Addr{netip.MustParseAddr("fd00::1")}, wantErr: ErrAddress},
 	} {

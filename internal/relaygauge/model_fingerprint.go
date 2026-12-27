@@ -40,6 +40,8 @@ type fingerprintCandidateMetadata struct {
 var fingerprintVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
 
 type fingerprintTask struct {
+	endpoint   endpointHistory
+	credential [32]byte
 	Package    fingerprintPackage
 	Parameters fingerprintParameters
 	Price      fingerprintPrice
@@ -94,6 +96,7 @@ type fingerprintPackageView struct {
 }
 
 type fingerprintRouteSnapshot struct {
+	endpointHistory
 	Mode     string `json:"mode"`
 	NodeID   string `json:"node_id,omitempty"`
 	NodeName string `json:"node_name,omitempty"`
@@ -118,25 +121,25 @@ func (s *store) fingerprintAvailable() bool {
 	return s.fingerprintPackageStatus().Enabled
 }
 
-func (s *store) fingerprintRoute(route egressSnapshot) fingerprintRouteSnapshot {
-	return fingerprintRouteSnapshot{Mode: route.mode(), NodeName: s.nodeID, NodeID: route.id, Name: route.name, Version: route.version}
+func (task fingerprintTask) samplingRoute() fingerprintRouteSnapshot {
+	r := task.Route
+	history := task.endpoint
+	// Before migration the legacy station URL is not an authorized endpoint.
+	if history.EndpointID == 0 {
+		history.EndpointURL = ""
+	}
+	return fingerprintRouteSnapshot{endpointHistory: history, Mode: r.mode(), NodeName: task.endpoint.InstanceID, NodeID: r.id, Name: r.name, Version: r.version}
 }
 
 func (s *store) previewFingerprintRoute(workID int64) (*fingerprintRouteSnapshot, error) {
-	var route egressSnapshot
+	var task fingerprintTask
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var stationID int64
-		if err := tx.QueryRowContext(ctx, `SELECT station_id FROM runs WHERE id=? AND status='success' AND html IS NOT NULL`, workID).Scan(&stationID); err != nil {
-			return err
-		}
-		var err error
-		route, err = s.siteEgressNode(ctx, tx, stationID)
-		return err
+		return s.loadFingerprintTarget(ctx, tx, workID, &task, &fingerprintRouteSnapshot{}, nil)
 	})
 	if err != nil {
 		return nil, validationError("当前采样路线不可用。")
 	}
-	snapshot := s.fingerprintRoute(route)
+	snapshot := task.samplingRoute()
 	return &snapshot, nil
 }
 
@@ -152,15 +155,15 @@ func validFingerprintSubmissionID(value string) bool {
 	return err == nil
 }
 
-func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID int64, task *fingerprintTask, source *fingerprintRouteSnapshot) error {
-	var sealed []byte
+func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID int64, task *fingerprintTask, source *fingerprintRouteSnapshot, pinned *egressSnapshot) error {
+	var sealed, history []byte
 	var unavailable, relay bool
 	err := tx.QueryRowContext(ctx, `SELECT r.station_id,sg.id,r.model,
 		COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
 		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
 		IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
 		COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
-		COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,'')
+		COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,''),COALESCE(ep.proxy_node_id,''),ep.snapshot
 		FROM runs r JOIN run_groups rg ON rg.run_id=r.id
 		JOIN stations s ON s.id=r.station_id
 		JOIN station_groups sg ON sg.id=rg.group_id AND sg.station_id=r.station_id
@@ -170,9 +173,10 @@ func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID in
 		LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
 		LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
 		LEFT JOIN run_request_details rd ON rd.run_id=r.id
+		LEFT JOIN run_endpoints ep ON ep.run_id=r.id
 		WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL AND sg.active=1 FOR UPDATE`, workID).
 		Scan(&task.StationID, &task.GroupID, &task.Model, &task.BaseURL, &sealed,
-			&unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt, &source.Mode, &source.Name, &source.NodeName)
+			&unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt, &source.Mode, &source.Name, &source.NodeName, &source.NodeID, &history)
 	if errors.Is(err, sql.ErrNoRows) {
 		return validationError("作品不存在、尚不可评审或原分组已不可用。")
 	}
@@ -185,27 +189,42 @@ func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID in
 	if err := validateGPTModel(task.Model); err != nil {
 		return err
 	}
+	if len(history) > 0 {
+		if err := json.Unmarshal(history, &source.endpointHistory); err != nil {
+			return err
+		}
+		source.Version = source.RouteVersion
+	}
+	task.credential = credentialVersion(sealed)
 	task.APIKey, err = s.decryptGroupKey(task.GroupID, sealed)
 	if err != nil {
 		return err
 	}
 	task.WorkID = workID
-	task.Relay = relay
-	task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
+	if pinned == nil {
+		task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
+	} else {
+		task.Route = *pinned
+		err = s.recheckEgressTx(ctx, tx, task.StationID, task.Route)
+	}
 	if err != nil {
 		return err
 	}
-	return nil
+	task.endpoint, task.Relay, err = s.detectionEndpoint(ctx, tx, task.StationID, task.Route, task.BaseURL, relay)
+	if task.Route.endpointID != 0 {
+		task.BaseURL = task.endpoint.EndpointURL
+	}
+	return err
 }
 
 func (s *store) recheckFingerprintTarget(ctx context.Context, tx *sql.Tx, task fingerprintTask) error {
 	var current fingerprintTask
-	if err := s.loadFingerprintTarget(ctx, tx, task.WorkID, &current, &fingerprintRouteSnapshot{}); err != nil {
+	if err := s.loadFingerprintTarget(ctx, tx, task.WorkID, &current, &fingerprintRouteSnapshot{}, &task.Route); err != nil {
 		return err
 	}
 	if current.StationID != task.StationID || current.GroupID != task.GroupID || current.Model != task.Model ||
-		current.BaseURL != task.BaseURL || current.Relay != task.Relay || current.APIKey != task.APIKey ||
-		current.Route.auto != task.Route.auto || current.Route.id != task.Route.id || current.Route.version != task.Route.version {
+		current.BaseURL != task.BaseURL || current.Relay != task.Relay || current.credential != task.credential ||
+		current.endpoint.EndpointID != task.endpoint.EndpointID || current.endpoint.EndpointVersion != task.endpoint.EndpointVersion {
 		return validationError("模型指纹采样目标已失效。")
 	}
 	return nil
@@ -252,7 +271,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		task.Package.Metadata = slices.Clone(task.Package.Metadata)
 
 		var sourceRoute fingerprintRouteSnapshot
-		if err := s.loadFingerprintTarget(ctx, tx, workID, &task, &sourceRoute); err != nil {
+		if err := s.loadFingerprintTarget(ctx, tx, workID, &task, &sourceRoute, nil); err != nil {
 			return err
 		}
 		var occupied bool
@@ -268,7 +287,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		}
 		task.Total = fingerprintTotalTimeout
 		task.Idle = fingerprintIdleTimeout
-		samplingRoute := s.fingerprintRoute(task.Route)
+		samplingRoute := task.samplingRoute()
 		sourceJSON, err := json.Marshal(sourceRoute)
 		if err != nil {
 			return err
@@ -539,6 +558,9 @@ func (s *store) dispatchNextFingerprint() error {
 }
 
 func (s *store) authorizeFingerprintSend(runContext context.Context, task fingerprintTask, number int) error {
+	if err := s.checkDetectionTarget(runContext, task.endpoint, task.Relay); err != nil {
+		return err
+	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
@@ -614,7 +636,8 @@ func interruptFingerprintRuns(ctx context.Context, tx *sql.Tx, instance string) 
 }
 
 func (s *store) executeFingerprint(task fingerprintTask) {
-	ctx := task.ctx
+	ctx, release := s.watchEndpoint(task.ctx, task.endpoint.EndpointID)
+	defer release()
 	task.authorize = func(runContext context.Context, number int) error {
 		return s.authorizeFingerprintSend(runContext, task, number)
 	}
