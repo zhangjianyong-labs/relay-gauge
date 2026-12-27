@@ -57,6 +57,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test local deployment with mock commands
+        run: bash deploy/test-deploy-local.sh
+
       - name: Set up Go
         uses: actions/setup-go@v6
         with:

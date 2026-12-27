@@ -1,4 +1,4 @@
-"""按本次测试范围探测依赖，不执行测试。"""
+"""按本次测试范围探测依赖；显式指定 CLI 时包含离线窄测。"""
 
 from functools import partial
 import json
@@ -128,8 +128,8 @@ def traffic_baseline(ref, env):
 
 
 def codex_version(binary):
-    if os.sep in binary and not os.path.isabs(binary):
-        return dict(reason="CLI 将在不同工作目录运行，不能使用相对路径")
+    if not os.path.isabs(binary):
+        return dict(reason="CLI 将在不同工作目录运行，请指定绝对路径")
     text = output(binary, "--version").removeprefix("codex-cli ")
     version = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
                            r"(?:-([\w-]+(?:\.[\w-]+)*))?(?:\+[\w-]+(?:\.[\w-]+)*)?", text, re.ASCII)
@@ -267,10 +267,26 @@ def launch_chromium(sync_playwright, root, version):
             context.close()
 
 
+# systemctl, mysql, mysqldump, curl, ss, pgrep and go are synthetic fixtures.
+DEPLOY_TOOLS = ("bash", "flock", "timeout", "awk", "sha256sum", "date", "install", "mktemp", "mkfifo", "cmp",
+                "chmod", "cp", "mkdir", "mv", "rm", "cat", "touch", "find", "grep", "tail", "wc", "paste", "sleep")
+
+
+def deploy_tools():
+    missing = [tool for tool in DEPLOY_TOOLS if not shutil.which(tool)]
+    if missing:
+        return dict(reason="缺少模拟部署工具：" + "、".join(missing))
+    if not output("timeout", "-k", "1s", "2s", "date", "+%s%3N").isdigit():
+        return dict(reason="模拟部署需要支持毫秒计时的 date 和支持 -k 的 timeout")
+    return {}
+
+
 def probes(args, selection, env):
     plan = scope(args.mode, selection)
     yield "python", python_version, "请使用 Python 3.9+ 并补齐标准库"
     yield "git", git_version, "请在 PATH 中准备 Git（选测和编排器自测）"
+    if selection and selection.get("deploy_local"):
+        yield "deploy_tools", deploy_tools, "请在 PATH 中准备 coreutils、flock 等模拟部署依赖"
     if selection and GITLEAKS_SUITES.keys() & set(selection["python_tests"]):
         yield "gitleaks", gitleaks, "请按 docs/deployment.md 在 PATH 中准备 Gitleaks 8.30.1"
     if plan["node"]:
@@ -289,19 +305,20 @@ def probes(args, selection, env):
         yield "mysql_identity", mysql_identity, "请以普通用户运行，核对 Linux pidfd、/proc 和 SO_PEERCRED 支持"
     if args.mode == "db-traffic" and args.baseline is not None:
         yield "baseline", partial(traffic_baseline, args.baseline, env), "请指定含流量夹具的本地可信提交，并准备支持安全解包的 Python"
-    if env.get("RELAYGAUGE_TEST_CODEX"):
-        yield "codex", partial(codex_version, env["RELAYGAUGE_TEST_CODEX"]), "请用 RELAYGAUGE_TEST_CODEX 指定已审核的 Codex CLI ≥ 0.179.0"
+    if args.mode == "full" and env.get("RELAYGAUGE_TEST_CODEX"):
+        hint = "请用 RELAYGAUGE_TEST_CODEX 指定已审核的 Codex CLI ≥ 0.179.0 原生二进制绝对路径，避开包装脚本；可用 cli-smoke 复查"
+        yield "codex", partial(codex_version, env["RELAYGAUGE_TEST_CODEX"]), hint
     yield from upgrade_probes(env)
     if plan["accept"]:
         yield "chromium", chromium, "请在当前 Python 环境准备 requirements.txt 固定的 Playwright、配套 Chromium 和系统库"
 
 
-def check(args, selection, env, report):
+def check(args, selection, env, report, cli_smoke):
     with child_scope(report, independent=True):
-        run_probes(args, selection, env, report)
+        run_probes(args, selection, env, report, cli_smoke)
 
 
-def run_probes(args, selection, env, report):
+def run_probes(args, selection, env, report, cli_smoke):
     results = report["preflight"] = {}
     for name, probe, hint in probes(args, selection, env):
         started = time.monotonic()
@@ -314,10 +331,20 @@ def run_probes(args, selection, env, report):
                 details["cleanup"] = "pass"
         else:
             details = isolated(probe, 5, env)
+        # 窄测自带构建超时和后代回收，不套用普通版本探测的 5 秒上限。
+        if name == "codex" and "reason" not in details:
+            if results["go"]["status"] != "pass":
+                details.update(smoke="not_run", reason="Go 预检未通过，无法运行 CLI 窄测")
+            else:
+                try:
+                    cli_smoke(env["RELAYGAUGE_TEST_CODEX"], report)
+                    details["smoke"] = "pass"
+                except RuntimeError as error:
+                    details.update(smoke="fail", reason=str(error))
         status = "fail" if "reason" in details else "pass"
         reason = details.pop("reason", "可用")
         duration = round(time.monotonic() - started, 3)
         results[name] = dict(status=status, reason=reason, hint=hint, duration_seconds=duration, **details)
         print(f"预检 {name}: {status} ({duration:.3f}s) {reason}" + (f"；{hint}" if status == "fail" else ""), flush=True)
     if any(item["status"] != "pass" for item in results.values()):
-        raise RuntimeError("环境预检失败，未执行测试")
+        raise RuntimeError("环境预检失败，未进入正式测试阶段")

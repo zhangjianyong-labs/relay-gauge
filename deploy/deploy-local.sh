@@ -2,14 +2,14 @@
 set -Eeuo pipefail
 
 usage() {
-  echo "用法：$0 --check | --deploy | --rollback" >&2
+  echo "用法：$0 --check | --deploy | --upgrade | --rollback" >&2
   exit 2
 }
 
 mode=${1:-}
 shift || true
 [[ $# == 0 ]] || usage
-[[ $mode == --check || $mode == --deploy || $mode == --rollback ]] || usage
+[[ $mode == --check || $mode == --deploy || $mode == --upgrade || $mode == --rollback ]] || usage
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source deploy/load-config.sh
@@ -107,27 +107,30 @@ install_binary() {
 systemctl --user is-active --quiet "$tunnel" || fail "$tunnel 未运行。请保持数据库隧道在线。"
 [[ -f $config_dir/mysql.json && -f $config_dir/master-key ]] || fail "缺少数据库配置或主密钥文件。"
 
+stop_local() {
+  stop_for_replacement "$service" "$RELAYGAUGE_LOCAL_PORT" --user || return 1
+  if pgrep -x relaygauge >/dev/null; then return 1; else [[ $? == 1 ]]; fi
+}
+
 if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
   exec 9>"$target_dir/.relaygauge-deploy.lock"
   flock -n 9 || fail "已有本机部署操作正在运行。"
+  rollback_allowed "$config_dir" || fail '请先撤销升级确认并核对迁移状态。'
   load_safe_previous
   current_digest=$(hash_file "$target")
   current_was_healthy=false
   timing_phase 检查当前服务
-  ready_check && estimate_only "$target" && current_was_healthy=true
+  ready_check && compatible_build "$target" && current_was_healthy=true
   timing_phase 保存当前版本
   if [[ $current_was_healthy == true ]]; then save_release "$target" "$current_digest"; fi
   timing_phase 停止服务
-  systemctl --user stop "$service" || fail "无法停止本机候选服务。"
-  if [[ -n $(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") ]]; then
-    fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程，保持停止，拒绝回滚。"
-  fi
+  stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝回滚。'
   timing_phase 安装回滚版本
   install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
-  if ! systemctl --user start "$service" || ! { timing_phase 等待服务就绪; wait_ready; }; then
-    systemctl --user stop "$service" >/dev/null 2>&1 || true
+  if ! start_rollback "$config_dir" "$service" --user || ! { timing_phase 等待服务就绪; wait_ready; }; then
+    stop_local || fail '回滚失败且无法确认服务已停止，请人工核对。'
     fail "回滚版本未通过健康检查，服务已停止。目标程序已恢复为回滚版本。"
   fi
   timing_phase 更新版本记录
@@ -141,11 +144,25 @@ if [[ $mode == --rollback ]]; then
 fi
 
 work=$(mktemp -d "$target_dir/.relaygauge-deploy.XXXXXXXX")
-cleanup_work() { rm -rf -- "$work"; }
+upgrade_work=
+proof="$config_dir/endpoint-upgrade.json"
+upgrade_step() { python3 -I deploy/local-upgrade.py "$1" "$config_dir" "$upgrade_work"; }
+remove_proof() {
+  if [[ -n $upgrade_work && ! -L $proof && $proof -ef $upgrade_work/proof ]]; then
+    rm -- "$proof" || return 1
+  fi
+}
+cleanup_work() {
+  if [[ -n $upgrade_work ]]; then
+    remove_proof || echo '请检查临时升级确认。' >&2
+    rm -rf -- "$upgrade_work"
+  fi
+  rm -rf -- "$work"
+}
 trap 'timing_finish "$?"; cleanup_work' EXIT
 timing_phase 构建程序
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$work/relaygauge" ./cmd/relaygauge
-estimate_only "$work/relaygauge" || fail "候选程序不支持仅估算。"
+compatible_build "$work/relaygauge" || fail "候选程序不支持仅估算和多端点。"
 timing_phase 核验数据库
 "$work/relaygauge" -config-dir "$config_dir" -check-db
 
@@ -168,32 +185,49 @@ else
   [[ $state == inactive || $state == failed ]] || fail "本机服务未通过健康检查，拒绝替换。"
 fi
 timing_phase 校验回滚版本
-if [[ $current_was_healthy == true ]] && estimate_only "$target"; then
+if [[ $current_was_healthy == true ]] && compatible_build "$target"; then
   previous=$(hash_file "$target")
   save_release "$target" "$previous"
 else
   load_safe_previous
 fi
+if [[ $mode == --upgrade ]]; then
+  require_deploy_vars RELAYGAUGE_BACKUP_DIR RELAYGAUGE_BACKUP_CNF RELAYGAUGE_UPGRADE_GATE
+  for tool in python3 mysql mysqldump timeout; do command -v "$tool" >/dev/null || fail "缺少命令 $tool。"; done
+  [[ ! -e $proof && ! -L $proof ]] || fail '已有迁移确认，拒绝覆盖。'
+  upgrade_work=$(mktemp -d "$config_dir/.upgrade.XXXXXXXX")
+  timing_phase 暂停接入并排空任务
+  upgrade_step pause || fail '请核对入口暂停状态；未替换程序。'
+fi
 rollback_on_exit=$current_was_healthy
+# Do not start any build on a database that has not been backed up yet.
+if [[ $mode == --upgrade ]]; then rollback_on_exit=false; fi
 rollback_deploy() {
   local status=$?
   trap - EXIT HUP INT TERM
   if [[ $rollback_on_exit == true ]]; then
     timing_phase 自动回滚 "$status"
     local recovery_status=1
-    systemctl --user stop "$service" >/dev/null 2>&1 || true
-    if ! install_binary "$(release_path "$previous")" "$previous"; then
+    if ! stop_local; then
+      echo '无法确认候选已停止，拒绝替换程序，请人工核对。' >&2
+    elif ! remove_proof || ! rollback_allowed "$config_dir"; then
+      echo '存在未撤销的升级确认，拒绝启动回滚版本。' >&2
+    elif ! install_binary "$(release_path "$previous")" "$previous"; then
       echo "候选部署失败，恢复程序文件失败，请检查 $target。" >&2
-    elif systemctl --user start "$service" >/dev/null 2>&1 && wait_ready; then
+    elif start_rollback "$config_dir" "$service" --user >/dev/null 2>&1 && wait_ready; then
       recovery_status=0
       echo "候选部署失败，已自动恢复并启动健康版本 $previous。" >&2
+    elif stop_local; then
+      echo '无法启动或验证回滚程序，服务已停止。' >&2
     else
-      systemctl --user stop "$service" >/dev/null 2>&1 || true
-      echo "候选部署失败，健康版本文件已恢复，但服务未通过健康检查并保持停止。" >&2
+      echo '回滚失败且无法确认服务已停止，请人工核对。' >&2
     fi
     timing_finish "$recovery_status"
   else
     timing_finish "$status"
+  fi
+  if [[ $mode == --upgrade && $status != 0 ]]; then
+    echo '升级中断，未自动恢复接入或还原数据库，请核对服务及迁移状态。' >&2
   fi
   cleanup_work
   exit "$status"
@@ -203,9 +237,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 timing_phase 停止服务
-systemctl --user stop "$service" || fail "无法停止本机服务。"
-[[ -z $(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") ]] || fail "$RELAYGAUGE_LOCAL_PORT 端口仍有监听进程。"
-if pgrep -x relaygauge >/dev/null; then fail "本机仍有 relaygauge 进程。"; fi
+stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝替换程序。'
+if [[ $mode == --upgrade ]]; then
+  timing_phase 验证隔离并备份
+  upgrade_step backup
+fi
 rollback_on_exit=true
 timing_phase 安装新版本
 install_binary "$work/relaygauge" "$(hash_file "$work/relaygauge")"
@@ -213,7 +249,18 @@ timing_phase 启动服务
 systemctl --user start "$service" || fail "候选程序启动失败。"
 timing_phase 等待服务就绪
 wait_ready || fail "候选服务或登录页健康检查失败。"
+if [[ $mode == --upgrade ]]; then
+  timing_phase 复核迁移状态
+  upgrade_step verify
+  ready_check || fail '升级后服务未就绪。'
+  remove_proof
+  [[ ! -e $proof && ! -L $proof ]] || fail '升级确认文件已被替换。'
+fi
 timing_phase 更新版本记录
 write_previous "$previous"
 rollback_on_exit=false
+if [[ $mode == --upgrade ]]; then
+  timing_phase 恢复接入
+  timeout -k 10s 60s "$RELAYGAUGE_UPGRADE_GATE" resume >/dev/null 2>&1 || fail '已升级，恢复接入失败。'
+fi
 echo "本机部署成功。上一个健康版本为 ${previous:-无}。"

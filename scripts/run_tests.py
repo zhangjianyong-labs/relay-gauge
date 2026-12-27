@@ -167,12 +167,16 @@ def affected_selection(paths, source=None):
         elif path.startswith("scripts/"):
             selection["tooling"] = True
             reason("辅助脚本改动 → 编排器自测与改动脚本语法检查")
-        if path.startswith("deploy/") and ("ranking" in path or path.endswith(".sql")):
-            selection["go"] = True
-            selection["needs_mysql"] = True
-            selection["go_packages"].add("./internal/relaygauge")
-            selection["go_regex"].append(FILTERS["billing"])
-            reason("数据库/排名部署脚本改动 → billing 专项")
+        if path.startswith("deploy/"):
+            selection["deploy_local"] = "deploy/test-deploy-local.sh"
+            reason("部署文件改动 → 本机模拟部署与回滚回归")
+            if "ranking" in path or path.endswith(".sql"):
+                selection["go"] = True
+                selection["needs_mysql"] = True
+                selection["go_packages"].add("./internal/relaygauge")
+                selection["go_regex"].append(FILTERS["billing"])
+                reason("数据库/排名部署脚本改动 → billing 专项")
+            continue
         if path in {"go.mod", "go.sum"} or path.startswith("cmd/") and path.endswith(".go"):
             selection["full"] = True
             selection["needs_mysql"] = True
@@ -865,7 +869,11 @@ def cli_smoke(argv):
     parser = evidence.SafeParser(prog="./scripts/test.sh cli-smoke", allow_abbrev=False,
                                  description="使用 RELAYGAUGE_TEST_CODEX 窄测离线开关、模拟请求及进程回收，不作正式验收。")
     parser.parse_args(argv)
-    binary = os.environ.get("RELAYGAUGE_TEST_CODEX", "")
+    run_cli_smoke(os.environ.get("RELAYGAUGE_TEST_CODEX", ""), {})
+    print("CLI 离线开关、模拟请求与进程回收通过，不替代 full")
+
+
+def run_cli_smoke(binary, report):
     if not os.path.isabs(binary) or not os.access(binary, os.X_OK) or not os.path.isfile(binary):
         raise RuntimeError("请用 RELAYGAUGE_TEST_CODEX 指定已审核的 CLI 可执行文件绝对路径")
     env = test_environment(os.environ, "quick")
@@ -875,7 +883,7 @@ def cli_smoke(argv):
     try:
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile(mode="w+", dir=root) as events:
             env.update(TMPDIR=root, GOTMPDIR=root)
-            with child_scope({}, independent=True):
+            with child_scope(report, independent=True):
                 subprocess.run(command, env=env, stdout=events, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                timeout=CLI_SMOKE_TIMEOUT, start_new_session=True, check=True)
             events.seek(0)
@@ -884,7 +892,6 @@ def cli_smoke(argv):
         raise RuntimeError("CLI 窄测超时") from None
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise RuntimeError("无法运行 CLI 窄测，请核对本机 Go、依赖和 CLI") from None
-    print("CLI 离线开关、模拟请求与进程回收通过，不替代 full")
 
 
 def parse_args(argv=None):
@@ -913,7 +920,7 @@ def parse_args(argv=None):
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
-    action.add_argument("--preflight", action="store_true", help="只预检本轮依赖，不运行测试或启动数据库")
+    action.add_argument("--preflight", action="store_true", help="只预检本轮依赖（full 指定 CLI 时含离线窄测），不启动数据库")
     args = parser.parse_args(argv)
     if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 86400:
         parser.error("--wait-seconds 应为 1 至 86400 秒")
@@ -1020,7 +1027,7 @@ def main():
                 announce_selection(selection)
             with measured_stage(report, "orchestrator"):
                 with measured_stage(report, "preflight"):
-                    runner_preflight.check(args, selection, env, report)
+                    runner_preflight.check(args, selection, env, report, run_cli_smoke)
                     report["baseline"] = report["preflight"].get("baseline", {}).get("commit")
                 if args.preflight:
                     report["status"] = "preflight_only"
@@ -1104,6 +1111,13 @@ def execute(args, selection, env, report):
     with measured_stage(report, "orchestrator_tests"), child_scope(report):
         report["orchestrator_passed"] = run_framework_tests()
     if args.mode in ("affected", "delivery"):
+        if selection.get("deploy_local"):
+            with measured_stage(report, "deploy_local"), child_scope(report):
+                script = selection["deploy_local"]
+                result = captured(["bash", script], env, stderr=subprocess.DEVNULL)
+                if result.returncode or "本机部署回归通过" not in result.stdout.splitlines():
+                    raise RuntimeError(f"模拟部署失败或缺少完成凭证，请单独运行 bash {script}")
+                report["deploy_local"] = script
         if args.mode == "affected" and selection["tooling"]:
             with measured_stage(report, "script_checks"):
                 report["checked_scripts"] = check_changed_scripts(selection["paths"], env)
@@ -1166,7 +1180,8 @@ def execute(args, selection, env, report):
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
-    if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"] or selection["python_tests"]):
+    if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"]
+                                        or selection["python_tests"] or selection.get("deploy_local")):
         print("affected 未发现需要执行的代码测试。")
 
 
