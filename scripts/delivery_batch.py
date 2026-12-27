@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import delivery_check as audit
-from issue_check import VerificationError, check_issues, list_rows, parse_issue, read_api
+from issue_check import VerificationError, check_issues, list_rows, parse_issue, pending_lines, read_api
 
 
 def require(condition, reason):
@@ -34,13 +34,6 @@ def order(parent, graph):
         return list(TopologicalSorter(edges).static_order())
     except CycleError:
         raise VerificationError('工单依赖成环或子单依赖父单') from None
-
-
-def pending_lines(body):
-    require(isinstance(body, str) and not re.search(r'(?m)^\s*(```|~~~)', body),
-            '正文含代码围栏或非文本，需人工核对清单')
-    return [index for index, line in enumerate(body.splitlines(), 1)
-            if re.match(r'^ *[-+*] \[ \] +\S', line)]
 
 
 def checked_body(body, lines):

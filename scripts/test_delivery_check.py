@@ -852,6 +852,36 @@ class DeliveryTests(GitHubFixture):
                 record["body_html"] = original.replace("隔离回归测试通过。", note)
                 self.assertIn("关单前检查通过", self.check(0))
 
+    def test_feature_names_do_not_hide_negative_results(self):
+        ticket = batch.parse_issue(issue(322))
+        def check(note):
+            result = SimpleNamespace(pending=[])
+            batch.audit.check_explanation(ticket, "改动：修复设置保存。\n验证：" + note, result)
+            return result.pending
+
+        for note in ("取消保存功能测试通过", "请求取消功能测试通过", "失败恢复流程验证通过",
+                     "回归通过，覆盖：取消保存、刷新。", "回归通过，覆盖保存、取消保存和刷新。",
+                     "测试通过，覆盖保存、取消保存及刷新。", "测试通过，覆盖保存，取消保存，刷新。",
+                     "隔离 MySQL 和浏览器回归通过，覆盖四种组合保存与刷新、取消保存、并发保存及保留人工结论与质量策略。"):
+            self.assertFalse(check(note), note)
+            for correction in ("浏览器验收已取消", "测试失败", "仍有待办事项", "CI 被取消", "部分测试通过",
+                               "测试失败恢复流程验证通过", "取消保存后测试失败", "覆盖取消保存、验收已取消",
+                               "更正：失败用例数为 2。", "更正：浏览器验收取消、只跑了单测。", "仍有测试待跑",
+                               "\n更正：实际仅通过 3/5 项。", "更正：原结论不正确。", "更正：未覆盖取消保存。"):
+                self.assertTrue(check(note + "。" + correction), correction)
+        for note in ("如果取消保存功能测试通过", "仅部分验证通过", "失败恢复流程验证通过（3/5 项）",
+                     "回归通过，未覆盖取消保存。", "测试通过，但未覆盖保存、取消保存、刷新。",
+                     "请求取消功能测试通过，才允许合并。", "失败恢复流程验证通过，才可合并。",
+                     "若满足以下条件：\n取消保存功能测试通过。", "测试通过，取消保存", "验证：通过", "验证通过", "验收取消保存功能测试通过"):
+            self.assertTrue(check(note), note)
+
+    def test_correction_after_success_blocks_delivery(self):
+        ticket = batch.parse_issue(dict(issue(322), comments=2))
+        for note in ("未覆盖取消保存。", "实际仅通过 3/5 项。", "原结论不正确。"):
+            later = dict(comment(322), id=999, body_html=f"<p>更正：{note}</p>")
+            _, correction = batch.audit.review_comments(ticket, [comment(322), later])
+            self.assertEqual(999, correction, note)
+
     def test_summary_describing_cancelled_runs_is_not_a_cancelled_verification(self):
         record = self.comments[322]
         record["body_html"] = record["body_html"].replace("实现工单清单核对", "区分 CI 取消、跳过和替代运行")

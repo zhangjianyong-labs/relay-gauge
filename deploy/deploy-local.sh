@@ -52,11 +52,13 @@ releases="$target_dir/.relaygauge-releases"
 previous_file="$releases/previous-good"
 [[ -d $config_dir && ! -L $config_dir ]] || fail "本机配置目录不存在或是符号链接。"
 
+matches_service_pid() { [[ $1 =~ ^[1-9][0-9]*$ && /proc/$1/exe -ef "$target" ]]; }
+
 ready_check() {
   local pid
   systemctl --user is-active --quiet "$service" || return 1
   pid=$(systemctl --user show "$service" --property=MainPID --value) || return 1
-  [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef "$target" ]] || return 1
+  matches_service_pid "$pid" || return 1
   [[ $(curl -q --noproxy '*' --max-time 3 -s -o /dev/null -w '%{http_code}' "$url") == 200 ]]
 }
 
@@ -112,6 +114,31 @@ stop_local() {
   if pgrep -x relaygauge >/dev/null; then return 1; else [[ $? == 1 ]]; fi
 }
 
+supports_drain() { LC_ALL=C grep -aFq 'relaygauge:local-drain:v1' -- "$1"; }
+
+# Keep fd 8 locked across the transition to systemctl stop. A timeout must
+# exit before the automatic rollback trap (which would itself stop the unit).
+wait_relay_idle() {
+  local pid state seconds=${RELAYGAUGE_LOCAL_DRAIN_SECONDS-120}
+  timing_phase 等待中转请求结束
+  [[ $seconds =~ ^[1-9][0-9]{0,4}$ ]] || fail 'RELAYGAUGE_LOCAL_DRAIN_SECONDS 必须是 1 到 99999 的整数。'
+  pid=$(systemctl --user show "$service" --property=MainPID --value) || fail '无法读取本机服务进程。'
+  if [[ $pid == 0 ]]; then
+    state=$(systemctl --user show "$service" --property=ActiveState --value) || fail '无法读取本机服务状态。'
+    [[ $state == inactive || $state == failed ]] || fail '无法确认本机服务已停止。'
+    return
+  fi
+  matches_service_pid "$pid" || fail '当前服务进程与目标程序不符。'
+  supports_drain "$target" || fail '旧版无法自动判断在途请求。请先准备回滚点，暂停接入、排空并停止旧服务后重试。'
+  exec 8<"/proc/$pid/fd" || fail '无法打开中转请求锁。'
+  flock -x -w "$seconds" -E 42 8 || {
+    if [[ $? == 42 ]]; then fail "等待在途中转请求结束超时（${seconds} 秒），未停止服务或替换程序。"; fi
+    fail '无法锁定中转请求，未停止服务或替换程序。'
+  }
+  [[ $(systemctl --user show "$service" --property=MainPID --value) == "$pid" &&
+     /proc/$pid/fd -ef /proc/$$/fd/8 ]] && matches_service_pid "$pid" || fail '等待期间服务进程发生变化，请重新核对。'
+}
+
 if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
   exec 9>"$target_dir/.relaygauge-deploy.lock"
@@ -124,8 +151,10 @@ if [[ $mode == --rollback ]]; then
   ready_check && compatible_build "$target" && current_was_healthy=true
   timing_phase 保存当前版本
   if [[ $current_was_healthy == true ]]; then save_release "$target" "$current_digest"; fi
+  wait_relay_idle
   timing_phase 停止服务
   stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝回滚。'
+  exec 8<&-
   timing_phase 安装回滚版本
   install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
@@ -161,8 +190,10 @@ cleanup_work() {
 }
 trap 'timing_finish "$?"; cleanup_work' EXIT
 timing_phase 构建程序
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$work/relaygauge" ./cmd/relaygauge
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
+  -ldflags "-X relaygauge/internal/relaygauge.LocalDrainCapability=relaygauge:local-drain:v1" -o "$work/relaygauge" ./cmd/relaygauge
 compatible_build "$work/relaygauge" || fail "候选程序不支持仅估算和多端点。"
+supports_drain "$work/relaygauge" || fail "候选程序不支持等待中转请求结束。"
 timing_phase 核验数据库
 "$work/relaygauge" -config-dir "$config_dir" -check-db
 
@@ -198,6 +229,8 @@ if [[ $mode == --upgrade ]]; then
   upgrade_work=$(mktemp -d "$config_dir/.upgrade.XXXXXXXX")
   timing_phase 暂停接入并排空任务
   upgrade_step pause || fail '请核对入口暂停状态；未替换程序。'
+else
+  wait_relay_idle
 fi
 rollback_on_exit=$current_was_healthy
 # Do not start any build on a database that has not been backed up yet.
@@ -238,6 +271,7 @@ trap 'exit 143' TERM HUP
 
 timing_phase 停止服务
 stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝替换程序。'
+exec 8<&-
 if [[ $mode == --upgrade ]]; then
   timing_phase 验证隔离并备份
   upgrade_step backup

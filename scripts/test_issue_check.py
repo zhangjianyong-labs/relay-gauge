@@ -39,6 +39,25 @@ class IssueCheckTests(GitHubFixture):
     def check(self, status):
         return self.run_check(status, self.prepare(), SCRIPT, "256")
 
+    def test_draft_is_offline_and_only_accepts_pending_criteria(self):
+        path = self.root / "private-draft.md"
+        env = self.prepare_gh({})
+        for heading in ("Testing Decisions", "Acceptance criteria", "验收标准"):
+            path.write_text(f"## User Stories\n<https://example.org>\n1. 示例\n## {heading}\n\n- [ ] private-item\n"
+                            "- [ ] 刷新仍生效\n\n## Blocked by\n- 无\n")
+            self.assertIn("2 项未勾选", self.run_check(0, env, SCRIPT, "--draft", str(path)))
+        for malformed in ("", "1. 验收", "1. [ ] 验收", "- [x] 已完成", "- [ ]  ", "* [ ] 验收",
+                          "    - [ ] 缩进", "```\n- [ ] 示例\n```", "<!--\n- [ ] 隐藏\n-->",
+                          "- [ ] private-item\n- 漏勾", "- [ ] 示例\n## 其他\n- [X] 预选",
+                          "- [ ] 示例\n## 其他\n- - [x] 预选", "- [ ] 示例\n## 其他\n1. - [ ] 嵌套"):
+            with self.subTest(malformed=malformed):
+                path.write_text("## Acceptance criteria\n" + malformed)
+                self.run_check(2, env, SCRIPT, "--draft", str(path))
+        path.write_text("<div hidden>\n## 验收标准\n- [ ] 示例\n## 其他\n</div>")
+        self.run_check(2, env, SCRIPT, "--draft", str(path))
+        path.unlink()
+        self.run_check(2, env, SCRIPT, "--draft", str(path))
+
     def test_completed_parent_and_child(self):
         report = self.check(0)
         self.assertIn("父工单 #256 已关闭：共 1 项，已勾选 1，未勾选 0", report)
