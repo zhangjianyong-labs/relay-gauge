@@ -1523,17 +1523,50 @@ class Example(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(report["evidence"]["valid"])
 
-    def go_fixture(self, events, checks=""):
+    def test_deploy_local_runs_once_and_requires_completion_evidence(self):
+        self.base = self.commit()
+        script = "deploy/test-deploy-local.sh"
+        fixture = self.repo / script
+        fixture.parent.mkdir()
+        (fixture.parent / "deploy-local.sh").touch()
+        fixture.write_text('''test -z "$RELAYGAUGE_DEPLOY_CONFIG" || exit 1
+echo run >> .git/invocations
+echo 本机部署回归通过
+echo 本机升级回归通过
+''')
+        self.env["RELAYGAUGE_DEPLOY_CONFIG"] = "private-marker"
+        commit = self.commit()
+        plan = self.preview()
+        self.assertEqual(plan["deploy_local"], script)
+        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept", "python_tests")))
+        command = ("affected", "--base", self.base)
+        result, report = self.reported(*command, "--preflight")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("deploy_local", report["planned_stages"])
+        result, report = self.reported(*command, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["planned_stages"].count("deploy_local"), 1)
+        self.assertEqual(report["deploy_local"], script)
+        self.assertNotIn("未发现需要执行", result.stdout)
+        self.verify(report, commit)
+        self.verify(dict(report, stages=report["stages"][:-1]), commit, code=1)
+        del report["deploy_local"]
+        self.verify(report, commit, code=1)
+        self.assertEqual((self.repo / ".git/invocations").read_text(), "run\n")
+        for body in ("exit 0", "echo 本机部署回归通过; exit 1"):
+            fixture.write_text(body)
+            result, report = self.reported(*command)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(report["stages"][-1]["status"], "fail")
+
+    def go_fixture(self, events):
         self.quick_tools()
         (self.repo / "go.mod").write_text("module relaygauge\n\ngo 1.25.7\n")
         package = self.repo / "internal/relaygauge"
         package.mkdir(parents=True)
         tests = {item["Test"] for item in events if "Test" in item and "/" not in item["Test"]}
         (package / "fixture_test.go").write_text("".join(f"func {test}(t *testing.T) {{}}\n" for test in sorted(tests)))
-        data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
-        self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
-{checks}
-printf '%s\\n' '{data}' ''')
+        self.go_events(events)
         (self.repo / "web").mkdir()
         (self.repo / "web/fixture.test.cjs").touch()
         self.tool("node", '''case "$1" in
@@ -1551,12 +1584,22 @@ ok 2 - second
 # todo 0';;
 *) echo v24.0.0;; esac''')
 
-    def test_cli_smoke_requires_actual_cases_and_clean_exit(self):
+    def go_events(self, events, checks=""):
+        data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
+        self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
+{checks}
+printf '%s\\n' '{data}' ''')
+
+    def cli_smoke_tool(self):
         names = ("TestAstraCLI", "TestAstraCLI/offline_features", "TestAstraCLI/high")
         checks = '''test "$GOPROXY:$GOSUMDB:$GOVCS" = 'off:off:*:off' || exit 1
+test -x "$RELAYGAUGE_TEST_CODEX" && test -z "$RELAYGAUGE_TEST_INTERPOLATE$RELAYGAUGE_LIVE_PRICE_TEST" || exit 1
 test "$*" = 'test -json -count=1 -timeout=2m -run ^TestAstraCLI$/^(offline_features|high)$ ./internal/relaygauge' || exit 1'''
-        self.go_fixture([*[dict(Action="run", Test=name) for name in names],
-                         *[dict(Action="pass", Test=name) for name in reversed(names)], dict(Action="pass")], checks)
+        self.go_events([*[dict(Action="run", Test=name) for name in names],
+                        *[dict(Action="pass", Test=name) for name in reversed(names)], dict(Action="pass")], checks)
+
+    def test_cli_smoke_requires_actual_cases_and_clean_exit(self):
+        self.cli_smoke_tool()
         self.assertNotEqual(self.command("cli-smoke").returncode, 0)
         self.env["RELAYGAUGE_TEST_CODEX"] = self.tool("private-marker", "echo codex-cli 0.179.0")
         self.assertEqual(self.command("cli-smoke", "--formal").returncode, 2)
@@ -1686,10 +1729,12 @@ ok 1 - $name
 
     def test_effective_options_and_cli_are_bound_to_actual_execution(self):
         self.mysql_tools()
+        self.cli_smoke_tool()
         self.env['TZ'] = 'private-marker'
         self.env.update(RELAYGAUGE_TEST_INTERPOLATE="0", RELAYGAUGE_RANKING_WRITES="0", RELAYGAUGE_RANKING_ROWS="1000")
         result, small = self.reported("full", "--preflight")
         self.assertEqual(result.returncode, 0)
+        self.assertNotIn("codex", small["preflight"])
         self.assertEqual(small["optional_inputs"], ["RELAYGAUGE_RANKING_ROWS"])
         self.assertEqual(small["ranking_rows"], 1000)
         self.assertEqual(small['mysql_environment'], dict(timezone='UTC', default_binding='prepared'))
@@ -1710,6 +1755,9 @@ ok 1 - $name
         item.clear()
         item.update(status="pass", seconds=1)
         self.verify(report, "HEAD")
+        version_only = deepcopy(report)
+        self.assertEqual(version_only["preflight"]["codex"].pop("smoke"), "pass")
+        self.verify(version_only, "HEAD", code=1)
         self.verify(dict(report, ranking_rows=None), "HEAD", code=1)
         self.verify(dict(report, mysql_environment=small['mysql_environment']), 'HEAD', code=1)
         self.verify(dict(report, optional_inputs=[*report["optional_inputs"], "RELAYGAUGE_RANKING_WRITES"]), "HEAD", code=1)
@@ -2261,6 +2309,7 @@ version) echo 'go version go1.25.7 linux/amd64';;
 
     def test_only_full_validates_explicit_cli_and_version(self):
         self.mysql_tools()
+        self.cli_smoke_tool()
         self.env["RELAYGAUGE_TEST_CODEX"] = str(self.tools / "private-marker")
         for version in (None, "0.178.9", "0.179.0-rc.1", "invalid", "0.179.0"):
             if version:
@@ -2274,6 +2323,29 @@ version) echo 'go version go1.25.7 linux/amd64';;
         self.env["RELAYGAUGE_TEST_CODEX"] = "absent"
         result, report = self.reported("disk", "--preflight")
         self.assertNotIn("codex", report["preflight"])
+
+    def test_full_rejects_cli_residue_before_tests_and_database(self):
+        self.mysql_tools()
+        self.cli_smoke_tool()
+        self.commit()
+        self.env["RELAYGAUGE_TEST_CODEX"] = self.tool("private-marker", "echo codex-cli 0.179.0")
+        with (self.tools / "go").open("a") as stream:
+            stream.write('''python3 -c 'import time; time.sleep(9)' >/dev/null 2>&1 &
+echo $! >>.git/children
+''')
+        for count, flags in enumerate((("--preflight",), ()), 1):
+            result, report = self.reported("full", *flags)
+            self.assertNotEqual(result.returncode, 0)
+            probe = report["preflight"]["codex"]
+            self.assertEqual((probe["status"], probe["smoke"]), ("fail", "fail"))
+            self.assertIn("残留子进程", probe["reason"])
+            self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+            self.assertNotIn("orchestrator_passed", report)
+            self.assertEqual(report["cleanup"], "not_started")
+            self.assertFalse((self.repo / ".git/started").exists())
+            children = (self.repo / ".git/children").read_text().splitlines()
+            self.assertEqual(len(children), count)
+            self.assertFalse(Path(f"/proc/{children[-1]}").exists())
 
     def test_upgrade_inputs_are_checked_only_when_enabled(self):
         self.mysql_tools()
@@ -2473,6 +2545,14 @@ class sync_playwright:
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
+
+    def test_deploy_local_preserves_billing_selection(self):
+        for path in ("deploy/ranking-install.sql", "deploy/ranking.sh"):
+            selected = self.select(path)
+            self.assertEqual(selected["deploy_local"], "deploy/test-deploy-local.sh")
+            self.assertTrue(selected["needs_mysql"])
+            self.assertEqual(selected["go_regex"], [run_tests.FILTERS["billing"]])
+        self.assertNotIn("deploy_local", self.select("docs/deployment.md"))
 
     def test_web_changes_run_node_tests(self):
         selected = self.select("web/codex_routes_ui.js")

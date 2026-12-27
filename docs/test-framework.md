@@ -16,7 +16,7 @@
 | `mysql-repeat` | [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断)，只选一个顶层测试 | 同一批独占临时 MySQL，一次编译，每轮独立进程、随机库和账号 | 非重型，仅诊断；不用重复运行数百次作为普通回归门槛 |
 | `cli-smoke` | [真实 CLI 窄测](codex-cli.md#开发复验)，核对离线开关、模拟请求和后代回收 | 不启动 MySQL 或浏览器；要求显式指定已审核的客户端 | 非重型，仅诊断；不替代 `full` 的完整 CLI 用例 |
 | `quick` | 编排器安全/选测自测、全部 Node 用例、全部 Go 包的快速测试；用于尽早发现语法、单元逻辑和常规回归 | 不启动 MySQL；不启动浏览器；Go 测试允许缓存，未配置的 DB/外部条件用例会跳过 | Node 与普通 Go 测试和 `full` 重叠，但不覆盖真实 MySQL 集成，不可代替 `full`；不属于推荐日常主入口，适合需要快速全局反馈时补跑 |
-| `affected` | 先跑编排器自测；按依赖选测 Python 专项，检查改动脚本语法；优先按同名 Node/Go 测试文件精确选测，无同名测试时回退到既有领域专项或整包 | 仅当所选用例需要时创建隔离 MySQL；命中浏览器相关路径时追加整套 `accept`；不继承 `full` 专用的真实 CLI、历史二进制等变量；不访问真实站点或模型 | 日常本机默认入口；改测试编排器、`test.sh`、清单时自动升级到全仓 Node/Go 回归、浏览器验收和全部 Python 专项 |
+| `affected` | 先跑编排器自测；按改动选测模拟部署、Python 专项，检查改动脚本语法；优先按同名 Node/Go 测试文件精确选测，无同名测试时回退到既有领域专项或整包 | 仅当所选用例需要时创建隔离 MySQL；命中浏览器相关路径时追加整套 `accept`；不继承 `full` 专用的真实 CLI、历史二进制等变量；不访问真实站点或模型 | 日常本机默认入口；改测试编排器、`test.sh`、清单时自动升级到全仓 Node/Go 回归、浏览器验收和全部 Python 专项 |
 | `delivery` | 编排器自测和全部 Python 交付保障专项 | 不需要 MySQL 或浏览器；[工具要求与报告](test-environment.md#python-交付保障专项) | CI 的 `Security checks` 使用；`quick`、`full`、`accept` 不重复跑这些专项 |
 | `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于合并前高风险确认 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界；此重复是必要的覆盖扩展。它不替代独立的浏览器验收 |
 | `disk` | 与 `full` 相同的全量 Node/Go 回归，验证磁盘临时 MySQL 上的持久化语义并可作介质对照 | 独占私有磁盘临时 MySQL；不含浏览器；条件跳过与 `full` 相同 | 测试集合与 `full` 重复，变化的是存储介质。只在需验证落盘或做可比介质测量时运行，不作为每次合并前的额外必跑项 |
@@ -63,7 +63,7 @@
 入口按以下顺序工作。
 
 1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。按实际计划[协调重型回归](test-environment.md#重型回归协调)，取得名额后复核版本和选测。
-2. 按选中内容[预检依赖](test-environment.md#环境预检)。失败或指定 `--preflight` 时止于此。否则运行编排器回归，再按范围检查脚本语法、执行 Python 专项和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
+2. 按选中内容[预检依赖](test-environment.md#环境预检)。失败或指定 `--preflight` 时止于此。否则运行编排器回归，再按范围执行模拟部署、脚本语法检查、Python 专项和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
 3. 按需创建并核验私有临时 MySQL。`full`、`disk` 和全仓 `affected` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
 4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
@@ -88,6 +88,7 @@
 - `format_version: 1`、`run_id`、UTC 起止时间、`formal`、`mode`、`parallel`、`shuffle`、`shuffle_seeds`（按 Go 包）、`host_os`、`python_version`、`optional_inputs`（仅已启用的选项名称）及 `preflight` 的实际依赖版本。未选 MySQL 不传入或声明数据库选项。插值和排名写入开关仅值为 `1` 时启用；`ranking_rows` 单列合法规模整数（1000–1000000），不记录任意输入值。`commit` 和 `tree` 为完整对象 ID，`base` 是解析后的 affected 比较提交，`baseline` 是跨版本流量对照提交；不适用时为 `null`。
 - `worktree` 为初始状态。`checkpoints` 在选测前、取得执行权后、预检和各主要阶段、测试和清理结束及定稿前记录版本、状态与策略。开发为 `observe`，正式为 `enforce`。检查点之间短暂变化又恢复的情况不保证检出。`status` 是运行结果，`evidence.valid` 和 `evidence.reasons` 单列正式证据有效性和失效原因。开发结果不能事后升级。
 - `selection` 保留 affected 路径、理由和精确范围或 delivery 专项清单；`planned_stages` 给出阶段顺序，`stages` 记实际结果、边界和耗时，`not_run` 列出中途失败未启动的计划及原因。核验从原提交与基线的差异、原树中的同名文件和当前清单重新推导选测；不认可缺项、重复、额外阶段或仅有顶层通过状态。规则或源码布局改变导致不能重建旧计划时，不自动放行。
+- `affected` 命中 `deploy/` 时，`selection.deploy_local` 指定 `deploy/test-deploy-local.sh`。只执行一次 `deploy_local` 阶段，脚本退出成功且输出「本机部署回归通过」才记录顶层 `deploy_local` 路径。核验要求原提交含该脚本、路径一致、阶段唯一且成功；仅部署回归也算实际选测。
 - `orchestrator_passed`、`checked_scripts`、`python_counts`、`node_files` 区分自测、语法检查和实际运行。Node 逐文件执行，`node_results` 记录退出码、非文件占位的 TAP 成功记录数及各项计数；每份文件须非空、无跳过且全部成功，逐文件合计须匹配 `node_counts`。不保存原始 TAP。
 - 正式 Go 禁用结果缓存；按原提交中项目约定的 `func Test…(` 顶层声明、包与过滤器核对 `go_started`、`go_packages`、`go_exit`、`go_parallel` 和 `tests`。开发和正式模式均检查异常跳过；按启用条件双向核对 CLI、历史程序、排名、流量窗口及在线价格用例。`quick_mysql` 仅限快速模式中有隔离库缺失提示的数据库测试（`MySQL` 后缀或清单列明，含子项）。正式数据库回归必须核对[实例和清理证据](mysql-test-environment.md)。
 - `process_cleanup` 单独记录本轮子进程与后代的回收结果，不能由数据库的 `cleanup` 代替。已退出待收割的后代正常收割；发现活残留时即使已成功回收，本轮仍失败。正式核验要求 `process_cleanup` 为 `pass` 且执行阶段成功。启用[真实 CLI 夹具](codex-cli.md#开发复验)时同样适用，不能仅凭 `go_exit` 为零判定通过。
@@ -97,7 +98,7 @@
 
 ### 预检结果
 
-[`scripts/runner_preflight.py`](../scripts/runner_preflight.py) 与执行器共用选测和过滤后的环境。该模块属于测试编排器，改动触发全仓回归、浏览器和所有交付专项；`requirements.txt` 变更触发浏览器验收。各项在独立子进程中限时探测（普通项 5 秒、Chromium 15 秒），收割后代进程，失败不回显工具原文。重试不读取上次结果。
+[`scripts/runner_preflight.py`](../scripts/runner_preflight.py) 与执行器共用选测和过滤后的环境。该模块属于测试编排器，改动触发全仓回归、浏览器和所有交付专项；`requirements.txt` 变更触发浏览器验收。普通探测限时 5 秒，Chromium 15 秒。`full` 显式指定 CLI 时，版本检查后另跑一次[离线窄测](codex-cli.md#开发复验)（含构建限时 3 分钟）；正式核验要求 `preflight.codex.smoke` 为 `pass`，不能只提供版本。探测收割后代进程，失败不回显工具原文。重试不读取上次结果。
 
 `--report` 的 `stages` 包含 `preflight` 阶段，顶层 `preflight` 以探测项为键，记录 `status`、`reason`、`hint`、`duration_seconds` 及适用的版本等信息。未选中的依赖不出现。`preflight_only` 标识独立预检；成功时退出码 0、顶层 `status: preflight_only`，不生成 `orchestrator_passed`；失败时 `status: fail`。`cleanup: not_started` 表示未启动数据库，`preflight.chromium.cleanup` 仅描述探测清理，不能替代实际验收的 `accept`。
 
@@ -200,6 +201,8 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 `Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
 
 随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
+
+`Quick checks` 在 `./scripts/test.sh quick` 之外单独运行一次 `bash deploy/test-deploy-local.sh`，使用临时目录和模拟命令。其他 CI 任务及编排器自测不重复跑该脚本。本机 `affected` 对所有 `deploy/` 改动合并选测一次，排名或 SQL 改动仍追加原有 `billing` 专项。
 
 `full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 

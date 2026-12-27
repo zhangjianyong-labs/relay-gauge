@@ -152,7 +152,7 @@ check_host() {
 }
 
 if [[ $mode != --rollback ]]; then
-  estimate_only ./relaygauge || fail "缺少仅估算候选程序。"
+  compatible_build ./relaygauge || fail "缺少仅估算和多端点候选程序。"
 fi
 
 check_host
@@ -216,16 +216,18 @@ wait_ready() {
 
 if [[ $mode == --rollback ]]; then
   timing_phase 校验回滚版本
+  rollback_allowed "$config" || fail '请先撤销升级确认并核对迁移状态。'
   load_safe_previous
   current_digest=$(hash_file "$binary")
   current_was_healthy=false
   timing_phase 检查当前服务
-  local_ready && https_ready && estimate_only "$binary" && current_was_healthy=true
+  local_ready && https_ready && compatible_build "$binary" && current_was_healthy=true
   timing_phase 保存当前版本
   if [[ $current_was_healthy == true ]]; then save_release "$binary" "$current_digest"; fi
   timing_phase 停止服务
   systemctl stop "$unit" || fail "无法停止 MC 服务。"
-  if [[ -n $(ss -H -lnt "sport = :$mc_port") ]]; then
+  listeners=$(ss -H -lnt "sport = :$mc_port") || fail '无法检查监听端口。'
+  if [[ -n $listeners ]]; then
     fail "$mc_port 端口仍有监听进程，保持停止，拒绝回滚。"
   fi
   timing_phase 安装回滚版本
@@ -244,7 +246,7 @@ fi
 timing_phase 检查当前服务
 local_ready && https_ready || fail "当前 MC 版本未通过健康检查，无法建立自动回滚点。"
 timing_phase 保存当前版本
-if estimate_only "$binary"; then
+if compatible_build "$binary"; then
   old_digest=$(hash_file "$binary")
   save_release "$binary" "$old_digest"
 else
@@ -262,7 +264,7 @@ cleanup_deploy() {
     local recovery_status=1
     systemctl stop "$unit" >/dev/null 2>&1 || true
     reload_proxy >/dev/null 2>&1 || true
-    if install_binary "$(release_path "$old_digest")" "$old_digest" &&
+    if rollback_allowed "$config" && install_binary "$(release_path "$old_digest")" "$old_digest" &&
         systemctl start "$unit" >/dev/null 2>&1 && wait_ready; then
       recovery_status=0
       echo "ECS2 候选部署失败，已自动恢复 MC 健康版本 $old_digest。" >&2

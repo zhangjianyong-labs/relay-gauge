@@ -19,6 +19,8 @@ database-password
 master-key
 node-id
 service-nodes.json
+endpoint-upgrade.json
+backup.cnf
 
 # Downloaded bundles carry private workbench origins.
 relaygauge-browser-extension*.zip

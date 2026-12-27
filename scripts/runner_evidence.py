@@ -156,6 +156,8 @@ def stages(mode, selection, preflight_only=False):
         return names
     names.append("go_build" if mode == "mysql-repeat" else "orchestrator_tests")
     if selection:
+        if selection.get("deploy_local"):
+            names.append("deploy_local")
         if selection.get("tooling"):
             names.append("script_checks")
         names.extend(selection["python_tests"])
@@ -200,7 +202,9 @@ def verify_stages(report, selection, source):
     scripts = [path for path in (selection or {}).get("paths", []) if path in source
                and path.startswith("scripts/") and path.endswith((".py", ".sh"))]
     require(scripts == report["checked_scripts"], "缺少改动脚本检查")
-    require(scripts or suites or "go_tests" in names or "node_tests" in names or "db_traffic" in names, "没有实际选测")
+    deploy = (selection or {}).get("deploy_local")
+    require(report.get("deploy_local") == deploy and (not deploy or deploy in source), "模拟部署执行凭证不符")
+    require(deploy or scripts or suites or "go_tests" in names or "node_tests" in names or "db_traffic" in names, "没有实际选测")
 
 
 def verify_preflight(report, selection, source):
@@ -232,6 +236,7 @@ def verify_preflight(report, selection, source):
             if name == "python":
                 require((3, 9) <= release < (4,), "Python 版本不符")
             if name == "codex":
+                require(item.get("smoke") == "pass", "缺少 CLI 窄测通过凭证")
                 require(type(item["prerelease"]) is bool and (release > (0, 179, 0) or
                         (release == (0, 179, 0) and not item["prerelease"])), "CLI 版本不符")
         if name == "node":
