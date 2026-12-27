@@ -1,9 +1,10 @@
-"""只读核对 GitHub 父工单和直接子工单的验收清单。"""
+"""离线检查发布草稿，或只读核对 GitHub 父工单和直接子工单的验收清单。"""
 
 import argparse
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 import json
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -16,6 +17,41 @@ class VerificationError(Exception):
 
 class NetworkError(VerificationError):
     """可暂时重试的网络错误，不保留 gh 的原始诊断。"""
+
+
+def pending_lines(body):
+    """Line numbers understood by batch delivery, including historical lists."""
+    if not isinstance(body, str) or re.search(r'(?m)^\s*(```|~~~)', body):
+        raise VerificationError('正文含代码围栏或非文本，需人工核对清单')
+    return [index for index, line in enumerate(body.splitlines(), 1)
+            if re.match(r'^ *[-+*] \[ \] +\S', line)]
+
+
+def check_draft(path):
+    try:
+        body = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        raise VerificationError("无法读取 UTF-8 工单草稿") from None
+    pending = pending_lines(body)
+    if "<!--" in body or re.search(r'(?im)^\s*</?[a-z][\w-]*(?=[\s/>]|$)', body):
+        raise VerificationError("草稿含隐藏或嵌套正文，请改用普通 Markdown")
+    section = False
+    items = []
+    for index, line in enumerate(body.splitlines(), 1):
+        if not line.strip():
+            continue
+        if line.startswith("## "):
+            section = line[3:].strip().casefold() in {
+                "testing decisions", "acceptance criteria", "验收标准", "验收条件", "验收清单", "测试决策"}
+        elif section:
+            if not re.match(r"^- \[ \] +\S", line):
+                raise VerificationError(f"第 {index} 行验收项应使用 - [ ] 加空格及非空说明")
+            items.append(index)
+        elif re.match(r"^\s*(?:(?:>|[-+*]|\d+[.)])\s*)+\[[ xX]\]", line):
+            raise VerificationError(f"第 {index} 行复选框应归入验收章节")
+    if not items or items != pending:
+        raise VerificationError("请在 ## Testing Decisions 或 ## Acceptance criteria 下列出未勾选的验收项")
+    return len(items)
 
 
 def read_api(endpoint, *options, timeout=60):
@@ -169,9 +205,15 @@ def print_report(issues):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("parent_number", type=int, help="父工单编号")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("parent_number", nargs="?", type=int, help="父工单编号")
+    mode.add_argument("--draft", type=Path, help="离线检查一份待发布的父规格或子工单")
+    args = parser.parse_args()
     try:
-        issues = check_issues(parser.parse_args().parent_number)
+        if args.draft is not None:
+            print(f"草稿格式通过，共 {check_draft(args.draft)} 项未勾选")
+            raise SystemExit(0)
+        issues = check_issues(args.parent_number)
     except VerificationError as error:
         print(f"无法核实：{error}", file=sys.stderr)
         raise SystemExit(2)

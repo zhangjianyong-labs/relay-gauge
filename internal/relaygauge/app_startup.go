@@ -212,6 +212,7 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	store.group.Add(1)
 	go store.schedulePrices()
 	handler := newHandler(store, secure)
+	handler.relays.localDrain = LocalDrainCapability != ""
 	handler.responses.SetTimeouts(relayIdle, relayTotal)
 	handler.responses.SetCapabilityProfile(os.Getenv("RELAYGAUGE_CODEX_CAPABILITY_PROFILE"))
 	store.group.Add(1)
@@ -266,11 +267,17 @@ func configureFingerprintRunner(s *store) func() {
 	return func() {}
 }
 
+// LocalDrainCapability is set by the linker only in deploy-local builds.
+var LocalDrainCapability string
+
 // Serialize admission with shutdown so no Add can race the final Wait.
 type relayDrain struct {
-	mu       sync.Mutex
-	stopping bool
-	active   sync.WaitGroup
+	mu         sync.Mutex
+	stopping   bool
+	active     sync.WaitGroup
+	localDrain bool
+	inFlight   int
+	gate       *os.File
 }
 
 func (d *relayDrain) enter() bool {
@@ -279,8 +286,27 @@ func (d *relayDrain) enter() bool {
 	if d.stopping {
 		return false
 	}
+	if d.localDrain && d.inFlight == 0 {
+		gate, err := acquireRelayGate()
+		if err != nil {
+			return false
+		}
+		d.gate = gate
+	}
+	d.inFlight++
 	d.active.Add(1)
 	return true
+}
+
+func (d *relayDrain) leave() {
+	d.mu.Lock()
+	d.inFlight--
+	if d.inFlight == 0 && d.gate != nil {
+		d.gate.Close()
+		d.gate = nil
+	}
+	d.mu.Unlock()
+	d.active.Done()
 }
 
 func (d *relayDrain) shutdown(server *http.Server, interrupt context.CancelCauseFunc, grace time.Duration) error {
