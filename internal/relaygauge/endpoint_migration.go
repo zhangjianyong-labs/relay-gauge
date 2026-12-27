@@ -18,6 +18,7 @@ import (
 )
 
 type endpointMigrationInput struct {
+	cutover      *endpointCutover
 	Action       string `json:"action"`
 	OldStopped   bool   `json:"old_stopped"`
 	OldFenced    bool   `json:"old_fenced"`
@@ -342,6 +343,9 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 			if !active || rollback {
 				plan := plans[i]
 				matches := matchEndpointPlan(plan, saved)
+				if activate && in.cutover != nil && (!plan[0].Authorized || len(plan) > 1 && !plan[1].LegacyGeneration) {
+					return endpointNeedsReview
+				}
 				if activate && !matches {
 					return endpointChanged
 				}

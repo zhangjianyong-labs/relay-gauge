@@ -264,7 +264,7 @@ func (s *store) acquireLock(ctx context.Context, name string, waitSeconds int) e
 	return nil
 }
 
-func (s *store) start(ctx context.Context, database string) error {
+func (s *store) startWithConfig(ctx context.Context, database, dir string) error {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
@@ -285,6 +285,9 @@ func (s *store) start(ctx context.Context, database string) error {
 		return err
 	}
 	initializationLock, err := s.lockInitialization(ctx, database)
+	if err == nil && dir != "" {
+		err = s.initializeEndpointMode(ctx)
+	}
 	if err == nil {
 		err = s.initialize(ctx)
 	}
@@ -315,8 +318,22 @@ func (s *store) start(ctx context.Context, database string) error {
 	if err := s.markInterruptedProbes(); err != nil {
 		return err
 	}
+	if dir != "" {
+		configureFingerprintRunner(s)
+		if err := s.bootstrapWorkspacePassword(dir); err != nil {
+			s.close()
+			return err
+		}
+		if err := s.bootstrapCodexRelay(dir); err != nil {
+			s.close()
+			return err
+		}
+	}
 	if _, err := s.conn.ExecContext(ctx, `INSERT INTO endpoint_workers(node_id,instance_id) VALUES(?,?) ON DUPLICATE KEY UPDATE instance_id=VALUES(instance_id)`, s.nodeID, s.instanceID); err != nil {
 		return err
+	}
+	if dir != "" {
+		s.startEndpointUpgrade(dir)
 	}
 	s.group.Add(4)
 	go s.scheduleProbes()

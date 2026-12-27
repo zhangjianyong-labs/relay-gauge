@@ -1031,3 +1031,9 @@ func startTestStoreOnNode(t *testing.T, db *sql.DB, target databaseTarget, key [
 	}
 	return s, nil
 }
+
+// Low-level fixtures model an existing single-endpoint installation. Service
+// startup tests supply a config directory and exercise the real upgrade path.
+func (s *store) start(ctx context.Context, database string) error {
+	return s.startWithConfig(ctx, database, "")
+}
