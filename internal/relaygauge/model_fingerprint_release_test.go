@@ -305,9 +305,9 @@ func TestFingerprintReleaseScoringMySQL(t *testing.T) {
 		verifyBuiltinFixture(t, node, releaseFixture(t, version))
 		nodes = append(nodes, node)
 	}
-	fingerprintSQL := func() int64 {
+	fingerprintSQL := func(sample dbtraffic.Sample) int64 {
 		var count int64
-		for _, row := range meter.Drain().Rows {
+		for _, row := range sample.Rows {
 			if row.Business == "fingerprint" {
 				count += row.SQL
 			}
@@ -316,7 +316,7 @@ func TestFingerprintReleaseScoringMySQL(t *testing.T) {
 	}
 	meter.Drain()
 	releaseRequest(t, nodes[0], "", 200)
-	if count := fingerprintSQL(); count != 0 {
+	if count := fingerprintSQL(meter.Drain()); count != 0 {
 		t.Errorf("package status: %d fingerprint SQL", count)
 	}
 	upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 3)}
@@ -324,13 +324,15 @@ func TestFingerprintReleaseScoringMySQL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The admission write proves the test pool is metered. Only measure
 		// the gaps between requests, excluding admission and terminal writes.
-		count := fingerprintSQL()
+		sample := meter.Drain()
 		if upstream.calls.Load()%3 == 0 {
-			if count == 0 {
+			if fingerprintSQL(sample) == 0 {
 				t.Error("meter missed fingerprint admission")
 			}
-		} else if count != 0 {
-			t.Errorf("between questions: %d fingerprint SQL", count)
+		} else if sample.Total.SQL != 0 {
+			// Target, configuration and release checks can be classified
+			// separately from fingerprint writes. All must stay in memory.
+			t.Errorf("between questions: unexpected SQL on metered pool: %+v", sample.Rows)
 		}
 		serve(w, r)
 	}))
