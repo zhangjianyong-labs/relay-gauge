@@ -1,5 +1,6 @@
 """核验收割器在清理后生成的真实 MySQL 故障凭证。"""
 
+from collections import Counter
 from enum import IntEnum
 import json
 import signal
@@ -27,90 +28,92 @@ class FaultCode(IntEnum):
             return cls.RUNNER_EXIT
 
 
-REQUIRED_SELF_TESTS = frozenset({
-    "test_fault_diagnostics_are_classified_and_redacted",
-    "test_node_each_file_needs_a_real_test",
-    "test_quick_mysql_needs_fixture_evidence_including_subtests",
-    "test_database_options_are_absent_without_selected_mysql",
-    "test_quick_rejects_unexpected_skips_and_impossible_passes",
-    "test_conditional_skip_cannot_be_promoted_or_hide_missing_cli",
-    "test_effective_options_and_cli_are_bound_to_actual_execution",
-    "test_traffic_rebuilds_raw_windows_and_contributions",
-    "test_invalid_arguments_do_not_echo_values",
-    "test_preflight_requires_tap_and_all_baseline_calibrations",
-    "test_mysql_repeat_preflight_limits_scope_and_arguments",
-    "test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",
-    "test_mysql_repeat_rejects_missing_test_before_database",
-    "test_mysql_repeat_statistics_stops_on_missing_or_unsafe_evidence",
-    "test_mysql_repeat_early_stop_excludes_unattempted_rounds",
-    "test_mysql_repeat_statistics_never_overwrites_failure",
-    "test_mysql_repeat_reports_only_verified_failure_sites",
-    "test_mysql_repeat_failure_with_skip_counts_failure_and_stops",
-    "test_mysql_repeat_detached_descendant_stops_statistics",
-    "test_mysql_repeat_timeout_keeps_observed_terminal_and_timings",
-    "test_mysql_repeat_batch_deadline_during_guard_handoff",
-    "test_mysql_repeat_deadlines_stop_and_reap",
-    "test_mysql_repeat_interrupt_keeps_completed_samples",
-    "test_mysql_repeat_startup_counts_against_batch_budget",
-    "test_mysql_repeat_build_timeout_reaps_compiler_before_startup",
-    "test_mysql_repeat_stops_on_lost_identity_without_raw_output",
-    "test_mysql_repeat_late_cleanup_failure_invalidates_last_pass",
-    "test_mysql_repeat_redacts_traffic_checks",
-    "test_five_linked_worktrees_admit_one_heavy_run",
-    "test_actual_heavy_selection_and_repository_boundary",
-    "test_wait_timeout_then_new_attempt_runs_again",
-    "test_wait_reports_progress_and_holder_changes",
-    "test_wait_reports_unknown_holder_without_entering",
-    "test_wait_deadline_includes_lock_registration",
-    "test_detached_nested_cleanup_precedes_unlock",
-    "test_completed_self_test_with_live_descendant_stops_before_node",
-    "test_unverified_process_cleanup_leaves_warning_without_database",
-    "test_interrupted_wait_and_unknown_revision_do_not_affect_holder",
-    "test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools",
-    "test_kill_releases_lock_but_never_claims_child_cleanup",
-    "test_unsafe_lock_fails_closed_and_stale_description_does_not_block",
-    "test_lost_description_cannot_unlock_live_holder",
-    "test_parallel_verification_is_separate_from_normal_runs",
-    "test_interrupted_holder_retains_lock_until_cleanup_then_reruns",
-    "test_formal_requires_normal_heavy_coordination",
-    "test_git_checks_stop_formal_execution_between_suites",
-    "test_formal_replays_selection_and_requires_completed_stages",
-    "test_formal_requires_actual_go_and_node_results",
-    "test_verify_requires_mysql_identity_inventory_faults_and_cleanup",
-    "test_browser_requires_both_executed_scenarios_and_versions",
-    "test_preflight_only_is_not_a_test_or_reusable_pass",
-    "test_probe_timeout_reaps_detached_child_and_reports_other_failures",
-    "test_mysql_preflight_is_static_and_honors_disk_policy",
-    "test_browser_launch_fails_before_business_tests_or_mysql",
-    "test_interrupt_during_browser_preflight_cleans_profile_and_process",
-    "test_repeated_interrupt_waits_before_removing_directory",
-    "test_error_flood_does_not_create_disk_log",
-    "test_diagnostics_only_emit_error_codes",
-    "test_interrupts_deferred_through_pid_handoff",
-    "test_shutdown_timeout_kills_and_reaps_before_cleanup",
-    "test_unconfirmed_exit_preserves_directory",
-    "test_stalled_guard_is_reaped_without_disk_retry",
-    "test_stopped_guard_before_pid_handoff_processes_disconnect",
-    "test_unexpected_clean_exit_fails",
-    "test_guard_interruption_reaps_server",
-    "test_tmpfs_directory_full_retries_on_disk",
-    "test_tmpfs_failed_cleanup_prevents_disk_start",
-    "test_guard_recovery_deadline_starts_at_injection",
-    "test_faults_cannot_silently_change_storage",
-    "test_checker_rejects_silently_skipped_directory_cleanup",
-    "test_interrupted_final_cleanup_cannot_issue_success",
-    "test_interrupted_checker_removes_private_directory",
-    "test_killed_runner_does_not_leave_running_server",
-    "test_completed_initialization_is_not_a_successful_injection",
-    "test_ci_requires_verified_faults_not_just_phase_names",
-    "test_empty_successful_checker_is_not_coverage",
-    "test_failed_checker_cannot_claim_clean_database",
-    "test_interrupted_orchestrator_waits_for_checker_cleanup",
-    "test_real_mysql_faults_run_on_full_suites_only",
-    "test_fault_injection_checks_control_instance_after_each_phase",
-    "test_successful_empty_framework_suite_is_rejected",
-    "test_framework_rejects_unexpected_skips",
+REQUIRED_CI_SELF_TESTS = frozenset({
+    "test_run_tests.DeliverySelectionTests.test_browser_launch_fails_before_business_tests_or_mysql",
+    "test_run_tests.DeliverySelectionTests.test_browser_requires_both_executed_scenarios_and_versions",
+    "test_run_tests.DeliverySelectionTests.test_conditional_skip_cannot_be_promoted_or_hide_missing_cli",
+    "test_run_tests.DeliverySelectionTests.test_database_options_are_absent_without_selected_mysql",
+    "test_run_tests.DeliverySelectionTests.test_effective_options_and_cli_are_bound_to_actual_execution",
+    "test_run_tests.DeliverySelectionTests.test_formal_replays_selection_and_requires_completed_stages",
+    "test_run_tests.DeliverySelectionTests.test_formal_requires_actual_go_and_node_results",
+    "test_run_tests.DeliverySelectionTests.test_formal_requires_normal_heavy_coordination",
+    "test_run_tests.DeliverySelectionTests.test_git_checks_stop_formal_execution_between_suites",
+    "test_run_tests.DeliverySelectionTests.test_interrupt_during_browser_preflight_cleans_profile_and_process",
+    "test_run_tests.DeliverySelectionTests.test_invalid_arguments_do_not_echo_values",
+    "test_run_tests.DeliverySelectionTests.test_mysql_preflight_is_static_and_honors_disk_policy",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_batch_deadline_during_guard_handoff",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_build_timeout_reaps_compiler_before_startup",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_deadlines_stop_and_reap",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_detached_descendant_stops_statistics",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_early_stop_excludes_unattempted_rounds",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_failure_with_skip_counts_failure_and_stops",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_interrupt_keeps_completed_samples",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_late_cleanup_failure_invalidates_last_pass",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_preflight_limits_scope_and_arguments",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_redacts_traffic_checks",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_rejects_missing_test_before_database",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_reports_only_verified_failure_sites",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_startup_counts_against_batch_budget",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_statistics_never_overwrites_failure",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_statistics_stops_on_missing_or_unsafe_evidence",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_stops_on_lost_identity_without_raw_output",
+    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_timeout_keeps_observed_terminal_and_timings",
+    "test_run_tests.DeliverySelectionTests.test_node_each_file_needs_a_real_test",
+    "test_run_tests.DeliverySelectionTests.test_preflight_only_is_not_a_test_or_reusable_pass",
+    "test_run_tests.DeliverySelectionTests.test_preflight_requires_tap_and_all_baseline_calibrations",
+    "test_run_tests.DeliverySelectionTests.test_probe_timeout_reaps_detached_child_and_reports_other_failures",
+    "test_run_tests.DeliverySelectionTests.test_quick_mysql_needs_fixture_evidence_including_subtests",
+    "test_run_tests.DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
+    "test_run_tests.DeliverySelectionTests.test_traffic_rebuilds_raw_windows_and_contributions",
+    "test_run_tests.DeliverySelectionTests.test_verify_requires_mysql_identity_inventory_faults_and_cleanup",
+    "test_run_tests.ExecutionPolicyTests.test_ci_requires_verified_faults_not_just_phase_names",
+    "test_run_tests.ExecutionPolicyTests.test_empty_successful_checker_is_not_coverage",
+    "test_run_tests.ExecutionPolicyTests.test_failed_checker_cannot_claim_clean_database",
+    "test_run_tests.ExecutionPolicyTests.test_fault_injection_checks_control_instance_after_each_phase",
+    "test_run_tests.ExecutionPolicyTests.test_framework_rejects_unexpected_skips",
+    "test_run_tests.ExecutionPolicyTests.test_interrupted_orchestrator_waits_for_checker_cleanup",
+    "test_run_tests.ExecutionPolicyTests.test_real_mysql_faults_run_on_full_suites_only",
+    "test_run_tests.ExecutionPolicyTests.test_successful_empty_framework_suite_is_rejected",
+    "test_run_tests.FaultInjectionTests.test_completed_initialization_is_not_a_successful_injection",
+    "test_run_tests.MySQLLifecycleTests.test_checker_rejects_silently_skipped_directory_cleanup",
+    "test_run_tests.MySQLLifecycleTests.test_diagnostics_only_emit_error_codes",
+    "test_run_tests.MySQLLifecycleTests.test_error_flood_does_not_create_disk_log",
+    "test_run_tests.MySQLLifecycleTests.test_fault_diagnostics_are_classified_and_redacted",
+    "test_run_tests.MySQLLifecycleTests.test_faults_cannot_silently_change_storage",
+    "test_run_tests.MySQLLifecycleTests.test_guard_interruption_reaps_server",
+    "test_run_tests.MySQLLifecycleTests.test_guard_recovery_deadline_starts_at_injection",
+    "test_run_tests.MySQLLifecycleTests.test_interrupted_checker_removes_private_directory",
+    "test_run_tests.MySQLLifecycleTests.test_interrupted_final_cleanup_cannot_issue_success",
+    "test_run_tests.MySQLLifecycleTests.test_interrupts_deferred_through_pid_handoff",
+    "test_run_tests.MySQLLifecycleTests.test_killed_runner_does_not_leave_running_server",
+    "test_run_tests.MySQLLifecycleTests.test_repeated_interrupt_waits_before_removing_directory",
+    "test_run_tests.MySQLLifecycleTests.test_shutdown_timeout_kills_and_reaps_before_cleanup",
+    "test_run_tests.MySQLLifecycleTests.test_stalled_guard_is_reaped_without_disk_retry",
+    "test_run_tests.MySQLLifecycleTests.test_stopped_guard_before_pid_handoff_processes_disconnect",
+    "test_run_tests.MySQLLifecycleTests.test_tmpfs_directory_full_retries_on_disk",
+    "test_run_tests.MySQLLifecycleTests.test_tmpfs_failed_cleanup_prevents_disk_start",
+    "test_run_tests.MySQLLifecycleTests.test_unconfirmed_exit_preserves_directory",
+    "test_run_tests.MySQLLifecycleTests.test_unexpected_clean_exit_fails",
+    "test_runner_coordination.CoordinationTests.test_actual_heavy_selection_and_repository_boundary",
+    "test_runner_coordination.CoordinationTests.test_completed_self_test_with_live_descendant_stops_before_node",
+    "test_runner_coordination.CoordinationTests.test_detached_nested_cleanup_precedes_unlock",
+    "test_runner_coordination.CoordinationTests.test_five_linked_worktrees_admit_one_heavy_run",
+    "test_runner_coordination.CoordinationTests.test_interrupted_holder_retains_lock_until_cleanup_then_reruns",
+    "test_runner_coordination.CoordinationTests.test_interrupted_wait_and_unknown_revision_do_not_affect_holder",
+    "test_runner_coordination.CoordinationTests.test_kill_releases_lock_but_never_claims_child_cleanup",
+    "test_runner_coordination.CoordinationTests.test_lost_description_cannot_unlock_live_holder",
+    "test_runner_coordination.CoordinationTests.test_parallel_verification_is_separate_from_normal_runs",
+    "test_runner_coordination.CoordinationTests.test_unsafe_lock_fails_closed_and_stale_description_does_not_block",
+    "test_runner_coordination.CoordinationTests.test_unverified_process_cleanup_leaves_warning_without_database",
+    "test_runner_coordination.CoordinationTests.test_wait_deadline_includes_lock_registration",
+    "test_runner_coordination.CoordinationTests.test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools",
+    "test_runner_coordination.CoordinationTests.test_wait_reports_progress_and_holder_changes",
+    "test_runner_coordination.CoordinationTests.test_wait_reports_unknown_holder_without_entering",
+    "test_runner_coordination.CoordinationTests.test_wait_timeout_then_new_attempt_runs_again",
 })
+# 本机和历史报告仍按方法短名核对。
+REQUIRED_SELF_TESTS = frozenset(case.rsplit(".", 1)[1] for case in REQUIRED_CI_SELF_TESTS)
 
 
 def verify_self_tests(passed, cases=None):
@@ -123,6 +126,27 @@ def verify_self_tests(passed, cases=None):
     missing = REQUIRED_SELF_TESTS.difference(passed)
     if missing:
         raise RuntimeError("必要的 MySQL 自测未通过: " + ", ".join(sorted(missing)))
+
+
+def verify_ci_self_tests(report, expected):
+    """先核对独立枚举的完整清单，再核对不可缺少的模块、类和方法。"""
+    for field in ("orchestrator_started", "orchestrator_passed"):
+        actual = report.get(field)
+        if not isinstance(actual, list) or not all(isinstance(name, str) for name in actual):
+            raise RuntimeError(f"缺少编排器自测结果：{field}")
+        counts = Counter(actual)
+        for name in expected:
+            if counts[name] != 1:
+                raise RuntimeError(f"编排器自测 {field} 缺失或重复：{name}")
+        if len(actual) != len(expected):
+            raise RuntimeError(f"编排器自测 {field} 存在额外用例")
+    require_ci_cases(expected, REQUIRED_CI_SELF_TESTS)
+
+
+def require_ci_cases(cases, required):
+    missing = required.difference(cases)
+    if missing:
+        raise RuntimeError("编排器自测关键项缺失：" + ", ".join(sorted(missing)))
 
 
 def verify_receipt(receipt, phase, storage):
@@ -150,12 +174,20 @@ def verify_report(report):
 
 def verify_faults(report):
     verify_self_tests(report.get("orchestrator_passed"))
+    require_stage(report, "orchestrator_tests")
+    verify_injections(report)
+
+
+def require_stage(report, name):
+    statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
+    if statuses != ["pass"]:
+        raise RuntimeError(f"缺少唯一成功阶段: {name}")
+
+
+def verify_injections(report):
+    require_stage(report, "mysql_fault_tests")
     required = ["initialize", "running", "guard"]
     evidence = report.get("mysql_fault_evidence")
-    for name in ("orchestrator_tests", "mysql_fault_tests"):
-        statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
-        if statuses != ["pass"]:
-            raise RuntimeError(f"缺少唯一成功阶段: {name}")
     if (report.get("status") != "pass" or report.get("cleanup") != "pass"
             or report.get("mysql_fault_cleanup") != "pass"
             or report.get("mysql_faults") != required or not isinstance(evidence, list) or len(evidence) != len(required)):
