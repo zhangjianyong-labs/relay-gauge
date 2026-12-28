@@ -52,6 +52,7 @@ type fingerprintTask struct {
 	stopReason       string
 	endpoint         endpointHistory
 	triggers         []string
+	review           fingerprintReview
 	covered          int64
 	cycle            int64
 	confidence       int
@@ -484,6 +485,19 @@ func (s *store) archiveQueuedFingerprints(ids []int64, reason string) {
 	}
 }
 
+const fingerprintReviewExpired = "疑似异常的复核依据已失效。"
+
+// Caller holds queueMu, including at the final authorization of each question.
+func (s *store) reviewExpiredLocked(task fingerprintTask) bool {
+	if task.review.until.IsZero() {
+		return false
+	}
+	c, err := s.currentConfig()
+	return err != nil || !c.fingerprint.Enabled || c.fingerprintCycle != task.cycle ||
+		!task.review.current(c, task.target(), s.detections.now()) ||
+		task.evidenceIdentity != c.fingerprintIdentity(task.target(), s.fingerprintPackage.Version)
+}
+
 func (s *store) authorizeFingerprintSend(ctx context.Context, task fingerprintTask, number int) error {
 	if err := s.checkDetectionTarget(ctx, task.endpoint, task.Relay); err != nil {
 		return err
@@ -498,6 +512,9 @@ func (s *store) authorizeFingerprintSend(ctx context.Context, task fingerprintTa
 	// queueMu, revocations and cancellation cannot race this final target check.
 	if err := s.validateFingerprintTask(task); err != nil {
 		return err
+	}
+	if s.reviewExpiredLocked(task) {
+		return validationError(fingerprintReviewExpired)
 	}
 	var report fingerprintResult
 	if len(active.live.Result) > 0 {
@@ -553,6 +570,13 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	}
 	var report fingerprintResult
 	err := s.recheckFingerprintTarget(ctx, nil, task)
+	if err == nil && !task.review.until.IsZero() {
+		s.queueMu.Lock()
+		if s.reviewExpiredLocked(task) {
+			err = validationError(fingerprintReviewExpired)
+		}
+		s.queueMu.Unlock()
+	}
 	if err == nil {
 		report, err = task.runner(ctx, task)
 	}
@@ -567,6 +591,9 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	current.finishing = true
 	s.fingerprintPending[task.ID] = current
 	reason := current.stopReason
+	if reason == "" && s.reviewExpiredLocked(task) {
+		reason = fingerprintReviewExpired
+	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 		if task.ctx.Err() == nil {
@@ -638,6 +665,40 @@ func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion) []finge
 	return previous
 }
 
+// A config stamp can be replaced by another node before we see COMMIT.
+// Retain only this round's proposed local effects, never the sampler or key.
+type fingerprintWrite struct {
+	target                detectionTarget
+	runID, cycle, covered int64
+	identity, status      string
+	at                    time.Time
+	decision              fingerprintDecision
+	progress              fingerprintProgress
+}
+
+// Called after configWitness has waited out the writer. A still queued row
+// permits another terminal CAS, not another upstream request.
+func (w *fingerprintWrite) committed(ctx context.Context, db workbenchReader, s *store) (bool, error) {
+	if s.instanceID == "" || s.nodeID == "" {
+		return false, errConfigPending
+	}
+	var queued, finished bool
+	err := db.QueryRowContext(ctx, `SELECT r.status='queued' AND r.started_at IS NULL AND r.finished_at IS NULL,
+ r.status=? AND r.finished_at IS NOT NULL AND e.decision->>'$.verdict'=?
+ AND e.decision->>'$.last_run_id'=CAST(r.id AS CHAR)
+ FROM model_fingerprint_runs r JOIN model_fingerprint_evidence e ON e.run_id=r.id
+ WHERE r.id=? AND r.accepted_instance=? AND BINARY JSON_EXTRACT(r.sampling_egress_json,'$.instance_id')=BINARY JSON_QUOTE(?)
+ AND r.station_id=? AND r.group_id=? AND BINARY r.model=? AND e.cycle=? AND BINARY e.identity_hash=?`,
+		w.status, w.decision.Verdict, w.runID, s.instanceID, s.nodeID, w.target.StationID, w.target.GroupID, w.target.Model, w.cycle, w.identity).Scan(&queued, &finished)
+	if err != nil {
+		return false, err
+	}
+	if !queued && !finished {
+		return false, errConfigPending
+	}
+	return finished, nil
+}
+
 func (s *store) saveFingerprintReport(task fingerprintTask, reason string, report fingerprintResult) error {
 	status := "success"
 	if reason != "" {
@@ -647,8 +708,10 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 	if err != nil {
 		return err
 	}
-	var decision fingerprintDecision
-	err = s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+	s.queueMu.Lock()
+	at := s.detections.now()
+	s.queueMu.Unlock()
+	return s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
 		result, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,started_at=FROM_UNIXTIME(?/1000),finished_at=CURRENT_TIMESTAMP(3)
  WHERE id=? AND status='queued' AND accepted_instance=?`, status, reason, payload, task.live.StartedAt.UnixMilli(), task.ID, s.instanceID)
 		if err != nil {
@@ -660,10 +723,14 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 		if _, err = tx.ExecContext(ctx, "UPDATE model_fingerprint_evidence SET started_day=? WHERE run_id=?", fingerprintDay(task.live.StartedAt.UnixMilli()), task.ID); err != nil {
 			return err
 		}
-		return next.finishFingerprintDecision(ctx, tx, task, report, reason, &decision)
+		var d fingerprintDecision
+		if err := next.finishFingerprintDecision(ctx, tx, task, report, reason, &d); err != nil {
+			return err
+		}
+		if d.Verdict != "ignored" {
+			next.fpWrite = &fingerprintWrite{target: task.target(), runID: task.ID, cycle: task.cycle, covered: task.covered,
+				identity: task.evidenceIdentity, status: status, at: at, decision: d, progress: next.fpProgress[task.target()]}
+		}
+		return nil
 	})
-	if err == nil && decision.Verdict != "" {
-		s.observeFingerprintDecision(task, decision)
-	}
-	return err
 }

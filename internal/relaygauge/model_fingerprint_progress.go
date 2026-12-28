@@ -51,6 +51,7 @@ func registerFingerprintEvidence(ctx context.Context, tx *sql.Tx, task fingerpri
 // transaction. A replay that lost the CAS never advances a streak or revision.
 func (c *nodeConfig) finishFingerprintDecision(ctx context.Context, tx *sql.Tx, task fingerprintTask, r fingerprintResult, failure string, out *fingerprintDecision) error {
 	t, p := task.target(), c.fingerprint
+	now := time.Now()
 	d := fingerprintDecision{Verdict: "ignored", Triggers: task.triggers, ConfidencePercent: task.confidence}
 	switch {
 	case task.cycle < 0:
@@ -59,6 +60,8 @@ func (c *nodeConfig) finishFingerprintDecision(ctx context.Context, tx *sql.Tx, 
 		d.Reason = "自动检测已关闭"
 	case task.cycle != c.fingerprintCycle:
 		d.Reason = "自动检测开启周期已变化"
+	case failure == fingerprintReviewExpired || !task.review.current(c, t, now):
+		d.Reason = fingerprintReviewExpired
 	case failure == fingerprintCancelledReason:
 		d.Reason = "已取消"
 	case task.evidenceIdentity == "":
@@ -73,8 +76,7 @@ func (c *nodeConfig) finishFingerprintDecision(ctx context.Context, tx *sql.Tx, 
 		} else {
 			d.classify(p, t.Model, r)
 		}
-		now := time.Now().UnixMilli()
-		if state.apply(p, now, task.ID, d.Verdict) == "avoided" {
+		if state.apply(p, now.UnixMilli(), task.ID, d.Verdict) == "avoided" {
 			if err := c.closeQuality(ctx, tx, c.groups[t.GroupID].qualityKey(t, "fingerprint"), t.GroupID, task.ID); err != nil {
 				return err
 			}

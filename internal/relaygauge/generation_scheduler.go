@@ -78,6 +78,13 @@ func (s *store) fingerprintTick() (time.Time, error) {
 			continue
 		}
 		deadline := task.live.CreatedAt.Add(fingerprintQueueTimeout)
+		if task.stopReason == "" && !task.review.until.IsZero() {
+			if s.reviewExpiredLocked(task) {
+				task.stopReason = fingerprintReviewExpired
+			} else {
+				deadline = earlier(deadline, now.Add(task.review.until.Sub(s.detections.now())))
+			}
+		}
 		if task.stopReason == "" && !now.Before(deadline) {
 			task.stopReason = "模型指纹排队超时。"
 		}
