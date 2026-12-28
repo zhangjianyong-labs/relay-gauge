@@ -258,8 +258,8 @@ def affected_selection(paths, source=None):
                 add_go(consumer, race=race)
             reason(f"{path} 无同名测试 → 调用方包测试")
         elif embedded_catalog:
-            add_go("./internal/responses")
-            reason(f"{path} → responses 内嵌目录所在包测试")
+            add_go("./internal/responses", "Catalog|Capability|Astra|DisplayPartialReview")
+            reason(f"{path} → responses 模型目录、能力和展示测试")
         else:
             add_go(package, race=race)
             reason(f"{path} 无同名测试 → {package} 包测试")

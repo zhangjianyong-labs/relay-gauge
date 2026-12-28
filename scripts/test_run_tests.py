@@ -2141,20 +2141,25 @@ esac""")
         package = self.repo / "internal/responses"
         (package / "catalog").mkdir(parents=True)
         (package / "catalog_test.go").write_text("func TestCatalog(t *testing.T) {}\n")
+        (package / "proxy_test.go").write_text("func TestProxyUpstreamTimeouts(t *testing.T) {}\n")
         other = self.repo / "internal/relaygauge/unrelated_test.go"
         other.write_text("func TestReadMySQL(t *testing.T) {}\n")
         self.base = self.commit()
         (self.repo / "internal/relaygauge/fixture.go").touch()
         (package / "catalog/models.json").touch()
+        (self.repo / "web/login.css").write_text("body { color: black }")
         commit = self.commit()
         plan = self.preview()
-        self.assertEqual(plan["go_filters"], {"./internal/relaygauge": "^(TestCompute)$", "./internal/responses": ""})
+        self.assertEqual(plan["go_filters"]["./internal/relaygauge"], "^(TestCompute)$")
+        self.assertRegex("TestCatalog", plan["go_filters"]["./internal/responses"])
+        self.assertNotRegex("TestProxyUpstreamTimeouts", plan["go_filters"]["./internal/responses"])
+        self.assertEqual(plan["frontend_static"], ["web/login.css"])
+        self.assertFalse(plan["node"] or plan["accept"] or plan["full"])
         self.assertFalse(plan["needs_mysql"])
         go = self.tools / "go"
         go.write_text(go.read_text().replace("printf", """case "$*" in
 *'-run ^(TestCompute)$ ./internal/relaygauge') ;;
-*'-run '*) exit 1;;
-*' ./internal/responses')
+*'-run '*' ./internal/responses')
     echo '{"Package":"relaygauge/internal/responses","Action":"run","Test":"TestCatalog"}'
     echo '{"Package":"relaygauge/internal/responses","Action":"pass","Test":"TestCatalog"}'
     echo '{"Package":"relaygauge/internal/responses","Action":"pass"}'
@@ -2166,7 +2171,12 @@ printf"""))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertCountEqual(report["go_started"], ["relaygauge/internal/relaygauge/TestCompute",
                                                      "relaygauge/internal/responses/TestCatalog"])
+        self.assertEqual(report["frontend_static"], ["web/login.css"])
         self.verify(report, commit)
+        self.verify(dict(report, frontend_static=[]), commit, code=1)
+        self.verify(dict(report, process_cleanup="unverified"), commit, code=1)
+        self.verify(dict(report, actual_dependencies={"mysql": True, "browser": False}), commit, code=1)
+        self.verify(json.dumps(report)[:-1], commit, code=2)
         self.verify(dict(report, go_started=report["go_started"][:-1]), commit, code=1)
         go.write_text(go.read_text().replace("TestCatalog", "TestUnrelated"))
         result, report = self.reported("affected", "--base", self.base)
@@ -3177,6 +3187,14 @@ class AffectedSelectionTests(unittest.TestCase):
                      "TestSharedRelayStationWritesRejectLostMySQLLock"):
             self.assertRegex(name, locks["race_filters"][package])
         self.assertEqual(self.select("internal/relaygauge/official_price_store.go")["race_filters"], {})
+        mixed = self.select("internal/relaygauge/store_named_lock.go", "scripts/accept-review.py")
+        self.assertEqual(set(mixed["browser_scenarios"]), {"review"})
+        self.assertTrue(mixed["needs_mysql"])
+        self.assertFalse(mixed["full"])
+        self.assertRegex("TestConnectionLockReserveMySQL", mixed["race_filters"][package])
+        self.assertNotRegex("TestLocalWorkspaceMySQL", mixed["race_filters"][package])
+        self.assertRegex("TestLocalWorkspaceMySQL", mixed["go_filters"][package])
+        self.assertNotRegex("TestGroupRankingsMySQL", mixed["go_filters"][package])
 
     def test_deploy_local_preserves_billing_selection(self):
         for path in ("deploy/ranking-install.sql", "deploy/ranking.sh"):
@@ -3248,7 +3266,10 @@ class AffectedSelectionTests(unittest.TestCase):
                     self.assertTrue(selected["go"])
                     self.assertEqual(selected["go_packages"], {"./internal/responses"})
                     self.assertFalse(selected["needs_mysql"])
-                    self.assertFalse(selected["go_regex"])
+                    pattern = selected["go_filters"]["./internal/responses"]
+                    for test in ("TestCodexCatalogSnapshot", "TestAstraCapabilityProfiles", "TestDisplayPartialReviewHTTP"):
+                        self.assertRegex(test, pattern)
+                    self.assertNotRegex("TestProxyUpstreamTimeouts", pattern)
 
     def test_standalone_go_package_change_runs_that_package(self):
         selected = self.select("internal/responses/proxy.go")
@@ -3269,6 +3290,10 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(selected["needs_mysql"])
         self.assertEqual(selected["go_packages"], {"./internal/relaygauge"})
         self.assertEqual(selected["go_regex"], [])
+
+        mixed = self.select("internal/relaygauge/unclassified_feature.go", "internal/responses/display_preferences.go")
+        self.assertEqual(mixed["go_filters"]["./internal/relaygauge"], "")
+        self.assertEqual(mixed["go_filters"]["./internal/responses"], "^(TestDisplayPartialReviewHTTP)$")
 
     def test_shared_go_dependency_change_compiles_commands_and_runs_smoke_cases(self):
         for path in ("go.mod", "go.sum"):

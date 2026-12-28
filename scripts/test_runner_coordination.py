@@ -510,6 +510,23 @@ def child_ids():
         self.assertIn("chromium", report["preflight"])
         self.assertIsNone(owner.poll())
 
+    def test_traffic_measurement_blocks_heavy_work_but_allows_style_checks(self):
+        owner = self.hold(self.trees[0], "db-traffic")
+        waiting = self.waiting(self.trees[1], "full")
+        tree = self.trees[2]
+        (tree / "web").mkdir()
+        (tree / "web/login.css").write_text("body { color: black }")
+        report = self.run_once(tree, "affected")
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["coordination"]["status"], "not_required")
+        self.assertEqual(report["frontend_static"], ["web/login.css"])
+        self.assertIsNone(owner.poll())
+        self.assertFalse((waiting.events / "entered").exists())
+        self.release(owner)
+        self.release(waiting)
+        self.assertTrue((waiting.events / "entered").exists())
+        self.assertEqual(self.report(waiting)["coordination"]["status"], "acquired")
+
     def test_actual_heavy_selection_and_repository_boundary(self):
         owner = self.hold(self.trees[0], "full")
         tree = self.trees[1]
