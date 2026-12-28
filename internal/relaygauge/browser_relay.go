@@ -318,6 +318,7 @@ func (s *store) browserRelayConnection(input browserRelayRequest) (relayConnecti
 		PanelURL: site.origin, BaseURL: site.gateway, AccountID: input.AccountID,
 	}
 	identity := relayIdentity(connection.Provider, connection.PanelURL, connection.AccountID)
+	var claim bool
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		var connected bool
 		previous, err := scanRelayConnection(tx.QueryRowContext(ctx, `SELECT `+relayConnectionFields+`,
@@ -421,14 +422,39 @@ func (s *store) browserRelayConnection(input browserRelayRequest) (relayConnecti
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if generic {
-			// Attach the existing station in the transaction that saves the first
-			// verified group. Until then, the candidate is only used for matching.
-			return nil
+		// Generic imports attach only when saving the first verified group.
+		claim = !generic
+		return nil
+	})
+	if err != nil || !claim {
+		return connection, err
+	}
+
+	// Fixed sites reserve the station before offering a Key plan. Publish this
+	// first attachment like any other config edit, without making every draft
+	// lookup or repeated prepare a config write. Recheck after releasing locks.
+	err = s.editStations(context.Background(), func(ctx context.Context, tx *sql.Tx, local, before *nodeConfig) error {
+		current, err := requireRelayConnectionMode(ctx, tx, connection.ID, connection.Revision, true)
+		if err != nil {
+			return err
+		}
+		if current.StationID != 0 || before.phase == "active" || before.phase != local.phase {
+			return errConfigConflict
+		}
+		stationID, gateway, err := findBrowserRelayStation(ctx, tx, site, input.StationID)
+		if err != nil {
+			return err
+		}
+		if stationID != connection.StationID || gateway != connection.BaseURL ||
+			local.stations[stationID].BaseURL != before.stations[stationID].BaseURL {
+			return errConfigConflict
+		}
+		if _, claimed := before.connections[stationID]; claimed {
+			return browserRelayStationConflict
 		}
 		connection.Revision++
 		_, err = tx.ExecContext(ctx, `UPDATE relay_connections SET station_id = ?, base_url = ?, revision = ? WHERE id = ?`,
-			connection.StationID, connection.BaseURL, connection.Revision, connection.ID)
+			stationID, gateway, connection.Revision, connection.ID)
 		return err
 	})
 	return connection, err
@@ -530,6 +556,16 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 		connection, err = s.db.browserRelayConnection(input)
 		if err != nil {
 			return nil, err
+		}
+		// A fixed site's persisted association may have been claimed on a
+		// different node. Do not reserve a Key on an unsynchronized node.
+		if connection.StationID != 0 && !genericBrowserProvider(connection.Provider) {
+			if err := s.checkSyncConnection(connection); err != nil {
+				if errors.Is(err, relayConnectionChanged) {
+					return nil, errConfigConflict
+				}
+				return nil, err
+			}
 		}
 	} else {
 		if err := input.validateBrowserCatalog(connection); err != nil {
