@@ -345,7 +345,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": return Response.json({ routes: {}, groups: [] });
         default: {
-          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, package: { version: "builtin-fixture", enabled: true, ready_nodes: 2, required_nodes: 2, models: [{ id: "alpha" }, { id: "beta" }] }, current_route: { mode: "direct", node_name: "current" } });
+          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, package: { version: "builtin-fixture", enabled: true, models: [{ id: "alpha" }, { id: "beta" }] }, current_route: { mode: "direct", node_name: "current" } });
           if (path.startsWith("/api/model-fingerprint/runs?work_id=")) {
             const workID = Number(path.split("=")[1]);
             return Response.json(fingerprintRuns.filter(run => run.work_id === workID));
@@ -2510,7 +2510,7 @@ test("旁证历史分别显示不同首位，回看旧包不替换最新运行�
   history.at(-1).status = "error";
   await page.refresh([run(8, primary), run(7, primary)]);
   assert.equal(page.node("preview-fingerprint-package").textContent, "fixture-41");
-  assert.match(page.node("preview-fingerprint-library").textContent, /builtin-fixture.*2\/2.*2 个模型/);
+  assert.match(page.node("preview-fingerprint-library").textContent, /本节点.*builtin-fixture.*就绪.*2 个模型/);
   assert.match(page.node("preview-fingerprint-models").textContent, /alpha.*beta/);
   assert.equal(page.node("preview-fingerprint-start").textContent, "再次发起旁证");
   assert.equal(page.fingerprintSubmissions.length, 0);
@@ -3132,7 +3132,7 @@ async function fingerprintPage({ groups = [primary, secondary], work = [], recor
         group_id: group.id, station_id: station.id, models: group.models || [group.model],
       })));
       if (route === "package") return Response.json({ version: "fixture", enabled, calibrated: true,
-        ready_nodes: 1, required_nodes: 1, models: [{ id: primary.model }] });
+        models: [{ id: primary.model }] });
       if (route === "batches") return Response.json({ batch_id: data.submission_id, run_ids: [1] });
       if (route === "batches/cancel") return Response.json({ cancelled: true });
       if (route === "history") {
@@ -3181,7 +3181,7 @@ test("独立指纹：全部分组预选当前模型，不要求作品，不改�
   page.row(primary).parent.parent.querySelector(".history-group-fingerprint").click();
   await settle();
   assert.equal(page.node("page-crumb").textContent, "模型指纹检测");
-  assert.match(fp("library").textContent, /fixture.*就绪.*1\/1/);
+  assert.match(fp("library").textContent, /本节点.*fixture.*就绪.*其他节点.*同步.*重启/);
   assert.equal(fp("catalog").textContent, primary.model);
   const model = fp("models").querySelector("input");
   assert.equal(model.value, "gpt-7-custom");
@@ -4422,8 +4422,7 @@ test("指纹恢复：特征库未就绪不误报模型移除，刷新后再按�
   view.targets[0].supported = false;
   let ready = false;
   const { fp, change } = await fpManagementPage(view, route => {
-    if (route === "package") return Response.json({ enabled: ready, version: "fixture", ready_nodes: ready ? 2 : 1,
-      required_nodes: 2, models: ready ? [{ id: secondary.model }] : [] });
+    if (route === "package") return Response.json({ enabled: ready, version: "fixture", models: ready ? [{ id: secondary.model }] : [] });
   });
   fp("recovery").click();
   await settle();
@@ -4434,7 +4433,7 @@ test("指纹恢复：特征库未就绪不误报模型移除，刷新后再按�
   ready = true;
   fp("refresh").click();
   await settle();
-  assert.match(fp("library").textContent, /就绪.*2\/2/);
+  assert.match(fp("library").textContent, /本节点.*就绪.*1 个模型/);
   assert.match(fp("detail").textContent, /未收录或校准不可用/);
 });
 

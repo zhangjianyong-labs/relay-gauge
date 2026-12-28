@@ -200,7 +200,6 @@ type store struct {
 	fingerprintVerifyMu      sync.Mutex
 	fingerprintCatalogMu     sync.RWMutex
 	fingerprintPending       map[int64]fingerprintTask
-	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
 	closed                   bool
 	group                    sync.WaitGroup
@@ -343,7 +342,6 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.feishuWake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
-	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
 	if dir != "" {
 		s.fingerprintCleanup = configureFingerprintRunner(s)
@@ -831,23 +829,6 @@ func (s *store) initialize(ctx context.Context) error {
             previous_version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
             activated BOOLEAN NOT NULL DEFAULT FALSE,
             revoked BOOLEAN NOT NULL DEFAULT FALSE
-        ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_active_nodes (
-            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
-        ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_builtin_ready (
-            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
-        ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_ready (
-            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            rollback_vote BOOLEAN NOT NULL,
-            checked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
         ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,

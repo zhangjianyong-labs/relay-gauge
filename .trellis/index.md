@@ -14,7 +14,7 @@
 - docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
 - .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
 - .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及独立模型指纹检测、作品旁证与自动避让规则。
-- docs/model-fingerprint-design.md — 查看内置指纹库的构建校验、节点就绪、旧配置迁移、手动批次与历史接口、采样评分和自动避让验收条件。
+- docs/model-fingerprint-design.md — 查看内置指纹库的构建校验、节点独立校验和停用同步、旧配置迁移、手动批次与历史接口、采样评分和自动避让验收条件。
 - docs/model-fingerprint-acceptance.md — 核对模型指纹内置库、独立批次、自动触发与选路的隔离实测、浏览器和未验证项。
 - .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
 - .trellis/spec/guides/batch-generation.md — 查看自动鹈鹕测试的触发条件、调度规则、恢复计划、评审通知与旧版迁移。

@@ -261,7 +261,7 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 	}
 	var pkg fingerprintPackageView
 	second.api(t, fingerprintControlAPI, nil, 200, &pkg)
-	if !pkg.Enabled || pkg.Digest != dubiaspackage.BuiltinDigest || pkg.Version != dubiaspackage.BuiltinVersion || pkg.Ready != 2 || pkg.Required != 2 || len(pkg.Models) != 89 || !pkg.Calibrated || upstream.calls.Load() != 0 {
+	if !pkg.Enabled || pkg.Digest != dubiaspackage.BuiltinDigest || pkg.Version != dubiaspackage.BuiltinVersion || len(pkg.Models) != 89 || !pkg.Calibrated || upstream.calls.Load() != 0 {
 		t.Fatal("bundled release not ready without configuration or contacted upstream")
 	}
 	for index := range 2 {
@@ -330,11 +330,12 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		}
 		var status fingerprintPackageView
 		first.api(t, fingerprintControlAPI, nil, 200, &status)
-		if !status.Enabled || status.Ready != 2 || status.Version != pkg.Version {
+		if !status.Enabled || status.Version != pkg.Version {
 			t.Fatal("verified restart did not restore readiness")
 		}
 	}
 	second.api(t, fingerprintControlAPI, map[string]string{"action": "disable"}, 200, nil)
+	first.api(t, syncURL, map[string]string{}, 200, nil)
 	first.submitRun(t, work, 43, 400)
 	second.submitRun(t, work, 42, 400)
 	history := first.history(t, work)

@@ -57,7 +57,7 @@ function createModelFingerprint() {
   function renderLibrary(pkg) {
     library = pkg;
     const models = pkg?.models || [];
-    fp("library").textContent = pkg ? `内置特征库 ${pkg.version || "版本未知"} · ${pkg.enabled ? "就绪" : "未就绪或已停用"} · 节点 ${pkg.ready_nodes}/${pkg.required_nodes} · 收录 ${models.length} 个模型` : "内置特征库暂不可用，仍可查看历史";
+    fp("library").textContent = pkg ? `本节点内置特征库 ${pkg.version || "版本未知"} · ${pkg.enabled ? "就绪" : "未就绪或已停用"} · 收录 ${models.length} 个模型。其他节点在同步配置或重启前，可能继续使用已停用或撤销的版本。` : "内置特征库暂不可用，仍可查看历史";
     fp("version").textContent = pkg ? `${pkg.calibrated ? "支持库内概率" : "无适用校准"} · 摘要 ${pkg.digest || "未知"} · 随应用版本更新` : "";
     fp("catalog").replaceChildren(...models.map(model => element("span", "", model.id)));
   }

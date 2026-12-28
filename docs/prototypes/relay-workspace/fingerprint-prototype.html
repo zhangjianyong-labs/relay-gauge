@@ -137,7 +137,7 @@ function snapshot(m){const d=decision(m);snapshots.unshift({model:models[m],poli
 snapshot(1);snapshot(0)
 function quota(){const requests=records.filter(r=>!r.time.startsWith('昨日')&&['普通自动','自动恢复'].includes(r.source)).reduce((sum,r)=>sum+r.requests,0);return stack(title('今日自动额度',tag(budget()?`复核 / 恢复可用 ${budget()} 轮`:'全部用尽',budget()?'good':'bad')),
  `<div><div class="between"><b>普通 24 轮　·　复核与恢复 3 轮</b><b>27 / ${cfg.daily} 轮</b></div><div class="meter">${[24,3,budget()-ordinary()].map(n=>`<i style="width:${100*n/Math.max(27,cfg.daily)}%"></i>`).join('')}</div><p>${ordinary()?`普通还可用 ${ordinary()} 轮`:'普通额度已用尽'}，预留比例 ${cfg.reserve}%。单组合每天最多 ${cfg.each} 轮。开跑扣除，失败不退。</p><p>自动请求 ${requests} 次，日上限 ${cfg.daily*3} 次 · 所有节点共享 · 上海时间零点重置</p></div>`)}
-function lib(){return stack(title('内置特征库',tag(ready?'节点一致 · 就绪':'节点版本不一致',ready?'good':'bad')),`<div><b>Dubias　<code>${version}</code></b><div class="flex controls">${join(library.map(m=>tag(m)))}</div><p>随 RelayGauge 重新打包发布。收录范围为原型示例。</p></div>`)}
+function lib(){return stack(title('内置特征库',tag(ready?'本节点就绪':'本节点未就绪',ready?'good':'bad')),`<div><b>Dubias　<code>${version}</code></b><div class="flex controls">${join(library.map(m=>tag(m)))}</div><p>随 RelayGauge 重新打包发布。收录范围为原型示例。</p></div>`)}
 function metrics(){const today=records.filter(r=>!r.time.startsWith('昨日'));return `<div class="metrics">${metric('已记录避让',active().length,`含 ${active().filter(t=>t.count).length} 个恢复观察`)}${metric('疑似降智',targets.filter(t=>!t.avoid&&t.count).length,`未检测 ${targets.filter(t=>!latest(t)&&available(t)).length} 个组合`)}${metric('今日实际请求',today.reduce((s,r)=>s+r.requests,0),'含自动、手动与作品旁证')}${metric('已知估算费用',money(today.reduce((s,r)=>s+(r.fee||0),0)),`另有 ${today.filter(r=>r.fee===null).length} 轮费用未知`)}</div>`}
 const summary=()=>`<div class="pair">${card(quota())}${card(lib())}</div>`
 const testButton=t=>btn('复测','test:'+t.id,'link',!available(t)||!ready)
@@ -236,8 +236,8 @@ function render(){
  let body
  if(page===2)body=[{A:VariantA,B:VariantB,C:VariantC}[variant],manual,recovery,historyPage,settings][tab]()
  else body=[()=>stack(metrics(),summary(),btn('进入模型指纹检测','page:2','primary')),groupsPage,null,routesPage,requestsPage,notifications][page]()
- $('app').innerHTML=head+(page===2?`<div class="tabs">${join(tabs.map((l,i)=>btn(l,'tab:'+i,tab===i?'here':'')))}</div>`:'<br>')+stack(!ready?note('必要节点的内置库版本不一致，暂停新检测。一致后自动恢复。已有避让、普通转发和已受理任务不变。','bad'):'',body)
- $('bar').innerHTML=`<button class="arrow" aria-label="上一布局" data-act="prev">‹</button><b><span>${variant}</span> · ${variants[variant]}</b><button class="arrow" aria-label="下一布局" data-act="next">›</button>${btn(ready?'模拟库不一致':'恢复一致','ready')}${btn('重置','reset')}`
+ $('app').innerHTML=head+(page===2?`<div class="tabs">${join(tabs.map((l,i)=>btn(l,'tab:'+i,tab===i?'here':'')))}</div>`:'<br>')+stack(!ready?note('本节点内置库未就绪，暂停新检测。其他节点在同步或重启前可能继续使用已停用或撤销的版本。','bad'):'',body)
+ $('bar').innerHTML=`<button class="arrow" aria-label="上一布局" data-act="prev">‹</button><b><span>${variant}</span> · ${variants[variant]}</b><button class="arrow" aria-label="下一布局" data-act="next">›</button>${btn(ready?'模拟本机未就绪':'恢复本机就绪','ready')}${btn('重置','reset')}`
 }
 function switcher(delta){variant=Object.keys(variants)[('ABC'.indexOf(variant)+delta+3)%3];const u=new URL(location.href);u.searchParams.set('variant',variant);try{history.replaceState(null,'',u)}catch{location.replace(u);return}go(2)}
 window.addEventListener('keydown',e=>{if(modal.open||e.target.matches('input,textarea,select')||e.target.isContentEditable||e.altKey||e.metaKey||e.ctrlKey)return;if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();switcher(e.key==='ArrowLeft'?-1:1)}})

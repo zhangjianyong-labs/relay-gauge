@@ -246,12 +246,6 @@ func warnLegacyFingerprintConfig() {
 
 func configureFingerprintRunner(s *store) func() {
 	warnLegacyFingerprintConfig()
-	// Register even when extraction or the isolated self-test fails. Other nodes
-	// must not mistake a failed upgrade for a smaller, healthy cluster.
-	if err := s.registerFingerprintNode(); err != nil {
-		slog.Warn("fingerprint.node_registration_failed", "event", "fingerprint.node_registration_failed")
-		return func() {}
-	}
 	dir, cleanup, err := dubiaspackage.ExtractBuiltin()
 	if err == nil {
 		err = s.verifyFingerprintBuiltin(fingerprintPackage{Directory: dir, Version: dubiaspackage.BuiltinVersion, Digest: dubiaspackage.BuiltinDigest})

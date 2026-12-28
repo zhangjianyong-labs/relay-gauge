@@ -122,7 +122,6 @@ func (s *store) fingerprintTick() (time.Time, error) {
 		task.live.StartedAt = &now
 		task.live.Status = "running"
 		s.fingerprintPending[task.ID] = task
-		s.fingerprintCancels[task.ID] = task.cancel
 		s.group.Go(func() { s.executeFingerprint(task) })
 		s.signalWorkbench()
 	}

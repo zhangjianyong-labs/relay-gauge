@@ -183,6 +183,7 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 		t.Fatal("could not issue fixture client key")
 	}
 	fpToggle(t, one, true)
+	configClient(t, two)(syncURL, "{}", 200)
 	sample := fingerprintManualSampler(t, one, two, db, target)
 	check := func(want string, avoiding bool) {
 		t.Helper()
@@ -206,8 +207,10 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	}
 	sample(1, 1)
 	syncGroup(original)
+	configClient(t, one)(syncURL, "{}", 200)
 	check("疑似异常，未避让", false)
 	syncGroup("fixture-replacement")
+	configClient(t, one)(syncURL, "{}", 200)
 	if row := fpOverview(t, one).Targets[0]; row.Mismatches != 0 || row.Avoiding {
 		t.Fatal("overview retained an old mismatch")
 	}
@@ -217,6 +220,7 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	row := sample(3, 1)
 	check("恢复观察，仍避让", true)
 	syncGroup(original)
+	configClient(t, one)(syncURL, "{}", 200)
 	if after := fpOverview(t, one).Targets[0]; after.Matches != 0 || !after.Avoiding || after.AffectingRunID != row.AffectingRunID {
 		t.Fatal("credential change must reset partial recovery but preserve avoidance")
 	}

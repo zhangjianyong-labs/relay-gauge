@@ -148,7 +148,7 @@ func (s *store) observeFingerprintRequest(ctx context.Context, tx *sql.Tx, t det
 		return false, err
 	}
 	pkg := s.fingerprintCatalog()
-	active, err := fingerprintCatalogActive(ctx, tx, pkg)
+	active, err := s.fingerprintCatalogActive(pkg)
 	if err != nil || !active {
 		return false, err
 	}
@@ -215,13 +215,10 @@ func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fing
 	var hash, version, source, event string
 	var admitted, snapshot int64
 	var data []byte
-	var current bool
-	err := tx.QueryRowContext(ctx, `SELECT r.station_id,r.group_id,r.model,r.package_version,r.initiator,e.cycle,e.identity_hash,e.successes,e.decision,
- (c.enabled AND (JSON_EXTRACT(r.parameters_json,'$.package_digest') IS NULL OR EXISTS(
- SELECT 1 FROM model_fingerprint_releases v WHERE v.activated AND NOT v.revoked
- AND v.version=c.package_version COLLATE ascii_bin AND v.digest=c.package_digest
- AND v.version=r.package_version COLLATE ascii_bin AND v.digest=JSON_UNQUOTE(JSON_EXTRACT(r.parameters_json,'$.package_digest'))))) IS TRUE
- FROM model_fingerprint_evidence e JOIN model_fingerprint_runs r ON r.id=e.run_id JOIN model_fingerprint_control c ON c.id=1 WHERE e.run_id=?`, id).Scan(&t.StationID, &t.GroupID, &t.Model, &version, &source, &admitted, &hash, &snapshot, &data, &current)
+	// The runner already checked its frozen release against local controls.
+	// A peer may have revoked it without this node having synchronized yet.
+	err := tx.QueryRowContext(ctx, `SELECT r.station_id,r.group_id,r.model,r.package_version,r.initiator,e.cycle,e.identity_hash,e.successes,e.decision
+ FROM model_fingerprint_evidence e JOIN model_fingerprint_runs r ON r.id=e.run_id WHERE e.run_id=?`, id).Scan(&t.StationID, &t.GroupID, &t.Model, &version, &source, &admitted, &hash, &snapshot, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -248,8 +245,6 @@ func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fing
 		d.Reason = "已取消"
 	case hash == "":
 		d.Reason = "未收录或校准不可用"
-	case !current:
-		d.Reason = "特征库版本已失效"
 	default:
 		actual, err := fingerprintIdentity(ctx, tx, t, version)
 		if err != nil {
@@ -317,32 +312,4 @@ func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fing
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_evidence SET decision=? WHERE run_id=?`, string(data), id)
 	return err
-}
-
-// Reconcile existing states only, never derive demands from historical runs.
-// Membership changes, restarts and upgrades must not renew plan allowances.
-func reconcileFingerprintPackage(ctx context.Context, tx *sql.Tx, pkg fingerprintPackage) error {
-	states, err := fingerprintStates(ctx, tx, `FOR UPDATE`)
-	if err != nil {
-		return err
-	}
-	for _, row := range states {
-		identity, err := fingerprintIdentity(ctx, tx, row.detectionTarget, pkg.Version)
-		if err != nil {
-			return err
-		}
-		if !pkg.supports(row.Model) && row.Avoiding {
-			if err := notifyFingerprint(ctx, tx, row.detectionTarget, "unsupported", row.AffectingRunID); err != nil {
-				return err
-			}
-		}
-		if row.Version == identity {
-			continue
-		}
-		row.reconcileVersion(identity)
-		if err := saveFingerprintProgress(ctx, tx, row.detectionTarget, row.fingerprintProgress); err != nil {
-			return err
-		}
-	}
-	return nil
 }

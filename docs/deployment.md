@@ -102,7 +102,7 @@ python3 -I scripts/commit_preflight.py
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o relaygauge ./cmd/relaygauge
 ```
 
-可执行文件内置 Dubias 特征库。移除旧变量 `RELAYGAUGE_FINGERPRINT_RELEASES`，无需另装特征库；更新或回退时统一更换应用版本，保留各节点身份。见[内置库构建与迁移](model-fingerprint-design.md#6-特征库准入更新和回退)。
+可执行文件内置 Dubias 特征库。移除旧变量 `RELAYGAUGE_FINGERPRINT_RELEASES`，无需另装特征库；更新或回退时更换应用版本，保留各节点身份。各节点独立校验，允许不同版本并行使用。紧急停用或撤销后，其他节点可能继续使用旧版，须暂停相关检测并逐节点同步配置或重启，核对生效后再恢复接入。见[内置库构建与迁移](model-fingerprint-design.md#6-特征库准入更新和回退)。
 
 ## 命名变更的升级边界
 

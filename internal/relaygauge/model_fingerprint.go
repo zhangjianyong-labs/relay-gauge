@@ -113,8 +113,6 @@ type fingerprintPackageView struct {
 	Digest     string                         `json:"digest,omitempty"`
 	Models     []fingerprintCandidateMetadata `json:"models,omitempty"`
 	Calibrated bool                           `json:"calibrated"`
-	Ready      int                            `json:"ready_nodes"`
-	Required   int                            `json:"required_nodes"`
 }
 
 type fingerprintRouteSnapshot struct {
@@ -451,7 +449,6 @@ func (s *store) releaseFingerprints(ids []int64) {
 	s.queueMu.Lock()
 	for _, id := range ids {
 		delete(s.fingerprintPending, id)
-		delete(s.fingerprintCancels, id)
 	}
 	s.queueMu.Unlock()
 	s.signalWorkbench()

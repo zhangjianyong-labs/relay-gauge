@@ -249,7 +249,6 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			}
 			pkg := releaseFixtureWithCalibration(t, "parity", false)
 			for _, entry := range []*store{owner, peer} {
-				registerFingerprintNodes(t, entry)
 				if mode != "disabled" {
 					if err := entry.verifyFingerprintBuiltin(pkg); err != nil {
 						t.Fatal(err)
@@ -312,7 +311,6 @@ func TestGenerationFingerprintAutomaticHTTPMySQL(t *testing.T) {
 	relay := newParityRelay(t, owner, db)
 	relay.samples.Store(true)
 	pkg := builtinFingerprintFixture(t)
-	registerFingerprintNodes(t, owner)
 	verifyBuiltinFixture(t, owner, pkg)
 	view := fpOverview(t, owner)
 	if view.Policy.Enabled || len(view.Targets) != 1 || !view.Targets[0].Supported || !view.Targets[0].Available {
