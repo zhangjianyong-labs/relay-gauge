@@ -44,6 +44,7 @@ type siteEgress struct {
 	Probing             bool   `json:"probing"`
 	seq                 int64
 	fingerprint         string
+	proxyName           string // Audit label only; a disabled proxy is not in nodeConfig.nodes.
 	writeTx             *sql.Tx
 }
 

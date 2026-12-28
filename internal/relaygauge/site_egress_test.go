@@ -15,6 +15,7 @@ import (
 
 	"relaygauge/internal/proxysub"
 	"relaygauge/internal/relaytransport"
+	"relaygauge/internal/responses"
 )
 
 func TestSiteEgressHTTPMySQL(t *testing.T) {
@@ -157,7 +158,34 @@ func TestSiteEgressHTTPMySQL(t *testing.T) {
 	if got := config("", "", 0); len(got.Routes[node].Failures) != 2 {
 		t.Fatalf("expected two attributed failures: %+v", got.Routes[node])
 	}
-	call("/v1/responses", `{"model":"gpt-5.5"}`, 502)
+	// A different request can cause an automatic switch while this one is
+	// still queued. Only the new, qualified exit may receive the pending POST.
+	queued := responses.NewProxy(s.authorizeCodexKey, func(k, model string) (responses.Upstream, error) {
+		up, err := s.responsesUpstream(k, model)
+		if err != nil || up.ProxyNodeID != node {
+			t.Fatal("expected selected proxy")
+		}
+		call("/v1/responses", `{"model":"gpt-5.5"}`, 502)
+		return up, err
+	}, nil)
+	sends := 0
+	queued.SetTransportOverride(relayTestTransport(func(r *http.Request) (*http.Response, error) {
+		sends++
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"status":"completed","output":[]}`)), Request: r}, nil
+	}))
+	queued.SetRecorder(func(r responses.RequestRecord) error {
+		if r.WriteStep() == responses.RouteAfterAcceptance && (r.EgressMode != "direct" || r.ProxyNodeID != "") {
+			t.Fatal("queued request used the failed proxy")
+		}
+		return s.recordCodexRequest(r)
+	})
+	req = newWebJSON("/v1/responses", `{"model":"gpt-5.5"}`)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	queued.ServeHTTP(w, req)
+	if w.Code != 200 || sends != 1 || connects.Load() != 4 {
+		t.Fatal("automatic backup not used exactly once")
+	}
 	e := config("", "", 0)
 	if e.Current != "direct" || e.Routes[node].Until == 0 {
 		t.Fatal("did not select direct backup")

@@ -223,17 +223,13 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		status                              int
 		held, unavailable                   bool
 		toolCallID                          string
-		missingGroupID                      int64
 	}
 	matchesRoute := func(row codexRelayRequestView, attempt relayRequest) bool {
-		if attempt.unavailable || attempt.missingGroupID != 0 {
+		if attempt.unavailable {
 			return row.Model == attempt.model && row.GroupID == 0 && row.GroupName == "" &&
 				row.StationID == nil && row.StationName == nil
 		}
 		groupID := groupIDs[attempt.group]
-		if attempt.missingGroupID != 0 {
-			groupID = attempt.missingGroupID
-		}
 		if row.Model != attempt.model || row.GroupID != groupID || row.GroupName != attempt.group {
 			return false
 		}
@@ -444,6 +440,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				t.Fatalf("group sync ended in state %q", state.Status)
 			}
 		}
+		complete(t, 1, clientKey, "before-sync", modelM, "A", aOld)
 		syncNode(t, 1)
 		for entry := range benches {
 			complete(t, entry, clientKey, fmt.Sprintf("sync-new-%d", entry), modelM, "A", aNew)
@@ -471,6 +468,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				}
 			} else {
 				benches[0].call(t, http.MethodPost, "/api/codex/key/revoke", struct{}{}, http.StatusOK)
+				complete(t, 1, old, "before-revoke-sync", modelM, "A", currentAKeyID)
 				syncNode(t, 1)
 			}
 			for entry := range benches {
@@ -567,7 +565,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		}
 		assertRecord(t, unmatched.id, "error", "未配置中转分组")
 	})
-	t.Run("missing group keeps the configured ID", func(t *testing.T) {
+	t.Run("failed sync keeps the previous model catalog", func(t *testing.T) {
 		const missingModel = "gpt-missing-group"
 		const missingGroupID = 1000000
 		key := issue(t, 0)
@@ -588,11 +586,11 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		benches[0].call(t, http.MethodPost, syncURL, struct{}{}, http.StatusServiceUnavailable)
-		missing := start(t, key, relayRequest{model: missingModel, label: "missing-group", missingGroupID: missingGroupID, status: http.StatusServiceUnavailable})
-		if body := readBody(t, missing); !strings.Contains(body, `"relay_unavailable"`) {
+		missing := start(t, key, relayRequest{model: missingModel, label: "missing-group", status: http.StatusServiceUnavailable})
+		if body := readBody(t, missing); !strings.Contains(body, `"model_not_configured"`) {
 			t.Fatalf("missing group response = %q", body)
 		}
-		assertRecord(t, missing.id, "error", "不可用")
+		assertRecord(t, missing.id, "error", "未配置中转分组")
 	})
 	t.Run("legacy records keep only the available snapshot", func(t *testing.T) {
 		// Emulate the legacy writer, which supplies a group snapshot without a station snapshot.

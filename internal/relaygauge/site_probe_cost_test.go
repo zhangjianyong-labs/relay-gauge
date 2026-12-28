@@ -192,10 +192,8 @@ func checkProbeCostResult(t *testing.T, e siteEgress, want int64, groups int, du
 	}
 }
 
-// Observe only the metered node's connection; a separate connection records
-// actual row updates, including accidental rewrites of the same selection.
-func TestJointChoiceCostMySQL(t *testing.T) {
-	owner, _, id := jointFixture(t)
+func meteredJointNode(t *testing.T, owner *store) (*store, *dbtraffic.Meter) {
+	t.Helper()
 	cfg := preflightTestTarget(t, owner.db)
 	meter := new(dbtraffic.Meter)
 	cfg.meter = meter
@@ -212,6 +210,20 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 	if err := s.verifyDatabase(t.Context(), cfg.Target); err != nil {
 		t.Fatal(err)
 	}
+	s.nodeID = "probe-second"
+	s.probes.init()
+	s.ctx = t.Context()
+	s.endpointCheck = owner.endpointCheck
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return s, meter
+}
+
+// Observe only the metered node's connection; a separate connection records
+// actual row updates, including accidental rewrites of the same selection.
+func TestJointChoiceCostMySQL(t *testing.T) {
+	owner, _, id := jointFixture(t)
 	var first, other stationEndpoint
 	if err := owner.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		list, err := owner.stationEndpoints(ctx, tx, id, true)
@@ -227,13 +239,7 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 	if err := selectUsageEndpoint(owner, id, first.BaseURL); err != nil {
 		t.Fatal(err)
 	}
-	s.nodeID = "probe-second"
-	s.probes.init()
-	s.ctx = t.Context()
-	s.endpointCheck = owner.endpointCheck
-	if err := s.syncConfig(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	s, meter := meteredJointNode(t, owner)
 	var headers, catalogs, preferred atomic.Int64
 	preferred.Store(first.ID)
 	s.probes.transport = func(*proxysub.Node) http.RoundTripper {

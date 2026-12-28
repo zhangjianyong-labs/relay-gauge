@@ -129,8 +129,10 @@ func TestCodexRouteReviewAndAvailabilityMySQL(t *testing.T) {
 	if len(settings.Groups) != 2 {
 		t.Fatal("数据库损坏时不能部分替换本节点目录")
 	}
-	if _, err := s.responsesUpstream(key, model); !errors.Is(err, responses.ErrUnavailable) {
-		t.Fatalf("forwarding with an invalid group credential returned %v", err)
+	configClient(t, s)(syncURL, "{}", 503)
+	upstream, err := s.responsesUpstream(key, model)
+	if err != nil || upstream.GroupID != second || upstream.APIKey != "route-second-secret" || upstream.BeforeSend(t.Context()) != nil {
+		t.Fatal("同步失败后应保留之前完整有效的凭据和路线")
 	}
 	requireSaved(second)
 

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"time"
 
+	"relaygauge/internal/relaytransport"
 	"relaygauge/internal/responses"
 )
 
@@ -44,11 +45,6 @@ const codexGroupSourceSQL = codexStationGroupSQL + `
 	JOIN station_group_secrets k ON k.group_id = g.id
 	JOIN station_group_models m ON m.group_id = g.id AND BINARY m.base_url = BINARY s.base_url
 	WHERE g.active = 1 AND b.unavailable = 0 AND b.remote_key_id <> ''`
-
-const codexGroupOrderSQL = " ORDER BY s.name, g.position, g.id"
-
-const codexSettingsSQL = `FROM codex_relay_settings s
-	LEFT JOIN codex_model_routes r ON r.id = s.id WHERE s.id = 1`
 
 // An older instance can rotate or revoke the key by updating only the digest.
 const codexSecretJoin = `LEFT JOIN codex_client_secret k ON k.id = s.id AND k.key_digest = s.key_digest`
@@ -514,67 +510,69 @@ func checkCodexKey(clientKey string, digest []byte) error {
 }
 
 func (s *store) authorizeCodexKey(clientKey string) error {
-	var digest []byte
-	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return conn.QueryRowContext(ctx, "SELECT key_digest FROM codex_relay_settings WHERE id = 1").Scan(&digest)
-	})
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	c, err := s.currentConfig()
+	if err != nil {
 		return err
 	}
-	return checkCodexKey(clientKey, digest)
+	return checkCodexKey(clientKey, c.digest)
 }
 
-func (s *store) availableCodexModels(ctx context.Context, tx *sql.Tx, routes map[string]int64) ([]string, error) {
-	models := make([]string, 0, len(routes))
-	if len(routes) == 0 {
-		return models, nil
+func (c *nodeConfig) applyRelayQuality(target detectionTarget, channel *responsesRouteGroup) {
+	conclusion := c.judgments[target]
+	if conclusion.Judgment != nil && conclusion.JudgedRunID != nil {
+		channel.Judgment = *conclusion.Judgment
+		channel.JudgedRunID = *conclusion.JudgedRunID
 	}
-	groupIDs := make(map[int64]bool)
-	for _, groupID := range routes {
-		groupIDs[groupID] = true
-	}
-	rows, err := tx.QueryContext(ctx, "SELECT g.id, k.ciphertext, m.models_json "+codexGroupSourceSQL+codexGroupOrderSQL)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var groupID int64
-		var sealed, cached []byte
-		if err := rows.Scan(&groupID, &sealed, &cached); err != nil {
-			return nil, err
-		}
-		if !groupIDs[groupID] {
-			continue
-		}
-		if _, err := s.decryptGroupKey(groupID, sealed); err != nil {
-			continue
-		}
-		candidates, err := codexGroupModels(cached)
-		if err != nil {
-			return nil, err
-		}
-		for _, model := range candidates {
-			if routes[model] == groupID {
-				models = append(models, model)
-			}
-		}
-	}
-	return models, rows.Err()
 }
 
-func (s *store) availableCodexRouteModels(ctx context.Context, tx *sql.Tx, channels map[string][]int64) ([]string, error) {
-	models := make([]string, 0, len(channels))
-	for _, model := range slices.Sorted(maps.Keys(channels)) {
-		candidates, err := s.routeCandidates(ctx, tx, model, channels[model], nil)
-		if err != nil {
-			return nil, err
+// Read each station's actual selection once, even when several groups use it.
+type relayExit struct {
+	snap egressSnapshot
+	err  error
+}
+
+func (s *store) relayCandidates(c *nodeConfig, model string, groups []int64, exits map[int64]relayExit) []responsesRouteGroup {
+	channels := make([]responsesRouteGroup, len(groups))
+	for i, id := range groups {
+		g := c.groups[id]
+		station := c.stations[g.stationID]
+		ch := &channels[i]
+		*ch = responsesRouteGroup{Position: i + 1, GroupID: id, GroupName: g.Name,
+			StationID: g.stationID, StationName: station.Name, Status: "unavailable"}
+		c.applyRelayQuality(detectionTarget{g.stationID, id, model}, ch)
+		if until, reason := s.codexRouteFreeze(model, id); !until.IsZero() {
+			ch.Status, ch.FreezeReason = "frozen", reason
+			ch.FrozenUntil = until.UTC().Format(time.RFC3339Nano)
+			continue
 		}
+		if !g.active || !g.CodexRoutable || g.key == "" || !slices.Contains(g.Models, model) {
+			continue
+		}
+		exit, ok := exits[g.stationID]
+		if !ok {
+			exit.snap, exit.err = s.configEgressNode(c, g.stationID)
+			exits[g.stationID] = exit
+		}
+		snap := exit.snap
+		if exit.err != nil || snap.endpointID != 0 && snap.connectionID != g.connectionID || !snap.allowsModel(id, model) {
+			ch.Status = "egress_unavailable"
+			continue
+		}
+		ch.Status = "available"
+	}
+	return channels
+}
+
+func (s *store) availableCodexRouteModels(c *nodeConfig) []string {
+	models := make([]string, 0, len(c.channels))
+	exits := make(map[int64]relayExit)
+	for _, model := range slices.Sorted(maps.Keys(c.channels)) {
+		candidates := s.relayCandidates(c, model, c.channels[model], exits)
 		if choice, _ := chooseCodexRoute(candidates, codexQualitySettings{Policy: qualityNotify}); choice.GroupID != 0 {
 			models = append(models, model)
 		}
 	}
-	return models, nil
+	return models
 }
 
 func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, error) {
@@ -583,179 +581,128 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 	if err != nil {
 		return upstream, err
 	}
-	var outcome error
+	if err := checkCodexKey(clientKey, c.digest); err != nil {
+		return upstream, err
+	}
+	if model == "" {
+		upstream.Models = s.availableCodexRouteModels(c)
+		return upstream, nil
+	}
+	if len(c.channels[model]) == 0 {
+		return upstream, responses.ErrUnconfigured
+	}
+	return s.selectRelay(c, model, nil)
+}
+
+func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) (responses.Upstream, error) {
+	var upstream responses.Upstream
+	exits := make(map[int64]relayExit)
+	candidates := s.relayCandidates(c, model, c.channels[model], exits)
+	if rejected != nil {
+		for i, candidate := range candidates {
+			if !rejected.allowsBackup(c.groups[candidate.GroupID], exits[candidate.StationID].snap) {
+				candidates[i].Status = "unavailable"
+			}
+		}
+	}
+	choice, status := chooseCodexRoute(candidates, c.quality)
+	upstream.RouteReason = codexRouteReasonSnapshot(candidates, c.quality, choice, status)
+	if choice.GroupID == 0 {
+		if status == "paused" {
+			upstream.NotificationErr = s.notifyRelayQuality(model, candidates, choice, status, c.quality)
+			return upstream, responses.ErrQualityUnavailable
+		}
+		for _, candidate := range candidates {
+			if candidate.Status == "egress_unavailable" {
+				exit := exits[candidate.StationID]
+				upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = exit.snap.mode(), exit.snap.id, exit.snap.name
+				upstream.EndpointSnapshot = exit.snap.requestEndpoint()
+				if id := exit.snap.id; id != "" && c.nodes[id] == nil {
+					if seed := c.egress[candidate.StationID]; seed.Current == id {
+						upstream.ProxyName = seed.proxyName
+					}
+					return upstream, errors.Join(responses.ErrUnavailable, relaytransport.ErrProxyUnavailable)
+				}
+				return upstream, errors.Join(responses.ErrUnavailable, exit.err)
+			}
+		}
+		return upstream, responses.ErrUnavailable
+	}
+	g := c.groups[choice.GroupID]
+	conn := c.connections[choice.StationID]
+	snap := exits[choice.StationID].snap
+	upstream.StationID, upstream.StationName = choice.StationID, choice.StationName
+	upstream.GroupID, upstream.GroupName = choice.GroupID, choice.GroupName
+	upstream.RoutePosition, upstream.RouteSwitched = choice.Position, choice.Position > 1
+	upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snap.mode(), snap.id, snap.name
+	upstream.EndpointSnapshot = snap.requestEndpoint()
+	upstream.BaseURL = c.stations[choice.StationID].BaseURL
+	if snap.endpointID != 0 {
+		upstream.BaseURL = snap.baseURL
+	}
+	upstream.CostSnapshot = responses.CostSnapshot{
+		StationID: choice.StationID, StationName: choice.StationName, ConnectionID: g.connectionID,
+		Provider: g.provider, PanelURL: relayOrigin(conn.PanelURL), BaseURL: conn.BaseURL,
+		AccountIDHash: hex.EncodeToString(g.identity), RemoteGroupID: g.remoteID, RemoteKeyID: g.remoteKeyID,
+		QuoteCapturedAt: time.Now().UTC().Truncate(time.Microsecond),
+	}
+	c.captureRequestPrice(&upstream.CostSnapshot, model, choice.GroupID)
+	upstream.RequestIDHeader = billingRequestIDHeader(g.provider)
+	transport, err := stationNodeTransportSnapshot(snap.node, true)
+	if err != nil {
+		return upstream, err
+	}
+	upstream.Transport = transport
+	upstream.Models, upstream.APIKey = slices.Clone(g.Models), g.key
+	target := &relayTarget{digest: c.digest, model: model, channels: c.channels[model], group: g, base: upstream.BaseURL, snap: snap}
+	upstream.BeforeSend = func(ctx context.Context) error { return s.checkRelaySend(ctx, target) }
+	upstream.Prepare = s.prepareRelay(g.stationID, snap, upstream.BeforeSend)
+	if rejected == nil && (len(candidates) > 1 || snap.auto) {
+		upstream.Backup = func() (responses.Upstream, error) {
+			current, err := s.relayConfig(target)
+			if err != nil {
+				return responses.Upstream{}, err
+			}
+			return s.selectRelay(current, model, target)
+		}
+	}
+	if snap.auto {
+		trip := &routeTrip{rt: upstream.Transport}
+		upstream.Transport = trip
+		upstream.Observe = s.requestObserver(choice.StationID, snap, trip)
+	}
+	upstream.Health = s.codexRouteHealthObserver(c, model, choice.GroupID)
+	upstream.NotificationErr = s.notifyRelayQuality(model, candidates, choice, status, c.quality)
+	return upstream, nil
+}
+
+func (s *store) notifyRelayQuality(model string, candidates []responsesRouteGroup, choice responsesRouteGroup, status string, quality codexQualitySettings) error {
 	var pausedRunID int64
 	var alert responsesRouteGroup
 	var alertKind string
-	err = s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		// The authentication, route and group credentials come from one snapshot.
-		// The open stream retains them after the database transaction ends.
-		tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-
-		var digest, data []byte
-		err = tx.QueryRowContext(ctx, "SELECT s.key_digest, r.routes_json "+codexSettingsSQL).Scan(&digest, &data)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		outcome = checkCodexKey(clientKey, digest)
-		if outcome != nil {
-			return nil
-		}
-		channels, err := loadCodexRouteChannels(ctx, tx, data)
-		if err != nil {
-			return err
-		}
-		if model == "" {
-			upstream.Models, err = s.availableCodexRouteModels(ctx, tx, channels)
-			return err
-		}
-		groupIDs, ok := channels[model]
-		if !ok || len(groupIDs) == 0 {
-			outcome = responses.ErrUnconfigured
-			return nil
-		}
-		quality, err := readCodexQuality(ctx, tx)
-		if err != nil {
-			return err
-		}
-		judgments, err := routeJudgments(ctx, tx, model)
-		if err != nil {
-			return err
-		}
-		access := make(map[int64]routeAccess, len(groupIDs))
-		candidates, err := s.loadRouteCandidates(ctx, tx, model, groupIDs, judgments, access)
-		if err != nil {
-			return err
-		}
-		choice, status := chooseCodexRoute(candidates, quality)
-		upstream.RouteReason = codexRouteReasonSnapshot(candidates, quality, choice, status)
-		switch status {
-		case "fallback_single", "fallback_double":
-			// The channel enabling five-tier ranking need not be the winner.
-			// Only the winner's remaining restriction identifies this alert.
-			alert, alertKind = choice, "fallback"
-		case "paused":
-			if quality.FingerprintEnabled {
-				for _, c := range candidates {
-					if c.Status == "available" && c.FingerprintAvoiding && c.FingerprintOverrideUntil == "" && c.FingerprintRunID > 0 {
-						alert, alertKind = c, "paused"
-						break
-					}
-				}
+	var err error
+	switch status {
+	case "fallback_single", "fallback_double":
+		// The channel enabling five-tier ranking need not be the winner.
+		// Only the winner's remaining restriction identifies this alert.
+		alert, alertKind = choice, "fallback"
+	case "paused":
+		for _, candidate := range candidates {
+			if candidate.Status == "available" && candidate.Judgment == "fail" && candidate.OverrideUntil == "" {
+				pausedRunID = max(pausedRunID, candidate.JudgedRunID)
 			}
 		}
-		groupID, routePosition := choice.GroupID, choice.Position
-		if groupID == 0 {
-			outcome = responses.ErrUnavailable
-			if status == "paused" {
-				outcome = responses.ErrQualityUnavailable
-				for _, candidate := range candidates {
-					if candidate.Status == "available" && candidate.Judgment == "fail" && candidate.OverrideUntil == "" {
-						pausedRunID = max(pausedRunID, candidate.JudgedRunID)
-					}
-				}
-				return nil
-			}
-			for _, candidate := range candidates {
-				if candidate.Status == "egress_unavailable" {
-					snapshot, cause := s.siteEgressNode(ctx, tx, candidate.StationID)
-					upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snapshot.mode(), snapshot.id, snapshot.name
-					upstream.EndpointSnapshot = snapshot.requestEndpoint()
-					outcome = errors.Join(outcome, cause)
+		if quality.FingerprintEnabled {
+			for _, c := range candidates {
+				if c.Status == "available" && c.FingerprintAvoiding && c.FingerprintOverrideUntil == "" && c.FingerprintRunID > 0 {
+					alert, alertKind = c, "paused"
 					break
 				}
 			}
-			return nil
 		}
-		upstream.GroupID = groupID
-		upstream.RoutePosition = routePosition
-		upstream.RouteSwitched = routePosition > 1
-		var provider, panelURL, baseURL, remoteID, remoteKeyID string
-		var quoteCapturedAt []byte
-		var connectionID int64
-		var connectionIdentity []byte
-		err = tx.QueryRowContext(ctx, `SELECT s.id, s.name, s.base_url, g.name,
-			COALESCE(c.id, 0), COALESCE(c.provider, ''), COALESCE(c.panel_url, ''), COALESCE(c.base_url, ''),
-			c.identity_hash, b.remote_id, b.remote_key_id,
-			CAST(UTC_TIMESTAMP(6) AS CHAR) `+
-			`FROM station_groups g JOIN stations s ON s.id = g.station_id
-			JOIN relay_group_bindings b ON b.group_id = g.id
-			LEFT JOIN relay_connections c ON c.id = b.connection_id AND c.station_id = s.id
-			WHERE g.active = 1 AND b.unavailable = 0 AND b.remote_key_id <> '' AND g.id = ?`, groupID).
-			Scan(&upstream.StationID, &upstream.StationName, &upstream.BaseURL, &upstream.GroupName,
-				&connectionID, &provider, &panelURL, &baseURL, &connectionIdentity, &remoteID, &remoteKeyID, &quoteCapturedAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			outcome = responses.ErrUnavailable
-			// An unavailable group may still have station and group names to snapshot.
-			err = tx.QueryRowContext(ctx, "SELECT s.id, s.name, g.name "+codexStationGroupSQL+" WHERE g.id = ?", groupID).
-				Scan(&upstream.StationID, &upstream.StationName, &upstream.GroupName)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		capturedAt, err := time.ParseInLocation("2006-01-02 15:04:05.999999", string(quoteCapturedAt), time.UTC)
-		if err != nil {
-			return err
-		}
-		upstream.CostSnapshot = responses.CostSnapshot{
-			StationID: upstream.StationID, StationName: upstream.StationName, ConnectionID: connectionID,
-			Provider: provider, PanelURL: relayOrigin(panelURL), BaseURL: baseURL,
-			AccountIDHash: hex.EncodeToString(connectionIdentity), RemoteGroupID: remoteID, RemoteKeyID: remoteKeyID,
-			QuoteCapturedAt: capturedAt,
-		}
-		c.captureRequestPrice(&upstream.CostSnapshot, model, groupID)
-		upstream.RequestIDHeader = billingRequestIDHeader(provider)
-		selected, ok := access[groupID]
-		if !ok {
-			outcome = responses.ErrUnavailable
-			return nil
-		}
-		upstream.Models, upstream.APIKey = selected.models, selected.apiKey
-		snap := selected.egress
-		if snap.endpointID == 0 {
-			snap, err = s.siteEgressNode(ctx, tx, upstream.StationID)
-		}
-		upstream.EgressMode, upstream.ProxyNodeID, upstream.ProxyName = snap.mode(), snap.id, snap.name
-		upstream.EndpointSnapshot = snap.requestEndpoint()
-		if err != nil {
-			return err
-		}
-		if snap.endpointID != 0 {
-			if snap.connectionID != connectionID {
-				return responses.ErrUnavailable
-			}
-			upstream.BaseURL = snap.baseURL
-		}
-		upstream.BeforeSend = s.checkRelaySend(upstream.StationID, groupID, model, snap, selected.credential)
-		upstream.Transport, err = stationNodeTransportSnapshot(snap.node, true)
-		if snap.auto {
-			trip := &routeTrip{rt: upstream.Transport}
-			upstream.Transport = trip
-			upstream.Observe = s.requestObserver(upstream.StationID, snap, trip)
-		}
-		if err != nil {
-			return err
-		}
-		if c.groups[groupID].credential == selected.credential {
-			upstream.Health = s.codexRouteHealthObserver(c, model, groupID)
-		}
-		return nil
-	})
-	if err != nil {
-		upstream.APIKey = ""
-		upstream.Transport = nil
-		return upstream, err
 	}
-	if alertKind != "" && (alertKind == "paused" || outcome == nil) {
-		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if alertKind != "" {
+		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			source := alert.FingerprintRunID
 			if alertKind == "fallback" && (!alert.FingerprintAvoiding || alert.FingerprintOverrideUntil != "") {
 				// Pelican work IDs occupy a disjoint namespace from fingerprint run IDs.
@@ -763,18 +710,18 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			}
 			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, alertKind, source)
 		})
-		if upstream.NotificationErr == nil {
+		if err == nil {
 			signalBackground(s.feishuWake)
 		}
 	} else if pausedRunID != 0 {
-		upstream.NotificationErr = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			return notifyQualityPaused(ctx, tx, pausedRunID)
 		})
-		if upstream.NotificationErr == nil {
+		if err == nil {
 			signalBackground(s.feishuWake)
 		}
 	}
-	return upstream, outcome
+	return err
 }
 
 func billingRequestIDHeader(provider string) string {

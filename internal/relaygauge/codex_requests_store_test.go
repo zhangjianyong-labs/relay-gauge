@@ -571,6 +571,7 @@ func TestCodexRequestEgressSnapshotMySQL(t *testing.T) {
 		VALUES (?, ?, 'external', '我的代理', 'http-external', '127.0.0.1', 8080, 'http://127.0.0.1:8080')`, proxyID, s.nodeID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if err := s.configureEgress(egressInput{StationID: direct.StationID, Mode: "fixed", ProxyID: proxyID}); err != nil {
 		t.Fatal(err)
 	}
@@ -588,6 +589,7 @@ func TestCodexRequestEgressSnapshotMySQL(t *testing.T) {
 	if _, err := db.Exec(`UPDATE proxy_nodes SET available = FALSE WHERE id = ?`, proxyID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	unavailable, err := s.responsesUpstream(key, model)
 	if !errors.Is(err, relaytransport.ErrProxyUnavailable) || unavailable.EgressMode != "proxy" || unavailable.ProxyName != "我的代理" {
 		t.Fatalf("unavailable proxy snapshot = mode %q, name %q, error %v", unavailable.EgressMode, unavailable.ProxyName, err)

@@ -25,6 +25,12 @@ type channelHealth struct {
 	reason           string
 }
 
+func (a nodeGroup) sameRelayIdentity(b nodeGroup) bool {
+	return a.stationID == b.stationID && a.connectionID == b.connectionID &&
+		a.remoteID == b.remoteID && a.remoteKeyID == b.remoteKeyID &&
+		a.credential == b.credential && bytes.Equal(a.identity, b.identity)
+}
+
 // Publish under the health lock so a new selection cannot inherit a removed
 // channel's observer, even when the same group is immediately added back.
 func (s *store) publishRouteConfig(previous, next *nodeConfig) {
@@ -34,9 +40,7 @@ func (s *store) publishRouteConfig(previous, next *nodeConfig) {
 	for key := range h.channels {
 		a, b := previous.groups[key.groupID], next.groups[key.groupID]
 		if !slices.Contains(next.channels[key.model], key.groupID) ||
-			a.stationID != b.stationID || a.connectionID != b.connectionID ||
-			a.remoteID != b.remoteID || a.remoteKeyID != b.remoteKeyID ||
-			a.credential != b.credential || !bytes.Equal(a.identity, b.identity) {
+			!a.sameRelayIdentity(b) {
 			delete(h.channels, key)
 		}
 	}

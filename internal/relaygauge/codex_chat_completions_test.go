@@ -187,6 +187,7 @@ func TestCodexChatCompletionsMySQL(t *testing.T) {
 		if _, err := db.Exec("UPDATE relay_group_bindings SET unavailable = 1 WHERE group_id = ?", secondGroup); err != nil {
 			t.Fatal(err)
 		}
+		configClient(t, store)(syncURL, "{}", 200)
 		valid := requestBody(textModel, "reply", false)
 		for _, tc := range []struct {
 			name, key, body, code string

@@ -48,6 +48,10 @@ type EndpointSnapshot struct {
 
 type Upstream struct {
 	EndpointSnapshot
+	// Prepare can wait for target validation. Only a rejected, unsent
+	// candidate may be replaced. BeforeSend is the final local veto.
+	Prepare         func(context.Context) error `json:"-"`
+	Backup          func() (Upstream, error)    `json:"-"`
 	BeforeSend      func(context.Context) error `json:"-"`
 	Observe         func(RequestRecord, bool)   `json:"-"`
 	Health          func(HealthResult)          `json:"-"`
@@ -395,7 +399,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	entry.Model = input.Model
 	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
+	ctx, cancel := context.WithTimeout(r.Context(), p.totalTimeout)
+	defer cancel()
 	upstream, err := p.lookup(key, input.Model)
+	if err == nil && upstream.Prepare != nil {
+		err = upstream.Prepare(ctx)
+		if errors.Is(err, ErrUnavailable) && ctx.Err() == nil && upstream.Backup != nil {
+			upstream, err = upstream.Backup()
+			if err == nil && upstream.Prepare != nil {
+				err = upstream.Prepare(ctx)
+			}
+		}
+	}
 	if upstream.NotificationErr != nil {
 		phase := "notify_quality_fallback"
 		if errors.Is(err, ErrQualityUnavailable) {
@@ -442,8 +457,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !chat {
 		endpoint = strings.TrimSuffix(endpoint, "/chat/completions") + "/responses"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), p.totalTimeout)
-	defer cancel()
 	requestCtx, cancelRequest := context.WithCancelCause(ctx)
 	defer cancelRequest(nil)
 	idleWatch := newUpstreamIdleWatch(p.idleTimeout, cancelRequest)

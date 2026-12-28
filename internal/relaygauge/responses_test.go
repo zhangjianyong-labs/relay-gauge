@@ -56,6 +56,7 @@ func TestResponsesCodexCLI(t *testing.T) {
 	if err := store.bootstrapCodexRelay(dir); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	readAudit := newResponsesAuditReader(t, store)
 	for _, tc := range []struct {
 		name    string
@@ -380,6 +381,7 @@ enabled = false
 	if _, err := db.Exec("UPDATE relay_group_bindings SET unavailable=1 WHERE group_id=?", group.ID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	if _, err := store.responsesUpstream("fixture-client", model); !errors.Is(err, responses.ErrUnavailable) {
 		t.Fatal("unavailable group selected")
 	}

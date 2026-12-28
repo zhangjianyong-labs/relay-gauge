@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -72,18 +71,7 @@ func routeJudgments(ctx context.Context, tx *sql.Tx, model string) (map[detectio
 
 const unavailableEgressSQL = `COALESCE(e.blocked,0) OR (COALESCE(e.current_proxy_node_id,'')<>'' AND COALESCE(n.available,0)=0)`
 
-type routeAccess struct {
-	models     []string
-	apiKey     string
-	credential [sha256.Size]byte
-	egress     egressSnapshot
-}
-
 func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, groups []int64, judgments map[detectionTarget]detectionConclusion) ([]responsesRouteGroup, error) {
-	return s.loadRouteCandidates(ctx, tx, model, groups, judgments, nil)
-}
-
-func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model string, groups []int64, judgments map[detectionTarget]detectionConclusion, access map[int64]routeAccess) ([]responsesRouteGroup, error) {
 	data, err := json.Marshal(groups)
 	if err != nil {
 		return nil, err
@@ -194,12 +182,10 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 		} else if len(sealed) != 0 && len(cached) != 0 {
 			models, err := codexGroupModels(cached)
 			if err == nil && slices.Contains(models, model) {
-				if key, err := s.decryptGroupKey(channel.GroupID, sealed); err == nil {
+				if _, err := s.decryptGroupKey(channel.GroupID, sealed); err == nil {
 					channel.Status = "available"
 					if blocked {
 						channel.Status = "egress_unavailable"
-					} else if access != nil {
-						access[channel.GroupID] = routeAccess{models: models, apiKey: key, credential: sha256.Sum256(sealed)}
 					}
 				}
 			}
@@ -228,11 +214,6 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 		}
 		if snap.endpointID == 0 || !snap.allowsModel(c.GroupID, model) {
 			channels[i].Status = "egress_unavailable"
-			delete(access, c.GroupID)
-		} else if access != nil {
-			entry := access[c.GroupID]
-			entry.egress = snap
-			access[c.GroupID] = entry
 		}
 	}
 	return channels, nil
