@@ -1438,6 +1438,8 @@ func (s *store) completeRun(task runTask) {
 		}
 	}
 
+	var pendingNotice int64
+	var saveErr error
 	for _, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
 		if delay > 0 {
 			select {
@@ -1446,13 +1448,18 @@ func (s *store) completeRun(task runTask) {
 				return
 			}
 		}
-		if err := s.writeTaskRun(task, status, output, message, metrics); err == nil {
+		saveErr = s.persistTaskRun(task, status, output, message, metrics, &pendingNotice)
+		if saveErr == nil {
 			return
 		}
 	}
 	metrics.FailureKind = "save_failed"
-	if err := s.writeTaskRun(task, "error", nil, "保存运行结果失败，请重新生成。", metrics); err != nil {
-		slog.Error("generation.result_write_failed", "event", "generation.result_write_failed", "run_id", task.id, "error", err.Error())
+	// Never replace an unconfirmed terminal with a save failure.
+	if pendingNotice == 0 {
+		saveErr = s.writeTaskRun(task, "error", nil, "保存运行结果失败，请重新生成。", metrics)
+	}
+	if saveErr != nil {
+		slog.Error("generation.result_write_failed", "event", "generation.result_write_failed", "run_id", task.id, "error", saveErr.Error())
 	}
 }
 
@@ -1461,14 +1468,18 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 }
 
 func (s *store) writeTaskRun(task runTask, status string, html, message any, metrics openai.Metrics) error {
+	var pendingNotice int64
+	return s.persistTaskRun(task, status, html, message, metrics, &pendingNotice)
+}
+
+func (s *store) persistTaskRun(task runTask, status string, html, message any, metrics openai.Metrics, pendingNotice *int64) error {
 	id := task.id
 	outcome := status
 	timedOut := status == "timeout"
 	if timedOut {
 		status = "error"
 	}
-	var generated bool
-	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
+	write := func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE runs JOIN run_owners ON run_owners.run_id = runs.id
 			SET runs.status = ?, runs.error = ?, runs.html = ?
 			WHERE runs.id = ? AND runs.status = 'running' AND run_owners.instance_id = ?`,
@@ -1477,8 +1488,12 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 			return err
 		}
 		changed, err := result.RowsAffected()
-		if err != nil || changed == 0 {
+		if err != nil {
 			return err
+		}
+		if changed == 0 {
+			// Abort before workbenchWrite advances either revision.
+			return sql.ErrNoRows
 		}
 		if metrics.StartedAtMS != 0 {
 			if err := saveGenerationMetrics(ctx, tx, id, metrics); err != nil {
@@ -1492,31 +1507,74 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 		}
 		notice, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
 			VALUES ('detection', ?, ?)`, id, outcome)
-		if err := recordNotification(ctx, notice, err); err != nil {
+		if err != nil {
 			return err
 		}
 		if err := savePelicanTriggers(ctx, tx, id, task.live.PelicanReasons); err != nil {
 			return err
 		}
-		generated = outcome == "success"
-		return nil
-	})
-	if err == nil {
-		if generated {
-			if task.groupID > 0 {
-				s.queueMu.Lock()
-				k := task.detectionKey()
-				u := s.detections.progress(k)
-				u.completed(s.detections.now(), task.covered)
-				u.lastWork = task.id
-				delete(s.detections.waiting, k)
-				s.queueMu.Unlock()
-			}
-			s.scheduleReviewReminder(task)
+		noticeID, err := notice.LastInsertId()
+		if err != nil {
+			return err
 		}
-		s.wakeScheduler()
+		*pendingNotice = noticeID
+		rememberNotificationID(ctx, noticeID)
+		return nil
 	}
-	return err
+	// Keep the original receipt across failed reads. Only a definite miss
+	// permits another conditional write; a confirmed commit needs no replay.
+	confirmed := false
+	if *pendingNotice == 0 {
+		err := s.workbenchWrite(context.Background(), worksChanged, write)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if *pendingNotice == 0 {
+			return err
+		}
+		confirmed = err == nil
+	}
+	if !confirmed {
+		if err := s.confirmTaskRun(id, *pendingNotice, status, outcome); err != nil {
+			if err == sql.ErrNoRows {
+				*pendingNotice = 0
+			}
+			return err
+		}
+		s.workbench.advance(&s.workbench.works)
+	}
+	*pendingNotice = 0
+	if outcome == "success" {
+		if task.groupID > 0 {
+			s.queueMu.Lock()
+			k := task.detectionKey()
+			u := s.detections.progress(k)
+			u.completed(s.detections.now(), task.covered)
+			u.lastWork = task.id
+			delete(s.detections.waiting, k)
+			s.queueMu.Unlock()
+		}
+		s.scheduleReviewReminder(task)
+	}
+	s.wakeScheduler()
+	return nil
+}
+
+// The notification ID was allocated by this exact terminal transaction.
+// A matching status alone could belong to a different completion.
+func (s *store) confirmTaskRun(id, noticeID int64, status, outcome string) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var found int64
+		if err := tx.QueryRowContext(ctx, `SELECT n.id FROM workspace_notifications n
+			JOIN runs r ON r.id=n.source_id JOIN run_owners o ON o.run_id=r.id
+			WHERE n.id=? AND n.kind='detection' AND n.source_id=? AND o.instance_id=?
+			AND r.status=? AND n.outcome=? FOR SHARE OF n`, noticeID, id, s.instanceID, status, outcome).Scan(&found); err != nil {
+			return err
+		}
+		rememberNotificationID(ctx, noticeID)
+		// A concurrent explicit refresh may already have counted this notice.
+		return refreshBell(ctx, tx, false)
+	})
 }
 
 func (s *store) preview(runID int64) (string, error) {
