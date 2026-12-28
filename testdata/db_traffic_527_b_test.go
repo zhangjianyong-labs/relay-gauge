@@ -20,6 +20,7 @@ import (
 // 经实际代理入口，所有传输仅在内存执行；首选拒绝不能漏计或误发。
 func TestRouteBOffline(t *testing.T) {
 	t.Run("labels", checkRouteLabels)
+	t.Run("pages", checkPageHandlers)
 	t.Run("backlog", func(t *testing.T) {
 		w := &trafficWorkload{}
 		a, b := &store{}, &store{}
@@ -27,9 +28,11 @@ func TestRouteBOffline(t *testing.T) {
 		a.pendingTasks = map[int64]runTask{1: {}}
 		b.fingerprintPending = map[int64]fingerprintTask{2: {}}
 		b.detections.waiting = map[detectionKey]detectionDemand{{}: {}, {fingerprint: true}: {}}
-		if n := localBacklog(w); n != 4 {
-			t.Fatalf("local backlog = %d, want 4", n)
+		a.reviews.pending = []*reviewReminder{{id: 1}}
+		if n := localBacklog(w); n != 5 {
+			t.Fatalf("local backlog = %d, want 5", n)
 		}
+		a.reviews.pending = nil
 		clear(a.pendingTasks)
 		clear(b.fingerprintPending)
 		clear(b.detections.waiting)
@@ -254,6 +257,9 @@ func localBacklog(w *trafficWorkload) int {
 		s.queueMu.Lock()
 		n += len(s.pendingTasks) + len(s.fingerprintPending) + len(s.detections.waiting)
 		s.queueMu.Unlock()
+		s.reviews.mu.Lock()
+		n += len(s.reviews.pending)
+		s.reviews.mu.Unlock()
 	}
 	return n
 }
@@ -391,6 +397,13 @@ func checkArm(w *trafficWorkload, r *routeWindow, opening bool) {
 			s.guard == nil || s.guard.target != s.target || s.guard.ctx.Err() != nil {
 			w.t.Fatal("invalid node or database session")
 		}
+		phase := 0
+		if !opening {
+			phase = 1
+		}
+		s.workbench.mu.Lock()
+		r.RequestEvents[i][phase] = s.workbench.requests
+		s.workbench.mu.Unlock()
 		s.daily.mu.Lock()
 		busy := len(s.daily.writers)+len(s.daily.builds) != 0
 		s.daily.mu.Unlock()

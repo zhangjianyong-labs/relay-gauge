@@ -98,6 +98,15 @@ def paired(scene, left, right):
         backlog = {k: r['window']['Work'][k] for k in
                    ('BacklogBefore', 'BacklogAtStop', 'BacklogAfter', 'DrainMS')}
         arms[arm] = dict(totals([(r, summary)]), checksum=r['checksum'], p95_ms=p95, backlog=backlog)
+        if scene == 'idle':
+            # 每节点第一行是开窗前的参照，不计为本窗工作。
+            scans = [node[1:] for node in r['window']['Scans']]
+            if arm == 'A':
+                cleanup = dict(hourly_sql_scans=[sum(s['Hourly'] for s in node) for node in scans])
+            else:
+                cleanup = dict(traffic_sweeps=[sum(s['Swept'] for s in node) for node in scans],
+                               station_prunes=[sum(len(s['Pruned'] or []) for s in node) for node in scans])
+            arms[arm]['cleanup'] = cleanup
     a, b = arms['A'], arms['B']
     increase = {k: Fraction(str(b['p95_ms'][k])) / Fraction(str(a['p95_ms'][k])) - 1 for k in common}
     return dict(order=order, **arms, change=changes(scene, a, b),
@@ -128,7 +137,12 @@ def summarize(scene, rows):
         else:
             verdict = '达标' if change['R']['met'] and change['T']['met'] else '未达标'
     unit = 'per_1000_terminals' if a['terminal'] else 'per_hour'
-    return dict(**arms, unit=unit, pairs=pairs, review=review, change=change, verdict=verdict)
+    result = dict(**arms, unit=unit, pairs=pairs, review=review, change=change, verdict=verdict)
+    if scene == 'idle':
+        result['difference'] = 'A 每节点一次小时 SQL 清理；B 随本机扫描逐站内存清理。非等价任务，不能据降幅认定小时清理达标。'
+    elif scene == 'workspace':
+        result['difference'] = 'B 另有首页实时指标和已订阅桌面增量检查，A 保留历史轨迹；差额不是等价查询收益。'
+    return result
 
 
 def timestamp(value):

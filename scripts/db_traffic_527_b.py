@@ -5,12 +5,13 @@ from pathlib import Path
 from db_traffic_527_common import millis, patch
 from db_traffic_routes import db, require
 
-# 开发绑定：截至 #518 合流（含 #515、#517、#519、#526），不是最终产品。
+# 开发绑定：截至 #525 合流（含 #516、#518、#520、#526），不是最终产品。
 # 由集成方同时更新产品提交、原始负载摘要，复核测点和断言后再开放采集。
-BASE = 'f5284f327f66f114d32ab7e269d9697cdfda07c6'
+BASE = '523824a7986e024c5341a98c05e330918f25cec1'
 WORKLOAD = '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0'
 FIXTURE = Path('testdata/db_traffic_527_b_test.go')
-FILES = [Path(__file__), FIXTURE]
+PAGES = Path('testdata/db_traffic_527_b_pages_test.go')
+FILES = [Path(__file__), FIXTURE, PAGES]
 
 
 def section(path, start, end, replacement=''):
@@ -22,13 +23,14 @@ def section(path, start, end, replacement=''):
 
 def adapt(source):
     package = source / db.TRAFFIC_PACKAGE
-    with (package / FIXTURE.name).open('xb') as out:
-        out.write(FIXTURE.read_bytes())
+    for src in (FIXTURE, PAGES):
+        with (package / src.name).open('xb') as out:
+            out.write(src.read_bytes())
     shared = package / 'db_traffic_527_test.go'
     # 未冻结全量产品前只允许离线构建，避免提前产出貌似正式的报告。
     patch(shared, ('func TestRouteTrafficMySQL(t *testing.T) {',
                    'func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")'),
-          ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64'),
+          ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64; RequestEvents [2][2]uint64'),
           ('r.WarmStart = time.Now()', 'checkDaily(w, &r)\n r.WarmStart = time.Now()'),
           ('type routeScan struct {', 'type routeScan struct {\n Pruned []int64; Swept, Failed bool'))
     patch(package / 'db_traffic_workload_test.go', ('deferPrices(work, db)', ''),
@@ -55,15 +57,34 @@ def adapt(source):
                     'for _, h := range w.nodes {\n routeCheck(t,h.workspace.syncConfig(ctx))\n for j := range proxies'),
           ('for _, h := range w.nodes {\n\t\t\trouteCheck(t, h.workspace.configureEgress',
            '''}
+           if plan.Scenario=="workspace" {enableDesktop(w)}
            for _, h := range w.nodes { routeCheck(t,h.workspace.syncConfig(ctx)) }
            for _, site := range migration.Stations {
              id := site.StationID
              for _, h := range w.nodes {
                 routeCheck(t, h.workspace.configureEgress'''),
           ('StationID: id, Mode: "auto"', 'StationID: id, Version: liveRoute(w, h.workspace, id).Version, Mode: "auto"'))
+    adapt_pages(shared, fixture)
     adapt_requests(fixture)
     adapt_probes(package)
     adapt_labels(source / 'internal/dbtraffic')
+
+
+def adapt_pages(shared, fixture):
+    patch(fixture, ('AccountID: "42"', 'AccountID: routeAccount(plan)'))
+    # 保留共享 SSE 订阅、首载和变更检查。B 首次校准历史与处理到期任务在订阅之前。
+    patch(shared, ('type pageEvidence struct {', 'type pageEvidence struct {\n Local [2]localPage'),
+          ('w.trafficGroup, w.generation.GroupID = 1, 2', 'p.loadPages()\n p.subscribe(ctx)\n return p\n}\n'
+           'func (p *routePages) subscribe(ctx context.Context) {\n w:=p.w'),
+          ('p.Beats[i] = stream.beats', 'p.Local[i].Ready=stream.revision\n p.Beats[i] = stream.beats'),
+          ('paths := w.visits(1)[0]', ''),
+          ('p.next = now.Add(30 * time.Second)\n\treturn p', 'p.next = now.Add(15*time.Second)'),
+          ('p.Changes[i] = append', 'p.pollHome(i)\n if p.tick%2!=0 {continue}\n p.Changes[i] = append'),
+          ('if p.tick%2 == 0 {', 'if p.tick%4 == 0 {\n p.pollDesktop(i)'),
+          ('p.next.Add(30 * time.Second)', 'p.next.Add(15*time.Second)'))
+    section(shared, 'for _, path := range paths {', 'now := time.Now()',
+            'p.recordChanges(i)\n }\n')
+    section(shared, 'func (p *routePages) quote(', '// 首载和首次扩展检查')
 
 
 def adapt_requests(fixture):
@@ -166,6 +187,13 @@ def check(w):
     if due <= warm:
         due += day
     require(end < min(midnight + day, due) and db.same_record(w['DailyDue'], [due, due]), '日统计期限或自然日异常')
+    # 本机首次终态推进 requests，失败和断连也在内，不以双节点合计代替。
+    before = Counter(item['Node'] for item in w['WarmTrace'])
+    after = before + Counter(item['Node'] for item in w['Trace'])
+    require(db.same_record(w.get('RequestEvents'), [[before[i], after[i]] for i in range(2)]),
+            '节点终态事件与轨迹不符')
+    if w['Plan']['Scenario'] == 'workspace':
+        check_pages(w, warm, millis(w['Start']), end)
     for trace in (w['Trace'], w['WarmTrace']):
         for item in trace:
             count, backups = item['Prepares'], item['Backups']
@@ -197,6 +225,35 @@ def check(w):
                 and len(waits.get('main', [])) == 2*n and len(waits.get('work', [])) == sum(changes.values()),
                 '请求借用或切换写锁等待次数异常')
         check_sql(node['Rows'] or [], n, changes)
+
+
+def check_pages(w, warm, start, end):
+    page = w['Page']
+    local = page.get('Local')
+    require(isinstance(local, list) and len(local) == 2, '缺少本机页面证据')
+    for i, node in enumerate(local):
+        # 只有建场节点提交过 24 次评审；另一节点同步配置不继承评审事件和核价时钟。
+        require(node['Node'] == ('node-a', 'node-b')[i] and node['Subscribed'] is True
+                and all(db.nonnegative(node[k]) for k in ('Authorized', 'Cursor', 'Ready', 'Revision', 'Latest'))
+                and w['StoppedAt'] <= node['Authorized'] <= page['Opened']
+                and node['Cursor'] == node['Latest'] == local[0]['Cursor']
+                and node['Ready'] == node['Revision'] > 0 and len(page['Beats'][i]) == 16
+                and page['Unchanged'][i] is True
+                and db.same_record([node[k] for k in ('Requests', 'Reviews', 'Judged', 'InitialQuotes')],
+                                   [0, 24*(1-i), 24, 4*i]), '本机事件、核价或订阅初始状态异常')
+        for key, period in [('Rates', 15000), ('Desktop', 60000)]:
+            samples = node[key]
+            times = [item['At'] for item in samples]
+            require(len(times) == 240000//period and all(
+                db.nonnegative(t) and 0 <= t-page['Opened']-tick*period <= 1000
+                for tick, t in enumerate(times, 1)), '页面刷新时序不符')
+            for lo, hi in ((warm, warm+120000), (start, end)):
+                require(sum(lo <= t < hi for t in times) == 120000//period, '漏测页面刷新')
+        for item in node['Rates']:
+            require(db.nonnegative(item['AsOf']) and 0 <= item['AsOf']-item['At'] <= 1000
+                    and db.same_record([item['RPM'], item['TPM']], [0, 0]), '首页指标不符')
+        for item in node['Desktop']:
+            require(db.same_record([item['After'], item['Cursor']], [node['Cursor']]*2), '桌面增量游标不符')
 
 
 def check_scans(w, scans, rounds):

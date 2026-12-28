@@ -17,17 +17,17 @@ class Adapter(unittest.TestCase):
             binary, cwd = replay.build(Path(root), env, {'arm': 'B'})
             result = subprocess.run([binary, '-test.run=^TestRouteBOffline$', '-test.v'],
                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env)
-            failures = [line for line in result.stdout.splitlines() if 'db_traffic_527_b_test.go:' in line]
+            failures = [line for line in result.stdout.splitlines() if 'db_traffic_527_b' in line and '.go:' in line]
             self.assertEqual(result.returncode, 0, failures)
-            self.assertIn('--- PASS: TestRouteBOffline ', result.stdout)
-            for case in ('backlog', 'labels'):
-                self.assertIn(f'--- PASS: TestRouteBOffline/{case} ', result.stdout)
+            self.assertTrue('--- PASS: TestRouteBOffline ' in result.stdout)
+            for case in ('backlog', 'labels', 'pages'):
+                self.assertTrue(f'--- PASS: TestRouteBOffline/{case} ' in result.stdout, case)
             fixture = (cwd / 'db_traffic_527_test.go').read_text()
             self.assertIn('func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")', fixture)
 
     def test_frozen_sources(self):
         identity = replay.identity('B')
-        self.assertEqual(identity['base'], 'f5284f327f66f114d32ab7e269d9697cdfda07c6')
+        self.assertEqual(identity['base'], '523824a7986e024c5341a98c05e330918f25cec1')
         self.assertNotEqual(identity['adapter'], replay.identity('A')['adapter'])
         with tempfile.TemporaryDirectory() as root:
             source = replay.db.extract(Path(root), identity['base'], 'B')
@@ -39,6 +39,15 @@ def candidate(scene):
     r.update(replay.identity('B'), arm='B')
     w = r['window']
     w['DailyDue'] = [START + 8*3600000 + 1800000]*2  # 北京时间 16:00 起算
+    w['RequestEvents'] = [[len(w['WarmTrace'])//2, (len(w['WarmTrace'])+w['Matched'])//2] for _ in range(2)]
+    if scene == 'workspace':
+        page = w['Page']
+        page['Local'] = [
+            dict(Node=node, Ready=10+i, Revision=10+i, Requests=0, Reviews=24*(1-i), Subscribed=True,
+                 Authorized=page['Opened']-10, Cursor=7, Latest=7, Judged=24, InitialQuotes=4*i,
+                 Rates=[dict(At=t, AsOf=t, RPM=0, TPM=0) for t in page['Beats'][i]],
+                 Desktop=[dict(At=t, After=7, Cursor=7) for t in page['Quotes'][i]])
+            for i, node in enumerate(('node-a', 'node-b'))]
     for key in ('Warmup', 'Work'):
         w[key]['RouteWrite'] = dict(w[key]['Workspace'])
     for item in w['Trace'] + w['WarmTrace']:
@@ -96,6 +105,50 @@ class Window(unittest.TestCase):
             w['WaitNS'][i] = {}
         balance(w)
         self.assertEqual(replay.validate(r)['sql'], 0)
+
+    def test_node_events(self):
+        for scene in ('workspace', 'fault', 'relay'):
+            r = candidate(scene)
+            events = r['window']['RequestEvents']
+            for phase in range(2):
+                events[0][phase] += 1
+                events[1][phase] -= 1
+                with self.subTest(scene=scene, phase=phase), self.assertRaisesRegex(ValueError, '事件'):
+                    replay.validate(r)
+                events[0][phase] -= 1
+                events[1][phase] += 1
+
+    def test_zero_sql_requires_real_page_work(self):
+        r = candidate('workspace')
+        for node in r['window']['Nodes']:
+            node['Rows'] = None
+        r['window']['WaitNS'] = [{}, {}]
+        self.assertEqual(replay.validate(r)['sql'], 0)
+        for change in (
+            lambda a, b: b.update(a),
+            lambda a, b: a.update(Subscribed=False),
+            lambda a, b: b.update(Authorized=START),
+            lambda a, b: a.update(Authorized=0),
+            lambda a, b: b.update(Cursor=0),
+            lambda a, b: b.update(Ready=a['Ready']),
+            lambda a, b: a.update(Requests=1),
+            lambda a, b: b.update(Reviews=24),
+            lambda a, b: b.update(InitialQuotes=0),
+            lambda a, b: b.update(Judged=0),
+            lambda a, b: a['Rates'].pop(),
+            lambda a, b: b['Rates'][1].update(At=b['Rates'][0]['At']),
+            lambda a, b: b['Rates'][9].update(AsOf=START),
+            lambda a, b: b['Rates'][7].update(RPM=False),
+            lambda a, b: a['Rates'][8].update(TPM=1),
+            lambda a, b: b['Desktop'].pop(0),
+            lambda a, b: a['Desktop'][2].update(After=0),
+            lambda a, b: b['Desktop'][2].update(Cursor=8),
+            lambda a, b: a['Desktop'][1].update(At=START),
+        ):
+            r = candidate('workspace')
+            change(*r['window']['Page']['Local'])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay.validate(r)
 
     def test_daily_schedule(self):
         for offset in (8*3600000, 8*3600000+1200000):

@@ -42,6 +42,11 @@ def sample(index, scene, arm, seconds, terminal, rounds):
                   Before=dict(Questions=0, Sent=0, Received=0),
                   After=dict(Questions=11, Sent=received+210, Received=110),
                   Checks=dict(SQL=1, Sent=10, Received=10, Quit=0))
+    if scene == 'idle':
+        # 首行是开窗前的参照，不能算作本窗清理；B 也有只唤醒而未扫描的一拍。
+        window['Scans'] = [[dict(Hourly=True), dict(Hourly=True)] if a else [
+            dict(Swept=True, Pruned=[1, 2, 3, 4]), dict(Swept=False, Pruned=None),
+            *[dict(Swept=True, Pruned=[1, 2, 3, 4]) for _ in range(i+1)]] for i in range(2)]
     p95 = dict(Relay=10, StartWrite=2, Route=1, FinishWrite=3) if terminal else {}
     if terminal and a:
         p95['RouteWrite'] = 1
@@ -91,6 +96,13 @@ class ComparisonTests(unittest.TestCase):
         for scene in ('quiet', 'workspace', 'fault'):
             self.assertEqual(scenes[scene]['verdict'], '独立对照')
         self.assertEqual(scenes['fault']['A']['terminal'], 10)
+
+    def test_cleanup_is_not_an_equivalent_hourly_task(self):
+        idle = compare(self.batch, verified)['scenarios']['idle']
+        for pair in idle['pairs']:
+            self.assertEqual(pair['A']['cleanup'], dict(hourly_sql_scans=[1, 1]))
+            self.assertEqual(pair['B']['cleanup'], dict(traffic_sweeps=[1, 2], station_prunes=[4, 8]))
+        self.assertIn('非等价', idle['difference'])
 
     def test_require_independent_complete_ordered_windows(self):
         rows = self.batch
