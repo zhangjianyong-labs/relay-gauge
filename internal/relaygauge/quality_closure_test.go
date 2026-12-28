@@ -395,3 +395,77 @@ func TestQualityClosureUnstableBindingMySQL(t *testing.T) {
 		t.Fatal("changing an unresolved identity bypassed an active closure")
 	}
 }
+
+func TestQualityClosureOfficialIDMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	c, err := a.saveRelayConnection(relayConnection{Name: "browser", Provider: browserRelayProvider, PanelURL: browserRelayOrigin, BaseURL: browserRelayGateway, AccountID: browserAccountID("aff", "42"), Session: []byte("{}")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := relayGroupInput{ConnectionID: c.ID, Revision: c.Revision, Browser: true, StableID: true, Name: "legacy", RemoteID: "legacy", RemoteKeyID: "101", Model: "gpt-5", Models: []string{"gpt-5"}, APIKey: "fixture-browser", Multiplier: 1}
+	g, err := a.saveRelayGroup(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = a.loadRelayConnection(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := detectionTarget{c.StationID, g.ID, input.Model}
+	setPelicanTestRoutes(t, a, target)
+	a.queueMu.Lock()
+	a.fingerprintPackage = fingerprintPackage{Version: "synthetic", Candidates: []string{"gpt-5", "gpt-5.4"}, Calibrated: true}
+	a.fingerprintRunner = func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	}
+	a.queueMu.Unlock()
+	fpToggle(t, a, true)
+	fingerprintManualSampler(t, a, a, db, target)(1, 2)
+	work := saveCodexRouteTestWork(t, db, g.ID, target.Model, "2026-12-08T00:00:00Z")
+	if err := a.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(node *store, n int) []qualityClosure {
+		t.Helper()
+		routes, err := node.listResponsesRoutes()
+		if err != nil || len(routes) != 1 || len(routes[0].Channels) != 1 {
+			t.Fatalf("missing route: %v", err)
+		}
+		ch := routes[0].Channels[0]
+		if len(ch.Closures) != n || ch.JudgedRunID != work || routes[0].SelectedGroupID != 0 {
+			t.Fatalf("lost closure or judgment after binding change: %v, judgment %d", ch.Closures, ch.JudgedRunID)
+		}
+		return ch.Closures
+	}
+	old := check(a, 2)
+	input.LocalGroupID, input.RemoteID, input.BrowserSnapshotKeys = g.ID, "sub2api:81", []string{"101"}
+	if updated, err := a.saveRelayGroup(t.Context(), input); err != nil || updated.ID != g.ID {
+		t.Fatalf("upgrade: %v", err)
+	}
+	check(a, 2)
+	if err := b.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(b, 1)
+	b.close()
+	restarted := openQualityNode(t, db, "node-b")
+	if !slices.Equal(check(restarted, 2), old) {
+		t.Fatal("upgrade replaced the original evidence")
+	}
+	if _, err := db.Exec("UPDATE relay_group_bindings SET remote_hash=NULL,unavailable=1 WHERE group_id=?", g.ID); err != nil {
+		t.Fatal(err)
+	}
+	input.LocalGroupID, input.Name, input.RemoteKeyID = 0, "renamed", "201"
+	fresh, err := restarted.saveRelayGroup(t.Context(), input)
+	if err != nil || fresh.ID == g.ID {
+		t.Fatalf("reimport: %v", err)
+	}
+	target.GroupID = fresh.ID
+	setPelicanTestRoutes(t, restarted, target)
+	if !slices.Equal(check(restarted, 2), old) {
+		t.Fatal("reimport changed evidence")
+	}
+	for _, v := range old {
+		restoreChannel(t, restarted, target, v, 200)
+	}
+}

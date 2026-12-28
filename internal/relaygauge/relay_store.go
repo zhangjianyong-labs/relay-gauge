@@ -726,10 +726,15 @@ func matchBrowserRelayGroup(ctx context.Context, tx *sql.Tx, connection relayCon
 				sameName++
 			}
 		}
-		if sameName == 1 {
+		if sameName != 1 {
+			return relayBinding{}, browserRelayGroupConflict
+		}
+		// A complete catalog and a unique name do not establish continuity.
+		if input.BrowserConfirmLocalGroupID == candidate.LocalGroupID ||
+			(owner == connection.ID && slices.Contains(input.BrowserSnapshotKeys, candidate.RemoteKeyID)) {
 			return candidate, nil
 		}
-		return relayBinding{}, browserRelayGroupConflict
+		return candidate, browserRelayGroupConflict
 	}
 	if owner == 0 {
 		if input.BrowserConfirmLocalGroupID == candidate.LocalGroupID {
@@ -836,6 +841,9 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			group.ID = binding.LocalGroupID
 			if err == nil && group.ID != input.LocalGroupID {
 				return browserRelayGroupConflict
+			}
+			if err == nil && binding.RemoteID != "" && binding.RemoteID != input.RemoteID {
+				err = aliasQualityGroup(ctx, tx, connection.StationID, group.ID, input.RemoteID)
 			}
 		} else {
 			group.ID, err = matchRelayGroup(ctx, tx, input, remoteHash)

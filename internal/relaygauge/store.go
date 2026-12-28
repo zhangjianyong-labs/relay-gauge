@@ -878,6 +878,10 @@ func (s *store) initialize(ctx context.Context) error {
 		pelicanProgressSchema,
 		pelicanRecoverySchema,
 		qualityClosureSchema,
+		`CREATE TABLE IF NOT EXISTS quality_group_aliases (
+			station_id BIGINT NOT NULL, remote_key BINARY(32) NOT NULL, group_key BINARY(32) NOT NULL,
+			PRIMARY KEY(station_id,remote_key)
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS quality_closure_upgrade (id TINYINT PRIMARY KEY) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
 			id TINYINT NOT NULL PRIMARY KEY,
