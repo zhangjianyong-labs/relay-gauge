@@ -116,7 +116,10 @@ func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "全部分组的倍率排名暂不可用。")
 		return
 	}
-	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed, inferStationFromGroup: true, page: page}}
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{
+		from: since, to: now, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed,
+		inferStationFromGroup: true, page: page,
+	}}
 	switch query.Get("node") {
 	case "", "all":
 	case "current":
@@ -127,7 +130,6 @@ func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if page != nil {
-		filter.to = now
 		if err := filter.selectGroups(query); err != nil {
 			writeStoreResult(w, http.StatusOK, nil, err)
 			return
@@ -205,14 +207,13 @@ func readRankingTx(ctx context.Context, tx *sql.Tx, filter rankingFilter, fast b
 	}
 	var judgedTargets []detectionTarget
 	catalog := groups
-	scope, args := groupRankingHistoryScope(since, model)
+	scope, args := groupRankingHistoryScope(since, filter.to, model)
 	if filter.currentNode {
 		scope += " AND " + codexNodeScopeSQL
 		args = append(args, filter.node)
 	}
 	if filter.page != nil {
-		scope += " AND " + codexTerminalSQL + " AND r.started_at<?"
-		args = append(args, filter.to)
+		scope += " AND " + codexTerminalSQL
 	}
 	if passedOnly {
 		judgedTargets, err = loadPassedDetectionTargets(ctx, tx, detectionTarget{Model: model})
@@ -377,12 +378,16 @@ func loadGroupRankingCatalog(ctx context.Context, tx *sql.Tx, models map[string]
 	return groups, rows.Err()
 }
 
-func groupRankingHistoryScope(since time.Time, model string) (string, []any) {
+func groupRankingHistoryScope(since, to time.Time, model string) (string, []any) {
 	scope := groupRankingMembership
 	var args []any
 	if !since.IsZero() {
 		scope += " AND r.started_at >= ?"
 		args = append(args, since)
+	}
+	if !to.IsZero() {
+		scope += " AND r.started_at < ?"
+		args = append(args, to)
 	}
 	if model != "" {
 		scope += " AND BINARY r.model = ?"

@@ -538,3 +538,107 @@ func TestGroupRankingsDailyPriceCardinalityMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGroupRankingsCutoffMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "cutoff", "gpt-5")
+	now := time.Now().UTC()
+	yesterday := now.Add(-24 * time.Hour)
+	for _, sample := range []struct {
+		id, node string
+		at       time.Time
+	}{
+		{"published", a.nodeID, yesterday},
+		{"recent", b.nodeID, now.Add(-time.Hour)},
+		{"ahead", b.nodeID, now.Add(time.Hour)},
+	} {
+		if _, err := db.Exec(`INSERT INTO codex_relay_requests
+ (id,node_id,group_id,group_name,model,started_at,status,input_tokens,output_tokens,cached_tokens,
+ currency,standard_amount,input_price_per_million,output_price_per_million,long_context,basis)
+ VALUES (?,?,?,'cutoff','gpt-5',?,'success',1000,100,0,'USD','0.008',5,30,FALSE,JSON_OBJECT('version',2,'cached_price','0.5'))`,
+			sample.id, sample.node, group, sample.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	date := yesterday.Add(8 * time.Hour).Format(time.DateOnly)
+	dailyClient(t, a)("/rebuild", `{"from":"`+date+`","to":"`+date+`"}`, 200)
+	check := func(t *testing.T) {
+		get := historyReader(t, a)
+		for _, period := range []string{"7d", "30d", "all"} {
+			for _, paging := range []string{"&page=1", ""} {
+				var result groupRankings
+				get("/api/group-rankings?period="+period+paging, true, 200, &result)
+				if len(result.Groups) != 1 {
+					t.Fatal("expected one group")
+				}
+				row := result.Groups[0]
+				if row.Total != 2 || row.EstimatedCount != 2 {
+					t.Errorf("%s%s: total=%d priced=%d, want two requests before cutoff", period, paging, row.Total, row.EstimatedCount)
+				}
+			}
+		}
+	}
+	t.Run("daily", check)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("RENAME TABLE codex_daily_stats TO offline_stats"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("fallback", check)
+}
+
+// A fixed snapshot lets both readers see requests exactly one microsecond
+// either side of Beijing midnight, independent of the server's local clock.
+func TestGroupRankingsBeijingCutoffMySQL(t *testing.T) {
+	for _, zone := range []string{"+00:00", "+08:00"} {
+		t.Run(zone, func(t *testing.T) {
+			db := newTestDatabaseInZone(t, zone)
+			key := bytes.Repeat([]byte{73}, 32)
+			s, err := startTestStoreOnNode(t, db, enrollTestDatabase(t, db, key), key, "clock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.close)
+			group := saveCodexFixtureGroup(t, s, "midnight", "gpt-5")
+			// DATETIME(6) stores UTC even when the session is in Beijing.
+			if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,started_at,status) VALUES
+ ('early','clock',?,'g','gpt-5','2024-02-23 15:59:59.999999','success'),
+ ('week','clock',?,'g','gpt-5','2024-02-23 16:00:00','success'),
+ ('last','clock',?,'g','gpt-5','2024-02-29 15:59:59.999999','success'),
+ ('end','clock',?,'g','gpt-5','2024-02-29 16:00:00','success'),
+ ('later','clock',?,'g','gpt-5','2024-02-29 16:00:00.000001','success'),
+ ('pending',NULL,?,'g','gpt-5','2024-02-29 15:59:59.999999','running'),
+ ('future',NULL,?,'g','gpt-5','2024-02-29 16:00:00','running')`, group, group, group, group, group, group, group); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES ('pending','clock'),('future','clock')"); err != nil {
+				t.Fatal(err)
+			}
+			dailyClient(t, s)("/rebuild", `{"from":"2024-02-29","to":"2024-03-01"}`, 200)
+			get := historyReader(t, s)
+			to := time.Date(2024, 2, 29, 16, 0, 0, 0, time.UTC)
+			for _, tc := range []struct {
+				period string
+				from   time.Time
+				want   int64
+			}{
+				{"7d", time.Date(2024, 2, 23, 16, 0, 0, 0, time.UTC), 2},
+				{"30d", time.Date(2024, 1, 31, 16, 0, 0, 0, time.UTC), 3},
+			} {
+				for _, summary := range []bool{true, false} {
+					filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: tc.from, to: to, inferStationFromGroup: true}}
+					legacy, err := queryRankings(t.Context(), db, filter, summary)
+					if err != nil || len(legacy.Groups) != 1 || legacy.Groups[0].Total != tc.want+1 {
+						t.Fatalf("%s summary=%v: expected only the in-range grouped running row in addition to terminal rows: %v", tc.period, summary, err)
+					}
+					filter.page = &HistoryPage{Page: 1, PageSize: 10}
+					page, err := queryRankings(t.Context(), db, filter, summary)
+					if err != nil || len(page.Groups) != 1 || page.Groups[0].Total != tc.want {
+						t.Fatalf("%s summary=%v: expected %d terminal rows: %v", tc.period, summary, tc.want, err)
+					}
+					get("/api/group-rankings?period="+tc.period+"&page=1&snapshot="+page.Snapshot, true, 200, nil)
+				}
+			}
+		})
+	}
+}
