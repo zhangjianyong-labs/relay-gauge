@@ -548,6 +548,9 @@ def verify_execution(report, selection, source, *, historical=False, ci=None):
                 "未选择 Node 测试却声称已执行")
     if scope["go"] and mode != "db-traffic":
         expected = expected_go(mode, selection, source, historical=historical)
+        if ci and mode in ("quick", "full"):
+            import ci_go
+            expected = ci_go.verify_execution(report, ci, expected)
         verify_go(report, expected, report)
         if ci and mode == "race":
             require(sorted(report.get("race_started", [])) == sorted(expected), "完整竞态用例未执行")

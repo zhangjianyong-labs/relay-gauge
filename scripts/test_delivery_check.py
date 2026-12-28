@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -587,6 +588,10 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         gate = workflow.split("- name: Require parallel suites", 1)[1]
         before, downloads = gate.split("uses: actions/download-artifact", 1)
         self.assertIn("scripts/ci_evidence.py require", before)
+        for job in ("quick", "mysql", "full"):
+            steps = re.split(r"\n  \w+:\n", workflow.split(f"\n  {job}:\n")[1], maxsplit=1)[0]
+            self.assertIn("uses: actions/setup-go@", steps)
+            self.assertIn("go-version: '1.25.7'", steps)
         self.assertIn('scripts/ci_evidence.py round "$RUNNER_TEMP/evidence"', downloads)
         self.assertEqual(workflow.count("uses: actions/download-artifact"), 6)
         self.assertEqual(workflow.count("if-no-files-found: error"), 4)
