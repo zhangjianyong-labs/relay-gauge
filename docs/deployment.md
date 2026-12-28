@@ -34,6 +34,12 @@ python3 -I scripts/commit_preflight.py
 
 如需私有检查，先在仓库外创建 `${XDG_CONFIG_HOME:-$HOME/.config}/relaygauge/sensitive-patterns.json`，仅本人可读写（0600）。格式为非空 JSON 字符串数组，例如 `["private-host.example.invalid"]`。只填需要拦截的非凭据标识，**不要将真实密钥或密码存成匹配规则**。按字面值检查路径、内容和提交说明；配置后缺失、损坏或权限不符都会阻止检查通过。仅在确认配置由本工具安装、没有用户改动时，才用 `./scripts/install-security-hooks.sh --uninstall` 移除当前工作树设置，保留私有文件和工具；切换模式时先卸载再安装。
 
+#### 内置检测器数值误报
+
+私有字面值可能与原版 Dubias 检测器 JSON 头中的数值片段重合。先核对[原版文件摘要](../.trellis/research/dubias-model-detection.md)和命中字段，确认误报并获授权后，可在私有规则文件旁创建可选的 `reviewed-detector-match.json`，沿用同样的仓库外位置、所有者和 0600 权限要求。文件内容为仅含一个小写十六进制摘要的 JSON 数组。摘要按 `SHA256(原文件 SHA256 的 32 字节原值 + 规范化后的匹配字节)` 计算。规则、位置细节和复核摘要均不得提交。
+
+例外仅适用于 `internal/dubiaspackage/builtin/shared_detector.bin` 固定版本头中唯一出现的该段冒号及数字。改动文件、换路径或命中其他规则仍会拦截。缺少复核文件时检查所有命中，复核文件格式或权限错误时停止检查。公共规则和文件名检查始终执行。
+
 ### 只读诊断当前工作树
 
 在**每个工作树根目录**、与提交相同的环境中运行 `python3 -I scripts/security_hooks.py`。它核对 Git 实际解析的钩子位置、配置来源与安装脚本格式，逐一检查 `pre-commit`（暂存内容）、`commit-msg`（提交说明）、`pre-push`（[直接推送 reg](issue-check.md#直接推送-reg)）、执行权限和扫描入口。启动钩子需要原始 `PATH` 能找到 Bash 和 Python 3，且 `HOME` 非空；仅扫描入口启动后才追加 `$HOME/.local/bin` 查找工具。不执行钩子、不改配置、不安装工具、不扫描工作区内容；仅在临时目录用合成样本验证公共规则，按扫描器原有要求校验已启用的私有规则。输出不含路径和规则原文。
