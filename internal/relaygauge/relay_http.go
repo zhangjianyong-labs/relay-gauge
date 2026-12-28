@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"relaygauge/internal/relayprotocol"
@@ -63,6 +64,7 @@ type relayService struct {
 	challenges       map[string]relayChallenge
 	syncJob          *relaySyncJob
 	syncInitErr      error
+	batchUnverified  atomic.Bool
 	syncLimit        int
 	stationLocks     sync.Map
 	history          relaySyncHistory
