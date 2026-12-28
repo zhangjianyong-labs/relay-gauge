@@ -1026,7 +1026,9 @@ func startTestStoreOnNode(t *testing.T, db *sql.DB, target databaseTarget, key [
 	}
 	defer measureTestPhase(t, "store_start")()
 	if err := s.start(t.Context(), target.Database); err != nil {
-		discardConnection(s.conn)
+		if s.conn != nil {
+			discardConnection(s.conn)
+		}
 		return nil, err
 	}
 	return s, nil

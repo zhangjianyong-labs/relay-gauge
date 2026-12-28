@@ -72,29 +72,32 @@ func (h *benchmarkHandler) stationEndpointAction(w http.ResponseWriter, r *http.
 }
 
 func (s *store) endpointSettings(ctx context.Context, id int64) (endpointSettings, error) {
-	var view endpointSettings
-	err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		view.Active, err = s.endpointsActive(ctx, tx)
-		if err != nil || !view.Active {
-			return err
+	c, err := s.currentConfig()
+	if err != nil || c.phase != "active" && c.phase != "frozen" {
+		return endpointSettings{}, err
+	}
+	view := endpointSettings{Active: true, Endpoints: append([]stationEndpoint{}, c.endpoints[id]...)}
+	conn := c.connections[id]
+	for i := range view.Endpoints {
+		e := &view.Endpoints[i]
+		e.Version = e.editVersion()
+		if e.ConnectionID != conn.ID || e.AccountID != conn.AccountID {
+			e.Authorized, e.Verified, e.Status = false, false, "conflict"
 		}
-		view.Endpoints, err = s.stationEndpoints(ctx, tx, id, false)
-		if err != nil {
-			return err
-		}
+	}
+	// Liveness and backup counts belong to the route selector. A selected
+	// target outside this generation cannot be shown as a usable endpoint.
+	err = s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		route, err := s.siteEgressNode(ctx, tx, id)
 		if err != nil && !errors.Is(err, relaytransport.ErrNoRoute) {
 			return err
 		}
 		view.Current, view.Blocked = route.endpointID, err != nil
-		conn, account, bindErr := s.endpointBinding(ctx, tx, id)
-		for i := range view.Endpoints {
-			e := &view.Endpoints[i]
-			e.Version = e.editVersion()
-			if bindErr != nil || e.ConnectionID != conn || e.AccountID != account {
-				e.Authorized, e.Verified, e.Status = false, false, "conflict"
-			}
+		index := slices.IndexFunc(view.Endpoints, func(e stationEndpoint) bool { return e.ID == view.Current })
+		if index < 0 {
+			view.Current, view.Blocked = 0, true
+		} else if e := view.Endpoints[index]; !e.Authorized || !e.Enabled || !e.Verified {
+			view.Blocked = true
 		}
 		view.Backups, err = s.egressBackupCount(ctx, tx, id)
 		return err

@@ -46,6 +46,10 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
 	if err := setup.initialize(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	setup.ctx = t.Context()
+	if err := setup.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	b := &readBenchmark{policy: policy, size: size, works: 40, config: preflightTestTarget(t, db)}
 	if size == 100000 {
 		b.works = 400
@@ -156,6 +160,10 @@ func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, f
 	s.allowPoolFallback = !b.policy.MainCompress && b.policy.BulkCompress != "off"
 	h := newHandler(s, false)
 	s.ctx, s.cancel = context.WithCancel(t.Context())
+	if err := s.syncConfig(t.Context()); err != nil {
+		discardConnection(s.conn)
+		t.Fatal(err)
+	}
 	return h, func() {
 		s.cancel()
 		if err := releaseLock(context.Background(), s.conn, instanceLockPrefix+s.instanceID); err != nil {

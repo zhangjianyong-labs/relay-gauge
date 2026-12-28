@@ -144,7 +144,7 @@ func (s *store) runPriceBatch(due, fill bool) (bool, error) {
 }
 
 func (s *store) finishPriceCheck(owner string, rates map[string]priceRate, fetchErr error) error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configPrices, func(ctx context.Context, tx *sql.Tx) error {
 		var now time.Time
 		var failures int
 		err := tx.QueryRowContext(ctx, `SELECT UTC_TIMESTAMP(6),attempt FROM official_price_sync_runs WHERE id=1 AND owner=? AND lease_until>UTC_TIMESTAMP(6) FOR UPDATE`, owner).Scan(&now, &failures)
@@ -198,7 +198,7 @@ func (s *store) finishPriceCheck(owner string, rates map[string]priceRate, fetch
 }
 
 func (s *store) changePrice(action, model, id string) error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configPrices, func(ctx context.Context, tx *sql.Tx) error {
 		var now time.Time
 		if err := tx.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(6) FROM official_price_sync_runs WHERE id=1 FOR UPDATE").Scan(&now); err != nil {
 			return err

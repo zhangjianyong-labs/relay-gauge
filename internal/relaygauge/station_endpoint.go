@@ -84,7 +84,11 @@ const endpointColumns = `id,connection_id,account_id,version,name,base_url,sourc
 func scanStationEndpoint(row interface{ Scan(...any) error }, stationID int64) (stationEndpoint, error) {
 	e := stationEndpoint{StationID: stationID}
 	var sources []byte
-	if err := row.Scan(&e.ID, &e.ConnectionID, &e.AccountID, &e.Version, &e.Name, &e.BaseURL, &sources, &e.Status, &e.Enabled, &e.Default, &e.Authorized, &e.Verified, &e.ProbeAllowed, &e.LegacyGeneration, &e.Compatibility); err != nil {
+	fields := []any{&e.ID, &e.ConnectionID, &e.AccountID, &e.Version, &e.Name, &e.BaseURL, &sources, &e.Status, &e.Enabled, &e.Default, &e.Authorized, &e.Verified, &e.ProbeAllowed, &e.LegacyGeneration, &e.Compatibility}
+	if stationID == 0 {
+		fields = append(fields, &e.StationID)
+	}
+	if err := row.Scan(fields...); err != nil {
 		return stationEndpoint{}, err
 	}
 	if err := json.Unmarshal(sources, &e.Sources); err != nil {

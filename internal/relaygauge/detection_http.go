@@ -20,6 +20,11 @@ func readDetectionTarget(w http.ResponseWriter, data map[string]json.RawMessage)
 }
 
 func (h *benchmarkHandler) saveDetectionDefaultModel(w http.ResponseWriter, data map[string]json.RawMessage) {
+	expected, valid := takeExpected(data)
+	if !valid {
+		writeError(w, 400, "分组原值无效。")
+		return
+	}
 	target, ok := readDetectionTarget(w, data)
 	if !ok {
 		return
@@ -28,7 +33,7 @@ func (h *benchmarkHandler) saveDetectionDefaultModel(w http.ResponseWriter, data
 		writeStoreResult(w, http.StatusOK, nil, errStoreUnavailable)
 		return
 	}
-	err := h.workspace.saveGroupDefaultGenerationModel(target)
+	_, err := h.workspace.editGroupModel(target, true, expected)
 	writeStoreResult(w, http.StatusOK, map[string]string{"default_generation_model": target.Model}, err)
 }
 

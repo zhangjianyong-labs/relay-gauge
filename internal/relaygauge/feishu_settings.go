@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -40,7 +41,13 @@ type feishuStatus struct {
 func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (feishuRobot, feishuStatus, error) {
 	var robot feishuRobot
 	var status feishuStatus
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	write := s.transaction
+	if data != nil {
+		write = func(action func(context.Context, *sql.Tx) error) error {
+			return s.configTransaction(context.Background(), configSettings, action)
+		}
+	}
+	err := write(func(ctx context.Context, tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `SELECT credentials,last_ms,last_result FROM feishu_robot WHERE id=1 FOR UPDATE`).Scan(&robot.sealed, &status.LastMS, &status.LastResult)
 		if err == nil {
 			payload, err := s.openRelayValue("feishu", nil, robot.sealed)
@@ -54,6 +61,14 @@ func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (fe
 			return err
 		}
 		if data == nil {
+			c, err := s.currentConfig()
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(robot.sealed, c.feishu.sealed) {
+				status = feishuStatus{}
+			}
+			robot = c.feishu
 			return nil
 		}
 		status = feishuStatus{}

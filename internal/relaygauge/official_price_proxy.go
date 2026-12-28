@@ -36,7 +36,7 @@ func (s *store) priceProxy(ctx context.Context, tx *sql.Tx) (priceProxyView, err
 // Save and optional manual claim commit together. No network I/O under the DB lock.
 func (s *store) configurePrices(binding *string, manual bool) error {
 	var check *priceCheck
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configNetwork, func(ctx context.Context, tx *sql.Tx) error {
 		if binding != nil {
 			if *binding == "" {
 				if manual {

@@ -201,6 +201,9 @@ func newTrafficWorkloadWithPools(t *testing.T, meters [2]*dbtraffic.Meter, polic
 	work.seed(db)
 	for _, handler := range work.nodes {
 		storage := handler.workspace
+		if err := storage.syncConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		storage.group.Add(1)
 		go storage.schedulePrices()
 	}

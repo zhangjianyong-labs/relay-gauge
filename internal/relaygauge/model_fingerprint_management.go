@@ -346,7 +346,7 @@ func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
 	if err := next.validate(); err != nil {
 		return err
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}

@@ -180,6 +180,7 @@ func TestProxyBindingsPersistPerNodeAndStationMySQL(t *testing.T) {
 	}
 
 	s = other
+	configClient(t, s)(syncURL, "{}", 200)
 	settings, err := s.workspaceSettings()
 	if err != nil || settings.ProxyURL != "" || settings.NodeName != "B local node" {
 		t.Fatalf("node B workspace settings = %+v, %v", settings, err)

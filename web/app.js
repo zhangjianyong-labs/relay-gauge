@@ -1024,7 +1024,11 @@ async function saveGenerationDefault(row) {
   showGenerationFeedback(row, "");
   renderGenerationControls(row);
   try {
-    const saved = await request("/api/detection/default-model", row.target);
+    const configured = row.configured;
+    const saved = await request("/api/detection/default-model", {
+      ...row.target, expected: configured.default_generation_model || "",
+    });
+    if (row.configured !== configured) return;
     row.configured.default_generation_model = saved.default_generation_model;
     row.selection = undefined;
     showGenerationFeedback(row, "已保存分组默认模型。");
@@ -2378,7 +2382,39 @@ function applyStationFilters() {
   byId("station-list-empty").hidden = visible > 0;
 }
 
+function renderNodeConfig(status) {
+  if (!status) return;
+  const time = new Date(status.last_sync).toLocaleString();
+  byId("config-sync-status").textContent = `当前节点：${status.node} · 上次成功同步：${time}`;
+  if (status.error) byId("config-sync-result").textContent = status.error;
+}
+
+byId("config-sync-open").addEventListener("click", () => {
+  byId("sidebar-profile").open = false;
+  byId("config-sync-dialog").showModal();
+});
+byId("config-sync-close").addEventListener("click", () => byId("config-sync-dialog").close());
+byId("config-sync").addEventListener("click", async () => {
+  const button = byId("config-sync");
+  if (button.disabled) return;
+  button.disabled = true;
+  const result = byId("config-sync-result");
+  result.textContent = "正在同步配置…";
+  try {
+    const data = await request("/api/workbench/sync-config", {});
+    renderNodeConfig(data.node_config);
+    result.textContent = "当前节点已同步。";
+    await loadState({ force: true });
+    refreshCodexRelayView?.(true);
+  } catch (error) {
+    result.textContent = `同步未确认：${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function renderState(data) {
+  renderNodeConfig(data.node_config);
   const initial = !hasLoaded;
   const changed = initial || JSON.stringify(stations) !== JSON.stringify(data.stations);
   hasLoaded = true;
@@ -2691,6 +2727,7 @@ async function showDefaultModel() {
   try {
     const result = await request("/api/model-settings");
     defaultModelInput.value = result.default_model;
+    defaultModelInput.defaultValue = result.default_model;
     defaultModelInput.disabled = saveDefaultModel.disabled = false;
     if (defaultModelDialog.open) defaultModelInput.focus();
   } catch (error) {
@@ -2705,7 +2742,7 @@ defaultModelForm.addEventListener("submit", async (event) => {
   saveDefaultModel.disabled = true;
   defaultModelStatus.hidden = true;
   try {
-    const result = await request("/api/model-settings", { default_model: defaultModelInput.value });
+    const result = await request("/api/model-settings", { default_model: defaultModelInput.value, expected: defaultModelInput.defaultValue });
     defaultModelDialog.close();
     showActionMessage(`全局默认模型已设为 ${result.default_model}。`);
   } catch (error) {

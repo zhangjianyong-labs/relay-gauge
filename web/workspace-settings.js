@@ -1166,7 +1166,6 @@
 
   refreshCodexRelayView = (stationsChanged) => {
     if (settings && (stationsChanged || (currentPage === "models" && qualitySettings)) && !reading && !writing) {
-      // The settings endpoint also checks the group's encrypted upstream key.
       void readRelaySettings();
     }
     if (settings && currentPage === "models" && !reading) renderRoutes();
@@ -1398,7 +1397,7 @@
     void runRelayAction(async () => {
       showKey();
       const version = keyViewVersion;
-      const result = await request(path, {});
+      const result = await request(path, path.endsWith("/issue") ? { expected: settings.key_id } : {});
       settings.key_id = result.key_id;
       settings.key_viewable = true;
       keyRevoked = false;
@@ -1412,13 +1411,13 @@
     else showKey();
   });
   issue.addEventListener("click", () => {
-    if (settings.key_id && !window.confirm("轮换后，旧 Key 会立即失效。继续轮换？")) return;
+    if (settings.key_id && !window.confirm("轮换仅在本节点立即生效。其他节点可能继续接受旧 Key，请逐节点同步。继续轮换？")) return;
     loadClientKey("/api/codex/key/issue");
   });
   revoke.addEventListener("click", () => {
-    if (!window.confirm("撤销后，两个入口都会拒绝使用此 Key 的新请求。继续撤销？")) return;
+    if (!window.confirm("撤销仅在本节点立即生效。其他节点的撤权延迟没有固定上限，请逐节点同步。继续撤销？")) return;
     void runRelayAction(async () => {
-      await request("/api/codex/key/revoke", {});
+      await request("/api/codex/key/revoke", { expected: settings.key_id });
       showKey();
       settings.key_id = "";
       settings.key_viewable = false;

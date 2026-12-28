@@ -74,20 +74,18 @@ func loadDetectionTimeoutSettings(ctx context.Context, tx *sql.Tx, nodeID string
 }
 
 func (s *store) loadDetectionTimeoutSettings() (detectionTimeoutSettings, error) {
-	var settings detectionTimeoutSettings
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		settings, err = loadDetectionTimeoutSettings(ctx, tx, s.nodeID)
-		return err
-	})
-	return settings, err
+	c, err := s.currentConfig()
+	if err != nil {
+		return detectionTimeoutSettings{}, err
+	}
+	return c.timeouts, nil
 }
 
 func (s *store) saveDetectionTimeoutSettings(settings detectionTimeoutSettings) (detectionTimeoutSettings, error) {
 	if err := validateDetectionTimeoutSettings(settings); err != nil {
 		return detectionTimeoutSettings{}, err
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO detection_timeout_settings
 			(node_id, total_timeout_ms, idle_timeout_ms) VALUES (?, ?, ?)
 			ON DUPLICATE KEY UPDATE total_timeout_ms = ?, idle_timeout_ms = ?`,

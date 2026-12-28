@@ -136,8 +136,8 @@ func TestCodexRouteReviewAndAvailabilityMySQL(t *testing.T) {
 	}
 	save("/api/codex/routes", model, second, http.StatusBadRequest, "专用 Key 不可用")
 	settings := requireCodexRoutes(t, s, map[string]int64{model: second})
-	if len(settings.Groups) != 1 || settings.Groups[0].ID != first {
-		t.Fatalf("group catalog with invalid credentials = %+v", settings.Groups)
+	if len(settings.Groups) != 2 {
+		t.Fatal("数据库损坏时不能部分替换本节点目录")
 	}
 	if _, err := s.responsesUpstream(key, model); !errors.Is(err, responses.ErrUnavailable) {
 		t.Fatalf("forwarding with an invalid group credential returned %v", err)
@@ -169,6 +169,7 @@ func TestResponsesLegacyGroupAfterRouteRemoval(t *testing.T) {
 	if err := s.bootstrapCodexRelay(dir); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if _, err := s.responsesUpstream(key, model); err != nil {
 		t.Fatal(err)
 	}

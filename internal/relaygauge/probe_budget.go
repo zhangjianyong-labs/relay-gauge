@@ -34,7 +34,13 @@ func (h *benchmarkHandler) probeBudget(w http.ResponseWriter, data map[string]js
 	}
 	s := h.workspace
 	var estimate routeprobe.Estimate
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	write := s.transaction
+	if in.Save {
+		write = func(action func(context.Context, *sql.Tx) error) error {
+			return s.configTransaction(context.Background(), configEgress, action)
+		}
+	}
+	err = write(func(ctx context.Context, tx *sql.Tx) error {
 		e, err := s.readEgress(ctx, tx, in.Station, in.Save)
 		if err != nil {
 			return err

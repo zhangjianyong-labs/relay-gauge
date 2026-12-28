@@ -74,6 +74,8 @@ func TestCodexKeyRevealMySQL(t *testing.T) {
 	if _, err := db.Exec("UPDATE codex_relay_settings SET key_digest = ? WHERE id = 1", legacy[:]); err != nil {
 		t.Fatal(err)
 	}
+	wantHidden()
+	configClient(t, s)(syncURL, "{}", 200)
 	if settings := requireCodexRoutes(t, s, nil); settings.KeyViewable || settings.KeyID != codexKeyID(legacy[:]) {
 		t.Fatal("legacy key should have an identifier but no reveal option")
 	}
@@ -153,6 +155,7 @@ func TestCodexModelRouteMigrationMySQL(t *testing.T) {
 			}
 			initial := map[string]int64{modelA: original, modelB: original}
 			for _, entry := range []*store{first, second} {
+				configClient(t, entry)(syncURL, "{}", 200)
 				settings := requireCodexRoutes(t, entry, initial)
 				if settings.GroupID != original || settings.KeyID == "" {
 					t.Fatalf("legacy compatibility metadata = group %d key %q", settings.GroupID, settings.KeyID)
@@ -177,6 +180,8 @@ func TestCodexModelRouteMigrationMySQL(t *testing.T) {
 			if err := first.bootstrapCodexRelay(dirB); err != nil {
 				t.Fatal(err)
 			}
+			requireCodexRoutes(t, first, initial)
+			configClient(t, first)(syncURL, "{}", 200)
 			requireCodexRoutes(t, first, map[string]int64{modelA: replacement, modelB: original})
 			upstream, err := first.responsesUpstream(clientKey, modelA)
 			if err != nil || upstream.BaseURL != "https://replacement.fixture.example/v1" {
@@ -204,6 +209,7 @@ func TestCodexModelRouteWritesAndAvailabilityMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, second)(syncURL, "{}", 200)
 	catalog, err := second.responsesUpstream(key, "")
 	if err != nil || catalog.Models == nil || len(catalog.Models) != 0 {
 		t.Fatalf("before routes: catalog = %v, error %v", catalog.Models, err)
@@ -228,7 +234,10 @@ func TestCodexModelRouteWritesAndAvailabilityMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	requireCodexRoutes(t, first, map[string]int64{modelA: groupA})
+	requireCodexRoutes(t, second, map[string]int64{modelB: groupB})
 	for _, entry := range []*store{first, second} {
+		configClient(t, entry)(syncURL, "{}", 200)
 		requireCodexRoutes(t, entry, map[string]int64{modelA: groupA, modelB: groupB})
 		catalog, err := entry.responsesUpstream(key, "")
 		if err != nil || !slices.Equal(catalog.Models, []string{modelB, modelA}) {
@@ -249,6 +258,7 @@ func TestCodexModelRouteWritesAndAvailabilityMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range []*store{first, second} {
+		configClient(t, entry)(syncURL, "{}", 200)
 		requireCodexRoutes(t, entry, map[string]int64{modelA: groupA, modelB: groupB})
 		catalog, err := entry.responsesUpstream(key, "")
 		if err != nil || !slices.Equal(catalog.Models, []string{modelB}) {
@@ -261,6 +271,7 @@ func TestCodexModelRouteWritesAndAvailabilityMySQL(t *testing.T) {
 	if err := second.revokeCodexKey(); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, first)(syncURL, "{}", 200)
 	if _, err := first.responsesUpstream(key, modelA); !errors.Is(err, responses.ErrUnauthorized) {
 		t.Fatalf("revoked key with unavailable route = %v", err)
 	}

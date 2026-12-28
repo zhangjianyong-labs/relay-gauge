@@ -91,6 +91,10 @@ func TestEndpointMigrationMySQL(t *testing.T) {
 	if view = call(activate, 200); view.Phase != "active" {
 		t.Fatal("activation not shared")
 	}
+	if err = peer.saveGroupModels(id, groupID, connections[0].BaseURL, "primary-secret", []string{"gpt-5.5"}); err != errConfigConflict {
+		t.Fatalf("未同步的目录保存应拒绝，得到 %v", err)
+	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	if err = peer.saveGroupModels(id, groupID, connections[0].BaseURL, "primary-secret", []string{"gpt-5.5"}); err != nil {
 		t.Fatal(err)
 	}

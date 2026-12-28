@@ -284,7 +284,7 @@ async function routePage({
         }
         case "/api/codex/key/issue": {
           assert.equal(options.method, "POST");
-          assert.deepEqual(JSON.parse(options.body), {});
+          assert.deepEqual(JSON.parse(options.body), { expected: keyID });
           issuedKeyCount += 1;
           keyID = `fixture-key-id-${issuedKeyCount}`;
           return Response.json({ key_id: keyID, client_key: `fixture-client-key-${issuedKeyCount}` });
@@ -297,7 +297,7 @@ async function routePage({
         }
         case "/api/codex/key/revoke": {
           assert.equal(options.method, "POST");
-          assert.deepEqual(JSON.parse(options.body), {});
+          assert.deepEqual(JSON.parse(options.body), { expected: keyID });
           keyID = "";
           return Response.json({ ok: true });
         }

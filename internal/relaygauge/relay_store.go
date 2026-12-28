@@ -498,7 +498,7 @@ func (s *store) updateRelaySession(parent context.Context, id, revision int64, s
 }
 
 func (s *store) disconnectRelayConnection(parent context.Context, id int64) error {
-	return s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+	return s.configTransaction(parent, configStations, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE relay_connections SET session_ciphertext = NULL, revision = revision + 1 WHERE id = ?`, id)
 		if err != nil {
 			return err

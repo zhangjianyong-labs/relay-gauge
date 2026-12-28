@@ -293,12 +293,18 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 	}
 	if in.Action == "prepare" {
 		for _, plan := range plans {
-			if err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error { return s.prepareEndpoints(ctx, tx, plan) }); err != nil {
+			if err := s.configTransaction(ctx, configStations, func(ctx context.Context, tx *sql.Tx) error { return s.prepareEndpoints(ctx, tx, plan) }); err != nil {
 				return report, err
 			}
 		}
 	}
-	err = s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	write := s.relayStationTransaction
+	if in.Action == "prepare" || in.Action == "activate" {
+		write = func(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
+			return s.configTransaction(ctx, configStations|configEgress, f)
+		}
+	}
+	err = write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var phase string
 		var baseline []byte
 		q := "SELECT phase,baseline FROM endpoint_migration WHERE id=1"

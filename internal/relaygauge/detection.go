@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
+	"maps"
 	"time"
 )
 
@@ -44,28 +44,8 @@ func (s *store) startDetectionRun(target detectionTarget) ([]int64, error) {
 }
 
 func (s *store) saveGroupDefaultGenerationModel(target detectionTarget) error {
-	if err := validateGPTModel(target.Model); err != nil {
-		return err
-	}
-	return s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
-		var groupID int64
-		var unavailable bool
-		err := tx.QueryRowContext(ctx, `SELECT g.id, COALESCE(b.unavailable, 0) FROM station_groups g
-			LEFT JOIN relay_group_bindings b ON b.group_id = g.id
-			WHERE g.id = ? AND g.station_id = ? AND g.active = 1 FOR UPDATE`, target.GroupID, target.StationID).Scan(&groupID, &unavailable)
-		if errors.Is(err, sql.ErrNoRows) {
-			return validationError("指定分组不存在或已停用。")
-		}
-		if err != nil {
-			return err
-		}
-		if unavailable {
-			return errRelayGroupUnavailable
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO station_group_generation_settings (group_id, default_model)
-			VALUES (?, ?) ON DUPLICATE KEY UPDATE default_model = ?`, groupID, target.Model, target.Model)
-		return err
-	})
+	_, err := s.editGroupModel(target, true, nil)
+	return err
 }
 
 func validJudgment(judgment string) bool {
@@ -76,7 +56,7 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 	if !validJudgment(judgment) {
 		return validationError("请选择过关或不过关。")
 	}
-	err := s.workbenchWrite(context.Background(), reviewsChanged, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
@@ -92,7 +72,23 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 			ON DUPLICATE KEY UPDATE judgment = ?`, runID, judgment, judgment); err != nil {
 			return err
 		}
-		return reviewPelicanRecovery(ctx, tx, target, runID, judgment)
+		if err := reviewPelicanRecovery(ctx, tx, target, runID, judgment); err != nil {
+			return err
+		}
+		// Publish only the effective verdict of this target. Reviewing an older
+		// work must not import a newer verdict from another node.
+		conclusions, err := loadDetectionConclusions(ctx, tx, target, false)
+		if err != nil {
+			return err
+		}
+		for _, v := range conclusions {
+			if v.JudgedRunID != nil && *v.JudgedRunID == runID {
+				next.judgments = maps.Clone(next.judgments)
+				next.judgments[target] = v
+			}
+		}
+		_, err = tx.ExecContext(ctx, reviewsChanged)
+		return err
 	})
 	if err == nil {
 		signalBackground(s.autoWake)

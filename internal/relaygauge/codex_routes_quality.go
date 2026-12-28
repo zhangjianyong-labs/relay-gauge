@@ -374,12 +374,15 @@ func (h *benchmarkHandler) codexQuality(w http.ResponseWriter, request *http.Req
 		writeError(w, http.StatusMethodNotAllowed, "请求方法不受支持。")
 		return
 	}
-	err := h.workspace.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if request.Method == http.MethodGet {
-			var err error
-			settings, err = readCodexQuality(ctx, tx)
-			return err
+	if request.Method == http.MethodGet {
+		c, err := h.workspace.currentConfig()
+		if err == nil {
+			settings = c.quality
 		}
+		writeStoreResult(w, http.StatusOK, settings, err)
+		return
+	}
+	err := h.workspace.configTransaction(context.Background(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
 		// Serialize policy changes and re-evaluate the preview at save time. A
 		// stale preview must not silently authorize a different set of pauses.
 		var current codexQualitySettings

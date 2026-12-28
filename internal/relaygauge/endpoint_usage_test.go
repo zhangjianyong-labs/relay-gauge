@@ -48,7 +48,7 @@ func TestEndpointDetectionHistoryMySQL(t *testing.T) {
 
 // Seed an already selected pair without scheduling network probes.
 func selectUsageEndpoint(s *store, station int64, base string) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.configTransaction(context.Background(), configStations|configEgress, func(ctx context.Context, tx *sql.Tx) error {
 		e, err := s.readEgress(ctx, tx, station, true)
 		if err != nil {
 			return err

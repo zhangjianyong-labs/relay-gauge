@@ -147,6 +147,7 @@ type runTask struct {
 }
 
 type store struct {
+	config            configPublisher
 	endpointTasks     endpointTaskSet
 	workbench         workbenchMonitor
 	leaseConnectionID int64
@@ -336,6 +337,10 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 		s.close()
 		return err
 	}
+	if err := s.syncConfig(ctx); err != nil {
+		s.close()
+		return err
+	}
 	if err := releaseLock(ctx, s.conn, initializationLock); err != nil {
 		s.close()
 		return err
@@ -361,6 +366,7 @@ func (s *store) initialize(ctx context.Context) error {
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{
+		`CREATE TABLE IF NOT EXISTS config_commit (id TINYINT PRIMARY KEY, stamp BINARY(16) NOT NULL) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS workbench_versions (
  id TINYINT NOT NULL PRIMARY KEY, config BIGINT NOT NULL DEFAULT 0,
  works BIGINT NOT NULL DEFAULT 0, reviews BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB`,

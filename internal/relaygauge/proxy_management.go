@@ -217,7 +217,7 @@ func (s *store) createProxySubscription(ctx context.Context, input proxySubscrip
 	s.proxyRefreshMu.Lock()
 	defer s.proxyRefreshMu.Unlock()
 	var id int64
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.configTransaction(context.Background(), configNetwork, func(ctx context.Context, tx *sql.Tx) error {
 		if err := allowEndpointWrites(ctx, tx); err != nil {
 			return err
 		}
@@ -373,7 +373,7 @@ func (s *store) scheduleProxySubscriptions() {
 }
 
 func (s *store) proxyPoolChange(change func(context.Context, *sql.Tx) error) error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configNetwork, func(ctx context.Context, tx *sql.Tx) error {
 		if err := allowEndpointWrites(ctx, tx); err != nil {
 			return err
 		}
@@ -466,7 +466,7 @@ func (s *store) recordProxyRefreshFailure(subscriptionID int64) error {
 }
 
 func (s *store) recordProxyRefreshFailureWithMessage(subscriptionID int64, message string) error {
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(context.Background(), configNetwork, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE proxy_subscriptions SET status = 'error', last_refresh_at = UTC_TIMESTAMP(3), last_error = ? WHERE id = ? AND node_id = ?`, message, subscriptionID, s.nodeID)
 		return err
 	}); err != nil {
@@ -717,7 +717,7 @@ func (s *store) updateProxySubscription(parent context.Context, id int64, input 
 	}
 	s.proxyRefreshMu.Lock()
 	defer s.proxyRefreshMu.Unlock()
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(context.Background(), configNetwork, func(ctx context.Context, tx *sql.Tx) error {
 		if err := allowEndpointWrites(ctx, tx); err != nil {
 			return err
 		}

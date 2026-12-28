@@ -39,6 +39,10 @@ func probeCostStores(t *testing.T) (*store, *store, *dbtraffic.Meter) {
 	if err := fixture.initialize(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	fixture.ctx = t.Context()
+	if err := fixture.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	cfg := preflightTestTarget(t, db)
 	cfg.meter = new(dbtraffic.Meter)
 	pool, err := cfg.openPool(false, true)

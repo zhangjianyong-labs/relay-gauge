@@ -37,20 +37,17 @@ func (sub notificationSubscription) deliveryEvent(item notification) string {
 }
 
 func (s *store) notificationSubscription(channel string) (notificationSubscription, error) {
-	var sub notificationSubscription
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var events []byte
-		err := tx.QueryRowContext(ctx, `SELECT enabled,events_json FROM notification_subscriptions WHERE channel=?`, channel).Scan(&sub.Enabled, &events)
-		if err == sql.ErrNoRows {
-			sub.Events = slices.Clone(defaultNotificationEvents)
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return json.Unmarshal(events, &sub.Events)
-	})
-	return sub, err
+	c, err := s.currentConfig()
+	if err != nil {
+		return notificationSubscription{}, err
+	}
+	sub, ok := c.notifications[channel]
+	if !ok {
+		sub.Events = slices.Clone(defaultNotificationEvents)
+	} else {
+		sub.Events = slices.Clone(sub.Events)
+	}
+	return sub, nil
 }
 
 func (s *store) saveNotificationSubscription(channel string, sub notificationSubscription) error {
@@ -68,7 +65,7 @@ func (s *store) saveNotificationSubscription(channel string, sub notificationSub
 	if err != nil {
 		return err
 	}
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.configTransaction(context.Background(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
 		if channel == "feishu" {
 			if err := prepareFeishuSubscription(ctx, tx, sub.Enabled); err != nil {
 				return err

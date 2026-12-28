@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -246,60 +247,40 @@ func (s *store) importLegacyCodexRelay(ctx context.Context, tx *sql.Tx, dir stri
 
 func (s *store) codexRelaySettings() (codexRelaySettings, error) {
 	settings := codexRelaySettings{Groups: []codexRelayGroup{}}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var groupID sql.NullInt64
-		var digest, routes []byte
-		err := tx.QueryRowContext(ctx, `SELECT s.group_id, s.key_digest, r.routes_json, k.ciphertext IS NOT NULL
-			FROM codex_relay_settings s LEFT JOIN codex_model_routes r ON r.id = s.id `+codexSecretJoin+" WHERE s.id = 1").
-			Scan(&groupID, &digest, &routes, &settings.KeyViewable)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+	c, err := s.currentConfig()
+	if err != nil {
+		return settings, err
+	}
+	settings.GroupID, settings.KeyID, settings.KeyViewable = c.groupID, codexKeyID(c.digest), c.clientSecret != nil
+	settings.Routes = make(map[string]int64, len(c.channels))
+	settings.RouteChannels = make(map[string][]int64, len(c.channels))
+	for model, ids := range c.channels {
+		if len(ids) > 0 {
+			settings.Routes[model] = ids[0]
 		}
-		settings.GroupID = groupID.Int64
-		settings.KeyID = codexKeyID(digest)
-		channels, channelErr := loadCodexRouteChannels(ctx, tx, routes)
-		if channelErr != nil {
-			return channelErr
-		}
-		settings.RouteChannels = channels
-		settings.Routes = make(map[string]int64, len(channels))
-		for model, list := range channels {
-			if len(list) > 0 {
-				settings.Routes[model] = list[0]
+		settings.RouteChannels[model] = slices.Clone(ids)
+	}
+	for _, id := range slices.Sorted(maps.Keys(c.stations)) {
+		st := c.stations[id]
+		for _, g := range st.Groups {
+			if g.CodexRoutable {
+				settings.Groups = append(settings.Groups, codexRelayGroup{StationID: id, ID: g.ID, Station: st.Name, Name: g.Name, Models: slices.Clone(g.Models)})
 			}
 		}
-		rows, err := tx.QueryContext(ctx, "SELECT g.id, s.id, s.name, g.name, m.models_json, k.ciphertext "+codexGroupSourceSQL+codexGroupOrderSQL)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var group codexRelayGroup
-			var cached, sealed []byte
-			if err := rows.Scan(&group.ID, &group.StationID, &group.Station, &group.Name, &cached, &sealed); err != nil {
-				return err
-			}
-			if _, err := s.decryptGroupKey(group.ID, sealed); err != nil {
-				continue
-			}
-			group.Models, err = codexGroupModels(cached)
-			if err != nil {
-				return err
-			}
-			settings.Groups = append(settings.Groups, group)
-		}
-		return rows.Err()
-	})
-	return settings, err
+	}
+	slices.SortStableFunc(settings.Groups, func(a, b codexRelayGroup) int { return cmp.Compare(a.Station, b.Station) })
+	return settings, nil
 }
 
 // Route selection checks the same station, group and exact model as the ranking filter.
 // Existing routes and legacy imports deliberately do not depend on a review.
 func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int64, model string) ([]string, error) {
 	var cached, sealed []byte
+	var base, remote, remoteKey string
+	var conn int64
 	scope := detectionTarget{GroupID: groupID, Model: model}
-	err := tx.QueryRowContext(ctx, "SELECT s.id, m.models_json, k.ciphertext "+codexGroupSourceSQL+" AND g.id = ?", groupID).
-		Scan(&scope.StationID, &cached, &sealed)
+	err := tx.QueryRowContext(ctx, "SELECT s.id, m.models_json, k.ciphertext,s.base_url,b.connection_id,b.remote_id,b.remote_key_id "+codexGroupSourceSQL+" AND g.id = ?", groupID).
+		Scan(&scope.StationID, &cached, &sealed, &base, &conn, &remote, &remoteKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, validationError("请选择可用的已导入中转分组。")
 	}
@@ -312,6 +293,16 @@ func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int
 	models, err := codexGroupModels(cached)
 	if err != nil {
 		return nil, err
+	}
+	local, err := s.currentConfig()
+	if err != nil {
+		return nil, err
+	}
+	g := local.groups[groupID]
+	if !g.active || !g.CodexRoutable || g.stationID != scope.StationID || local.stations[scope.StationID].BaseURL != base ||
+		!slices.Equal(g.Models, models) || g.credential != credentialVersion(sealed) || g.connectionID != conn ||
+		g.remoteID != remote || g.remoteKeyID != remoteKey {
+		return nil, errConfigConflict
 	}
 	if model != "" {
 		if !slices.Contains(models, model) {
@@ -340,7 +331,10 @@ func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int
 }
 
 func (s *store) saveCodexRelayGroup(groupID int64) error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.editConfig(context.Background(), configRoutes, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if local.groupID != db.groupID || !maps.EqualFunc(local.channels, db.channels, slices.Equal[[]int64]) {
+			return errConfigConflict
+		}
 		if _, err := lockCodexModelRoutes(ctx, tx); err != nil {
 			return err
 		}
@@ -388,7 +382,10 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 		}
 		seen[groupID] = true
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.editConfig(context.Background(), configRoutes, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if !slices.Equal(local.channels[model], db.channels[model]) {
+			return errConfigConflict
+		}
 		data, err := lockCodexModelRoutes(ctx, tx)
 		if err != nil {
 			return err
@@ -459,6 +456,13 @@ func (s *store) revealCodexKey() (string, string, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
 	}
+	c, err := s.currentConfig()
+	if err != nil {
+		return "", "", err
+	}
+	if !slices.Equal(c.digest, digest) || !slices.Equal(c.clientSecret, sealed) {
+		return "", "", errConfigConflict
+	}
 	if len(digest) == 0 {
 		return "", "", validationError("当前没有有效的客户端 Key。")
 	}
@@ -473,13 +477,20 @@ func (s *store) revealCodexKey() (string, string, error) {
 }
 
 func (s *store) issueCodexKey() (string, string, error) {
+	return s.issueCodexKeyIf(nil)
+}
+
+func (s *store) issueCodexKeyIf(expected *string) (string, string, error) {
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return "", "", err
 	}
 	key := fmt.Sprintf("mc_%x", secret[:])
 	digest := sha256.Sum256([]byte(key))
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.editConfig(context.Background(), configRoutes, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if !slices.Equal(local.digest, db.digest) || expected != nil && *expected != codexKeyID(local.digest) {
+			return errConfigConflict
+		}
 		_, err := tx.ExecContext(ctx, "INSERT INTO codex_relay_settings (id, key_digest) VALUES (1, ?) ON DUPLICATE KEY UPDATE key_digest = ?", digest[:], digest[:])
 		if err != nil {
 			return err
@@ -490,7 +501,14 @@ func (s *store) issueCodexKey() (string, string, error) {
 }
 
 func (s *store) revokeCodexKey() error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.revokeCodexKeyIf(nil)
+}
+
+func (s *store) revokeCodexKeyIf(expected *string) error {
+	return s.editConfig(context.Background(), configRoutes, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if !slices.Equal(local.digest, db.digest) || expected != nil && *expected != codexKeyID(local.digest) {
+			return errConfigConflict
+		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO codex_relay_settings (id) VALUES (1) ON DUPLICATE KEY UPDATE key_digest = NULL"); err != nil {
 			return err
 		}

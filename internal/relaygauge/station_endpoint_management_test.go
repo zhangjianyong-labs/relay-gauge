@@ -16,6 +16,7 @@ func TestEndpointRenameSnapshotMySQL(t *testing.T) {
 	station := recoveryRelay(t, owner, "https://rename.example/v1", "rename", "gpt-5").StationID
 	activateTestEndpoints(t, owner)
 	peer.endpointCheck = owner.endpointCheck
+	configClient(t, peer)(syncURL, "{}", 200)
 	call := endpointAdmin(t, peer, station)
 	before := call("list", nil, 200).Endpoints[0]
 	var frozen egressSnapshot
@@ -31,6 +32,9 @@ func TestEndpointRenameSnapshotMySQL(t *testing.T) {
 		call("rename", map[string]any{"id": e.ID, "version": e.Version, "name": name}, want)
 	}
 	rename(before, "新名称", 200)
+	if got := endpointAdmin(t, owner, station)("list", nil, 200).Endpoints[0].Name; got != before.Name {
+		t.Fatal("未同步时管理页采用了其他节点的改名")
+	}
 	after := call("list", nil, 200).Endpoints[0]
 	if after.Name != "新名称" || after.Version == before.Version {
 		t.Fatal("改名未更新管理版本")
@@ -70,7 +74,9 @@ func TestEndpointManagementWakeMySQL(t *testing.T) {
 	defer conn.Close()
 	s := &store{conn: conn, cipher: owner.cipher, nodeID: owner.nodeID, endpointCheck: owner.endpointCheck,
 		schedulerWake: make(chan struct{}, 1), autoWake: make(chan struct{}, 1)}
+	s.config.current.Store(owner.config.current.Load())
 	call := endpointAdmin(t, s, station)
+	s.ctx = owner.ctx
 	check := func(action string, want bool) {
 		t.Helper()
 		for _, ch := range []chan struct{}{s.schedulerWake, s.autoWake} {

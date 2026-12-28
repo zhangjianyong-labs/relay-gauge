@@ -84,7 +84,10 @@ func (s *store) deleteResponsesRoute(model string) error {
 	if err := validateGPTModel(model); err != nil {
 		return err
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err := s.editConfig(context.Background(), configRoutes, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if !slices.Equal(local.channels[model], db.channels[model]) {
+			return errConfigConflict
+		}
 		data, err := lockCodexModelRoutes(ctx, tx)
 		if err != nil || data == nil {
 			return err

@@ -213,6 +213,7 @@ func seedQuoteConnection(t *testing.T, store *store, db *sql.DB) relayConnection
 	if _, err := db.Exec(`INSERT INTO station_group_secrets (group_id, ciphertext) VALUES (?, ?)`, groupID, sealed); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	connection := relayConnection{ID: connectionID, StationID: stationID, Provider: provider, PanelURL: panelURL, BaseURL: baseURL, AccountID: accountID}
 	return connection
 }

@@ -246,6 +246,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	defer ranking.Close()
 	reader := &store{db: pool, rankingDB: ranking, ctx: s.ctx, target: s.target, cipher: s.cipher, nodeID: s.nodeID, instanceID: s.instanceID, leaseConnectionID: s.leaseConnectionID}
+	reader.config.current.Store(s.config.current.Load())
 	measured := newHandler(nil, false)
 	measured.workspace = reader
 	session := &http.Cookie{Name: sessionCookie, Value: measured.createSession()}
@@ -456,7 +457,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 
 	// The identity SELECT itself starts an implicit transaction on these
 	// sessions. The reader must still be able to start its own snapshot.
-	for _, endpoint := range []string{"/api/workbench/config", path, "/api/workbench/review?id=7"} {
+	for _, endpoint := range []string{path, "/api/workbench/review?id=7"} {
 		disableAutocommit()
 		resp := callWeb(measured, httptest.NewRequest(http.MethodGet, endpoint, nil), session)
 		if resp.Code != 200 || pool.Stats().OpenConnections != 0 {
@@ -473,7 +474,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	defer offline.Close()
 	reader.rankingDB, reader.selectiveReads, reader.allowPoolFallback = offline, true, true
-	for _, endpoint := range []string{summaryPath, "/api/workbench/filter", "/api/workbench/config"} {
+	for _, endpoint := range []string{summaryPath, "/api/workbench/filter"} {
 		reader.fallbackUntil.Store(0)
 		disableAutocommit()
 		var original []byte
@@ -529,6 +530,12 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		}
 		sample := b.config.meter.Drain()
 		t.Logf("%s: SQL=%d sent=%d received=%d", scene, sample.Total.SQL, sample.Total.Sent, sample.Total.Received)
+		if scene == "config" {
+			if sample.Total.SQL != 0 || sample.Total.Sent+sample.Total.Received != 0 {
+				t.Error("已发布配置不应访问数据库")
+			}
+			return resp.Body.Bytes()
+		}
 		multi := scene == "works"
 		transaction := multi || fallback
 		if !transaction && sample.Total.SQL != 2 {
@@ -628,7 +635,7 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 	exec(`INSERT INTO relay_connections(id,station_id,identity_hash,name,provider,panel_url,base_url,account_id)
  VALUES(1,1,REPEAT('x',32),'演示','newapi','https://panel.example/login','https://api.example','demo')`)
 	exec(`INSERT INTO station_generation_settings VALUES(1,'https://generate.example')`)
-	exec(`INSERT INTO proxy_nodes(id,node_id,name,type,server,port) VALUES('local',?,'本节点','http','proxy.example',80)`, s.nodeID)
+	exec(`INSERT INTO proxy_nodes(id,node_id,name,type,server,port,source_type,proxy_url) VALUES('local',?,'本节点','http','proxy.example',80,'external','http://proxy.example')`, s.nodeID)
 	exec(`INSERT INTO station_egress_settings(node_id,station_id,mode,current_proxy_node_id,blocked,config_version,sequence_no,due_at,fingerprint,snapshot)
  VALUES(?,1,'fixed','local',0,1,0,0,'','{}'),('other',1,'direct',NULL,0,1,0,0,'','{}')`, s.nodeID)
 	exec(`INSERT INTO station_groups(id,station_id,position,name,model,multiplier,active) VALUES
@@ -638,7 +645,13 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 	exec(`INSERT INTO station_group_generation_settings VALUES(2,'GPT-5.1')`)
 	exec(`INSERT INTO relay_group_bindings(group_id,connection_id,remote_id,remote_key_id,stable_id,unavailable)
  VALUES(1,1,'a','a',1,1),(2,1,'b','b',1,0),(3,1,'c','c',1,0)`)
-	exec(`INSERT INTO station_group_secrets VALUES (1,'synthetic'),(2,'synthetic'),(3,'synthetic')`)
+	for id := int64(1); id <= 3; id++ {
+		sealed, err := s.encryptGroupKey(id, "synthetic")
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec("INSERT INTO station_group_secrets VALUES (?,?)", id, sealed)
+	}
 	exec(`UPDATE workbench_versions SET config=42 WHERE id=1`)
 	want := []stationView{
 		{ID: 1, Name: "导入", BaseURL: "https://api.example", Model: "gpt-5.1", Imported: true, OfficialURL: "https://panel.example",
@@ -650,18 +663,20 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 			}},
 		{ID: 2, Name: "空站", BaseURL: "https://empty.example", Model: "gpt-5", EgressMode: "direct", Groups: []groupView{}},
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	config := get(path, 200)
-	if config.Config == nil || *config.Config != 42 || !reflect.DeepEqual(config.Stations, want) {
+	if config.Config == nil || *config.Config != 1 || !reflect.DeepEqual(config.Stations, want) {
 		t.Fatal("configuration changed station metadata, group order or model eligibility")
 	}
 	exec(`UPDATE station_group_models SET models_json='["other"]' WHERE group_id=2`)
+	configClient(t, s)(syncURL, "{}", 200)
 	want[0].Groups[0].Models = []string{}
 	want[0].Groups[0].CodexRoutable = false
 	if !reflect.DeepEqual(get(path, 200).Stations, want) {
 		t.Fatal("a bound group without a supported model must not be routable")
 	}
 	exec(`DELETE FROM workbench_versions WHERE id=1`)
-	get(path, 503)
+	get(path, 200)
 	if legacy := get("/api/state", 200); !reflect.DeepEqual(legacy.Stations, want) {
 		t.Fatal("legacy state must retain the full catalog without a version row")
 	}

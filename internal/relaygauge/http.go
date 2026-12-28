@@ -47,11 +47,11 @@ const (
 type httpStore interface {
 	state() (any, error)
 	loadDefaultGPTModel() (string, error)
-	saveDefaultGPTModel(string) (string, error)
+	saveDefaultGPTModel(string, *string) (string, error)
 	loadDetectionTimeoutSettings() (detectionTimeoutSettings, error)
 	saveDetectionTimeoutSettings(detectionTimeoutSettings) (detectionTimeoutSettings, error)
 	saveStationGenerationURL(int64, string) (string, error)
-	saveGroupGPTModel(int64, int64, string) (groupView, error)
+	saveGroupGPTModel(int64, int64, string, *string) (groupView, error)
 	refreshGroupModels(context.Context, modelsRequest) ([]string, error)
 	startRuns([]int64) ([]int64, error)
 	startGroupRuns([]RunTarget) ([]int64, error)
@@ -452,6 +452,19 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// Form submissions may carry the original value the page displayed.
+// Legacy clients still get the node-versus-database comparison.
+func takeExpected(data map[string]json.RawMessage) (*string, bool) {
+	raw, ok := data["expected"]
+	if !ok {
+		return nil, true
+	}
+	delete(data, "expected")
+	var value *string
+	err := json.Unmarshal(raw, &value)
+	return value, err == nil && value != nil
+}
+
 func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
 	token := sessionToken(r)
@@ -470,6 +483,23 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ok := readRequestJSON(w, r, requestLimit)
 	if !ok {
+		return
+	}
+	if path == "/api/workbench/sync-config" {
+		if h.workspace == nil {
+			writeStoreResult(w, 200, nil, errStoreUnavailable)
+			return
+		}
+		if len(data) != 0 {
+			writeError(w, 400, "同步配置不接受参数。")
+			return
+		}
+		if err := h.workspace.syncConfig(r.Context()); err != nil {
+			writeError(w, 503, err.Error())
+			return
+		}
+		result, err := h.workspace.configView()
+		writeStoreResult(w, 200, result, err)
 		return
 	}
 	if path == "/api/notifications/feishu" || path == "/api/notifications/feishu/test" {
@@ -675,11 +705,12 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case "/api/model-settings":
 		var model string
-		if len(data) != 1 || json.Unmarshal(data["default_model"], &model) != nil {
+		expected, ok := takeExpected(data)
+		if !ok || len(data) != 1 || json.Unmarshal(data["default_model"], &model) != nil {
 			writeError(w, http.StatusBadRequest, "默认模型设置无效。")
 			return
 		}
-		model, err := h.store.saveDefaultGPTModel(model)
+		model, err := h.store.saveDefaultGPTModel(model, expected)
 		writeStoreResult(w, http.StatusOK, map[string]string{"default_model": model}, err)
 	case "/api/detection-timeout-settings":
 		var input detectionTimeoutSettingsView
@@ -878,16 +909,17 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		saved, err := h.store.saveStationGenerationURL(stationID, *baseURL)
 		writeStoreResult(w, http.StatusOK, map[string]string{"generation_base_url": saved}, err)
 	case "/api/group-model":
+		expected, valid := takeExpected(data)
 		var input struct {
 			StationID int64  `json:"station_id"`
 			GroupID   int64  `json:"group_id"`
 			Model     string `json:"model"`
 		}
-		if body, err := json.Marshal(data); err != nil || len(data) != 3 || json.Unmarshal(body, &input) != nil {
+		if body, err := json.Marshal(data); !valid || err != nil || len(data) != 3 || json.Unmarshal(body, &input) != nil {
 			writeError(w, http.StatusBadRequest, "分组模型设置无效。")
 			return
 		}
-		group, err := h.store.saveGroupGPTModel(input.StationID, input.GroupID, input.Model)
+		group, err := h.store.saveGroupGPTModel(input.StationID, input.GroupID, input.Model, expected)
 		writeStoreResult(w, http.StatusOK, group, err)
 	case "/api/models":
 		h.models(w, r, data)
@@ -1292,6 +1324,10 @@ func writeStoreResult(w http.ResponseWriter, status int, data any, err error) {
 		writeJSON(w, status, data)
 	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
 		writeError(w, 503, err.Error())
+	case errors.Is(err, errConfigConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, errConfigPending):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, errHistoryChanged):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "history_changed"})
 	case errors.Is(err, errGroupRunActive):

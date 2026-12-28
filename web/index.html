@@ -89,6 +89,7 @@
         <details class="topbar-admin admin-menu" id="sidebar-profile">
           <summary id="sidebar-admin-toggle" aria-label="管理员菜单"><span class="avatar" aria-hidden="true">管</span><span class="admin-name">管理员</span><span class="admin-chevron" aria-hidden="true">⌄</span></summary>
           <div class="admin-actions">
+            <button class="button button-quiet button-small" id="config-sync-open" type="button" aria-haspopup="dialog">同步配置</button>
             <button class="button button-quiet button-small" id="workspace-password-open" type="button" aria-haspopup="dialog">修改访问密码</button>
             <button class="button button-quiet button-small" id="logout" type="button">退出登录</button>
           </div>
@@ -641,6 +642,18 @@
       </div>
       <p class="action-message" id="feishu-message" role="status"></p>
     </form>
+  </dialog>
+
+  <dialog class="modal" id="config-sync-dialog" aria-labelledby="config-sync-title">
+    <div class="modal-header">
+      <h2 id="config-sync-title">同步配置</h2>
+      <button class="button button-quiet button-small" type="button" id="config-sync-close">关闭</button>
+    </div>
+    <p id="config-sync-status">尚未读取节点配置</p>
+    <p>保存仅在当前节点立即生效。刷新历史不会同步配置。</p>
+    <p><strong>其他节点的撤权延迟没有固定上限。</strong>未同步的节点可能继续接受已撤销的 Key，或向旧端点发送业务内容和旧凭据。紧急撤权、换密或停用端点时，请逐节点确认同步成功或重启成功。</p>
+    <p id="config-sync-result" role="status"></p>
+    <button class="button button-primary" id="config-sync" type="button">同步到当前节点</button>
   </dialog>
 
   <dialog class="modal" id="workspace-password-dialog" aria-labelledby="workspace-password-title">

@@ -252,7 +252,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
       return {group_id, judgment: success.find(w => w.judgment)?.judgment, pending: !success[0]?.judgment};
     });
     switch (pathname) {
-      case "/api/workbench/config": return Response.json({stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", config: JSON.stringify(groups)});
+      case "/api/workbench/sync-config":
+      case "/api/workbench/config": return Response.json({node_config:{node:"测试节点",last_sync:"2026-01-01T00:00:00Z"},stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", config: JSON.stringify(groups)});
       case "/api/workbench/changes": {
         const read = nextRead;
         nextRead = undefined;
@@ -1110,7 +1111,7 @@ test("only saving changes the selected group default", async () => {
   page.selectModel(group, manual);
   row.saveDefault.click();
   await settle();
-  assert.deepEqual(page.defaultSaves, [{ station_id: station.id, group_id: primary.id, model: manual }]);
+  assert.deepEqual(page.defaultSaves, [{ station_id: station.id, group_id: primary.id, model: manual, expected: "" }]);
   assert.equal(row.model.value, manual);
   assert.equal(otherRow.model.value, secondary.model);
   assert.equal(row.defaultNote.hidden, false);
@@ -4475,4 +4476,17 @@ for (const event of ["fingerprint_fallback", "fingerprint_grant_expired"]) test(
   await settle();
   assert.equal(node("single-preview").src, "/api/runs/8/preview");
   assert.equal(requests.some(path => path.includes("before_id=9")), false);
+});
+
+test("同步配置仅由管理员显式触发，并提示逐节点撤权", async () => {
+  const page = await generationPage([], [primary]);
+  const get = id => page.document.getElementById(id);
+  assert.equal(page.requests.includes("/api/workbench/sync-config"), false);
+  get("config-sync-open").click();
+  assert.match(get("config-sync-status").textContent, /测试节点.*上次成功/);
+  assert.match(indexSource, /撤权延迟没有固定上限/);
+  get("config-sync").click();
+  await settle();
+  assert.equal(page.requests.filter(p => p === "/api/workbench/sync-config").length, 1);
+  assert.match(get("config-sync-result").textContent, /当前节点已同步/);
 });

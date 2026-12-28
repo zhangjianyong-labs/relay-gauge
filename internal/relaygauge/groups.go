@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -163,7 +164,7 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 		station.Model = strings.TrimSpace(groups[0].Model)
 	}
 
-	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.editStations(context.Background(), func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
 		baseURLChanged := false
 		if input.ID == nil {
 			result, err := tx.ExecContext(ctx, `INSERT INTO stations (name, base_url, model, api_key)
@@ -188,6 +189,35 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 				return err
 			}
 			station.ID = *input.ID
+			original, current := local.stations[station.ID], db.stations[station.ID]
+			if original.ID == 0 || original.BaseURL != previousURL || !slices.Equal(groupOrder(original), groupOrder(current)) {
+				return errConfigConflict
+			}
+			var changes configMerge
+			station.Name = editedField(&changes, original.Name, current.Name, station.Name)
+			if groupListMode {
+				for i, g := range groups {
+					if g.ID == 0 {
+						continue
+					}
+					old, latest := local.groups[g.ID], db.groups[g.ID]
+					if old.stationID != station.ID || latest.credential != old.credential || latest.connectionID != old.connectionID || latest.RelayUnavailable != old.RelayUnavailable {
+						return errConfigConflict
+					}
+					groups[i].Name = editedField(&changes, old.Name, latest.Name, g.Name)
+					groups[i].Multiplier = editedField(&changes, old.Multiplier, latest.Multiplier, g.Multiplier)
+					groups[i].Model = editedField(&changes, old.Model, latest.Model, g.Model)
+					if !slices.Equal(old.Models, latest.Models) {
+						if g.APIKey != "" || g.Models != nil && !slices.Equal(g.Models, old.Models) {
+							return errConfigConflict
+						}
+						groups[i].Models = nil
+					}
+				}
+			}
+			if changes.conflict {
+				return errConfigConflict
+			}
 			baseURLChanged = previousURL != station.BaseURL
 			if baseURLChanged {
 				var imported bool
@@ -211,7 +241,10 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 				if baseURLChanged && len(groups) > 1 {
 					return validationError("更改 Base URL 时请提交完整的分组列表和各组新 API Key。")
 				}
-				groups[0].Model = station.Model
+				groups[0].Model = editedField(&changes, original.Model, current.Model, station.Model)
+				if changes.conflict {
+					return errConfigConflict
+				}
 				groups[0].APIKey = legacyKey
 			}
 		}
@@ -247,6 +280,14 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 	if err == nil && input.ID != nil {
 		s.probes.invalidate(false)
 		s.wakeScheduler()
+	}
+	if err == nil {
+		// Return the published view, not unrelated fields retained in MySQL.
+		station = s.config.current.Load().stations[station.ID]
+		station.Groups = slices.Clone(station.Groups)
+		for i := range station.Groups {
+			station.Groups[i].Models = slices.Clone(station.Groups[i].Models)
+		}
 	}
 	return station, err
 }

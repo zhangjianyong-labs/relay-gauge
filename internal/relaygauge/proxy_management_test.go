@@ -531,6 +531,7 @@ func TestVLESSSubscriptionMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if err := s.configureEgress(egressInput{StationID: station, Mode: "fixed", ProxyID: id}); err != nil {
 		t.Fatal(err)
 	}

@@ -369,6 +369,7 @@ func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
 	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 42 {
 		t.Fatal("failed verification must preserve legacy detection evidence")
 	}
+	configClient(t, owner)(syncURL, "{}", 200)
 	settings, err := owner.endpointSettings(t.Context(), target.StationID)
 	if err != nil || len(settings.Endpoints) != 2 || !settings.Endpoints[1].keepsLegacyDetection() {
 		t.Fatal("missing legacy endpoint")
@@ -380,6 +381,7 @@ func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
 	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 0 {
 		t.Fatal("discarded generation target still contributes evidence")
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	if err := selectUsageEndpoint(peer, target.StationID, "https://alternate.fixture.example/v1"); err != nil {
 		t.Fatal(err)
 	}

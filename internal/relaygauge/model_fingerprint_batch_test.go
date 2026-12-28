@@ -617,6 +617,7 @@ func testFingerprintEndpointChange(t *testing.T, change string) {
 	if err := selectUsageEndpoint(owner, target.StationID, selected); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	var attempts atomic.Int32
 	owner.queueMu.Lock()
 	owner.fingerprintPackage = testFingerprintPackage()

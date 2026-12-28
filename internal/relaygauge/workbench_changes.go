@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// The revision is part of the business transaction. The local signal is only
-// a hint, published after commit; another entry sees the same revision in SQL.
+// History revisions are shared. Keep writing the legacy config counter for
+// compatibility, but report only this node's published catalog revision.
 const (
 	configChanged  = `UPDATE workbench_versions SET config=config+1 WHERE id=1`
 	worksChanged   = `UPDATE workbench_versions SET works=works+1 WHERE id=1`
@@ -28,12 +28,10 @@ type workbenchMonitor struct {
 }
 
 func (s *store) workbenchWrite(parent context.Context, change string, action func(context.Context, *sql.Tx) error) error {
+	if change == configChanged {
+		return s.editStations(parent, func(ctx context.Context, tx *sql.Tx, _, _ *nodeConfig) error { return action(ctx, tx) })
+	}
 	err := s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
-		if change == configChanged {
-			if err := allowEndpointWrites(ctx, tx); err != nil {
-				return err
-			}
-		}
 		if err := action(ctx, tx); err != nil {
 			return err
 		}
@@ -44,6 +42,19 @@ func (s *store) workbenchWrite(parent context.Context, change string, action fun
 		s.signalWorkbench()
 	}
 	return err
+}
+
+func (s *store) editStations(parent context.Context, action func(context.Context, *sql.Tx, *nodeConfig, *nodeConfig) error) error {
+	return s.editConfig(parent, configStations|configEgress, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if err := allowEndpointWrites(ctx, tx); err != nil {
+			return err
+		}
+		if err := action(ctx, tx, local, db); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, configChanged)
+		return err
+	})
 }
 
 func (s *store) signalWorkbench() {
@@ -101,6 +112,9 @@ type workbenchQuery func(context.Context, *sql.Tx) (any, error)
 
 func (s *store) workbenchRead(r *http.Request, read workbenchQuery) (any, error) {
 	u := *r.URL
+	if u.Path == "/api/workbench/config" {
+		return s.configView()
+	}
 	scope := bulkRead
 	if u.Path == "/api/workbench/changes" {
 		scope = smallRead
@@ -212,9 +226,14 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 	var single func(workbenchReader) (any, error)
 	switch u.Path {
 	case "/api/workbench/changes":
-		single = func(db workbenchReader) (any, error) { return workChanges(ctx, db, revision) }
-	case "/api/workbench/config":
-		single = func(db workbenchReader) (any, error) { return s.workConfig(ctx, db) }
+		single = func(db workbenchReader) (any, error) {
+			c := s.config.current.Load()
+			if c == nil {
+				return nil, errStoreUnavailable
+			}
+			return workChanges(ctx, db, revision, c.catalogRevision)
+		}
+
 	case "/api/workbench/summary":
 		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
 	case "/api/workbench/filter":
@@ -292,11 +311,11 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 }
 
 // A single statement also fixes the version and the queue at one snapshot.
-func workChanges(ctx context.Context, db workbenchReader, revision uint64) (any, error) {
-	var config, works, reviews int64
+func workChanges(ctx context.Context, db workbenchReader, revision uint64, config int64) (any, error) {
+	var works, reviews int64
 	var active, demands []byte
 	var notifications notificationSummary
-	err := db.QueryRowContext(ctx, `SELECT config,works,reviews,latest,unread,judged,
+	err := db.QueryRowContext(ctx, `SELECT works,reviews,latest,unread,judged,
  (SELECT JSON_ARRAYAGG(JSON_OBJECT('id',r.id,'station_id',r.station_id,'station_name',r.station_name,'group_id',rg.group_id,
  'group_name',rg.group_name,'group_multiplier',rg.multiplier,'model',r.model,'created_at',r.created_at,'status',j.phase,
  'metrics',IF(m.started_at_ms IS NULL,NULL,JSON_OBJECT('started_at_ms',m.started_at_ms,'last_output_at_ms',m.last_output_at_ms,
@@ -306,7 +325,7 @@ func workChanges(ctx context.Context, db workbenchReader, revision uint64) (any,
  LEFT JOIN run_generation_metrics m ON m.run_id=j.run_id WHERE j.phase IN ('running','queued') AND `+visibleWorkSQL+`) AS active,
  (SELECT JSON_ARRAYAGG(JSON_OBJECT('station_id',a.station_id,'group_id',a.group_id,'model',a.model,'reasons',d.reasons))
  FROM auto_pelican_targets a LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.run_id IS NULL) AS demands
- FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&config, &works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged, &active, &demands)
+ FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged, &active, &demands)
 	if err != nil {
 		return nil, err
 	}

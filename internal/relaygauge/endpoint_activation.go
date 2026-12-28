@@ -252,7 +252,7 @@ func (s *store) changeEndpointFreeze(ctx context.Context, freeze bool) (endpoint
 	if !freeze {
 		from, to = to, from
 	}
-	err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.configTransaction(ctx, configStations, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE endpoint_migration SET phase=? WHERE id=1 AND phase=?`, to, from)
 		if err != nil {
 			return err

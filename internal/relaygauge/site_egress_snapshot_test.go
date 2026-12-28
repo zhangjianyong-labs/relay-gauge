@@ -298,6 +298,7 @@ func TestSiteEgressSharedDefaultMySQL(t *testing.T) {
 		t.Fatal("first round was not launched")
 	}
 	send := func(s *store, want string) {
+		configClient(t, s)(syncURL, "{}", 200)
 		t.Helper()
 		var hits []string
 		post := qualityRelay(t, s, func(host string) { hits = append(hits, host) })
