@@ -54,12 +54,18 @@
 | 18 | #515 | 启动补本机缺日，默认北京时间 00:30，可改时和手动按范围重算。未变完整日跳过；[日调度](../internal/relaygauge/ranking_worker.go)取代逐笔入队和周期扫描，启动、到点仍查候选日。 | `TestBackgroundRankingMySQL`、`TestGroupRankingsDailyScheduleMySQL`、`TestGroupRankingsDailyRebuildMySQL`、`TestGroupRankingsDailySkipCompleteMySQL` |
 | 19 | #515、#516 | 按节点和开始日核对汇总与明细混读。午夜未发布、缺日、失效或发布失败时回退明细；跨日完成、中断、补算后核对失效及重建，样本未见重计或漏计。日切用模拟时刻和未决提交注入。 | `TestGroupRankingsDailyMixedMySQL`、`TestGroupRankingsDailyPendingCommitMySQL`、`TestGroupRankingsConcurrentBackfillMySQL`、`TestCodexPeriodDailySourcesMySQL` |
 | 20 | #515、#516 | 按北京时间，近 7 天和近 30 天均含今天，最近 24 小时与自定义区间按精确边界。核对样本排名、费用、Token、首页、渠道、日趋势和明细下钻。分页与下钻只计终态，非分页排名可含已归组在途。 | `TestGroupRankingsCutoffMySQL`、`TestCodexPeriodCalendarBounds`、`TestCodexPeriodPartialMonthMySQL`、`TestCodexChannelDailyMySQL` |
-| 21 | #516、#525 | 工作台与已授权桌面增量接口连续两轮无变化零 SQL；另核本机消息、检测进度及手动刷新对端历史。重启只取本机近 60 秒成功完成记录，RPM/TPM 从 1/23 到 3/28，重复终态不重计。**多标签持续打开和扩展按分钟检查待补证**，首载与授权升级初始化另计。 | `TestWorkbenchNotificationTrafficMySQL`、`TestCodexRatesRestartMySQL`、`TestCodexPeerTerminalHistoryMySQL` |
+| 21 | #516、#525 | 工作台与已授权桌面增量接口连续两轮无变化零 SQL；另核本机消息、检测进度及手动刷新对端历史。重启只取本机近 60 秒成功完成记录，RPM/TPM 从 1/23 到 3/28，重复终态不重计。双标签、重连和两轮心跳另见下方。持续开页与扩展增量轮询见第 27–30 项，首载和旧授权初始化另计。 | `TestWorkbenchNotificationTrafficMySQL`、`TestCodexRatesRestartMySQL`、`TestCodexPeerTerminalHistoryMySQL` |
 | 22 | #514、#522 | 官方价按开关、时间和代理可用性核查，变价待确认。补算入口为启动、首次收录、确认调价或手动触发。已登录工作台按本机每站 6 小时自动核价，倍率变化不追改历史；手动、重试与可信差异另计。 | `TestOfficialPriceScheduleMySQL`、`TestOfficialPriceChangesMySQL`、`TestQuoteWorkspaceNodesMySQL`、`TestQuoteResponseEvidenceMySQL` |
 | 23 | #522、#523 | 订阅等待零 SQL，未变只留必要刷新记录，代理按增改删保存。站点批次按组留断点，重启后仅原节点手动续作；模拟创建结果不明先核实，不重复创建专用 Key。 | `TestQuoteAndSubscriptionIdleMySQL`、`TestProxySubscriptionDeltaMySQL`、`TestRelaySyncManagedCheckpointMySQL`、`TestRelaySyncCreateFenceMySQL` |
 | 24 | #524 | 仅来源节点触发模拟飞书，另一端可查站内历史但不接管，重启不补发。禁用无发送 SQL，站内通知仍写入；不证明外部送达。 | `TestFeishuSourceOnlyMySQL`、`TestFeishuDisabledTrafficMySQL`、`TestFeishuFailureAndRestartMySQL` |
 | 25 | #524 | 保留首次通知。二次须启用、间隔内本机同组合有成功 Codex CLI 业务、到期仍最新未评，最多一次。无活跃不查库，重启不补发；明确回滚至多重试一次，提交未明不盲写。 | `TestReviewReminderRelayMySQL`、`TestReviewReminderLocalOnlyMySQL`、`TestReviewReminderLatestActiveWorkMySQL`、`TestReviewReminderReceiptMySQL` |
 | 26 | #508、#513、#515、#520、#523、#525、#526、#527 | 真实旧版建库，停写排空后升级、反向转换、再升级。三份全备分别独立恢复，核对结构及 3→6→7 笔历史。无主记录不猜归属，乙的暂停批次不被甲接管。 | `TestSharedDatabaseUpgradeAndRollbackMySQL`、`TestCodexConflictingOwnersMySQL`、`TestIndependentRollbackDailyMySQL` |
+
+### 第 21 项双标签与事件重连
+
+在 `5d0e20f` 用模拟时钟和共用同一会话的两个事件流，核对断开期间完成一笔请求、重新连接、无关事件和两轮心跳。60 秒滚动窗口的 RPM/TPM 依次为 1/23、2/28、1/5。两个空连接池均无连接尝试。`TestWorkbenchTabsReconnectWithoutDatabaseReads` 在竞态检查下连续通过 10 次。
+
+[首页双标签测试](../web/generation_ui.test.cjs)模拟两个独立页面。请求变化后各补一轮当期和历史摘要，其他事件和心跳只读变化版本与速率。该文件 161 项通过。这两项检查分别覆盖处理器与前端逻辑，实际数据库收发量由隔离窗口核对。
 
 ### 第 26 项独立演练
 

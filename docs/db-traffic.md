@@ -1,6 +1,6 @@
 # 数据库流量基线
 
-[分批隔离诊断及未覆盖项](db-traffic-results.md)与下方原始基线分开记录。短窗不能替代正式验收。[自动选路和到期测速分阶段基线](db-traffic-routes.md)单独从冻结版本构建，不属于下方加权回放。
+[分批隔离诊断及未覆盖项](db-traffic-results.md)与下方原始基线分开记录。短窗不能替代正式验收。[自动选路和到期测速分阶段基线](db-traffic-routes.md)单独从冻结版本构建，不属于下方加权回放。#506 的[双版本对照](db-traffic-527.md)和[逐项功能证据](shared-database-acceptance.md)另列。
 
 同一入口，按目标选择回放；离线核验也要选择相同模式。`--views`、`--reads`、`--pools`、`--mixed-only` 互斥，均不接受 `--formal`，不能替代整体正式验收。
 

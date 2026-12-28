@@ -88,7 +88,7 @@ flowchart LR
 
 - **日常开发**：运行 `./scripts/dev.sh` 启动[独立工作台和 MySQL](docs/test-environment.md#日常开发服务)，不跑测试，按 `Ctrl+C` 停止并保留数据。网络策略与正式版相同，已启用的自动任务可能产生费用。
 - **构建与维护**：[部署指南](docs/deployment.md) · [服务日志](docs/logging.md) · [安全回滚](docs/billing-upgrade.md) · [旧版渠道与回退](docs/new-api-channels.md) · [共库升级演练](docs/shared-database-rehearsal.md)
-- **数据库流量**：查看[双节点隔离基线与复跑方法](docs/db-traffic.md)，区分 SQL 执行频率和数据库连接收发量。
+- **数据库流量**：查看[隔离基线](docs/db-traffic.md)、[双版本流量对照方法](docs/db-traffic-527.md)和[共库双节点验收清单](docs/shared-database-acceptance.md)。
 - **单例诊断**：用 `./scripts/test.sh mysql-repeat TestDBTrafficMySQL` [在私有 MySQL 复现单个测试](docs/mysql-test-environment.md#单用例隔离诊断)，可逐轮留证，不代替正式回归。
 - **开发与测试**：按[本机隔离测试说明](docs/test-environment.md)运行 `./scripts/test.sh affected`，按改动选测相关用例和浏览器场景，`--dry-run` 预览范围及缺口。各入口自动预检；加 `--preflight` [只检查依赖](docs/test-environment.md#环境预检)。同仓库关联工作树的[重型回归默认串行](docs/test-environment.md#重型回归协调)。需正式验收时用 `--formal` 和 `verify-report` [绑定与核验版本](docs/test-environment.md#正式验收与只读核验)。`./scripts/test.sh full` 不含交付专项和浏览器验收，CI 单独执行。单场景用 `./scripts/test.sh accept --scenario review`，整套用 `./scripts/test.sh accept`，手动调试用 `./scripts/test.sh serve`，结束按 `Ctrl+C` 清理。详见[测试框架](docs/test-framework.md)、[临时 MySQL](docs/mysql-test-environment.md)和[模拟上游](docs/test-upstream.md)。
 
