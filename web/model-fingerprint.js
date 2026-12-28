@@ -22,7 +22,8 @@ function createModelFingerprint() {
   let busy = false;
   let hasDraft = false;
   let useDefault = true;
-  let visit, presetRead, historyRead, historyTimer, historySnapshot, filter, management;
+  let visit, presetRead, historyRead, historySnapshot, filter, management;
+  let resumeHistory = false;
   const policyView = createFingerprintPolicyView({ fp, api, get, key, groupName, button, message, showHistory, historyPage, runSummary, renderRunDetail, appendScore, showManagement, openWork,
     renderLibrary, retest: target => open({ target }) });
   let cursors = [];
@@ -300,12 +301,12 @@ function createModelFingerprint() {
 
   function stopHistory() {
     historyRead?.abort();
-    window.clearTimeout(historyTimer);
   }
 
   function clearHistory() {
     stopHistory();
     historySnapshot = null;
+    resumeHistory = false;
     for (const row of fp("runs").children) row.detailRead?.abort();
   }
 
@@ -480,6 +481,11 @@ function createModelFingerprint() {
     const container = element("div", "preview-fingerprint-result");
     async function loadDetail() {
       if (!details.open || row.detailRead) return;
+      if (active(run)) {
+        details.append(container);
+        detectionView.renderFingerprintResult(run, container);
+        return;
+      }
       const { signal } = row.detailRead = new AbortController();
       container.textContent = "正在读取明细…";
       details.append(container);
@@ -542,15 +548,30 @@ function createModelFingerprint() {
     return running.length > 0;
   }
 
+  function progress(runs, finished) {
+    if (!visit || !filter) return;
+    if (finished && (!historySnapshot || historySnapshot.records.some(active))) return void refreshHistory();
+    if (!historySnapshot) return;
+    const live = new Map(runs.map(run => [run.id, run]));
+    const records = historySnapshot.records.map(run => detectionView.withFingerprintProgress(run, live.get(run.id)));
+    renderHistory(records, historySnapshot.next);
+  }
+
   async function refreshHistory() {
     stopHistory();
-    if (!visit || !filter || document.visibilityState === "hidden") return;
+    if (!visit || !filter) return;
+    if (document.visibilityState === "hidden") {
+      resumeHistory = true;
+      return;
+    }
+    resumeHistory = false;
     const { signal } = historyRead = new AbortController();
     try {
       const page = await historyPage(filter, cursors.at(-1), signal, historySnapshot);
       if (signal.aborted) return;
       historySnapshot = page;
-      if (renderHistory(page.records, page.next)) historyTimer = window.setTimeout(refreshHistory, 2500);
+      // A response already in flight can finish after the tab is hidden.
+      progress(workbenchSnapshot?.fingerprints ?? [], false);
     } catch (error) {
       if (signal.aborted) return;
       fp("progress").textContent = `历史读取失败，进度可能过期：${error.message} 请刷新。`;
@@ -670,9 +691,9 @@ function createModelFingerprint() {
     if (event.key === "Enter" && !event.isComposing) fp("filter").click();
   });
   document.addEventListener("visibilitychange", () => {
-    if (visit && filter) void refreshHistory();
+    if (resumeHistory && document.visibilityState === "visible") void refreshHistory();
   });
-  return { open, leave, openSettings: policyView.openSettings };
+  return { open, leave, progress, openSettings: policyView.openSettings };
 }
 
 // Read the control plane only on demand. A failed read must never turn into editable defaults.

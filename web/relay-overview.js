@@ -81,6 +81,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   let trendRead;
   let overviewRead;
   let overviewTimer;
+  let ratesRead;
+  let requestRevision;
+  let historyPending = false;
   let overviewCountdown;
   let activeRequestRead;
   let activeRequestStream;
@@ -1129,6 +1132,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   function stopOverviewRefresh() {
+    historyPending ||= Boolean(overviewRead || periodRead);
+    ratesRead?.abort();
+    ratesRead = undefined;
     clearTimeout(overviewTimer);
     clearTimeout(overviewCountdown);
     overviewTimer = undefined;
@@ -1283,7 +1289,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   function updateOverviewCountdown() {
     const remaining = Math.max(0, Math.ceil((overviewRefreshAt - Date.now()) / 1000));
-    const label = overviewStatus.className.includes("is-error") ? "自动重试" : "自动刷新";
+    const label = "实时用量";
     const lastUpdated = overviewData ? `最近更新 ${requestDateFormat.format(Date.parse(overviewData.as_of))} · ` : "";
     overviewUpdated.textContent = `${lastUpdated}${label} · ${remaining} 秒`;
   }
@@ -1295,12 +1301,15 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     overviewUpdated.hidden = false;
     updateOverviewCountdown();
     overviewTimer = setTimeout(() => {
-      overviewTimer = undefined;
-      refreshHome();
+      startOverviewCountdown();
+      void refreshRates();
     }, refreshInterval);
     const tick = () => {
       updateOverviewCountdown();
       if (currentPage === "overview" && !document.hidden) {
+        // Coalesce bursts and leave an in-flight snapshot alone. A later
+        // completion still gets one follow-up on the next tick.
+        if (historyPending && !overviewRead && !periodRead) return refreshHome(true);
         if (activeRequestRead) renderRequests(overviewRequests);
         else if (overviewRequests.records) renderRequests(overviewRequests);
         overviewCountdown = setTimeout(tick, activeRequestRefreshInterval);
@@ -1309,8 +1318,31 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     overviewCountdown = setTimeout(tick, 1000);
   }
 
-  // A round lasts until its next timer, not just until the first fetch resolves.
-  // Neither SSE updates nor a faster component completing starts another read.
+  async function refreshRates() {
+    if (ratesRead || overviewRead || document.hidden || currentPage !== "overview") return;
+    const read = ratesRead = new AbortController();
+    try {
+      const data = await request("/api/codex/overview/rates?scope=current", undefined, { signal: read.signal });
+      if (read !== ratesRead || !validCount(data.rpm) || !validCount(data.tpm)) return;
+      for (const key of ["rpm", "tpm"]) {
+        if (overviewData) overviewData[key] = data[key];
+        metricValues.get(key).textContent = countFormat.format(data[key]);
+      }
+    } catch {
+      // Keep the previous sample. The next rate tick retries only memory.
+    } finally {
+      if (ratesRead === read) ratesRead = undefined;
+    }
+  }
+
+  function requestsChanged(revision) {
+    if (revision === undefined || revision === requestRevision) return;
+    const previous = requestRevision;
+    requestRevision = revision;
+    if (currentPage !== "overview") return;
+    if (previous !== undefined || (overviewData && revision > overviewData.request_revision)) historyPending = true;
+  }
+
   function refreshHome(refresh = false) {
     if (currentPage !== "overview" || document.hidden) return;
     if (!refresh && (overviewTimer !== undefined || overviewRead)) return;
@@ -1319,6 +1351,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       periodRead?.abort();
       overviewRead = periodRead = undefined;
     }
+    historyPending = false;
     trendInRound = false;
     cacheInRound = undefined;
     const live = refreshOverview(refresh);
@@ -1330,6 +1363,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   async function refreshOverview(refresh = false) {
     if (currentPage !== "overview" || document.hidden || overviewRead) return;
+    ratesRead?.abort();
+    ratesRead = undefined;
+    const startingRevision = requestRevision;
     clearTimeout(overviewTimer);
     clearTimeout(overviewCountdown);
     overviewTimer = undefined;
@@ -1356,6 +1392,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
           !validAverage(data.output_tps, "average_tps") || !validAverage(data.duration, "average_ms")) {
         throw new Error("工作台返回的实时指标无法识别。");
       }
+      if (startingRevision === undefined && requestRevision > data.request_revision) historyPending = true;
       overviewData = data;
       overviewStatus.hidden = true;
       overviewStatus.className = "relay-overview-note";
@@ -3210,6 +3247,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   return {
     renderSettings,
     refreshRequests,
+    requestsChanged,
     openGroupRequests,
     showPage(page) {
       if (currentPage === page) return;
@@ -3227,8 +3265,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       }
       detailOrigin?.read?.abort();
       currentPage = page;
-      if (page === "overview" && !document.hidden) {
-        refreshHome();
+      if (page === "overview") {
+        historyPending = true;
+        if (document.hidden) return;
+        refreshHome(true);
         startActiveRequestStream();
       }
       if (page === "requests") void refreshRequests();
@@ -3253,8 +3293,12 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       if (currentPage === "channel-requests" && activeChannelView?.read?.signal.aborted) {
         void readChannelRequests(activeChannelView);
       }
-      if (currentPage === "overview") {
-        refreshHome();
+      if (currentPage === "overview" && overviewTimer === undefined && !overviewRead) {
+        if (historyPending) refreshHome(true);
+        else {
+          startOverviewCountdown();
+          void refreshRates();
+        }
         startActiveRequestStream();
       }
     },

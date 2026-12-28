@@ -168,6 +168,8 @@ func (s *store) cancelGeneration(id int64) error {
 		return sql.ErrNoRows
 	}
 	task.cancel()
+	task.live.CancelRequested = true
+	s.pendingTasks[id] = task
 	if task.live.Status == "queued" {
 		// Do not wait for capacity to archive an unstarted cancellation.
 		task.finishing = true

@@ -19,7 +19,7 @@ func (s *store) requestPriceBackfill() {
 	p.filling = true
 	p.fillError = ""
 	p.mu.Unlock()
-	s.signalWorkbench()
+	s.workbench.advance(&s.workbench.prices)
 	s.group.Go(func() {
 		for {
 			err := s.fillPrices()
@@ -33,7 +33,7 @@ func (s *store) requestPriceBackfill() {
 					p.fillError = "补算失败，请稍后手动重试。"
 				}
 				p.mu.Unlock()
-				s.signalWorkbench()
+				s.workbench.advance(&s.workbench.prices)
 				return
 			}
 			p.pending = false

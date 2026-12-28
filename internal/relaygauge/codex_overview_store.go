@@ -250,6 +250,7 @@ func queryCodexLiveTrend(ctx context.Context, conn *sql.Conn, now time.Time, nod
 }
 
 type codexLiveSummary struct {
+	RequestRevision uint64 `json:"request_revision"`
 	codexRates
 	CacheRate *float64 `json:"cache_rate"`
 	Output    struct {

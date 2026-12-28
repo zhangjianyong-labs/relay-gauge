@@ -171,6 +171,7 @@ func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules
 		for _, reason := range reasons {
 			if !slices.Contains(d.reasons, reason) {
 				d.reasons = append(d.reasons, reason)
+				s.signalWorkbench()
 			}
 		}
 		s.detections.waiting[k] = d
@@ -189,6 +190,7 @@ func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules
 		}
 	}
 	s.detections.waiting[k] = detectionDemand{reasons: reasons, at: now, generation: generation, requestID: requestID, selected: selected}
+	s.signalWorkbench()
 	s.wakeScheduler()
 }
 

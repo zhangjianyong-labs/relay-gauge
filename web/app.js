@@ -76,12 +76,13 @@ let groupDetectionFilter = null;
 let pollTimer;
 let workspaceDataPage = "overview";
 let stateReadPromise;
-let statePage, stateController, workbenchEvents, eventTimer;
+let statePage, stateController, workbenchEvents, eventTimer, workbenchSnapshot;
 let configVersion, workVersions, historyVersion = 0;
 let summaryKey, summaryRequest, detailRequest;
 let retrySummary = false;
 let groupHistoryVersions = new Map();
 let resumeGroups = false;
+let reenterGroups = false;
 let groupConclusions = new Map();
 let workFilter = { failed: [], models: [], archived: [] };
 let stateRequestNumber = 0;
@@ -565,10 +566,11 @@ function setWorkspaceDataPage(page) {
   if (leftGroups) {
     linkedGroupKey = undefined;
     clearNotificationHistory();
-    pauseWorkbench();
+    pauseGroupReads();
+    reenterGroups = true;
   }
   workspaceDataPage = page;
-  if (leftGroups) window.relaygaugeBellUpdate?.();
+  watchWorkbench();
   if (page === "stations") {
     renderStationList();
     void window.relaygaugeDetectExtension?.();
@@ -1825,17 +1827,36 @@ function renderHistory(refresh = false) {
     if (run && !active.has(run.group_id) && ["accepted", "submitting"].includes(run.status)) active.set(run.group_id, run);
   }
   const summary = byId("history-progress-summary");
-  const progressLabels = [...active.values()].map((run) => `${runTitle(run)} · ${run.model} · ${statusNames[run.status] || run.status}`);
+  const jobs = [...active.values()].map(run => {
+    const item = element("li", "", `${runTitle(run)} · ${run.model} · ${statusNames[run.status] || run.status}`);
+    if (run.id && activeRunStatuses.has(run.status)) {
+      const cancel = element("button", "button button-quiet button-small", run.cancel_requested ? "正在取消" : "取消");
+      cancel.type = "button";
+      cancel.disabled = Boolean(run.cancel_requested);
+      cancel.addEventListener("click", async () => {
+        cancel.disabled = true;
+        try {
+          await request(`/api/runs/${run.id}/cancel`, {});
+          cancel.textContent = "正在取消";
+        } catch (error) {
+          cancel.disabled = false;
+          showActionMessage("取消失败。" + error.message, true);
+        }
+      });
+      item.append(cancel);
+    }
+    return item;
+  });
   for (const demand of pelicanDemands) {
     const group = directory.get(historyGroupKey(demand));
     const title = group ? runTitle(group) : `分组 #${demand.group_id}`;
-    progressLabels.push([title, demand.model, "待测", pelicanReasonLabel(demand.reasons)].filter(Boolean).join(" · "));
+    jobs.push(element("li", "", [title, demand.model, "待测", pelicanReasonLabel(demand.reasons)].filter(Boolean).join(" · ")));
   }
   const queued = [...active.values()].filter((run) => ["accepted", "submitting", "queued"].includes(run.status)).length;
   const running = [...active.values()].filter((run) => run.status === "running").length;
   summary.textContent = [pelicanDemands.length && `${pelicanDemands.length} 个组合待测`, queued && `${queued} 个任务排队中`, running && `${running} 个任务生成中`].filter(Boolean).join(" · ");
-  byId("detection-job-list").replaceChildren(...progressLabels.map((label) => element("li", "", label)));
-  progress.hidden = progressLabels.length === 0;
+  byId("detection-job-list").replaceChildren(...jobs);
+  progress.hidden = jobs.length === 0;
   detectionView?.render();
 }
 
@@ -2548,33 +2569,69 @@ function watchingGroups() {
   return workspaceDataPage === "groups" && document.visibilityState !== "hidden";
 }
 
-function pauseWorkbench() {
+function pauseGroupReads() {
   resumeGroups = true;
   rankingCompleted = undefined;
   cancelPageWorks();
   window.clearTimeout(pollTimer);
-  window.clearTimeout(eventTimer);
-  workbenchEvents?.close();
-  workbenchEvents = undefined;
   stateController?.abort();
   stateReadPromise = undefined;
   if (rankingRead) invalidateGroupRankings();
 }
 
+function pauseWorkbench() {
+  pauseGroupReads();
+  window.clearTimeout(eventTimer);
+  eventTimer = undefined;
+  workbenchEvents?.close();
+  workbenchEvents = undefined;
+}
+
+function receiveWorkbench(data) {
+  const previous = workbenchSnapshot;
+  workbenchSnapshot = data;
+  if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications);
+  const finished = (data.fingerprint_results ?? 0) !== (previous?.fingerprint_results ?? 0);
+  const progress = finished || JSON.stringify(previous?.fingerprints) !== JSON.stringify(data.fingerprints);
+  if (progress) detectionView?.progress(data.fingerprints ?? [], finished);
+  window.relaygaugeWorkbenchChanged?.(data, previous, progress, finished);
+}
+
+// All visible pages share one stream. Coalesce bursts without postponing
+// the first read; remember changes received while that read is in flight.
 function watchWorkbench() {
-  if (workbenchEvents || typeof EventSource === "undefined") return;
+  if (workbenchEvents || typeof EventSource === "undefined" || document.visibilityState === "hidden") return;
   const stream = new EventSource("/api/workbench/events");
   workbenchEvents = stream;
-  function changed(event) {
-    if (stream !== workbenchEvents || !watchingGroups()) return;
-    window.clearTimeout(eventTimer);
+  let wanted, reading = false;
+  function schedule() {
+    if (reading || eventTimer !== undefined || wanted === workbenchSnapshot?.revision) return;
     eventTimer = window.setTimeout(async () => {
-      await stateReadPromise;
-      if (stream === workbenchEvents && watchingGroups() && (!workVersions || workVersions.revision < Number(event.data))) void loadState();
+      eventTimer = undefined;
+      reading = true;
+      const target = wanted;
+      try {
+        await stateReadPromise;
+        if (stream !== workbenchEvents || wanted === workbenchSnapshot?.revision) return;
+        if (watchingGroups()) await loadState();
+        else {
+          const data = await request("/api/workbench/changes");
+          if (stream === workbenchEvents && !watchingGroups()) receiveWorkbench(data);
+        }
+      } catch {
+        // A later heartbeat retries a missed memory snapshot.
+      } finally {
+        reading = false;
+        if (stream === workbenchEvents && wanted !== target) schedule();
+      }
     }, 100);
   }
-  stream.addEventListener("change", changed);
-  stream.addEventListener("ready", changed);
+  function changed(event) {
+    if (stream !== workbenchEvents) return;
+    wanted = Number(event.data);
+    schedule();
+  }
+  for (const name of ["ready", "change", "heartbeat"]) stream.addEventListener(name, changed);
 }
 
 function loadState({ changed = false, force = false } = {}) {
@@ -2601,12 +2658,12 @@ async function loadStateOnce(signal, force) {
       watchWorkbench();
       const data = await request("/api/workbench/changes", undefined, { signal, refresh: force });
       if (signal.aborted || !watchingGroups()) return;
-      if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications);
+      receiveWorkbench(data);
       const previous = workVersions;
       const configChanged = force || data.config !== previous?.config;
       const reviewChanged = force || data.reviews !== previous?.reviews;
       const worksChanged = force || data.works !== previous?.works;
-      const refresh = configChanged || reviewChanged || worksChanged;
+      const refresh = reenterGroups || configChanged || reviewChanged || worksChanged;
       const linked = !force && notificationGroup?.group_id;
       const filterPath = linked ? `/api/workbench/filter?history_group=${linked}` : "/api/workbench/filter";
       const [config, filter] = await Promise.all([
@@ -2616,6 +2673,7 @@ async function loadStateOnce(signal, force) {
       if (signal.aborted || !watchingGroups()) return;
       if (config) renderState(config);
       if (filter) workFilter = {failed: filter.failed, models: filter.models || [], archived: filter.archived || []};
+      reenterGroups = false;
       workVersions = data;
       if (refresh) historyVersion++;
       if (force) groupHistoryVersions.clear();
@@ -2636,7 +2694,8 @@ async function loadStateOnce(signal, force) {
       runs = [...data.runs, ...runs.filter(run => !activeRunStatuses.has(run.status))].sort(compareRunsNewestFirst);
       activeGenerationGroups = new Set(data.runs.map(run => run.group_id));
       pelicanDemands = data.pelican_demands ?? [];
-      if (resumeGroups || refresh || submitted || retrySummary || JSON.stringify(previous) !== JSON.stringify(data)) {
+      if (resumeGroups || refresh || submitted || retrySummary || JSON.stringify(previous?.runs) !== JSON.stringify(data.runs) ||
+          JSON.stringify(previous?.pelican_demands) !== JSON.stringify(data.pelican_demands)) {
         resumeGroups = false;
         renderHistory(force);
       }
@@ -2948,6 +3007,7 @@ window.addEventListener("pagehide", pauseWorkbench);
 document.addEventListener("visibilitychange", () => {
   refreshStationTimes();
   if (document.visibilityState === "visible") {
+    watchWorkbench();
     if (workspaceDataPage === "overview" || workspaceDataPage === "stations" || workspaceDataPage === "groups") void loadState();
     if (workspaceDataPage === "stations" || relaySyncHasActiveWork(relaySyncState)) void readRelaySync();
     if (rankingQuery && rankingGroups === null && watchingGroups()) void loadGroupRankings();
@@ -2956,4 +3016,5 @@ document.addEventListener("visibilitychange", () => {
     window.clearTimeout(relaySyncTimer);
   }
 });
+watchWorkbench();
 loadState();

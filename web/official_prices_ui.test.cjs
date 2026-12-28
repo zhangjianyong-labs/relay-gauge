@@ -112,13 +112,17 @@ test("reject and history use the selected model and price errors stay visible", 
   f.ui.leave();
 });
 
-test("sync and backfill progress poll until completion and stop on leaving", async () => {
+test("sync and backfill progress update from node events without polling", async () => {
   const f = fixture();
   f.response = { prices: [], running: true, backfilling: true };
   await f.ui.open();
   assert.equal(f.byId("official-prices-sync").disabled, true);
   assert.match(f.byId("official-prices").textContent, /正在补算/);
-  assert.equal(f.timers.size, 1);
+  assert.equal(f.timers.size, 0);
+  f.response = { prices: [], running: false, backfilling: false, proxy: { available: true } };
+  await f.ui.changed();
+  assert.equal(f.byId("official-prices-sync").disabled, false);
+  assert.doesNotMatch(f.byId("official-prices").textContent, /正在补算/);
   f.ui.leave();
   assert.equal(f.timers.size, 0);
 });
