@@ -34,7 +34,7 @@
 - **覆盖缺口** 按整组改动取并集，优先选择直接相关用例，再按同文件、同功能、模块或包扩大范围。检查 `selection.reasons` 和 `selection.gaps`。没有实际检查时失败。存在缺口时，只能确认已选项目的结果，按[风险](agents/issue-tracker.md#按风险安排工作)决定补测。
 - **Go 分包选测** `go_filters` 按包保留正则，空串只扩大该包。优先选同名测试文件的顶层用例，按 `MySQL` 后缀及例外清单判断数据库需求。纯计算不建库，读写、迁移、事务和锁按相关用例验证。无法细分的 `internal/relaygauge` 改动仍用隔离 MySQL 跑整包。`internal/responses/catalog/` 的 `models.json` 和 `astra.json` 选模型目录、能力和展示用例。Go 依赖变化选入口编译和相关包冒烟，完整回归交给 CI。
 - **前端** HTML 检查标签和重复 ID，CSS 检查分隔符、字符串及注释闭合，删除或改名检查同目录直接引用。静态检查无法证明布局和交互正确。脚本优先选同名或直接引用它的 Node 测试，无法定位时扩大到相关模块并提示缺口。
-- **并发信号** 本机根据路径、代码和相关用例识别并发风险。`race_filters` 指定按包加 `-race` 的范围，普通 Go 执行跳过同一批用例。核验 `race_started` 中实际使用竞态检测的顶层用例，普通回归无法替代。CI 按[累计风险](#持续集成)决定是否运行完整竞态专项。
+- **并发信号** 本机根据路径、代码和相关用例识别并发风险。`race_filters` 指定按包加 `-race` 的范围，普通 Go 执行跳过同一批用例。`affected --shuffle` 给同包的普通和竞态测试进程指定同一随机种子，逐个核对回显。核验 `race_started` 中实际使用竞态检测的顶层用例，普通回归无法替代。CI 按[累计风险](#持续集成)决定是否运行完整竞态专项。
 - **浏览器核心验收**：`accept` 保持完整套件和独立 CI job；`affected` 按需选取真实浏览器场景。页面与扩展 Node 测试不能替代正式包导入、接口故障注入、限流和浏览器持久化场景。
 - **外部条件**：历史二进制、真实 CLI、基准等条件跳过必须分类并与通过数区分。模型请求使用模拟上游；真实站点和在线价格不进入日常回归或 CI，后者仅能按独立授权流程执行。
 
@@ -224,7 +224,9 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 - 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如钩子诊断测试提供的夹具也供修复测试和[开工预检](agents/issue-tracker.md#代理开工与交付预检)测试使用。
 - 工单读取、请求统计和共享 `gh` 夹具影响工单、交付检查、批量恢复、传输统计和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`pre-push` 和 `scripts/reg_push.py` 也由联合交付专项覆盖。CI 工作流选中交付检查专项。未登记的脚本尝试同名或同模块专项，未确认的行为列为缺口，不自动追加全部专项。
 
-Go 测试域、包和专项过滤器集中在 [测试清单](../scripts/test_manifest.py)。[前端规则](../scripts/runner_frontend.py)维护浏览器场景归属。例如扩展 `worker.js` 选 `workspace`，站点出口选 `route`，`requirements.txt` 选所有场景。路径与用例改名时同步核对规则和编排器回归。
+Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_manifest.py)。价格决策在 `official_price_store.go`，只改这些计算时无需数据库。`official_price_sql.go` 的初始化、保存与读取走隔离 MySQL。分组入队改动会选中双实例并发测试 `TestGroupGenerationConcurrencyMySQL` 并启用竞态检测。
+
+[前端规则](../scripts/runner_frontend.py)维护浏览器场景归属。扩展打包入口、`worker.js` 和限流脚本选 `workspace`，桌面授权页选 `desktop`，站点出口选 `route`。站点授权页选 `workspace`，该场景没有操作授权与取消按钮，选测会列出这个缺口。共享夹具按调用方取并集，场景分派入口 `local_workspace_test.go` 和 `requirements.txt` 选全部七个场景。路径与用例改名时同步核对规则和编排器回归。
 
 ### 跳过项契约
 

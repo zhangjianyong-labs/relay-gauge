@@ -11,13 +11,16 @@ from test_manifest import BROWSER_SCENARIOS
 BROWSER_INPUTS = {
     "workspace": {
         "scripts/accept-browser.py", "scripts/seed-codex-overview-fixture.py",
-        "browser-extension/worker.js", "browser-extension/manifest.json", "browser-extension/authorize.js",
+        "browser-extension/worker.js", "browser-extension/manifest.json",
+        "browser-extension/authorize.js", "browser-extension/authorize.html",
         "web/browser-relay.js", "internal/relaygauge/workspace_auth.go", "internal/relaygauge/browser_download.go",
-        "internal/relaygauge/local_workspace_test.go",
+        "browser-extension/embed.go", "browser-extension/request-control.js",
     },
-    "review": {"web/notifications.js", "web/review-reminders.js", "internal/relaygauge/notification_events.go"},
+    "review": {"scripts/seed-codex-overview-fixture.py", "web/notifications.js", "web/review-reminders.js",
+               "internal/relaygauge/notification_events.go"},
     "desktop": {
-        "scripts/accept-desktop-fixture.py", "web/desktop-notifications.js",
+        "scripts/accept-desktop-fixture.py", "scripts/seed-codex-overview-fixture.py",
+        "web/desktop-notifications.js", "browser-extension/desktop.html",
         "browser-extension/desktop.js", "browser-extension/desktop-grant.js", "internal/relaygauge/browser_notifications.go",
     },
     "route": {
@@ -26,14 +29,15 @@ BROWSER_INPUTS = {
         "internal/relaygauge/codex_routes_http.go", "internal/relaygauge/local_route_fixture_test.go",
     },
     "fingerprint": {"web/model-fingerprint.js", "internal/relaygauge/model_fingerprint_http.go"},
-    "quality-override": {"internal/relaygauge/codex_routes_override.go", "internal/relaygauge/codex_routes_override_test.go"},
+    "quality-override": {"scripts/accept-desktop-fixture.py", "internal/relaygauge/codex_routes_override.go",
+                         "internal/relaygauge/codex_routes_override_test.go"},
     "service-nodes": {"web/relay-overview.js", "internal/relaygauge/node_identity.go",
                       "internal/relaygauge/codex_active_requests.go", "internal/relaygauge/service_node_browser_test.go"},
 }
 
 
 def browser_scenarios(path):
-    if path == "requirements.txt":
+    if path in {"requirements.txt", "internal/relaygauge/local_workspace_test.go"}:
         return set(BROWSER_SCENARIOS)
     return {name for name, inputs in BROWSER_INPUTS.items() if path in inputs or path == f"scripts/accept-{name}.py"}
 
@@ -143,6 +147,8 @@ def node_suites(root, source):
 
 def select_asset(path, source, cache, selection, reason, scenarios):
     asset = Path(path)
+    if path in {"browser-extension/authorize.html", "browser-extension/authorize.js"}:
+        selection["gaps"].append(f"{path} 工作台场景未操作站点授权页，需另行核对授权与取消")
     static = asset.suffix in (".html", ".css")
     if static:
         selection["frontend_static"].add(path)

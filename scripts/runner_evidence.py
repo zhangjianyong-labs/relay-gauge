@@ -562,7 +562,11 @@ def environment_digest(report, env):
     checks = report["preflight"]
     keys = "PATH HOME LANG LC_ALL TZ TMPDIR PYTHONPATH PYTHONHOME VIRTUAL_ENV LD_LIBRARY_PATH".split()
     if "go" in checks:
-        keys += "GOENV GOROOT GOPATH GOARCH GOOS GOWORK GOEXPERIMENT GOTOOLCHAIN CGO_ENABLED CC CXX".split()
+        keys += ("GOENV GOROOT GOPATH GOARCH GOOS GOWORK GOEXPERIMENT GOTOOLCHAIN GOMAXPROCS "
+                 "GODEBUG GOMEMLIMIT GOGC GOAMD64 GOARM GOARM64 GO386 GOPPC64 GORISCV64 "
+                 "GOCACHE GOCACHEPROG GOMODCACHE GOTMPDIR GO111MODULE").split()
+        keys.extend(key for key in env if key.startswith("CGO_"))
+        keys += "CC CXX FC PKG_CONFIG CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH".split()
     if "node" in checks or "chromium" in checks:
         keys += ["NODE_OPTIONS", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH"]
     tools = {"git", "go", "node", "gitleaks", "mysql", "mysqld", "mysqldump"} & checks.keys()
@@ -579,10 +583,7 @@ def environment_digest(report, env):
         goenv = Path(env.get("GOENV") or config / "go/env")
         if goenv.is_file():
             files.append(goenv)
-    identities = []
-    for path in files:
-        info = path.stat()
-        identities.append((str(path.resolve()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    identities = [runner_preflight.file_identity(path) for path in files]
     values = [platform.machine(), platform.release(), identities, {key: env.get(key) for key in keys}]
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
@@ -723,6 +724,7 @@ def reuse(args, current, env, select):
         require(not current["selection"].get("gaps") and not saved["coordination"].get("previous_cleanup_unverified"),
                 "存在未核实的覆盖或清理风险")
         runner_preflight.check(args, current["selection"], env, current, None)
+        require(not current["preflight"].get("go", {}).get("workspace"), "Go 工作区可能引用候选树外的模块")
         require(current["process_cleanup"] == "pass" and same(probes(current), probes(saved))
                 and environment_digest(current, env) == saved["environment_digest"], "依赖或运行环境变化")
         checkpoint(current, "final")

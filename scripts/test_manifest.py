@@ -71,6 +71,34 @@ TRAFFIC_POOLS = "TestDBTrafficPoolsMySQL"
 TRAFFIC_READS = "TestDBTrafficReadsMySQL"
 
 
+# 入口本身没有测试，编译后还要核对对应业务包的实际冒烟用例。
+COMMAND_SMOKE = {
+    "./cmd/relaygauge": (TRAFFIC_PACKAGE, "^TestWebSession$"),
+    "./cmd/dubias-package": ("./internal/dubiaspackage", "^TestBuiltinPackage$"),
+    "./cmd/test-upstream": ("./internal/testupstream", "^TestListenLoopback$"),
+}
+GO_CONSUMERS = {
+    "./internal/sse": ("./internal/openai", "./internal/responses"),
+    "./internal/validation": ("./internal/responses",),
+    "./internal/fingerprinttest": ("./internal/fingerprint",),
+    "./internal/responses/catalogtest": ("./internal/responses",),
+}
+STORE_CASES = {
+    "store_named_lock.go": "ConnectionLockReserveMySQL|RelayStationChecksDuringTransactionMySQL|"
+                           "RelayStationLosesInstanceLockMySQL|SharedRelayStationWritesRejectLostMySQLLock",
+    "app_startup.go": "DatabasePreflightProcessMySQL|SharedDatabaseStartupMySQL",
+    "groups.go": "GroupKeyEncryption|GroupMultiplierValidationAndJSONDefaults|RelayStoreMySQL|StoreMySQL|"
+                 "GroupGenerationConcurrencyMySQL",
+    "db_identity.go": "DatabasePreflightProcessMySQL|ConnectionIdentityStopsMySQL",
+    "http.go": "WorkbenchMySQL",
+    "official_price_sql.go": "CacheEstimateHistoryMySQL|OfficialPriceBackfillPreservesSnapshotsMySQL",
+}
+COMMAND_PREFLIGHT = "^TestDatabasePreflightProcessMySQL$"
+TRAFFIC_FILTER = "^TestDBTraffic"
+ENDPOINT_FILTER = "^Test(Chat|Models)Endpoint$"
+CATALOG_FILTER = "Catalog|Capability|Astra|DisplayPartialReview"
+
+
 def go_packages(mode, selection):
     if mode == "affected":
         return selection["go_packages"]
@@ -152,11 +180,14 @@ SELECTOR_SMOKE = {
     "AffectedSelectionTests.test_framework_paths_select_only_targeted_self_tests",
 }
 FRAMEWORK_CASES = {
-    "runner_frontend": ("DeliverySelectionTests.test_login_style_and_copy_are_checked_without_node_mysql_or_browser",),
+    "runner_frontend": ("DeliverySelectionTests.test_login_style_and_copy_are_checked_without_node_mysql_or_browser",
+                        "AffectedSelectionTests.test_browser_coverage_and_full_package_are_not_lost"),
     "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
     "runner_docs": ("DeliverySelectionTests.test_documentation_only_formal",
                     "DeliverySelectionTests.test_documentation_only_requires_complete_plain_file_diff"),
-    "runner_preflight": ("DeliverySelectionTests.test_affected_limits_race_to_concurrent_changes",
+    "runner_preflight": ("DeliverySelectionTests.test_documentation_reuse_requires_valid_unchanged_scanner_rules",
+                         "DeliverySelectionTests.test_reuse_binds_go_settings_and_rejects_active_workspaces",
+                         "DeliverySelectionTests.test_affected_limits_race_to_concurrent_changes",
                          "DeliverySelectionTests.test_accept_one_browser_scenario",
                          "DeliverySelectionTests.test_quick_probes_tools_before_tests_but_not_for_docs",
                          "DeliverySelectionTests.test_preflight_only_is_not_a_test_or_reusable_pass"),

@@ -29,7 +29,8 @@ import runner_frontend
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
-from test_manifest import (BROWSER_SCENARIOS, DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS,
+from test_manifest import (BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
+                           ENDPOINT_FILTER, GO_CONSUMERS, OPTIONAL_TESTS, STORE_CASES, TRAFFIC_FILTER,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
                            browser_scenarios, classify_go_path, framework_cases, go_packages, single_browser,
                            verify_python_suites)
@@ -104,26 +105,6 @@ def go_companion_test_names(path, snapshot=None):
     text = test_file.read_text(encoding="utf-8") if snapshot is None else snapshot.read(str(test_file))
     names = sorted(set(evidence.GO_TEST.findall(text)) - {"TestMain"})
     return (str(test_file), names) if names else None
-
-
-# 入口本身没有测试，编译后还要核对对应业务包的实际冒烟用例。
-COMMAND_SMOKE = {
-    "./cmd/relaygauge": (TRAFFIC_PACKAGE, "^TestWebSession$"),
-    "./cmd/dubias-package": ("./internal/dubiaspackage", "^TestBuiltinPackage$"),
-    "./cmd/test-upstream": ("./internal/testupstream", "^TestListenLoopback$"),
-}
-GO_CONSUMERS = {
-    "./internal/sse": ("./internal/openai", "./internal/responses"),
-    "./internal/validation": ("./internal/responses",),
-    "./internal/fingerprinttest": ("./internal/fingerprint",),
-    "./internal/responses/catalogtest": ("./internal/responses",),
-}
-STORE_CASES = {
-    "store_named_lock.go": "ConnectionLockReserveMySQL|RelayStationChecksDuringTransactionMySQL|"
-                           "RelayStationLosesInstanceLockMySQL|SharedRelayStationWritesRejectLostMySQLLock",
-    "app_startup.go": "DatabasePreflightProcessMySQL|SharedDatabaseStartupMySQL",
-    "groups.go": "GroupKeyEncryption|GroupMultiplierValidationAndJSONDefaults|RelayStoreMySQL|StoreMySQL",
-}
 
 
 def concurrency_risk(path, source):
@@ -213,7 +194,7 @@ def affected_selection(paths, source=None):
             if command in COMMAND_SMOKE:
                 package, _ = COMMAND_SMOKE[command]
                 if command == "./cmd/relaygauge":
-                    add_go(package, "^TestDatabasePreflightProcessMySQL$", mysql=True)
+                    add_go(package, COMMAND_PREFLIGHT, mysql=True)
                 else:
                     add_go(package)
                 reason(f"{path} → 编译入口和 {package} 关联测试")
@@ -230,8 +211,12 @@ def affected_selection(paths, source=None):
         target = None if embedded_catalog else go_companion_test_names(path, source)
         race = not embedded_catalog and concurrency_risk(path, source)
         if package == "./internal/dbtraffic":
-            add_go(TRAFFIC_PACKAGE, "^TestDBTraffic", mysql=True)
+            add_go(TRAFFIC_PACKAGE, TRAFFIC_FILTER, mysql=True)
             reason(f"{path} → MySQL 流量校准")
+        store_cases = STORE_CASES.get(Path(path).name) if package == TRAFFIC_PACKAGE else None
+        if store_cases:
+            add_go(package, "^Test(" + store_cases + ")$", mysql=True, race=race)
+            reason(f"{path} → 存储关联 MySQL 测试")
         if target:
             test_file, names = target
             race |= any(re.search(r"Concurrent|Shared|Background|Transaction|Lock(?:[A-Z]|$)", name) for name in names)
@@ -240,25 +225,24 @@ def affected_selection(paths, source=None):
                 name.endswith("MySQL") or name in DATABASE_TESTS_WITHOUT_SUFFIX for name in names)
             add_go(package, "^(" + "|".join(re.escape(name) for name in names) + ")$", mysql=mysql, race=race)
             reason(f"{path} → 同名 Go 测试 {test_file}（{len(names)} 个顶层用例）")
+        elif store_cases:
+            continue
         elif package == TRAFFIC_PACKAGE:
-            if Path(path).name in STORE_CASES:
-                add_go(package, "^Test(" + STORE_CASES[Path(path).name] + ")$", mysql=True, race=race)
-                reason(f"{path} → 存储关联 MySQL 测试")
-            elif domain and domain.get("regex"):
+            if domain and domain.get("regex"):
                 add_go(package, domain["regex"], mysql=bool(domain.get("mysql")), race=race)
                 reason(f"{path} 无同名测试文件 → {domain['name']} 测试域专项")
             else:
                 add_go(package, mysql=True, race=race)
                 reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
         elif path == "internal/openai/endpoint.go":
-            add_go(package, "^Test(Chat|Models)Endpoint$", race=race)
+            add_go(package, ENDPOINT_FILTER, race=race)
             reason(f"{path} → 对话和模型端点测试")
         elif package in GO_CONSUMERS:
             for consumer in GO_CONSUMERS[package]:
                 add_go(consumer, race=race)
             reason(f"{path} 无同名测试 → 调用方包测试")
         elif embedded_catalog:
-            add_go("./internal/responses", "Catalog|Capability|Astra|DisplayPartialReview")
+            add_go("./internal/responses", CATALOG_FILTER)
             reason(f"{path} → responses 模型目录、能力和展示测试")
         else:
             add_go(package, race=race)
@@ -266,7 +250,7 @@ def affected_selection(paths, source=None):
 
     selection["browser_scenarios"] = sorted(browser_scenarios)
     selection["accept"] = bool(browser_scenarios)
-    if selection["accept"]:
+    if selection["accept"] and not any(re.search(pattern, WORKSPACE) for pattern in go_patterns.get(TRAFFIC_PACKAGE, ())):
         add_go(TRAFFIC_PACKAGE, f"^{WORKSPACE}$", mysql=True)
     filters = {package: "" if "" in parts else join_test_regex(parts) for package, parts in sorted(go_patterns.items())}
     selection["go_filters"] = filters
@@ -713,7 +697,8 @@ def run_go(args, env, selection, report):
     elif args.mode in FILTERS:
         command.extend(["-run", FILTERS[args.mode]])
     if args.shuffle:
-        command.append("-shuffle=on")
+        # affected 可能把同包拆成普通与竞态两次启动，统一指定可复现的顺序。
+        command.append(f"-shuffle={secrets.randbits(63)}" if args.mode == "affected" else "-shuffle=on")
     if args.mode == "affected" and selection.get("go_filters"):
         commands = []
         races = selection.get("race_filters", {})
@@ -759,6 +744,8 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
     for command in commands:
         if not compiled_test:
             print(" ".join("-overlay=<views>" if arg.startswith("-overlay=") else arg for arg in command), flush=True)
+        expected_seed = next((arg.split("=")[1] for arg in command if str(arg).startswith("-shuffle=")), None)
+        ran_test = seed_seen = False
         child_env = env
         if args.mode == "affected" and command[-1] not in (TRAFFIC_PACKAGE, "./..."):
             child_env = env.copy()
@@ -769,10 +756,16 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
         try:
             for event in go_events(proc, compiled_test in (TRAFFIC_WINDOW, TRAFFIC_VIEWS)):
                 test = event.get("Test", "")
-                if args.mode == "affected" and "-race" in command and event["Action"] == "run" and test and "/" not in test:
-                    report.setdefault("race_started", []).append(event["Package"] + "/" + test)
+                if args.mode == "affected" and expected_seed and not test:
+                    seed_seen |= event.get("Output", "").strip() == f"-test.shuffle {expected_seed}"
+                if args.mode == "affected" and event["Action"] == "run" and test and "/" not in test:
+                    ran_test = True
+                    if "-race" in command:
+                        report.setdefault("race_started", []).append(event["Package"] + "/" + test)
                 yield event
             status = proc.wait()
+            if not status and ran_test and expected_seed and not seed_seen:
+                raise RuntimeError("Go 进程未回显指定的洗牌种子")
         finally:
             if diagnostic and proc.returncode is None:
                 with suppress(ProcessLookupError):

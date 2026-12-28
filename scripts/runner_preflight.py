@@ -1,6 +1,7 @@
 """按本次测试范围探测依赖；显式指定 CLI 时包含离线窄测。"""
 
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -92,14 +93,18 @@ def node_version():
     return dict(version=version)
 
 
-def go_version(env):
+def go_version(env, check_workspace):
     version = re.match(r"go version go(\d+\.\d+\.\d+)\s", output("go", "version", env=env))
     required = re.search(r"^go\s+(\d+\.\d+(?:\.\d+)?)\b", Path("go.mod").read_text(), re.MULTILINE)
     if not version or not required:
         return dict(reason="无法核实 Go 工具链版本")
     if tuple(map(int, version[1].split("."))) < tuple(map(int, required[1].split("."))):
         return dict(reason=f"需要 Go ≥ {required[1]}", version=version[1])
-    return dict(version=version[1])
+    details = dict(version=version[1])
+    if check_workspace:
+        # 由 Go 解析父目录、GOENV 和显式 GOWORK。外部模块不在候选树内。
+        details["workspace"] = output("go", "env", "GOWORK", env=env) not in ("", "off")
+    return details
 
 
 def cgo(env):
@@ -108,11 +113,17 @@ def cgo(env):
     return {}
 
 
+def file_identity(path):
+    info = path.stat()
+    return str(path.resolve()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def compiler(env):
     command = shlex.split(output("go", "env", "CC", env=env))
     subprocess.run([*command, "-x", "c", "-c", "-o", os.devnull, "-"], env=env, check=True,
                    input=b"int main(void) { return 0; }\n")
-    return {}
+    binary = Path(shutil.which(command[0], path=env["PATH"]))
+    return dict(identity=hashlib.sha256(json.dumps(file_identity(binary)).encode()).hexdigest())
 
 
 def traffic_baseline(ref, env):
@@ -187,11 +198,21 @@ def upgrade_probes(env):
         yield "mysqldump", partial(mysql_version, "mysqldump"), "升级恢复演练需准备 MySQL 8+ 的 mysqldump"
 
 
-def gitleaks():
-    from security_hooks import tool_status
+def gitleaks(documentation_only):
+    from security_hooks import load_scanner, tool_status
     status = tool_status(os.environ)
     reasons = {"missing": "找不到 Gitleaks", "wrong-version": "Gitleaks 版本不符", "unavailable": "无法运行 Gitleaks"}
-    return dict(version="8.30.1") if status == "ok" else dict(reason=reasons[status])
+    if status != "ok":
+        return dict(reason=reasons[status])
+    details = dict(version="8.30.1")
+    if documentation_only:
+        scanner = load_scanner()
+        if not scanner:
+            return dict(reason="无法核实扫描器")
+        rules, review = scanner["private_rules"]()
+        data = json.dumps(([rule.decode() for rule in rules], review)).encode()
+        details["rules_digest"] = hashlib.sha256(data).hexdigest()
+    return details
 
 
 def mysql_version(tool):
@@ -302,12 +323,13 @@ def probes(args, selection, env):
     if selection and selection.get("deploy_local"):
         yield "deploy_tools", deploy_tools, "请在 PATH 中准备 coreutils、flock 等模拟部署依赖"
     if selection and (selection.get("documentation_only") or GITLEAKS_SUITES.keys() & set(selection["python_tests"])):
-        yield "gitleaks", gitleaks, "请按 docs/deployment.md 在 PATH 中准备 Gitleaks 8.30.1"
+        yield "gitleaks", partial(gitleaks, selection.get("documentation_only")), "请按 docs/deployment.md 核对 Gitleaks 8.30.1 和扫描规则"
     if plan["node"]:
         yield "node", node_version, "请在 PATH 中准备支持 --test --test-reporter=tap 和 node:test 的 Node"
     if plan["go"]:
         offline = dict(env, GOPROXY="off", GOSUMDB="off", GOVCS="*:off")
-        yield "go", partial(go_version, offline), "请准备满足 go.mod 的本地 Go 工具链"
+        check_workspace = args.mode == "affected" and getattr(args, "formal", False)
+        yield "go", partial(go_version, offline, check_workspace), "请准备满足 go.mod 的本地 Go 工具链"
         if args.mode == "race" or (selection and selection.get("race_filters")):
             yield "cgo", partial(cgo, offline), "请核对 go env CGO_ENABLED，race 需要启用 cgo"
             yield "cc", partial(compiler, offline), "请为 go env CC 配置可用的 C 编译器"

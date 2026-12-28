@@ -1531,6 +1531,31 @@ class Example(unittest.TestCase):
         self.assertNotEqual(self.command(*flags, *reuse).returncode, 0)
         self.assertEqual((self.repo / ".git/runs").read_text(), "run")
 
+    def test_reuse_binds_go_settings_and_rejects_active_workspaces(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        self.commit()
+        flags = ("affected", "--formal", "--base", base)
+        path = self.tools / "report.json"
+        reuse = (*flags, "--reuse-report", path, "--no-new-risk")
+        self.env["GOWORK"] = "off"
+        result, _ = self.reported(*flags)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.command(*reuse).returncode, 0)
+        for key, value in (("GOMAXPROCS", "7"), ("GODEBUG", "asyncpreemptoff=1"), ("CGO_CFLAGS", "-DPRIVATE_TEST")):
+            with self.subTest(key=key), patch.dict(self.env, {key: value}):
+                self.assertNotEqual(self.command(*reuse).returncode, 0)
+        work = self.tools / "go.work"
+        self.env["GOWORK"] = str(work)
+        work.write_text("go 1.25.7\n")
+        result, _ = self.reported(*flags)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(str(work), path.read_text())
+        work.write_text("go 1.25.7\nreplace example.org/pkg => ./other\n")
+        self.assertNotEqual(self.command(*reuse).returncode, 0)
+
     def test_historical_go_declarations_keep_v1_spacing_rule(self):
         self.go_fixture([dict(Action="run", Test="TestFirst")])
         with (self.repo / "internal/relaygauge/fixture_test.go").open("a") as stream:
@@ -1645,6 +1670,35 @@ class Example(unittest.TestCase):
         self.assertNotIn("orchestrator_passed", report)
         self.assertEqual(report["planned_stages"], ["orchestrator", "preflight", "documentation_only"])
         self.assertIn("documentation_only", self.verify(report, commit, "--mode", "affected", "--base", self.base))
+
+    def test_documentation_reuse_requires_valid_unchanged_scanner_rules(self):
+        self.docs_base()
+        (self.repo / "README.md").write_text("# Example\n")
+        self.commit()
+        with tempfile.TemporaryDirectory() as root:
+            rules = Path(root) / "rules.json"
+            review = rules.with_name("reviewed-detector-match.json")
+            self.git("config", "relaygauge.sensitivePatterns", str(rules))
+            rules.write_text('["private-marker"]')
+            rules.chmod(0o600)
+            flags = ("affected", "--formal", "--base", self.base)
+            result, report = self.reported(*flags)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+            self.assertNotIn(str(rules), result.stdout + json.dumps(report))
+            reuse = (*flags, "--reuse-report", self.tools / "report.json", "--no-new-risk")
+            self.assertEqual(self.command(*reuse).returncode, 0)
+            review.write_text(json.dumps(["a" * 64]))
+            review.chmod(0o600)
+            self.assertNotEqual(self.command(*reuse).returncode, 0)
+            review.unlink()
+            rules.write_text('["other"]')
+            self.assertNotEqual(self.command(*reuse).returncode, 0)
+            rules.write_text('["private-marker"]')
+            rules.chmod(0o644)
+            self.assertNotEqual(self.command(*reuse).returncode, 0)
+            rules.unlink()
+            self.assertNotEqual(self.command(*reuse).returncode, 0)
 
     def test_documentation_only_resolves_duplicate_heading_links(self):
         self.docs_base()
@@ -1895,6 +1949,7 @@ ok 2 - second
     def go_events(self, events, checks=""):
         data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
         self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
+if test "$*" = 'env GOWORK'; then echo "$GOWORK"; exit; fi
 {checks}
 printf '%s\\n' '{data}' ''')
 
@@ -2100,7 +2155,14 @@ esac""")
         self.assertEqual(selection["race_filters"], {"./internal/relaygauge": "^(TestConcurrentWrite)$"})
         self.tool("cc", 'read source; test -n "$source"')
         self.go_events([dict(Action="run", Test="TestConcurrentWrite"), dict(Action="pass", Test="TestConcurrentWrite"),
-                        dict(Action="pass")], """case "$*" in
+                        dict(Action="pass")], """for arg; do
+    case "$arg" in
+        -shuffle=*) seed=${arg#-shuffle=}
+            echo "$seed" >> .git/seeds
+            echo '{"Package":"relaygauge/internal/relaygauge","Action":"output","Output":"-test.shuffle '"$seed"'"}';;
+    esac
+done
+case "$*" in
 'env CGO_ENABLED') echo 1; exit;;
 'env CC') echo cc; exit;;
 *' -race -run ^(TestConcurrentWrite)$ ./internal/relaygauge') ;;
@@ -2118,6 +2180,15 @@ esac""")
         self.assertEqual(len(report["go_started"]), 2)
         self.verify(report, commit)
         self.verify(dict(report, race_started=report["go_started"]), commit, code=1)
+        result, report = self.reported("affected", "--base", self.base, "--formal", "--shuffle")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        seed = report["shuffle_seeds"]["relaygauge/internal/relaygauge"]
+        self.assertEqual((self.repo / ".git/seeds").read_text().splitlines(), [str(seed)] * 2)
+        self.verify(report, commit, "--shuffle")
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace('echo "$seed"', 'seed=invalid; echo "$seed"'))
+        result, _ = self.reported("affected", "--base", self.base, "--shuffle")
+        self.assertNotEqual(result.returncode, 0)
 
     def test_affected_pure_go_does_not_require_mysql(self):
         self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
@@ -3186,7 +3257,18 @@ class AffectedSelectionTests(unittest.TestCase):
         for name in ("TestGroupRankingsBackfillLockOrderMySQL", "TestGroupRankingsConcurrentBackfillMySQL",
                      "TestSharedRelayStationWritesRejectLostMySQLLock"):
             self.assertRegex(name, locks["race_filters"][package])
-        self.assertEqual(self.select("internal/relaygauge/official_price_store.go")["race_filters"], {})
+        groups = self.select("internal/relaygauge/groups.go")
+        self.assertRegex("TestGroupGenerationConcurrencyMySQL", groups["race_filters"][package])
+        price = self.select("internal/relaygauge/official_price_store.go")
+        self.assertFalse(price["needs_mysql"] or price["race_filters"])
+        for file, name in (("official_price_sql.go", "TestCacheEstimateHistoryMySQL"),
+                           ("db_identity.go", "TestDatabasePreflightProcessMySQL"),
+                           ("http.go", "TestWorkbenchMySQL")):
+            with self.subTest(file=file):
+                plan = self.select("internal/relaygauge/" + file)
+                self.assertTrue(plan["needs_mysql"])
+                self.assertRegex(name, plan["go_filters"][package])
+                self.assertNotRegex("TestGroupRankingsMySQL", plan["go_filters"][package])
         mixed = self.select("internal/relaygauge/store_named_lock.go", "scripts/accept-review.py")
         self.assertEqual(set(mixed["browser_scenarios"]), {"review"})
         self.assertTrue(mixed["needs_mysql"])
@@ -3418,12 +3500,13 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_browser_coverage_and_full_package_are_not_lost(self):
         for path, scenario in (
                 ("browser-extension/worker.js", "workspace"),
-                ("scripts/seed-codex-overview-fixture.py", "workspace"),
+                ("browser-extension/embed.go", "workspace"),
+                ("browser-extension/request-control.js", "workspace"),
+                ("browser-extension/desktop.html", "desktop"),
                 ("scripts/accept-route.py", "route"),
                 ("internal/relaygauge/site_egress.go", "route"),
                 ("web/review-reminders.js", "review"),
                 ("web/desktop-notifications.js", "desktop"),
-                ("scripts/accept-desktop-fixture.py", "desktop"),
                 ("web/model-fingerprint.js", "fingerprint"),
                 ("internal/relaygauge/codex_routes_override.go", "quality-override"),
                 ("scripts/accept-service-nodes.py", "service-nodes")):
@@ -3434,6 +3517,18 @@ class AffectedSelectionTests(unittest.TestCase):
                 self.assertFalse(selected["python_tests"])
                 self.assertTrue(any(path in reason and scenario in reason for reason in selected["reasons"]))
                 self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
+        for auth in ("browser-extension/authorize.html", "browser-extension/authorize.js"):
+            selected = self.select(auth)
+            self.assertEqual(selected["browser_scenarios"], ["workspace"])
+            self.assertTrue(any(auth in gap for gap in selected["gaps"]))
+        seed = "scripts/seed-codex-overview-fixture.py"
+        grant = "scripts/accept-desktop-fixture.py"
+        self.assertEqual(self.select(seed)["browser_scenarios"], ["desktop", "review", "workspace"])
+        self.assertEqual(self.select(grant)["browser_scenarios"], ["desktop", "quality-override"])
+        self.assertEqual(self.select(seed, grant)["browser_scenarios"], ["desktop", "quality-override", "review", "workspace"])
+        shared = self.select("internal/relaygauge/local_workspace_test.go")
+        self.assertEqual(shared["browser_scenarios"], sorted(test_manifest.BROWSER_SCENARIOS))
+        self.assertEqual(shared["go_filters"], shared["race_filters"])
         selected = self.select("web/probe-budget.js", "browser-extension/worker.js", "scripts/accept-route.py")
         self.assertEqual(selected["browser_scenarios"], ["route", "workspace"])
         self.assertEqual(selected["node_files"], {"browser-extension/worker.test.cjs", "browser-extension/desktop.test.cjs"})
