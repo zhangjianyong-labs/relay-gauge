@@ -1,10 +1,12 @@
 package relaygauge
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -38,11 +40,11 @@ const missingOfficialPriceSQL = `IF(r.node_id IS NULL,
  AND r.standard_amount IS NULL AND r.estimate_amount IS NULL)`
 
 const backfillSources = `codex_relay_requests r
- LEFT JOIN codex_relay_request_details d ON d.request_id = r.id
+ LEFT JOIN codex_relay_request_details d ON r.node_id IS NULL AND d.request_id = r.id
  JOIN official_model_prices p ON p.model = CASE WHEN LOWER(TRIM(r.model)) LIKE 'openai/%'
  THEN SUBSTRING(LOWER(TRIM(r.model)), 8) ELSE LOWER(TRIM(r.model)) END
- LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id
- LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id`
+ LEFT JOIN codex_relay_request_usage u ON r.node_id IS NULL AND u.request_id = r.id
+ LEFT JOIN codex_relay_request_costs fees ON r.node_id IS NULL AND fees.request_id = r.id`
 
 const backfillEligibility = `r.status NOT IN ('active','running') AND r.finished_at IS NOT NULL
  AND IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) >= 0 AND IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) >= 0
@@ -58,34 +60,38 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	// LIMIT materializes the candidates. Lock request first, then recheck
 	// eligibility and use only the current values from the locking read.
 	rows, err := tx.QueryContext(ctx, `SELECT /*+ NO_BNL() NO_BKA() */ STRAIGHT_JOIN
- candidate.id, COALESCE(p.model,''), p.data, COALESCE(IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),0), COALESCE(IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),0),
+ candidate.id, COALESCE(r.node_id,owner.node_id,''),COALESCE(DATE_FORMAT(r.started_at + INTERVAL 8 HOUR,'%Y-%m-%d'),''), COALESCE(p.model,''), COALESCE(IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),0), COALESCE(IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),0),
  r.node_id IS NOT NULL,fees.request_id IS NOT NULL,IF(r.node_id IS NULL,fees.group_multiplier,r.group_multiplier),
  IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status),'')
  FROM (SELECT r.id FROM `+backfillSources+` WHERE `+backfillEligibility+`
  ORDER BY r.id LIMIT 200) candidate
- LEFT JOIN (`+backfillSources+`) ON r.id=candidate.id AND `+backfillEligibility+` FOR UPDATE`)
+ LEFT JOIN (`+backfillSources+`) ON r.id=candidate.id AND `+backfillEligibility+`
+ LEFT JOIN codex_relay_request_nodes owner ON r.node_id IS NULL AND owner.request_id=r.id
+ ORDER BY candidate.id FOR UPDATE OF r,d,u,fees,owner`)
 	if err != nil {
 		return 0, err
 	}
 	type candidate struct {
+		day             priceDay
 		id, model       string
-		raw             []byte
 		input, output   int64
 		inline, hasCost bool
 		multiplier      sql.NullString
 		cached          *int64
 		cacheState      string
 	}
+	var models []string
 	var candidates []candidate
 	var processed int
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.id, &item.model, &item.raw, &item.input, &item.output, &item.inline, &item.hasCost, &item.multiplier, &item.cached, &item.cacheState); err != nil {
+		if err := rows.Scan(&item.id, &item.day.nodeID, &item.day.day, &item.model, &item.input, &item.output, &item.inline, &item.hasCost, &item.multiplier, &item.cached, &item.cacheState); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		processed++
-		if item.raw != nil {
+		if item.model != "" {
+			models = append(models, item.model)
 			candidates = append(candidates, item)
 		}
 	}
@@ -99,14 +105,21 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	if len(candidates) == 0 {
 		return processed, nil
 	}
+	// A check can publish many prices in model order. Take shared price
+	// locks in that same order, after obtaining all request locks, and
+	// calculate from the version current at this second read.
+	filter, args := priceFilter(models)
+	prices, err := readPriceRows(ctx, tx, filter+" ORDER BY model FOR SHARE", args...)
+	if err != nil {
+		return 0, err
+	}
+	days := make([]priceDay, 0, len(candidates))
 	var batch estimateBatch
 	var existing, missing, records, inline, ids []any
 	for _, item := range candidates {
-		var price modelPrice
-		if err := json.Unmarshal(item.raw, &price); err != nil {
-			return 0, err
-		}
-		if price.Active == nil || price.Version == "" {
+		days = append(days, item.day)
+		price := prices[item.model]
+		if price == nil || price.Active == nil || price.Version == "" {
 			return 0, fmt.Errorf("invalid active official price for %s", item.model)
 		}
 		snapshot := price.Active.snapshot()
@@ -116,6 +129,7 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 			snapshot.GroupMultiplier = &item.multiplier.String
 		}
 		result := estimateCodexRequestCost(snapshot, &item.input, &item.output)
+		result.Basis.PriceVersion = price.Version
 		if result.StandardAmount == nil {
 			return 0, fmt.Errorf("invalid official price for %s", item.model)
 		}
@@ -145,7 +159,7 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	}
 	// At READ COMMITTED a missing cost has no row lock. Never upsert it:
 	// a concurrent insert must abort the batch, including its provenance and
-	// ranking events. The scheduler will rediscover eligibility on retry.
+	// ranking events. The next explicit pass rediscovers eligibility.
 	const insert = `INSERT INTO codex_relay_request_costs
    (request_id,currency,price_version,input_price_per_million,output_price_per_million,long_context,long_context_threshold,
     long_context_input_multiplier,long_context_output_multiplier,standard_amount,estimate_amount,estimate_reason,estimate_recorded)
@@ -193,5 +207,37 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return processed, s.saveRankingBackfill(ctx, tx, batch, ids...)
+	if err = s.saveRankingBackfill(ctx, tx, batch, ids...); err != nil {
+		return 0, err
+	}
+	return processed, s.invalidatePriceDays(ctx, tx, days)
+}
+
+const dailyStateDDL = `CREATE TABLE IF NOT EXISTS codex_daily_state(
+ node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ start_day DATE NOT NULL, revision BIGINT NOT NULL DEFAULT 0,
+ published_revision BIGINT NOT NULL DEFAULT 0, complete BOOLEAN NOT NULL DEFAULT FALSE,
+ PRIMARY KEY(node_id,start_day)
+) ENGINE=InnoDB`
+
+type priceDay struct{ nodeID, day string }
+
+// Lock days last, in a stable order across workers. Unknown legacy ownership
+// has its own empty key and must never be attributed to the current process.
+func (s *store) invalidatePriceDays(ctx context.Context, tx *sql.Tx, days []priceDay) error {
+	if len(days) == 0 {
+		return nil
+	}
+	slices.SortFunc(days, func(a, b priceDay) int {
+		return cmp.Or(cmp.Compare(a.nodeID, b.nodeID), cmp.Compare(a.day, b.day))
+	})
+	days = slices.Compact(days)
+	args := make([]any, 0, 2*len(days))
+	for _, d := range days {
+		args = append(args, d.nodeID, d.day)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO codex_daily_state(node_id,start_day,revision) VALUES `+
+		strings.TrimSuffix(strings.Repeat("(?,?,1),", len(days)), ",")+
+		` ON DUPLICATE KEY UPDATE revision=revision+1`, args...)
+	return err
 }

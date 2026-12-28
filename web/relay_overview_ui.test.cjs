@@ -564,7 +564,7 @@ const recordedRequest = {
 
 test("the active-request table shows live fields while historical details retain both protocols", async () => {
   const chatRequest = { ...recordedRequest, estimate_basis: {
-    version: 2, original: "0.009", amount: "0.008", quote: "0.035", difference: "0.001", percent: "14.29",
+    version: 2, price_version: "fixture-v1", original: "0.009", amount: "0.008", quote: "0.035", difference: "0.001", percent: "14.29",
     check_quote: true, uncached: 300, input_price: "2", cache_price: "0.1", output_price: "10",
     input_amount: "0.003", cache_amount: "0", output_amount: "0.005", calculated_at: recordedRequest.finished_at,
   }, id: "chat-1", protocol: "chat_completions", reasoning_effort: "xhigh" };
@@ -607,6 +607,7 @@ test("the active-request table shows live fields while historical details retain
     if (item === chatRequest) {
       assert.equal(details["估算偏差"], undefined);
       assert.equal(details["请求时分组报价"], "0.035×");
+      assert.equal(details["官方价格版本"], "fixture-v1");
       assert.equal(details["原估算"], "0.009 USD");
       assert.equal(details["偏差提示"], undefined);
     }

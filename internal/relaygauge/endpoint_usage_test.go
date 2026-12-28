@@ -192,8 +192,14 @@ func TestEndpointFingerprintSwitchMySQL(t *testing.T) {
 	if _, err := db.Exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
+	if err := first.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	target := recoveryRelay(t, first, primary, "sample", "gpt-5-mini")
 	activateTestEndpoints(t, first)
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	second.endpointCheck = first.endpointCheck
 	upstream := fingerprintUpstream{steps: make(chan fingerprintReply, 1)}
 	upstream.steps <- fingerprintReply{question: 1, count: 296, model: target.Model}

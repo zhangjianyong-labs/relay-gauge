@@ -33,6 +33,8 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 		}
 	}
 	exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"price-v1","active":{"input":"1","output":"5"}}')`)
+	configClient(t, owner)(syncURL, "{}", 200)
+	exec(`UPDATE station_groups SET multiplier=3 WHERE id=?`, group)
 	const path = "/api/model-fingerprint/runs"
 	const submission = "fe5a5aa6-9047-4b22-9c30-c340d5710001"
 	input := fmt.Sprintf(`{"work_id":%d,"submission_id":"%s"}`, work, submission)
@@ -114,7 +116,7 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 		t.Fatal("submission reused across works")
 	}
 	owner.fingerprintPackage.Version = "fixture-v2"
-	exec(`UPDATE station_groups SET multiplier=3 WHERE id=?`, group)
+	configClient(t, owner)(syncURL, "{}", 200)
 	close(release)
 	waitFingerprintStatus(t, db, id, "success")
 	peerHandler := newHandler(peer, false)

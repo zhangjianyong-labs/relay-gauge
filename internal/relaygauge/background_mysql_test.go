@@ -269,9 +269,14 @@ func TestBackgroundPriceDeadlineMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err = db.Exec(`UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 600000 MICROSECOND,attempt=0,lease_until=NULL WHERE id=1`); err != nil {
+	if _, err = db.Exec("UPDATE official_price_sync_runs SET lease_until=UTC_TIMESTAMP()+INTERVAL 1 DAY WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}
+	// Set a near local deadline without waiting for a wall-clock minute.
+	s.priceState.mu.Lock()
+	s.priceState.plan = priceSchedule{true, "03:00"}
+	s.priceState.next = start.Add(600 * time.Millisecond)
+	s.priceState.mu.Unlock()
 	s.group.Add(1)
 	go s.schedulePrices()
 	select {

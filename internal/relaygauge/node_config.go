@@ -49,6 +49,7 @@ type nodeConfig struct {
 	nodes                  map[string]*proxysub.Node
 	subscriptions          map[int64]proxySubscriptionView
 	priceProxy             priceProxyView
+	priceSchedule          priceSchedule
 	digest, clientSecret   []byte
 	groupID                int64
 	channels               map[string][]int64
@@ -183,6 +184,7 @@ func (s *store) syncConfig(parent context.Context) error {
 		next.catalogRevision = previous.catalogRevision + 1
 	}
 	s.config.current.Store(next)
+	s.wakePrices()
 	if previous != nil {
 		s.retireEndpoints(previous, next)
 		signalBackground(s.autoWake)

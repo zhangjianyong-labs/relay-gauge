@@ -630,7 +630,6 @@ func rankingBackfillFixture(t *testing.T, count int) (*store, *sql.DB) {
 		`INSERT INTO codex_relay_request_details(request_id,protocol,node,input_tokens,output_tokens,cached_tokens)
  SELECT id,'responses','fixture',100000,10000,50000 FROM codex_relay_requests`,
 		`INSERT INTO codex_relay_request_costs(request_id,group_multiplier) SELECT id,1 FROM codex_relay_requests`,
-		`UPDATE official_price_sync_runs SET fill=1 WHERE id=1`,
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
@@ -799,8 +798,8 @@ func TestGroupRankingsBackfillLockOrderMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	writers.Go(func() {
-		if ran, err := s.runPriceBatch(false, true); err != nil || !ran {
-			t.Errorf("first price batch ran=%t: %v", ran, err)
+		if ran, err := s.runPriceBatch(s.backfillPrices); err != nil || ran == 0 {
+			t.Errorf("first price batch processed=%d: %v", ran, err)
 		}
 	})
 	waitRankingBlocked(t, admin, "codex_relay_request_costs")
@@ -828,14 +827,14 @@ func TestGroupRankingsBackfillLockOrderMySQL(t *testing.T) {
 		return
 	}
 	var pending bool
-	if err := db.QueryRow(`SELECT fill AND EXISTS(SELECT 1 FROM group_ranking_dirty WHERE seq=?)
-	 AND (SELECT COUNT(*) FROM official_price_backfills)=199 FROM official_price_sync_runs WHERE id=1`, seq).Scan(&pending); err != nil || !pending {
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM group_ranking_dirty WHERE seq=?)
+	 AND (SELECT COUNT(*) FROM official_price_backfills)=199`, seq).Scan(&pending); err != nil || !pending {
 		t.Fatalf("lost late same-request event or stopped at a changed candidate: %v", err)
 	}
 	// A concurrent price made the first candidate ineligible. The remaining
 	// page still has work, and that price must not be overwritten.
-	if ran, err := s.runPriceBatch(false, true); err != nil || !ran {
-		t.Fatalf("second price batch ran=%t: %v", ran, err)
+	if ran, err := s.runPriceBatch(s.backfillPrices); err != nil || ran == 0 {
+		t.Fatalf("second price batch processed=%d: %v", ran, err)
 	}
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_request_costs
@@ -886,7 +885,7 @@ func TestGroupRankingsBackfillLateCostMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var batchErr error
-	writers.Go(func() { _, batchErr = s.runPriceBatch(false, true) })
+	writers.Go(func() { _, batchErr = s.runPriceBatch(s.backfillPrices) })
 	waitRankingBlocked(t, admin, "codex_relay_request_costs")
 	if _, err := tx.Exec(`INSERT INTO codex_relay_request_costs(request_id,standard_amount) VALUES ('fill-1','0')`); err != nil {
 		t.Fatal(err)
@@ -903,10 +902,10 @@ func TestGroupRankingsBackfillLateCostMySQL(t *testing.T) {
 	requireRankingMySQLError(t, batchErr, 1062)
 	checkRollback := func() {
 		t.Helper()
-		if err := db.QueryRow(`SELECT fill AND NOT EXISTS(SELECT 1 FROM official_price_backfills)
+		if err := db.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM official_price_backfills)
 		 AND NOT EXISTS(SELECT 1 FROM codex_cache_estimates) AND NOT EXISTS(SELECT 1 FROM group_ranking_dirty)
 		 AND (SELECT standard_amount IS NULL AND ranking_changed IS NOT NULL FROM codex_relay_request_costs WHERE request_id='fill-2')
-		 FROM official_price_sync_runs WHERE id=1`).Scan(&intact); err != nil || !intact {
+		`).Scan(&intact); err != nil || !intact {
 			t.Fatalf("price batch did not roll back: %v", err)
 		}
 	}
@@ -916,18 +915,18 @@ func TestGroupRankingsBackfillLateCostMySQL(t *testing.T) {
 	 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'`); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.runPriceBatch(false, true)
+	_, err = s.runPriceBatch(s.backfillPrices)
 	requireRankingMySQLError(t, err, 1644)
 	checkRollback()
 	if _, err := admin.Exec(`DROP TRIGGER reject_enqueue`); err != nil {
 		t.Fatal(err)
 	}
-	if ran, err := s.runPriceBatch(false, true); err != nil || !ran {
-		t.Fatalf("retry ran=%t: %v", ran, err)
+	if ran, err := s.runPriceBatch(s.backfillPrices); err != nil || ran == 0 {
+		t.Fatalf("retry processed=%d: %v", ran, err)
 	}
-	if err := db.QueryRow(`SELECT NOT fill AND (SELECT GROUP_CONCAT(request_id) FROM official_price_backfills)='fill-2'
+	if err := db.QueryRow(`SELECT (SELECT GROUP_CONCAT(request_id) FROM official_price_backfills)='fill-2'
 	 AND (SELECT standard_amount='0' FROM codex_relay_request_costs WHERE request_id='fill-1')
-	 FROM official_price_sync_runs WHERE id=1`).Scan(&intact); err != nil || !intact {
+	`).Scan(&intact); err != nil || !intact {
 		t.Fatalf("retry failed to preserve late zero price: %v", err)
 	}
 	drainRanking(t, db)
