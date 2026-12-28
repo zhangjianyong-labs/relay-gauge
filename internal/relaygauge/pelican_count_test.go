@@ -198,10 +198,12 @@ func TestPelicanCountSettingsMySQL(t *testing.T) {
 	}
 	const combined = `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":`
 	autoSettingsAPI(t, first, combined+`1,"auto_pelican_cooldown_minutes":1`)
+	configClient(t, second)(syncURL, "{}", 200)
 	saved := autoSettingsAPI(t, second, `,"auto_pelican_cooldown_minutes":120`)
 	if saved["auto_pelican_request_threshold"] != 1.0 || saved["auto_pelican_cooldown_minutes"] != 120.0 || saved["auto_pelican_enabled"] != true {
 		t.Fatal("cooldown-only save should preserve the schedule")
 	}
+	configClient(t, first)(syncURL, "{}", 200)
 	handler := newHandler(first, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	for _, fields := range []string{combined + "0", combined + "4294967296", `,"auto_pelican_cooldown_minutes":0`,

@@ -36,7 +36,9 @@ func manualFallbackFixture(t *testing.T) (*store, *store, int64, int64) {
 		t.Fatal(err)
 	}
 	seedRouteAvoidance(t, db, second, 42)
+	configClient(t, admin)(syncURL, "{}", 200)
 	qualityAdmin(t, admin, qualityPrefer, 200)
+	configClient(t, relay)(syncURL, "{}", 200)
 	return admin, relay, first, second
 }
 

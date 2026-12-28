@@ -171,10 +171,12 @@ func codexPeriodWhere(result codexPeriodResult, node string) (string, []any) {
 }
 
 var periodReasons = []struct{ code, predicate string }{
-	{"usage_missing", "(d.input_tokens IS NULL OR d.output_tokens IS NULL OR d.input_tokens < 0 OR d.output_tokens < 0)"},
-	{"official_price_missing", "(fees.price_version IS NULL OR COALESCE(fees.currency,'') = '' OR fees.input_price_per_million IS NULL OR fees.output_price_per_million IS NULL)"},
-	{"group_quote_missing", "fees.group_multiplier IS NULL"},
-	{"cache_usage_invalid", "(COALESCE(request_usage.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR COALESCE(request_usage.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) = 'invalid' OR (d.cached_tokens > d.input_tokens AND d.input_tokens IS NOT NULL))"},
+	{"usage_missing", "(IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) IS NULL OR IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) IS NULL OR IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) < 0 OR IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) < 0)"},
+	{"official_price_missing", "(IF(r.node_id IS NULL,fees.price_version,r.price_version) IS NULL OR COALESCE(IF(r.node_id IS NULL,fees.currency,r.currency),'') = '' OR IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) IS NULL OR IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) IS NULL)"},
+	{"group_quote_missing", "IF(r.node_id IS NULL,fees.group_multiplier,r.group_multiplier) IS NULL"},
+	{"cache_usage_invalid", `(` + codexCacheInputStatus + ` = 'invalid' OR ` + codexCacheCachedStatus + ` = 'invalid'
+		OR (IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) > IF(r.node_id IS NULL,d.input_tokens,r.input_tokens)
+			AND IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) IS NOT NULL))`},
 }
 
 func readCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexPeriodResult, node, requested string) error {
@@ -279,15 +281,15 @@ func readCodexPeriod(ctx context.Context, db codexRequestQueryer, result *codexP
 }
 
 const periodJoins = ` FROM codex_relay_requests r` + codexRequestDetailsJoin + codexInterruptionJoin + historyCostsSQL +
-	` LEFT JOIN codex_relay_request_usage request_usage ON request_usage.request_id=r.id`
+	codexCacheUsageJoin
 
 // Like channelRowSQL, but also bind the inputs to token totals and coverage
 // predicates. One digest per group covers all overlapping reasons, including
 // their common denominator, without four additional conditional checksums.
 const periodRowSQL = `UNHEX(SHA2(JSON_ARRAY(r.id,r.started_at,` + codexRequestStatus + `,
-    fees.currency,` + historyAmountSQL + `,fees.estimate_reason,fees.price_version,ce.calculated_at,
-    fees.input_price_per_million,fees.output_price_per_million,fees.group_multiplier,
-    d.input_tokens,d.output_tokens,d.total_tokens,d.cached_tokens,request_usage.input_status,request_usage.cached_status),256))`
+    IF(r.node_id IS NULL,fees.currency,r.currency),` + historyAmountSQL + `,IF(r.node_id IS NULL,fees.estimate_reason,r.estimate_reason),IF(r.node_id IS NULL,fees.price_version,r.price_version),IF(r.node_id IS NULL,ce.calculated_at,r.calculated_at),
+    IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million),IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million),IF(r.node_id IS NULL,fees.group_multiplier,r.group_multiplier),
+    IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),IF(r.node_id IS NULL,d.total_tokens,r.total_tokens),IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),IF(r.node_id IS NULL,u.input_status,r.input_status),IF(r.node_id IS NULL,u.cached_status,r.cached_status)),256))`
 
 // XOR composes across currency and exceptional-amount groups without fetching
 // IDs or issuing another query. The drill checks the entire set before LIMIT.
@@ -323,7 +325,7 @@ func aggregateCodexPeriod(ctx context.Context, db codexRequestQueryer, result *c
 	}
 	query := `WITH facts AS (
         SELECT ` + bucket + ` AS slot, ` + codexRequestStatus + ` AS state,
-          d.input_tokens, d.output_tokens, d.total_tokens, CAST(COALESCE(fees.currency,'') AS BINARY) AS currency,
+          IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.total_tokens,r.total_tokens) AS total_tokens, CAST(COALESCE(IF(r.node_id IS NULL,fees.currency,r.currency),'') AS BINARY) AS currency,
           ` + historyAmountSQL + ` AS amount, ` + periodRowSQL + ` AS stamp` + flags + periodJoins + where + `
     ), priced AS (
         SELECT facts.*, IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,CAST(amount AS BINARY)) AS exceptional

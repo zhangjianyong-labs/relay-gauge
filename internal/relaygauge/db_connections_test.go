@@ -289,7 +289,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 	defer s.rankingDB.Close()
 	ctx := t.Context()
 	config.meter.Drain()
-	if _, err = s.listCodexRequestsPage(ctx, 1, 200, 0, false, false); err != nil {
+	if _, err = s.listCodexRequestsPage(ctx, 1, 200, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.readHistory(ctx, nil, 1, 200, 0); err != nil {

@@ -292,7 +292,7 @@ func TestQuoteResponseEvidenceMySQL(t *testing.T) {
 	if err != nil || out.Changed != 1 {
 		t.Fatal("official confirmation failed", err)
 	}
-	if err := db.QueryRow("SELECT group_multiplier FROM codex_relay_request_costs WHERE request_id=?", fmt.Sprintf("evidence-%d", count)).Scan(&value); err != nil || value != 1 {
+	if err := db.QueryRow("SELECT group_multiplier FROM codex_relay_requests WHERE id=?", fmt.Sprintf("evidence-%d", count)).Scan(&value); err != nil || value != 1 {
 		t.Fatal("changed history", err)
 	}
 	states, err := store.quoteStatuses()

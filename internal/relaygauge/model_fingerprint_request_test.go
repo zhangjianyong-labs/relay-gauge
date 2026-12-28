@@ -65,7 +65,7 @@ func TestFingerprintRequestIsolationMySQL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(items) != 1 || items[0].ID != r.ID || items[0].StationID == nil || *items[0].StationID != target.StationID || items[0].Status != r.Status || (items[0].FinishedAt != nil) != terminal {
+			if len(items) != 1 || items[0].ID != r.ID || terminal && (items[0].StationID == nil || *items[0].StationID != target.StationID) || !terminal && items[0].StationID != nil || items[0].Status != r.Status || (items[0].FinishedAt != nil) != terminal {
 				t.Error("fingerprint failure rolled back business snapshot")
 			}
 			warnings := 0
@@ -286,6 +286,7 @@ func TestFingerprintRequestReplayMySQL(t *testing.T) {
 	stale := fingerprintBusiness(3, target, true)
 	write(one, stale)
 	fpToggle(t, one, false)
+	configClient(t, two)(syncURL, "{}", 200)
 	fpToggle(t, two, true)
 	write(two, stale)
 	stale.Status, stale.FinishedAt = "success", time.Now()
@@ -504,17 +505,17 @@ func TestFingerprintRequestPoolReserveMySQL(t *testing.T) {
 	if got := fpOverview(t, peer).Targets[0]; got.Successes != 0 {
 		t.Fatal("observation borrowed a connection reserved for recovery or ownership probes")
 	}
-	// The CLI marker already committed. Replay must still repair the separate
-	// fingerprint count, without stealing ownership or duplicating success.
+	// A duplicate terminal callback, even on the original node, cannot
+	// resubmit an observation after the unique completion.
 	for _, s := range []*store{peer, node} {
 		if err := s.recordCodexRequest(r); err != nil {
 			t.Fatal(err)
 		}
-		if got := fpOverview(t, peer).Targets[0]; got.Successes != 1 {
-			t.Fatal("terminal replay failed to count exactly one success")
+		if got := fpOverview(t, peer).Targets[0]; got.Successes != 0 {
+			t.Fatal("terminal replay resubmitted success")
 		}
 	}
-	page, err := node.listCodexRequestsPage(t.Context(), 1, 10, 0, false, true)
+	page, err := node.listCodexRequestsPage(t.Context(), 1, 10, 0, "", true)
 	if err != nil || len(page.Requests) != 1 || page.Requests[0].Status != "success" {
 		t.Fatal("replay lost the original node's terminal request")
 	}
@@ -522,7 +523,7 @@ func TestFingerprintRequestPoolReserveMySQL(t *testing.T) {
 	// side of forwarding, even when the policy is enabled.
 	target.Model = "gpt-5.1"
 	before := borrows.Load()
-	if code := pelicanBusinessRequest(node, target, true, func() int { return 200 }); code != 200 || borrows.Load() != before {
+	if code := pelicanBusinessRequest(node, target, true, func() int { return 200 }); code != 200 || borrows.Load() != before+2 {
 		t.Fatal("unsupported model used the observation pool")
 	}
 }
@@ -568,7 +569,7 @@ func TestFingerprintRequestReplacedLeaseMySQL(t *testing.T) {
 	if err := peer.recordCodexRequest(r); err != nil {
 		t.Fatal(err)
 	}
-	if got := fpOverview(t, peer).Targets[0]; got.Successes != 1 {
-		t.Fatal("rolled-back observation consumed the success marker")
+	if got := fpOverview(t, peer).Targets[0]; got.Successes != 0 {
+		t.Fatal("peer replayed an observation for another node")
 	}
 }

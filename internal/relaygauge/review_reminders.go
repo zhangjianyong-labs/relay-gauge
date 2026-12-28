@@ -46,9 +46,11 @@ func (s *store) processReviewReminders(now time.Time) error {
 			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs work
 				JOIN run_groups grp ON grp.run_id=work.id
 				JOIN codex_relay_requests req ON req.group_id=grp.group_id AND BINARY req.model=BINARY work.model
-				JOIN codex_relay_request_stations station ON station.request_id=req.id AND station.station_id=work.station_id
-				JOIN codex_relay_cli_requests cli ON cli.request_id=req.id
-				WHERE work.id=? AND req.status='success' AND req.finished_at>? AND req.finished_at<=?)`,
+				LEFT JOIN codex_relay_request_stations station ON station.request_id=req.id AND station.station_id=work.station_id
+				LEFT JOIN codex_relay_cli_requests cli ON cli.request_id=req.id
+				WHERE IF(req.node_id IS NULL,station.request_id IS NOT NULL AND cli.request_id IS NOT NULL,
+                     req.station_id=work.station_id AND req.codex_cli)
+                    AND work.id=? AND req.status='success' AND req.finished_at>? AND req.finished_at<=?)`,
 				runID, generated, generated.Add(time.Duration(minutes)*time.Minute)).Scan(&active)
 			if err != nil {
 				return err

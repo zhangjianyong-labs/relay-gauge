@@ -117,7 +117,7 @@ func (writer rankingWriter) compare(t *testing.T, load rankingWriteLoad) {
 	}
 }
 
-// Standalone snapshots and direct updates: keep the original writer and
+// Standalone snapshots and direct updates on the current schema. Keep the
 // prepared statement round trips, with no queue or worker on this node.
 func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLoad) map[string][]time.Duration {
 	warm, samples := load.warm, load.samples
@@ -158,8 +158,8 @@ func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLo
 		r.UpstreamRequest = responses.UpstreamRequest{ID: id, Source: "newapi", IDStatus: "protocol", Forwarding: "forwarded", HTTPStatus: 200}
 		measure("finish", i, func() error { return s.recordCodexRequest(r) })
 		for _, item := range []struct{ name, q string }{
-			{"cost", "UPDATE codex_relay_request_costs SET standard_amount='1.21' WHERE request_id=?"},
-			{"cache", `UPDATE codex_cache_estimates SET basis='{"version":2,"cached_price":"0.45"}' WHERE request_id=?`},
+			{"cost", "UPDATE codex_relay_requests SET standard_amount='1.21' WHERE id=?"},
+			{"cache", `UPDATE codex_relay_requests SET basis='{"version":2,"cached_price":"0.45"}' WHERE id=?`},
 		} {
 			measure(item.name, i, func() error {
 				result, err := db.Exec(item.q, id)
@@ -179,7 +179,7 @@ func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLo
 		wg.Go(func() {
 			for i := 0; i < warm+samples/4; i++ {
 				start := time.Now()
-				result, err := db.Exec("UPDATE codex_relay_request_costs SET standard_amount=IF(standard_amount='0.3','0.4','0.3') WHERE request_id=?", fmt.Sprintf("w-%06d", (4*i+j)%(samples+warm)))
+				result, err := db.Exec("UPDATE codex_relay_requests SET standard_amount=IF(standard_amount='0.3','0.4','0.3') WHERE id=?", fmt.Sprintf("w-%06d", (4*i+j)%(samples+warm)))
 				if err != nil {
 					t.Error(err)
 					return

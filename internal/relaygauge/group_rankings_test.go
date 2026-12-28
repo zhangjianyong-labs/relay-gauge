@@ -150,6 +150,13 @@ func TestGroupRankingsMySQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if active {
+			sealed, err := s.encryptGroupKey(id, "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec("INSERT INTO station_group_secrets VALUES (?,?)", id, sealed)
+		}
 		return id
 	}
 	unknown := addGroup(betaStation, "unknown", true)
@@ -197,8 +204,7 @@ func TestGroupRankingsMySQL(t *testing.T) {
 	record("wrong-station", gpt, betaStation, alpha, 1, &gptInput, &gptOutput, "300", dollars)
 	addMatchedBill := func(id, amount, standard string) {
 		t.Helper()
-		if _, err := db.Exec(`INSERT INTO codex_relay_request_costs (request_id, currency, standard_amount, estimate_recorded)
-			VALUES (?, 'USD', ?, 1)`, id, standard); err != nil {
+		if _, err := db.Exec(`UPDATE codex_relay_requests SET currency='USD',long_context=0,standard_amount=? WHERE id=?`, standard, id); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec(`INSERT INTO codex_relay_billing (request_id, status, attempt, next_at, provider, raw_amount, raw_unit, amount, currency)
@@ -215,10 +221,9 @@ func TestGroupRankingsMySQL(t *testing.T) {
 	}
 
 	// $2 standard with $1.10 cache-adjusted usage, plus two $1 output-only requests.
-	exec(`UPDATE codex_relay_request_costs SET input_price_per_million='1.25',
-        output_price_per_million=IF(request_id='mini','2','10')`)
-	exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at)
-        VALUES('paid','{"version":2,"cached_price":"0.125","quote":"0"}',UTC_TIMESTAMP(6))`)
+	exec(`UPDATE codex_relay_requests SET input_price_per_million='1.25',
+        output_price_per_million=IF(id='mini','2','10') WHERE standard_amount IS NOT NULL`)
+	exec(`UPDATE codex_relay_requests SET basis='{"version":2,"cached_price":"0.125","quote":"0"}',calculated_at=UTC_TIMESTAMP(6) WHERE id='paid'`)
 	type wantGroup struct {
 		id             int64
 		total, samples int64
@@ -306,9 +311,8 @@ func TestGroupRankingsMySQL(t *testing.T) {
 	record("unrepresentable-listed", gpt, freeStation, free, 1, &zero, &one, "1e308", dollars)
 	record("unrepresentable-unknown", gpt, betaStation, unquoted, 1, &zero, &one, "1e308", dollars)
 	t.Run("current quote reprices unbilled usage and late bills never replace estimates", func(t *testing.T) {
-		exec(`INSERT INTO codex_relay_request_costs(request_id,currency,standard_amount,input_price_per_million,output_price_per_million,estimate_recorded)
-            VALUES ('old','USD','1','1.25','10',1)`)
-		defer exec("DELETE FROM codex_relay_request_costs WHERE request_id='old'")
+		exec(`UPDATE codex_relay_requests SET currency='USD',long_context=0,standard_amount='1',input_price_per_million='1.25',output_price_per_million='10' WHERE id='old'`)
+		defer exec("UPDATE codex_relay_requests SET currency=NULL,long_context=NULL,standard_amount=NULL,input_price_per_million=NULL,output_price_per_million=NULL WHERE id='old'")
 		defer exec("UPDATE relay_group_quotes SET multiplier=0.8 WHERE group_id=?", beta)
 		check := func(want float64) {
 			t.Helper()
@@ -737,8 +741,7 @@ func TestGroupRankingsUseMatchedBillingTotalsMySQL(t *testing.T) {
 	addBill := func(id, status, amount, currency, standard string) {
 		t.Helper()
 		if standard != "" {
-			if _, err := db.Exec(`INSERT INTO codex_relay_request_costs (request_id, currency, standard_amount, estimate_recorded)
-				VALUES (?, 'USD', ?, 1)`, id, standard); err != nil {
+			if _, err := db.Exec(`UPDATE codex_relay_requests SET currency='USD',long_context=0,standard_amount=? WHERE id=?`, standard, id); err != nil {
 				t.Fatal(err)
 			}
 		}

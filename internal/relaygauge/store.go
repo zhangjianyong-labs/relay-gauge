@@ -154,7 +154,7 @@ type store struct {
 	cipher            cipher.AEAD
 
 	// Work transactions use the same physical MySQL connection as the named lock.
-	// Losing the lease cuts off writes and releases locks on in-flight requests.
+	// Losing the lease also cancels independent request sessions.
 	connMu                sync.Mutex
 	conn                  *sql.Conn
 	db                    *sql.DB
@@ -560,8 +560,27 @@ func (s *store) initialize(ctx context.Context) error {
 			group_name TEXT NOT NULL,
 			started_at DATETIME(6) NOT NULL,
 			finished_at DATETIME(6) NULL,
-			status ENUM('running', 'success', 'error', 'disconnected') NOT NULL,
+			status ENUM('running', 'success', 'error', 'disconnected', 'active') NOT NULL,
 			error TEXT NULL,
+			node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+			node TEXT, protocol VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+			finish_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+			codex_cli BOOLEAN NOT NULL DEFAULT FALSE, interrupted BOOLEAN NOT NULL DEFAULT FALSE,
+			station_id BIGINT, station_name TEXT, route_position INT UNSIGNED, auto_switched BOOLEAN, route_reason TEXT,
+			egress_mode VARCHAR(16), proxy_node_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin, proxy_name TEXT,
+			endpoint_id BIGINT, endpoint_name TEXT, endpoint_url TEXT, endpoint_version BIGINT, route_version BIGINT, selection_version BIGINT,
+			reasoning_effort TEXT, reasoning_captured BOOLEAN NOT NULL DEFAULT FALSE,
+			retry_group VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin, retry_attempt INT UNSIGNED,
+			tool_call_count INT UNSIGNED, tool_result_count INT UNSIGNED, continuity_status VARCHAR(32), failure_kind VARCHAR(32),
+			upstream_id VARBINARY(256), id_source VARCHAR(32), id_status VARCHAR(16), forwarding VARCHAR(16), http_status SMALLINT UNSIGNED,
+			first_byte_at DATETIME(6), input_tokens BIGINT, output_tokens BIGINT, total_tokens BIGINT, cached_tokens BIGINT,
+			input_status VARCHAR(16), cached_status VARCHAR(16), cost_amount TEXT, cost_unit TEXT,
+			connection_id BIGINT, provider VARCHAR(32), panel_origin TEXT, gateway_base_url TEXT, account_id_hash CHAR(64),
+			remote_group_id TEXT, remote_key_id TEXT, group_multiplier DECIMAL(18,8), quote_captured_at DATETIME(6),
+			currency VARCHAR(16), price_version VARCHAR(32), input_price_per_million DECIMAL(30,12), output_price_per_million DECIMAL(30,12),
+			long_context BOOLEAN, long_context_threshold BIGINT, long_context_input_multiplier DECIMAL(18,8), long_context_output_multiplier DECIMAL(18,8),
+			standard_amount TEXT, estimate_amount TEXT, estimate_reason VARCHAR(64), basis TEXT, calculated_at DATETIME(6),
+			KEY codex_node_active (node_id,status,id),
 			KEY codex_relay_requests_started (started_at),
 			KEY codex_relay_requests_status (status, started_at),
 			KEY codex_relay_requests_finished (status, finished_at)
@@ -679,7 +698,7 @@ func (s *store) initialize(ctx context.Context) error {
 			billing_id VARBINARY(256) NOT NULL,
 			KEY codex_billing_identity_request (request_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-		// Keep the early details schema readable during upgrades. New station snapshots use the stations table above.
+		// Legacy snapshots remain readable. New records carry node_id and all details inline.
 		`CREATE TABLE IF NOT EXISTS codex_relay_request_nodes (
  request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
  node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -957,6 +976,11 @@ func (s *store) initialize(ctx context.Context) error {
 		}
 	}
 
+	// The service account never needs ALTER. An old schema is not a safe
+	// fallback: the old recovery process could claim unlocked running rows.
+	if _, err := s.conn.ExecContext(ctx, "SELECT node_id,finish_id,calculated_at FROM codex_relay_requests LIMIT 0"); err != nil {
+		return fmt.Errorf("请先隔离旧版并检查中转记录迁移（deploy/codex-requests-upgrade.sql）: %w", err)
+	}
 	if err := s.initPrices(ctx); err != nil {
 		return err
 	}

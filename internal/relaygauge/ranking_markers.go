@@ -25,11 +25,11 @@ func rankingMarkers(terminalOnly bool) string {
 	for i, source := range rankingSources {
 		filter := ""
 		if terminalOnly && source.table == "codex_relay_requests" {
-			filter = " AND s.status<>'running'"
+			filter = " AND s.status NOT IN ('running','active')"
 		} else if terminalOnly {
 			// Keep running snapshots visible to the read overlay without
 			// queueing them at admission, routing or remote discovery.
-			filter = " AND NOT EXISTS (SELECT 1 FROM codex_relay_requests r WHERE r.id=s." + source.key + " AND r.status='running')"
+			filter = " AND NOT EXISTS (SELECT 1 FROM codex_relay_requests r WHERE r.id=s." + source.key + " AND r.status IN ('running','active'))"
 		}
 		if terminalOnly {
 			// The consumer clears all six sources for each covered event.

@@ -161,7 +161,7 @@ func loadRankingSummaryFiltered(ctx context.Context, tx *sql.Tx, groups, catalog
 	// The shared facts also serve legacy reads (including in-flight requests).
 	// After overlay they represent current rows: subtract only their current contribution.
 	if !to.IsZero() {
-		ids := "SELECT id AS request_id FROM codex_relay_requests WHERE group_id IS NOT NULL AND (status='running' OR started_at>=?)"
+		ids := "SELECT id AS request_id FROM codex_relay_requests WHERE group_id IS NOT NULL AND (status IN ('running','active') OR started_at>=?)"
 		args := []any{to}
 		if !since.IsZero() {
 			ids += " AND started_at>=?"

@@ -56,6 +56,7 @@ func TestCodexShutdownMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.Header.Set("Authorization", "Bearer test")
+			req.Header.Set("Idempotency-Key", "failed-save")
 			req.Header.Set("Content-Type", "application/json")
 			finished := make(chan struct{})
 			go func() {
@@ -133,8 +134,13 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 	h.responses.SetRecorder(a.recordCodexRequest)
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5","input":"x"}`))
 	req.Header.Set("Authorization", "Bearer test")
+	req.Header.Set("Idempotency-Key", "failed-save")
 	if w := callWeb(h, req, nil); w.Code != http.StatusOK || calls != 1 {
 		t.Fatalf("relay status=%d calls=%d", w.Code, calls)
+	}
+	var attempts int
+	if err := db.QueryRow("SELECT COUNT(*) FROM codex_relay_request_attempt_groups").Scan(&attempts); err != nil || attempts != 0 {
+		t.Fatalf("failed save committed %d retry groups: %v", attempts, err)
 	}
 	ddl("DROP TRIGGER reject_finish")
 	a.close()
@@ -177,7 +183,7 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 	}
 	var unchanged int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_requests
- WHERE id IN ('active','legacy','orphan') AND status='running' AND finished_at IS NULL`).Scan(&unchanged); err != nil || unchanged != 3 {
+ WHERE id IN ('active','legacy','orphan') AND status IN ('running','active') AND finished_at IS NULL`).Scan(&unchanged); err != nil || unchanged != 3 {
 		t.Fatalf("other node or legacy request changed: %d %v", unchanged, err)
 	}
 }
@@ -210,7 +216,7 @@ func TestCodexRecoveryExclusiveNodeMySQL(t *testing.T) {
 		t.Fatalf("expected duplicate service node rejection, got %v", err)
 	}
 	var status string
-	if err := db.QueryRow("SELECT status FROM codex_relay_requests WHERE id='in-flight'").Scan(&status); err != nil || status != "running" {
+	if err := db.QueryRow("SELECT status FROM codex_relay_requests WHERE id='in-flight'").Scan(&status); err != nil || status != "active" {
 		t.Fatalf("live request changed: %s %v", status, err)
 	}
 	first.close()
@@ -219,18 +225,21 @@ func TestCodexRecoveryExclusiveNodeMySQL(t *testing.T) {
 		t.Fatalf("restart after shutdown: %v", err)
 	}
 	stats, err := restarted.listCodexChannelStats(t.Context(), codexChannelFilter{currentNode: true})
-	if err != nil || len(stats.Channels) != 1 {
+	if err != nil || len(stats.Channels) != 2 {
 		t.Fatalf("restart channel count=%d: %v", len(stats.Channels), err)
 	}
-	c := stats.Channels[0]
-	if c.Interrupted != 1 || c.Canceled != 1 || c.Running != 0 || c.Success != 1 || c.Failed != 1 || c.SuccessRate == nil || *c.SuccessRate != 0.5 {
+	c, lost := stats.Channels[0], stats.Channels[1]
+	if c.Interrupted == 1 {
+		c, lost = lost, c
+	}
+	if lost.Interrupted != 1 || c.Canceled != 1 || c.Running != 0 || c.Success != 1 || c.Failed != 1 || c.SuccessRate == nil || *c.SuccessRate != 0.5 {
 		t.Fatal("restart changed channel counts or success rate")
 	}
-	// The existing compatibility writer may supply a late, known result.
+	// A late callback cannot replace a recovered interruption.
 	codexOverviewFixture(t, restarted, "in-flight", now, now.Add(time.Second), "disconnected", nil)
 	stats, err = restarted.listCodexChannelStats(t.Context(), codexChannelFilter{currentNode: true})
-	if err != nil || len(stats.Channels) != 1 || stats.Channels[0].Interrupted != 0 || stats.Channels[0].Canceled != 2 {
-		t.Fatalf("late result did not replace an unknown interruption: %v", err)
+	if err != nil || len(stats.Channels) != 2 || stats.Channels[0].Interrupted+stats.Channels[1].Interrupted != 1 || stats.Channels[0].Canceled+stats.Channels[1].Canceled != 1 {
+		t.Fatalf("late result replaced an unknown interruption: %v", err)
 	}
 }
 
@@ -268,7 +277,7 @@ func TestCodexRecoveryResumeMySQL(t *testing.T) {
 		t.Helper()
 		var interrupted, running int
 		if err := db.QueryRow(`SELECT SUM(r.status='disconnected' AND i.request_id IS NOT NULL),
- SUM(r.status='running' AND i.request_id IS NULL)
+ SUM(r.status IN ('running','active') AND i.request_id IS NULL)
  FROM codex_relay_requests r LEFT JOIN codex_relay_interruptions i ON i.request_id=r.id
  WHERE r.finished_at IS NULL`).Scan(&interrupted, &running); err != nil || interrupted != done || running != active {
 			t.Fatalf("interrupted=%d running=%d: %v", interrupted, running, err)
@@ -277,7 +286,7 @@ func TestCodexRecoveryResumeMySQL(t *testing.T) {
 	check(500, 700)
 	ddl("DROP TRIGGER reject_batch")
 	ddl(`CREATE TRIGGER reject_rewrite BEFORE UPDATE ON codex_relay_requests FOR EACH ROW
- BEGIN IF OLD.status<>'running' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'; END IF; END`)
+ BEGIN IF OLD.status NOT IN ('running','active') THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'; END IF; END`)
 	s, err := start()
 	if err != nil {
 		t.Fatal(err)

@@ -11,7 +11,7 @@ import (
 )
 
 const recoveryBatchSize = 500
-const localRunning = "r.status='running' AND r.finished_at IS NULL AND " + codexNodeScopeSQL
+const localRunning = "r.status IN ('active','running') AND r.finished_at IS NULL AND " + codexNodeScopeSQL
 
 // Only during startup, on the verified initialization session. No request
 // can be admitted under this identity until recovery commits.
@@ -32,19 +32,23 @@ func (s *store) recoverCodexRequests(ctx context.Context) error {
 }
 
 func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT r.id FROM codex_relay_requests r WHERE `+localRunning+`
+	rows, err := conn.QueryContext(ctx, `SELECT r.id,r.node_id IS NULL FROM codex_relay_requests r WHERE `+localRunning+`
  ORDER BY r.id LIMIT ?`, s.nodeID, recoveryBatchSize)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	var ids []any
+	var ids, legacy []any
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var old bool
+		if err := rows.Scan(&id, &old); err != nil {
 			return 0, err
 		}
 		ids = append(ids, id)
+		if old {
+			legacy = append(legacy, id)
+		}
 	}
 	if err := rows.Err(); err != nil || len(ids) == 0 {
 		return 0, err
@@ -58,7 +62,7 @@ func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, e
 	// invalidate rankings in the same transaction. Never invent a finish time.
 	in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
 	result, err := tx.ExecContext(ctx, `UPDATE codex_relay_requests r FORCE INDEX (PRIMARY)
- SET status='disconnected', error=COALESCE(NULLIF(error,''),'服务重启时未能确认请求的最终状态，实际结束时间未知。')
+ SET status='disconnected', interrupted=(node_id IS NOT NULL), error=COALESCE(NULLIF(error,''),'服务重启时未能确认请求的最终状态，实际结束时间未知。')
  WHERE `+localRunning+" AND r.id IN "+in+" ORDER BY r.id", append([]any{s.nodeID}, ids...)...)
 	if err != nil {
 		return 0, err
@@ -70,9 +74,11 @@ func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, e
 	if n != int64(len(ids)) {
 		return 0, errors.New("恢复期间请求归属或状态已变化")
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO codex_relay_interruptions(request_id) VALUES "+
-		strings.TrimSuffix(strings.Repeat("(?),", len(ids)), ","), ids...); err != nil {
-		return 0, err
+	if len(legacy) > 0 {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO codex_relay_interruptions(request_id) VALUES "+
+			strings.TrimSuffix(strings.Repeat("(?),", len(legacy)), ","), legacy...); err != nil {
+			return 0, err
+		}
 	}
 	if err = s.queueRanking(ctx, tx, ids...); err != nil {
 		return 0, err

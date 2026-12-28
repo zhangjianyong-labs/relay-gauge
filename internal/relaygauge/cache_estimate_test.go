@@ -75,9 +75,10 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	if err = db.QueryRow("SELECT estimate_amount FROM codex_relay_request_costs WHERE request_id='est'").Scan(&got); err != nil || got != "0.205" {
+	if err = db.QueryRow("SELECT estimate_amount FROM codex_relay_requests WHERE id='est' AND basis IS NOT NULL").Scan(&got); err != nil || got != "0.205" {
 		t.Fatal(err, got)
 	}
+	rollbackRequestSnapshots(t, db)
 	if _, err = db.Exec("DELETE FROM codex_cache_estimates WHERE request_id='est'"); err != nil {
 		t.Fatal(err)
 	}

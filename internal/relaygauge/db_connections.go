@@ -88,6 +88,7 @@ func (config *mysqlSettings) openRuntimePool(p connectionPolicy, key []byte) (*s
 	if p.MainOpen > 0 {
 		// Keep the work session, ownership check and existing spare capacity.
 		config.guard.ordinary = make(chan struct{}, p.MainOpen-3)
+		config.guard.requestSpare = make(chan struct{}, 1)
 	}
 	pool, err := config.newPool(false, p.MainCompress, p.Interpolate)
 	if err == nil {

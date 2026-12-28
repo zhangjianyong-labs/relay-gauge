@@ -26,21 +26,12 @@ type endpointHistory struct {
 	RouteVersion     int64  `json:"route_version,omitempty"`
 }
 
-const requestEndpointFields = `COALESCE(rn.node_id,''),COALESCE(ep.endpoint_id,0),COALESCE(ep.name,''),COALESCE(ep.base_url,''),COALESCE(ep.endpoint_version,0),COALESCE(ep.route_version,0),COALESCE(ep.selection_version,0)`
+const requestEndpointFields = `COALESCE(r.node_id,rn.node_id,''),COALESCE(IF(r.node_id IS NULL,ep.endpoint_id,r.endpoint_id),0),COALESCE(IF(r.node_id IS NULL,ep.name,r.endpoint_name),''),COALESCE(IF(r.node_id IS NULL,ep.base_url,r.endpoint_url),''),COALESCE(IF(r.node_id IS NULL,ep.endpoint_version,r.endpoint_version),0),COALESCE(IF(r.node_id IS NULL,ep.route_version,r.route_version),0),COALESCE(IF(r.node_id IS NULL,ep.selection_version,r.selection_version),0)`
 const requestEndpointJoins = ` LEFT JOIN codex_relay_request_nodes rn ON rn.request_id=r.id LEFT JOIN codex_request_endpoints ep ON ep.request_id=r.id `
 
 // Both the paged and detailed request views end with requestEndpointFields.
 func (h *endpointHistory) scanRequest(rows *sql.Rows, fields ...any) error {
 	return rows.Scan(append(fields, &h.InstanceID, &h.EndpointID, &h.EndpointName, &h.EndpointURL, &h.EndpointVersion, &h.RouteVersion, &h.SelectionVersion)...)
-}
-
-func saveRequestEndpoint(ctx context.Context, tx *sql.Tx, r responses.RequestRecord) error {
-	base, err := normalizeEndpointBase(r.EndpointURL)
-	if err != nil {
-		return nil
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO codex_request_endpoints VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE request_id=request_id`, r.ID, r.EndpointID, r.EndpointName, base, r.EndpointVersion, r.RouteVersion, r.SelectionVersion)
-	return err
 }
 
 func (r egressSnapshot) requestEndpoint() responses.EndpointSnapshot {

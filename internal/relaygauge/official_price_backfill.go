@@ -31,20 +31,22 @@ type priceBackfillView struct {
 
 // Price presence, rather than estimate_reason, identifies eligibility because usage
 // errors take precedence over missing prices in older cost snapshots.
-const missingOfficialPriceSQL = `(fees.request_id IS NULL OR (
+const missingOfficialPriceSQL = `IF(r.node_id IS NULL,
  fees.price_version IS NULL AND fees.input_price_per_million IS NULL AND fees.output_price_per_million IS NULL
- AND fees.standard_amount IS NULL AND fees.estimate_amount IS NULL))`
+ AND fees.standard_amount IS NULL AND fees.estimate_amount IS NULL,
+ r.price_version IS NULL AND r.input_price_per_million IS NULL AND r.output_price_per_million IS NULL
+ AND r.standard_amount IS NULL AND r.estimate_amount IS NULL)`
 
 const backfillSources = `codex_relay_requests r
- JOIN codex_relay_request_details d ON d.request_id = r.id
+ LEFT JOIN codex_relay_request_details d ON d.request_id = r.id
  JOIN official_model_prices p ON p.model = CASE WHEN LOWER(TRIM(r.model)) LIKE 'openai/%'
  THEN SUBSTRING(LOWER(TRIM(r.model)), 8) ELSE LOWER(TRIM(r.model)) END
  LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id
  LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id`
 
-const backfillEligibility = `r.status <> 'running' AND r.finished_at IS NOT NULL
- AND d.input_tokens >= 0 AND d.output_tokens >= 0
- AND COALESCE(u.input_status, 'valid') = 'valid'
+const backfillEligibility = `r.status NOT IN ('active','running') AND r.finished_at IS NOT NULL
+ AND IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) >= 0 AND IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) >= 0
+ AND COALESCE(IF(r.node_id IS NULL,u.input_status,r.input_status), 'valid') = 'valid'
  AND ` + missingOfficialPriceSQL + `
  AND JSON_EXTRACT(p.data, '$.active') IS NOT NULL AND JSON_TYPE(JSON_EXTRACT(p.data, '$.active')) <> 'NULL'`
 
@@ -56,8 +58,9 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	// LIMIT materializes the candidates. Lock request first, then recheck
 	// eligibility and use only the current values from the locking read.
 	rows, err := tx.QueryContext(ctx, `SELECT /*+ NO_BNL() NO_BKA() */ STRAIGHT_JOIN
- candidate.id, COALESCE(p.model,''), p.data, COALESCE(d.input_tokens,0), COALESCE(d.output_tokens,0),
- fees.request_id IS NOT NULL,fees.group_multiplier,d.cached_tokens,COALESCE(u.cached_status,'')
+ candidate.id, COALESCE(p.model,''), p.data, COALESCE(IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),0), COALESCE(IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),0),
+ r.node_id IS NOT NULL,fees.request_id IS NOT NULL,IF(r.node_id IS NULL,fees.group_multiplier,r.group_multiplier),
+ IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status),'')
  FROM (SELECT r.id FROM `+backfillSources+` WHERE `+backfillEligibility+`
  ORDER BY r.id LIMIT 200) candidate
  LEFT JOIN (`+backfillSources+`) ON r.id=candidate.id AND `+backfillEligibility+` FOR UPDATE`)
@@ -65,19 +68,19 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 		return 0, err
 	}
 	type candidate struct {
-		id, model     string
-		raw           []byte
-		input, output int64
-		hasCost       bool
-		multiplier    sql.NullString
-		cached        *int64
-		cacheState    string
+		id, model       string
+		raw             []byte
+		input, output   int64
+		inline, hasCost bool
+		multiplier      sql.NullString
+		cached          *int64
+		cacheState      string
 	}
 	var candidates []candidate
 	var processed int
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.id, &item.model, &item.raw, &item.input, &item.output, &item.hasCost, &item.multiplier, &item.cached, &item.cacheState); err != nil {
+		if err := rows.Scan(&item.id, &item.model, &item.raw, &item.input, &item.output, &item.inline, &item.hasCost, &item.multiplier, &item.cached, &item.cacheState); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -97,7 +100,7 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 		return processed, nil
 	}
 	var batch estimateBatch
-	var existing, missing, records []any
+	var existing, missing, records, inline, ids []any
 	for _, item := range candidates {
 		var price modelPrice
 		if err := json.Unmarshal(item.raw, &price); err != nil {
@@ -116,16 +119,27 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 		if result.StandardAmount == nil {
 			return 0, fmt.Errorf("invalid official price for %s", item.model)
 		}
-		if err := batch.add(item.id, result); err != nil {
-			return 0, err
-		}
 		row := []any{item.id, price.Version, snapshot.InputPricePerMillion, snapshot.OutputPricePerMillion, snapshot.LongContext, snapshot.LongContextThreshold,
 			nullableCostString(snapshot.LongContextInputMultiplier), nullableCostString(snapshot.LongContextOutputMultiplier),
 			optionalCostString(result.StandardAmount), optionalCostString(result.EstimateAmount), nullableCostString(result.Reason)}
-		if item.hasCost {
-			existing = append(existing, row...)
+		if item.inline {
+			result.Basis.Amount = result.EstimateAmount
+			raw, err := json.Marshal(result.Basis)
+			if err != nil {
+				return 0, err
+			}
+			inline = append(inline, row...)
+			inline = append(inline, string(raw))
+			ids = append(ids, item.id)
 		} else {
-			missing = append(missing, row...)
+			if err := batch.add(item.id, result); err != nil {
+				return 0, err
+			}
+			if item.hasCost {
+				existing = append(existing, row...)
+			} else {
+				missing = append(missing, row...)
+			}
 		}
 		records = append(records, item.id, item.model, price.Version, price.Kind, price.ObservedAt, price.Active.Input, price.Active.Output)
 	}
@@ -156,9 +170,28 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	if err := write(existing, update); err != nil {
 		return 0, err
 	}
+	// The locking read already owns these request rows. Keep the inline
+	// prices, calculation basis, provenance and ranking marker atomic.
+	if len(ids) > 0 {
+		const row = `SELECT CAST(? AS CHAR CHARACTER SET ascii) COLLATE ascii_bin id, ? version, ? input_price, ? output_price,
+            ? long_ctx, ? threshold_tokens, ? input_factor, ? output_factor, ? standard, ? estimate, ? reason, ? basis UNION ALL `
+		rows := strings.TrimSuffix(strings.Repeat(row, len(ids)), " UNION ALL ")
+		result, err := tx.ExecContext(ctx, `UPDATE codex_relay_requests r JOIN (`+rows+`) fill ON fill.id=r.id
+            SET r.currency='USD',r.price_version=fill.version,r.input_price_per_million=fill.input_price,
+            r.output_price_per_million=fill.output_price,r.long_context=fill.long_ctx,r.long_context_threshold=NULLIF(fill.threshold_tokens,0),
+            r.long_context_input_multiplier=fill.input_factor,r.long_context_output_multiplier=fill.output_factor,
+            r.standard_amount=fill.standard,r.estimate_amount=fill.estimate,r.estimate_reason=fill.reason,
+            r.basis=fill.basis,r.calculated_at=UTC_TIMESTAMP(6) WHERE r.node_id IS NOT NULL`, inline...)
+		if err != nil {
+			return 0, err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != int64(len(ids)) {
+			return 0, fmt.Errorf("price backfill affected %d of %d rows: %v", n, len(ids), err)
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO official_price_backfills(request_id,model,version,kind,at,observed_at,input_price,output_price) VALUES `+strings.TrimSuffix(strings.Repeat("(?,?,?,?,UTC_TIMESTAMP(6),?,?,?),", len(candidates)), ","), records...)
 	if err != nil {
 		return 0, err
 	}
-	return processed, s.saveRankingBackfill(ctx, tx, batch)
+	return processed, s.saveRankingBackfill(ctx, tx, batch, ids...)
 }

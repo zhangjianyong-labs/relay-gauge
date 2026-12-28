@@ -286,7 +286,8 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		status := r.URL.Query().Get("status")
-		if status != "" && status != "error" {
+		if len(query["status"]) > 1 || status != "" && status != "error" && status != "running" ||
+			status == "running" && (query.Has("id") || query.Has("snapshot") || query.Get("summary") == "1") {
 			writeError(w, http.StatusBadRequest, "请求状态筛选无效。")
 			return
 		}
@@ -298,7 +299,7 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			h.getHistory(w, r, query, page, pageSize, offset)
 			return
 		}
-		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error", query.Get("scope") == "current")
+		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status, query.Get("scope") == "current")
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
 		h.getCodexChannels(w, r)

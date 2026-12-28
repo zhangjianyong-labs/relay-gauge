@@ -119,14 +119,14 @@ func (a *rankStats) apply(g *groupRanking) error {
 
 // Both the worker and read-side overlay derive contributions from the same snapshot.
 const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id,
- COALESCE(rs.station_id,d.station_id) AS station_id, COALESCE(r.model,'') AS model, COALESCE(r.status,'') AS status,
+ IF(r.node_id IS NULL,COALESCE(rs.station_id,d.station_id),r.station_id) AS station_id, COALESCE(r.model,'') AS model, COALESCE(r.status,'') AS status,
  ` + codexRequestDuration + ` AS duration_us, ` + codexRequestFirstByte + ` AS first_byte_us,
- d.input_tokens,d.output_tokens,d.cached_tokens,u.input_status,u.cached_status,
- fees.standard_amount,fees.currency,
- COALESCE(fees.price_version,'') AS price_version, COALESCE(fees.input_price_per_million,'') AS input_price,
- COALESCE(fees.output_price_per_million,'') AS output_price, COALESCE(fees.long_context,0) AS long_ctx,
- COALESCE(fees.long_context_threshold,0) AS threshold, COALESCE(fees.long_context_input_multiplier,'') AS input_mult,
- COALESCE(fees.long_context_output_multiplier,'') AS output_mult, ce.basis,
+ IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),IF(r.node_id IS NULL,u.input_status,r.input_status),IF(r.node_id IS NULL,u.cached_status,r.cached_status),
+ IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount),IF(r.node_id IS NULL,fees.currency,r.currency),
+ COALESCE(IF(r.node_id IS NULL,fees.price_version,r.price_version),'') AS price_version, COALESCE(IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million),'') AS input_price,
+ COALESCE(IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million),'') AS output_price, COALESCE(IF(r.node_id IS NULL,fees.long_context,r.long_context),0) AS long_ctx,
+ COALESCE(IF(r.node_id IS NULL,fees.long_context_threshold,r.long_context_threshold),0) AS threshold, COALESCE(IF(r.node_id IS NULL,fees.long_context_input_multiplier,r.long_context_input_multiplier),'') AS input_mult,
+ COALESCE(IF(r.node_id IS NULL,fees.long_context_output_multiplier,r.long_context_output_multiplier),'') AS output_mult, IF(r.node_id IS NULL,ce.basis,r.basis),
  ` + channelRowSQL + ` AS stamp
  FROM (`
 const rankingChangesJoins = `) q

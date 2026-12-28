@@ -133,11 +133,11 @@ func probeRankingWrite(t *testing.T, a *store, db *sql.DB, upstream responses.Up
 	_, err := currentRankingWrite(a, upstream, func(r responses.RequestRecord) {
 		var free, routed, finished bool
 		err := db.QueryRow(`SELECT IS_FREE_LOCK(CONCAT(?, LEFT(SHA2(r.id,256),40))),
- r.group_id IS NOT NULL AND p.position=1, r.status='success' AND r.finished_at IS NOT NULL
- FROM codex_relay_requests r LEFT JOIN codex_relay_request_routes p ON p.request_id=r.id WHERE r.id=?`,
+ r.group_id IS NOT NULL AND r.route_position=1, r.status='success' AND r.finished_at IS NOT NULL
+ FROM codex_relay_requests r WHERE r.id=?`,
 			codexRequestLockPrefix, r.ID).Scan(&free, &routed, &finished)
 		terminal := r.WriteStep() == responses.FinishAfterRoute
-		if err != nil || free != terminal || finished != terminal || routed != (r.WriteStep() != responses.AcceptRequest) {
+		if err != nil || !free || finished != terminal || routed != terminal {
 			t.Fatalf("step %d: unlocked=%t finished=%t routed=%t: %v", r.WriteStep(), free, finished, routed, err)
 		}
 		if a.rankingSummary {
@@ -262,12 +262,9 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 	}
 	var complete int
 	err = db.QueryRow(`SELECT COUNT(*) FROM codex_relay_requests r
- JOIN codex_relay_request_routes p ON p.request_id=r.id
- JOIN codex_relay_request_details d ON d.request_id=r.id
- JOIN codex_relay_request_costs c ON c.request_id=r.id
- WHERE r.status='success' AND r.finished_at IS NOT NULL AND r.group_id=? AND p.position=1
- AND d.input_tokens=100000 AND d.output_tokens=10000 AND d.cached_tokens=50000
- AND c.standard_amount='1.2' AND c.estimate_amount='0.82'
+ WHERE r.status='success' AND r.finished_at IS NOT NULL AND r.group_id=? AND r.route_position=1
+ AND r.input_tokens=100000 AND r.output_tokens=10000 AND r.cached_tokens=50000
+ AND r.standard_amount='1.2' AND r.estimate_amount='0.82'
  AND IS_FREE_LOCK(CONCAT(?,LEFT(SHA2(r.id,256),40)))=1`, upstream.GroupID, codexRequestLockPrefix).Scan(&complete)
 	if err != nil || complete != want-2*batches {
 		t.Fatalf("complete terminal snapshots with released locks=%d want=%d: %v", complete, want-2*batches, err)

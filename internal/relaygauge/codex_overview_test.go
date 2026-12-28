@@ -115,7 +115,7 @@ func TestCodexOverviewMySQL(t *testing.T) {
 		}
 	}
 	b.close()
-	waitForRequestUnlock(t, db, "active-b")
+
 	assertOverview(a, "", 13, 0, 7, "39")
 }
 
@@ -580,10 +580,10 @@ func TestCodexPeriodSnapshotMySQL(t *testing.T) {
 	codexOverviewFixture(t, b, "tiny", start.Add(15*time.Minute), start.Add(16*time.Minute), "success", codexOverviewTokens(18))
 	codexOverviewFixture(t, b, "large", start, start, "success", codexOverviewTokens(9223372036854775807))
 	for _, query := range []string{
-		`INSERT INTO codex_relay_interruptions(request_id) VALUES ('stopped')`,
-		`UPDATE codex_relay_requests SET finished_at=NULL WHERE id='stopped'`,
-		`UPDATE codex_relay_request_details SET input_tokens=3,cached_tokens=4 WHERE request_id='bad'`,
-		`INSERT INTO codex_relay_request_costs(request_id,currency,estimate_amount) VALUES ('free','CNY','0'),('tiny','USD','0.000000000000000000000000000001'),('large','USD','123456789012345678901234567890123456'),('bad','CNY','invalid') ON DUPLICATE KEY UPDATE currency=VALUES(currency),estimate_amount=VALUES(estimate_amount)`,
+		`UPDATE codex_relay_requests SET finished_at=NULL,interrupted=TRUE WHERE id='stopped'`,
+		`UPDATE codex_relay_requests SET input_tokens=3,cached_tokens=4 WHERE id='bad'`,
+		`UPDATE codex_relay_requests SET currency=CASE id WHEN 'free' THEN 'CNY' WHEN 'tiny' THEN 'USD' WHEN 'large' THEN 'USD' WHEN 'bad' THEN 'CNY' END,
+ estimate_amount=CASE id WHEN 'free' THEN '0' WHEN 'tiny' THEN '0.000000000000000000000000000001' WHEN 'large' THEN '123456789012345678901234567890123456' WHEN 'bad' THEN 'invalid' END WHERE id IN ('free','tiny','large','bad')`,
 	} {
 		if _, err := db.Exec(query); err != nil {
 			t.Fatal(err)
@@ -683,8 +683,8 @@ func TestCodexPeriodReasonSnapshotMySQL(t *testing.T) {
 	codexOverviewFixture(t, a, "free", at, at, "success", nil)
 	codexOverviewFixture(t, a, "priced", at, at, "success", nil)
 	codexOverviewFixture(t, a, "later", at.Add(time.Minute), at.Add(time.Minute), "success", nil)
-	if _, err := db.Exec(`INSERT INTO codex_relay_request_costs(request_id,currency,estimate_amount)
-		VALUES ('free','CNY','0'),('priced','USD','1') ON DUPLICATE KEY UPDATE currency=VALUES(currency),estimate_amount=VALUES(estimate_amount)`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET currency=CASE id WHEN 'free' THEN 'CNY' WHEN 'priced' THEN 'USD' END,
+ estimate_amount=CASE id WHEN 'free' THEN '0' WHEN 'priced' THEN '1' END WHERE id IN ('free','priced')`); err != nil {
 		t.Fatal(err)
 	}
 	get := historyReader(t, a)
@@ -708,7 +708,7 @@ func TestCodexPeriodReasonSnapshotMySQL(t *testing.T) {
 	bucket := stats.Trend[0]
 	first := drill + url.Values{"period": {"bucket"}, "scope": {"current"}, "from": {bucket.From}, "to": {bucket.To}, "snapshot": {bucket.Snapshot}}.Encode()
 	get(first, false, 200, nil)
-	if _, err := db.Exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES('priced','{"version":2,"amount":"0.0123"}',UTC_TIMESTAMP(6))`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET basis='{"version":2,"amount":"0.0123"}',calculated_at=UTC_TIMESTAMP(6) WHERE id='priced'`); err != nil {
 		t.Fatal(err)
 	}
 	get(drill+q.Encode(), false, 409, nil)
@@ -723,7 +723,7 @@ func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
 	codexOverviewFixture(t, s, "first", at, at, "success", nil)
 	codexOverviewFixture(t, s, "pending", at.Add(time.Minute), time.Time{}, "running", nil)
 	codexOverviewFixture(t, s, "last", at.Add(2*time.Minute), at.Add(2*time.Minute), "error", nil)
-	if _, err := db.Exec(`UPDATE codex_relay_request_details SET input_tokens=1, output_tokens=2 WHERE request_id='pending'`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET input_tokens=1, output_tokens=2 WHERE id='pending'`); err != nil {
 		t.Fatal(err)
 	}
 	get := historyReader(t, s)
@@ -742,10 +742,7 @@ func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
 	get(empty, false, 200, nil)
 	get(coverage, false, 200, nil)
 	get(drill(stats.From, stats.To, "cache_usage_invalid", stats.Reasons[3].Snapshot), false, 200, nil)
-	if _, err := db.Exec(`UPDATE codex_relay_requests SET status='disconnected' WHERE id='pending'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO codex_relay_interruptions(request_id) VALUES ('pending')`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET status='disconnected',interrupted=TRUE WHERE id='pending'`); err != nil {
 		t.Fatal(err)
 	}
 	get(empty, false, 409, nil)

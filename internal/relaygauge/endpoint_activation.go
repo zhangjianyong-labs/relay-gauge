@@ -69,7 +69,7 @@ func endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
 	var busy bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('queued','running')) OR
  EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE status IN ('queued','running')) OR
- EXISTS(SELECT 1 FROM codex_relay_requests WHERE status='running') OR
+ EXISTS(SELECT 1 FROM codex_relay_requests WHERE status IN ('running','active')) OR
  EXISTS(SELECT 1 FROM station_egress_settings WHERE JSON_UNQUOTE(JSON_EXTRACT(CONVERT(snapshot USING utf8mb4),'$.probe.status'))='running')`).Scan(&busy)
 	if err != nil {
 		return err

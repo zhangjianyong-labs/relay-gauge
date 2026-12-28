@@ -73,7 +73,7 @@ func checkRankingOutage(t *testing.T, inject, restore string) {
 	if err := s.recordCodexRequest(r); err != nil {
 		t.Fatalf("optional queue prevented terminal commit: %v", err)
 	}
-	page, err := s.listCodexRequestsPage(t.Context(), 1, 10, 0, false, false)
+	page, err := s.listCodexRequestsPage(t.Context(), 1, 10, 0, "", false)
 	if err != nil || len(page.Requests) != 1 || page.Requests[0].ID != r.ID || page.Requests[0].Status != "success" {
 		t.Fatalf("terminal snapshot missing from history: %v", err)
 	}

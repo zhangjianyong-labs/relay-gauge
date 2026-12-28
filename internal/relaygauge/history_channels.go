@@ -63,9 +63,9 @@ type channelOption struct {
 // final amount is expensive and misses a new basis with an unchanged amount.
 // Only disconnected rows need to consult the interruption table.
 const channelRowSQL = `UNHEX(SHA2(CONCAT(HEX(r.id),':',HEX(r.model),':',r.started_at,':',r.status,':',
- IF(r.status='disconnected',EXISTS(SELECT 1 FROM codex_relay_interruptions i WHERE i.request_id=r.id),0),':',
- IFNULL(HEX(fees.currency),'-'),':',IFNULL(HEX(fees.estimate_amount),'-'),':',IFNULL(HEX(fees.estimate_reason),'-'),':',
- IFNULL(HEX(fees.price_version),'-'),':',IFNULL(ce.calculated_at,'-'),':',IFNULL(ce.basis,'')),256))`
+ IF(r.status='disconnected',IF(r.node_id IS NULL,EXISTS(SELECT 1 FROM codex_relay_interruptions i WHERE i.request_id=r.id),r.interrupted),0),':',
+ IFNULL(HEX(IF(r.node_id IS NULL,fees.currency,r.currency)),'-'),':',IFNULL(HEX(IF(r.node_id IS NULL,fees.estimate_amount,r.estimate_amount)),'-'),':',IFNULL(HEX(IF(r.node_id IS NULL,fees.estimate_reason,r.estimate_reason)),'-'),':',
+ IFNULL(HEX(IF(r.node_id IS NULL,fees.price_version,r.price_version)),'-'),':',IFNULL(IF(r.node_id IS NULL,ce.calculated_at,r.calculated_at),'-'),':',IFNULL(IF(r.node_id IS NULL,ce.basis,r.basis),'')),256))`
 const channelStampSQL = `IF(COUNT(*)=0,'',HEX(BIT_XOR(` + channelRowSQL + `)))`
 
 func (f codexChannelFilter) stamp(node string, station, group int64, digest string) string {
@@ -151,8 +151,8 @@ func (s *store) channelAmounts(ctx context.Context, tx *sql.Tx, f codexChannelFi
 		item.Unestimated = item.Requests
 		byID[[2]int64{item.StationID, item.GroupID}] = item
 	}
-	rows, err := tx.QueryContext(ctx, `WITH costs AS (SELECT `+codexChannelStationID+` AS station,`+codexRequestGroupID+` AS grp,BINARY fees.currency AS unit,`+historyAmountSQL+` AS amount `+historyJoins+historyCostsSQL+where+`
- AND fees.currency<>''),
+	rows, err := tx.QueryContext(ctx, `WITH costs AS (SELECT `+codexChannelStationID+` AS station,`+codexRequestGroupID+` AS grp,BINARY IF(r.node_id IS NULL,fees.currency,r.currency) AS unit,`+historyAmountSQL+` AS amount `+historyJoins+historyCostsSQL+where+`
+ AND IF(r.node_id IS NULL,fees.currency,r.currency)<>''),
  checked AS (SELECT *,REGEXP_LIKE(amount,'^[0-9]{1,16}([.][0-9]{1,30})?$') AS normal FROM costs WHERE amount IS NOT NULL)
  SELECT station,grp,unit,COUNT(*),SUM(IF(normal,CAST(amount AS DECIMAL(65,30)),0)),IF(normal,NULL,amount) AS special
  FROM checked GROUP BY station,grp,unit,special ORDER BY station,grp,unit`, args...)

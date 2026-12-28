@@ -103,7 +103,7 @@ func (f codexChannelFilter) conditions(node string) (string, []any) {
 		add("CAST(r.model AS BINARY) = CAST(? AS BINARY)", f.model)
 	}
 	if f.protocol != "" {
-		add("COALESCE(NULLIF(d.protocol, ''), 'responses') = ?", f.protocol)
+		add("COALESCE(NULLIF(IF(r.node_id IS NULL,d.protocol,r.protocol), ''), 'responses') = ?", f.protocol)
 	}
 	if !f.from.IsZero() {
 		add("r.started_at >= ?", f.from)
@@ -269,10 +269,10 @@ func (s *store) channelMetrics(ctx context.Context, tx *sql.Tx, filter codexChan
 				`+codexChannelStationID+` AS station_id, `+codexRequestStationName+` AS station_name,
 				`+codexRequestGroupID+` AS group_id, r.group_name,
 				`+codexRequestDuration+` AS duration_us, `+codexRequestFirstByte+` AS first_byte_us,
-				d.output_tokens, d.input_tokens, d.cached_tokens,
-				COALESCE(u.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) AS input_status,
-				COALESCE(u.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) AS cached_status
-			`+historyJoins+codexInterruptionJoin+` LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id`+where+`
+				IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
+				`+codexCacheInputStatus+` AS input_status,
+				`+codexCacheCachedStatus+` AS cached_status
+			`+historyJoins+codexInterruptionJoin+codexCacheUsageJoin+where+`
 		), samples AS (
 			SELECT matching_requests.*,
 				`+newest+` AS newest,

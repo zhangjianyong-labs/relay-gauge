@@ -53,11 +53,11 @@ func (batch estimateBatch) save(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func (s *store) saveRankingBackfill(ctx context.Context, tx *sql.Tx, batch estimateBatch) error {
+func (s *store) saveRankingBackfill(ctx context.Context, tx *sql.Tx, batch estimateBatch, ids ...any) error {
 	if err := batch.save(ctx, tx); err != nil || !s.rankingSummary {
 		return err
 	}
-	ids := make([]any, 0, len(batch)/2)
+
 	for i := 0; i < len(batch); i += 2 {
 		ids = append(ids, batch[i])
 	}
@@ -111,7 +111,7 @@ func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, er
  LEFT JOIN codex_cache_estimates e ON e.request_id=f.request_id
  LEFT JOIN codex_relay_request_details d ON d.request_id=r.id
  LEFT JOIN codex_relay_request_usage u ON u.request_id=r.id
- WHERE e.request_id IS NULL AND f.estimate_amount IS NOT NULL AND r.finished_at IS NOT NULL
+ WHERE r.node_id IS NULL AND e.request_id IS NULL AND f.estimate_amount IS NOT NULL AND r.finished_at IS NOT NULL
  ORDER BY f.request_id LIMIT 200`)
 	if err != nil {
 		return 0, err

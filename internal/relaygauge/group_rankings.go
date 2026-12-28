@@ -28,11 +28,10 @@ const groupRankingRequestBase = groupRankingScopeSQL + `
 	JOIN codex_relay_requests r ON r.group_id = g.id
 	LEFT JOIN codex_relay_request_stations rs ON rs.request_id = r.id
 	LEFT JOIN codex_relay_request_details d ON d.request_id = r.id`
-const groupRankingMembership = ` WHERE g.active = 1 AND COALESCE(b.unavailable,0)=0 AND COALESCE(rs.station_id, d.station_id, g.station_id) = g.station_id`
-const rankingUsageJoin = ` LEFT JOIN codex_relay_request_usage u ON u.request_id = r.id`
+const groupRankingMembership = ` WHERE g.active = 1 AND COALESCE(b.unavailable,0)=0 AND COALESCE(IF(r.node_id IS NULL,COALESCE(rs.station_id,d.station_id),r.station_id),g.station_id) = g.station_id`
 const groupRankingCostsSQL = groupRankingRequestBase + `
  LEFT JOIN codex_cache_estimates cache ON cache.request_id=r.id
- LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id` + rankingUsageJoin
+ LEFT JOIN codex_relay_request_costs fees ON fees.request_id = r.id` + codexCacheUsageJoin
 
 type groupRanking struct {
 	DirectoryOnly      bool     `json:"directory_only,omitempty"`
@@ -386,10 +385,10 @@ func groupRankingHistoryScope(since time.Time, model string) (string, []any) {
 func loadGroupRankingMetrics(ctx context.Context, tx *sql.Tx, groups []groupRanking, scope string, args []any) error {
 	rows, err := tx.QueryContext(ctx, `WITH matching_requests AS (
 		SELECT r.group_id, r.status, `+codexRequestDuration+` AS duration_us,
-			`+codexRequestFirstByte+` AS first_byte_us, d.output_tokens, d.input_tokens, d.cached_tokens,
-			COALESCE(u.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END) AS input_status,
-			COALESCE(u.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END) AS cached_status
-		`+groupRankingRequestBase+rankingUsageJoin+scope+`
+			`+codexRequestFirstByte+` AS first_byte_us, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
+			`+codexCacheInputStatus+` AS input_status,
+			`+codexCacheCachedStatus+` AS cached_status
+		`+groupRankingRequestBase+codexCacheUsageJoin+scope+`
 	), samples AS (
 		SELECT matching_requests.*, `+codexRequestMetricSamplesSQL+` FROM matching_requests
 	)
@@ -425,17 +424,17 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 	// Group only identical pricing inputs. Validate the single-request amount
 	// before applying multiplicity; never price a batch as one long prompt.
 	query := `WITH prices AS (
- SELECT r.group_id, BINARY fees.standard_amount AS standard_cost, d.input_tokens, d.output_tokens, d.cached_tokens,
- BINARY r.model AS model_key, BINARY COALESCE(fees.price_version,'') AS version_key,
- fees.input_price_per_million, fees.output_price_per_million, fees.long_context,
- COALESCE(fees.long_context_threshold,0) AS threshold_tokens,
- COALESCE(fees.long_context_input_multiplier,'') AS long_input, COALESCE(fees.long_context_output_multiplier,'') AS long_output,
- IF(JSON_VALID(cache.basis), BINARY JSON_OBJECT('version',JSON_EXTRACT(cache.basis,'$.version'),
- 'cached_price',JSON_EXTRACT(cache.basis,'$.cached_price'),'long_cached_price',JSON_EXTRACT(cache.basis,'$.long_cached_price')),NULL) AS cache_prices ` +
-		groupRankingCostsSQL + scope + ` AND r.status='success' AND fees.standard_amount IS NOT NULL AND BINARY fees.currency='USD'
- AND fees.input_price_per_million IS NOT NULL AND fees.output_price_per_million IS NOT NULL
- AND d.cached_tokens IS NOT NULL AND d.input_tokens IS NOT NULL AND d.output_tokens IS NOT NULL
- AND COALESCE(u.input_status,'valid')='valid' AND COALESCE(u.cached_status,'valid')='valid')
+ SELECT r.group_id, BINARY IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) AS standard_cost, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
+ BINARY r.model AS model_key, BINARY COALESCE(IF(r.node_id IS NULL,fees.price_version,r.price_version),'') AS version_key,
+ IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) AS input_price_per_million, IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) AS output_price_per_million, IF(r.node_id IS NULL,fees.long_context,r.long_context) AS long_context,
+ COALESCE(IF(r.node_id IS NULL,fees.long_context_threshold,r.long_context_threshold),0) AS threshold_tokens,
+ COALESCE(IF(r.node_id IS NULL,fees.long_context_input_multiplier,r.long_context_input_multiplier),'') AS long_input, COALESCE(IF(r.node_id IS NULL,fees.long_context_output_multiplier,r.long_context_output_multiplier),'') AS long_output,
+ IF(JSON_VALID(IF(r.node_id IS NULL,cache.basis,r.basis)), BINARY JSON_OBJECT('version',JSON_EXTRACT(IF(r.node_id IS NULL,cache.basis,r.basis),'$.version'),
+ 'cached_price',JSON_EXTRACT(IF(r.node_id IS NULL,cache.basis,r.basis),'$.cached_price'),'long_cached_price',JSON_EXTRACT(IF(r.node_id IS NULL,cache.basis,r.basis),'$.long_cached_price')),NULL) AS cache_prices ` +
+		groupRankingCostsSQL + scope + ` AND r.status='success' AND IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) IS NOT NULL AND BINARY IF(r.node_id IS NULL,fees.currency,r.currency)='USD'
+ AND IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) IS NOT NULL AND IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) IS NOT NULL
+ AND IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) IS NOT NULL AND IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) IS NOT NULL AND IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) IS NOT NULL
+ AND COALESCE(IF(r.node_id IS NULL,u.input_status,r.input_status),'valid')='valid' AND COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status),'valid')='valid')
  SELECT group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
  FROM prices GROUP BY group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,

@@ -178,6 +178,12 @@ const (
 	FinishAfterRoute
 )
 
+// Accepted distinguishes a proxy terminal without a selected route from
+// a self-contained snapshot. It must never recreate a missing admission.
+func (record RequestRecord) Accepted() bool {
+	return record.snapshotID != "" && record.snapshotID == record.ID && record.writeStep != AcceptRequest
+}
+
 func (record RequestRecord) WriteStep() RequestWriteStep {
 	if record.snapshotID == "" || record.snapshotID != record.ID {
 		return StandaloneSnapshot

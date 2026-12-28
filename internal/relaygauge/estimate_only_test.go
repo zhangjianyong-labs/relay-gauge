@@ -70,10 +70,10 @@ func TestEstimateOnlyBillingAcrossNodesMySQL(t *testing.T) {
 	}
 	// A due legacy row with an expired lease must survive startup untouched.
 	if _, err := db.Exec(`INSERT INTO codex_relay_billing(request_id,status,next_at,lease_owner,lease_until,provider,connection_id,station_id,account_id_hash,remote_key_id)
- SELECT request_id,'retrying',UTC_TIMESTAMP(), 'old',UTC_TIMESTAMP()-INTERVAL 1 SECOND,provider,connection_id,s.station_id,account_id_hash,remote_key_id FROM codex_relay_request_costs JOIN codex_relay_request_stations s USING(request_id)`); err != nil {
+ SELECT id,'retrying',UTC_TIMESTAMP(), 'old',UTC_TIMESTAMP()-INTERVAL 1 SECOND,provider,connection_id,station_id,account_id_hash,remote_key_id FROM codex_relay_requests`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO codex_relay_billing_metadata(request_id,billing_request_id,billing_source) SELECT request_id,upstream_id,id_source FROM codex_relay_request_upstreams`); err != nil {
+	if _, err := db.Exec(`INSERT INTO codex_relay_billing_metadata(request_id,billing_request_id,billing_source) SELECT id,upstream_id,id_source FROM codex_relay_requests`); err != nil {
 		t.Fatal(err)
 	}
 	b := start("node-b")

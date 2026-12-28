@@ -26,6 +26,10 @@ func (s *store) observeWait(kind string, start time.Time) {
 // Long-held station locks and ordinary reads share a budget. Recovery and
 // lease probes borrow directly; neither ever needs a second ordinary slot.
 func (s *store) borrow(ctx context.Context, db *sql.DB, ordinary bool) (*sql.Conn, func(), error) {
+	return s.borrowWithSpare(ctx, db, ordinary, nil)
+}
+
+func (s *store) borrowWithSpare(ctx context.Context, db *sql.DB, ordinary bool, spare chan struct{}) (*sql.Conn, func(), error) {
 	kind := "main"
 	if db != s.db {
 		kind = "ranking"
@@ -34,6 +38,8 @@ func (s *store) borrow(ctx context.Context, db *sql.DB, ordinary bool) (*sql.Con
 	release := func() {}
 	if ordinary && db == s.db && s.guard != nil && s.guard.ordinary != nil {
 		select {
+		case spare <- struct{}{}:
+			release = func() { <-spare }
 		case s.guard.ordinary <- struct{}{}:
 			release = func() { <-s.guard.ordinary }
 		case <-ctx.Done():
