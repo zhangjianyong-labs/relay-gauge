@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -51,7 +52,6 @@ func TestSharedDatabaseUpgradeAndRollbackMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("private backup directory: %s", backupDir)
 
 	f := newSharedGenerationUpstream(t, newTestDatabase(t), 2)
 	legacyConfig := f.config
@@ -71,43 +71,29 @@ func TestSharedDatabaseUpgradeAndRollbackMySQL(t *testing.T) {
 
 	upgradeRunCommand(t, legacyBinary, legacyDir, "-init-db-identity", "")
 	legacy := f.startWithConfig(t, legacyBinary, legacyDir, "A")
+	if upgradeHasColumn(t, f.db, "codex_relay_request_nodes", "node_id") && !upgradeHasColumn(t, f.db, "newapi_channel_settings", "id") {
+		if !upgradeHasColumn(t, f.db, "codex_relay_requests", "id") || upgradeHasColumn(t, f.db, "codex_relay_requests", "node_id") {
+			t.Fatal("expected a pre-expansion request table")
+		}
+		t.Log("scenario: node request snapshots")
+		rehearseNodeUpgrade(t, f, admin, legacy, legacyDir, legacyBinary, binaries, backupDir)
+		return
+	}
+	t.Log("scenario: legacy channel management")
 	var browserConnectionID, browserGroupID int64
 	func() {
-		// Populate fixtures in the schema created by the actual legacy binary.
 		s, err := connectStore(t.Context(), f.db, f.key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer s.conn.Close()
-		saved, err := s.saveStation(sharedStationInput(2))
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.station = saved.(stationView)
+		f.station = upgradeSeedStation(t, s, sharedStationInput(2))
 		seedLegacyNewAPIChannelSettings(t, s, legacyChannelOriginFixture, legacyChannelTokenFixture)
-		browserStationValue, err := s.saveStation(StationInput{
-			Name: "Browser fixture", BaseURL: browserRelayLegacyGateway,
-			Groups: []GroupInput{{Name: "Browser fixture group", Model: "gpt-5", APIKey: "browser-fixture-key", Multiplier: 1.25}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		browserStation := browserStationValue.(stationView)
-		conn, err := s.saveRelayConnection(relayConnection{
-			StationID: browserStation.ID, Name: browserStation.Name, Provider: "sub2api", PanelURL: browserRelayOrigin, BaseURL: browserRelayLegacyGateway,
+		conn, station := upgradeSeedBrowser(t, s, relayConnection{
+			Provider: "sub2api", PanelURL: browserRelayOrigin, BaseURL: browserRelayLegacyGateway,
 			AccountID: "42", Session: []byte(`{"account_id":"42"}`),
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		browserConnectionID = conn.ID
-		browserGroupID = browserStation.Groups[0].ID
-		remoteHash := relayIdentity("21")
-		if _, err := f.db.ExecContext(t.Context(), `INSERT INTO relay_group_bindings
-			(group_id, connection_id, remote_id, remote_hash, remote_key_id, stable_id) VALUES (?, ?, '21', ?, '314', 1)`,
-			browserGroupID, browserConnectionID, remoteHash[:]); err != nil {
-			t.Fatal(err)
-		}
+		browserConnectionID, browserGroupID = conn.ID, station.Groups[0].ID
 	}()
 	requireLegacyChannelSettings(t, legacy, legacyChannelOriginFixture, legacyChannelTokenFixture)
 	workbench := upgradeTestWriteGate(t, legacy)
@@ -137,11 +123,23 @@ func TestSharedDatabaseUpgradeAndRollbackMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	upgradeRequireNoSessions(t, f, admin)
 	oldSchema := upgradeSchemaFingerprint(t, legacyConfig.Database, admin)
 	oldCiphertexts := upgradeCiphertexts(t, f.db)
 	priorDump := filepath.Join(backupDir, "before-upgrade.sql")
 	upgradeDump(t, legacyConfig, priorDump)
 	t.Logf("before upgrade schema sha256=%s", oldSchema)
+
+	oldRestore := newTestDatabase(t)
+	oldRestoreConfig := preflightTestTarget(t, oldRestore)
+	upgradeRestore(t, oldRestoreConfig, priorDump)
+	if got := upgradeSchemaFingerprint(t, oldRestoreConfig.Database, admin); got != oldSchema {
+		t.Fatalf("old restoration schema fingerprint = %s, want %s", got, oldSchema)
+	}
+	if got := upgradeCiphertexts(t, oldRestore); !reflect.DeepEqual(got, oldCiphertexts) {
+		t.Fatal("restored legacy ciphertext differs from before-upgrade ciphertext")
+	}
+	upgradeExpandRequests(t, f.db)
 
 	replacement := legacyConfig
 	replacement.User += "_v2"
@@ -167,11 +165,7 @@ func TestSharedDatabaseUpgradeAndRollbackMySQL(t *testing.T) {
 	})
 	execSQL("GRANT CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES ON `" + mysqlGrantSchemaIdentifier(legacyConfig.Database) + "`.* TO " + account)
 	// Revoked database grants take effect after the account's next USE or reconnect.
-	f.db.SetMaxIdleConns(0)
-	var legacySessions int
-	if err := admin.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = ?", legacyConfig.User).Scan(&legacySessions); err != nil || legacySessions != 0 {
-		t.Fatalf("before retiring legacy privileges: %d sessions remain, %v", legacySessions, err)
-	}
+	upgradeRequireNoSessions(t, f, admin)
 	execSQL("REVOKE CREATE, INSERT, UPDATE ON `" + mysqlGrantSchemaIdentifier(legacyConfig.Database) + "`.* FROM " + oldAccount)
 	f.config = replacement
 
@@ -191,8 +185,7 @@ func TestSharedDatabaseUpgradeAndRollbackMySQL(t *testing.T) {
 
 	firstDir := writePreflightTestConfig(t, replacement, hex.EncodeToString(f.key))
 	secondDir := writePreflightTestConfig(t, replacement, hex.EncodeToString(f.key))
-	upgradeRunCommand(t, binaries[0], firstDir, "-check-db", "")
-	a := f.startWithConfig(t, binaries[0], firstDir, "A")
+	a := upgradeFirstNode(t, f, binaries[0], firstDir, "A", secondDir)
 	var configuredMultiplier float64
 	var quoteID sql.NullInt64
 	if err := f.db.QueryRowContext(t.Context(), `SELECT g.multiplier, q.group_id FROM station_groups AS g
@@ -255,15 +248,6 @@ func TestSharedDatabaseUpgradeAndRollbackMySQL(t *testing.T) {
 	upgradeDump(t, replacement, upgradedDump)
 
 	// Restore both dumps into independent schemas. The original upgraded test schema is never overwritten.
-	oldRestore := newTestDatabase(t)
-	oldRestoreConfig := preflightTestTarget(t, oldRestore)
-	upgradeRestore(t, oldRestoreConfig, priorDump)
-	if got := upgradeSchemaFingerprint(t, oldRestoreConfig.Database, admin); got != oldSchema {
-		t.Fatalf("old restoration schema fingerprint = %s, want %s", got, oldSchema)
-	}
-	if got := upgradeCiphertexts(t, oldRestore); !reflect.DeepEqual(got, oldCiphertexts) {
-		t.Fatal("restored legacy ciphertext differs from before-upgrade ciphertext")
-	}
 	oldRestoreDir := writePreflightTestConfig(t, oldRestoreConfig, hex.EncodeToString(f.key))
 	upgradeRunCommand(t, legacyBinary, oldRestoreDir, "-check-db", "")
 	restoredLegacy := f.startWithConfig(t, legacyBinary, oldRestoreDir, "A")
@@ -322,7 +306,7 @@ func upgradeTestWriteGate(t *testing.T, bench sharedWorkbench) *upgradeWriteGate
 func (g *upgradeWriteGate) pause(t *testing.T) {
 	t.Helper()
 	g.paused.Store(true)
-	for _, path := range []string{"/api/runs", "/api/relay/sync/start"} {
+	for _, path := range []string{"/api/runs", "/api/relay/sync/start", "/v1/responses", "/api/official-prices/schedule"} {
 		g.bench.call(t, http.MethodPost, path, map[string]string{}, http.StatusServiceUnavailable)
 	}
 }
@@ -425,7 +409,7 @@ func upgradeRequireInstanceLock(t *testing.T, db *sql.DB, database string, runID
 		t.Fatalf("read owner of legacy run %d: %v", runID, err)
 	}
 	var owner sql.NullInt64
-	name := instanceLockPrefix + instanceID
+	name := "relaygauge:instance:" + instanceID
 	if err := conn.QueryRowContext(t.Context(), "SELECT IS_USED_LOCK(?)", name).Scan(&owner); err != nil || owner.Valid != held {
 		t.Fatalf("legacy instance lock held = %t, want %t: %v", owner.Valid, held, err)
 	}
@@ -529,4 +513,156 @@ func upgradeFileDigest(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+// Use only the legacy schema. Starting a candidate store to populate fixtures
+// would run migrations before the legacy backup and require a live config snapshot.
+func upgradeSeedStation(t *testing.T, s *store, input StationInput) stationView {
+	t.Helper()
+	st := stationView{Name: input.Name, BaseURL: input.BaseURL, Model: input.Groups[0].Model}
+	err := inTransaction(t.Context(), s.conn, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, "INSERT INTO stations(name,base_url,model,api_key) VALUES(?,?,?,?)",
+			st.Name, st.BaseURL, st.Model, encryptedKey)
+		if err != nil {
+			return err
+		}
+		st.ID, err = result.LastInsertId()
+		if err != nil {
+			return err
+		}
+		// The old model cache predates endpoint_stale_catalogs.
+		inputs := slices.Clone(input.Groups)
+		for i := range inputs {
+			inputs[i].Models = nil
+		}
+		groups, err := s.writeActiveGroups(ctx, tx, st.ID, st.BaseURL, inputs, false)
+		if err != nil {
+			return err
+		}
+		for i, g := range groups {
+			g.Models = input.Groups[i].Models
+			if g.Models != nil {
+				data, err := json.Marshal(g.Models)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, "INSERT INTO station_group_models(group_id,base_url,models_json) VALUES(?,?,?)", g.ID, st.BaseURL, data); err != nil {
+					return err
+				}
+			}
+			st.Groups = append(st.Groups, g.groupView)
+		}
+		return s.mirrorStationKey(ctx, tx, st.ID, groups[0].apiKey)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func upgradeSeedBrowser(t *testing.T, s *store, conn relayConnection) (relayConnection, stationView) {
+	t.Helper()
+	st := upgradeSeedStation(t, s, StationInput{
+		Name: "Browser fixture", BaseURL: conn.BaseURL,
+		Groups: []GroupInput{{Name: "Browser fixture group", Model: "gpt-5", APIKey: "browser-fixture-key", Multiplier: 1.25}},
+	})
+	conn.Name, conn.StationID = st.Name, st.ID
+	identity := relayIdentity(conn.Provider, conn.PanelURL, conn.AccountID)
+	result, err := s.db.ExecContext(t.Context(), `INSERT INTO relay_connections
+		(station_id,identity_hash,name,provider,panel_url,base_url,account_id) VALUES (?,?,?,?,?,?,?)`,
+		st.ID, identity[:], st.Name, conn.Provider, conn.PanelURL, conn.BaseURL, conn.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.ID, err = result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := s.sealRelayValue("session", relaySessionIdentity(conn), conn.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := historyListWriter(t, s.db)
+	write("UPDATE relay_connections SET session_ciphertext=? WHERE id=?", sealed, conn.ID)
+	hash := relayIdentity("21")
+	write(`INSERT INTO relay_group_bindings(group_id,connection_id,remote_id,remote_hash,remote_key_id,stable_id)
+		VALUES(?,?,'21',?,'314',1)`, st.Groups[0].ID, conn.ID, hash[:])
+	return conn, st
+}
+
+func upgradeRequireNoSessions(t *testing.T, f *sharedGenerationFixture, admin *sql.DB) {
+	t.Helper()
+	f.db.SetMaxIdleConns(0)
+	requireUpgradeCount(t, admin, 0, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER=?", f.config.User)
+}
+
+func upgradeHasColumn(t *testing.T, db *sql.DB, table, column string) bool {
+	t.Helper()
+	var found bool
+	if err := db.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM information_schema.columns
+		WHERE table_schema=DATABASE() AND table_name=? AND column_name=?)`, table, column).Scan(&found); err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+func upgradeExpandRequests(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if !upgradeHasColumn(t, db, "codex_relay_requests", "id") || upgradeHasColumn(t, db, "codex_relay_requests", "node_id") {
+		return
+	}
+	script, err := os.ReadFile("../../deploy/codex-requests-upgrade.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	historyListWriter(t, admin)(string(script))
+}
+
+// Only call after fencing the old processes, draining writes and verifying the backup.
+func upgradeFirstNode(t *testing.T, f *sharedGenerationFixture, binary, dir, source string, peers ...string) sharedWorkbench {
+	t.Helper()
+	return upgradeNodeWithProof(t, f, binary, dir, source, "", peers...)
+}
+
+func upgradeNodeWithProof(t *testing.T, f *sharedGenerationFixture, binary, dir, source, epoch string, peers ...string) sharedWorkbench {
+	t.Helper()
+	var nodes []string
+	for _, path := range append([]string{dir}, peers...) {
+		id, err := loadOrCreateNodeID(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes = append(nodes, id)
+	}
+	proof := map[string]any{
+		"database_id": f.config.Target.DatabaseID, "nodes": nodes, "expires": time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339),
+		"old_fenced": true, "writes_blocked": true, "drained": true,
+	}
+	path := filepath.Join(dir, "endpoint-upgrade.json")
+	writeProof := func() {
+		t.Helper()
+		data, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if epoch != "" {
+		// A fresh expiry alone must not let an earlier proof authorize re-upgrade.
+		upgradeRunCommand(t, binary, dir, "", "endpoint-upgrade.json")
+		writeProof()
+		upgradeRunCommand(t, binary, dir, "", "endpoint-upgrade.json")
+		proof["rollback_epoch"] = epoch
+	}
+	writeProof()
+	upgradeRunCommand(t, binary, dir, "-check-db", "")
+	a := f.startWithConfig(t, binary, dir, source)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	return a
 }
