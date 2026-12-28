@@ -26,15 +26,13 @@ type fingerprintManagementTarget struct {
 	Judgment       string          `json:"judgment,omitempty"`
 }
 type fingerprintManagement struct {
-	Policy        fingerprintPolicy             `json:"policy"`
-	Used          int                           `json:"used"`
-	Ordinary      int                           `json:"ordinary"`
-	Requests      int                           `json:"requests"`
-	EstimateUSD   string                        `json:"estimate_usd"`
-	UnknownCosts  int                           `json:"unknown_costs"`
-	PausedModels  []string                      `json:"paused_models"`
-	QualityPolicy string                        `json:"quality_policy"`
-	Targets       []fingerprintManagementTarget `json:"targets"`
+	Policy       fingerprintPolicy             `json:"policy"`
+	Used         int                           `json:"used"`
+	Ordinary     int                           `json:"ordinary"`
+	Requests     int                           `json:"requests"`
+	EstimateUSD  string                        `json:"estimate_usd"`
+	UnknownCosts int                           `json:"unknown_costs"`
+	Targets      []fingerprintManagementTarget `json:"targets"`
 }
 
 func (view *fingerprintManagement) costs(ctx context.Context, tx *sql.Tx, now int64) error {
@@ -141,7 +139,6 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 		if err := tx.QueryRowContext(ctx, "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)").Scan(&now); err != nil {
 			return err
 		}
-		view.QualityPolicy = c.quality.Policy
 		q, counts, err := fingerprintUsage(ctx, tx, now)
 		if err != nil {
 			return err
@@ -151,7 +148,6 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 			return err
 		}
 		targets := map[detectionTarget]fingerprintManagementTarget{}
-		view.PausedModels = []string{}
 		for _, route := range routes {
 			for _, c := range route.Channels {
 				if c.StationID == 0 {
@@ -194,34 +190,13 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 	return view, err
 }
 
-type fingerprintAffectedTarget struct {
-	detectionTarget
-	AffectingRunID int64 `json:"affecting_run_id"`
-}
-
-type fingerprintSettingsTarget struct {
-	fingerprintAffectedTarget
-	Available bool `json:"available"`
-	Avoiding  bool `json:"avoiding"`
-}
-
 type fingerprintSettingsView struct {
-	Policy        fingerprintPolicy           `json:"policy"`
-	QualityPolicy string                      `json:"quality_policy"`
-	PausedModels  []string                    `json:"paused_models"`
-	Targets       []fingerprintSettingsTarget `json:"targets"`
+	Policy fingerprintPolicy `json:"policy"`
 }
 
 type fingerprintPolicyChange struct {
-	Policy        fingerprintPolicy           `json:"policy"`
-	Confirmed     bool                        `json:"confirmed"`
-	Paused        []string                    `json:"paused_models"`
-	QualityPolicy string                      `json:"quality_policy"`
-	Affected      []fingerprintAffectedTarget `json:"affected_targets"`
-}
-
-func (s *store) saveFingerprintPolicy(next fingerprintPolicy, confirmed bool, paused []string) error {
-	return s.applyFingerprintPolicy(fingerprintPolicyChange{Policy: next, Confirmed: confirmed, Paused: paused})
+	Policy    fingerprintPolicy `json:"policy"`
+	Confirmed bool              `json:"confirmed"`
 }
 
 func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
@@ -295,7 +270,7 @@ func (h *benchmarkHandler) fingerprintManagement(w http.ResponseWriter, path str
 		c, err := s.currentConfig()
 		var view fingerprintSettingsView
 		if err == nil {
-			view = fingerprintSettingsView{Policy: c.fingerprint, Targets: []fingerprintSettingsTarget{}, PausedModels: []string{}, QualityPolicy: c.quality.Policy}
+			view.Policy = c.fingerprint
 		}
 		writeStoreResult(w, 200, view, err)
 		return
@@ -306,7 +281,7 @@ func (h *benchmarkHandler) fingerprintManagement(w http.ResponseWriter, path str
 			return
 		}
 		var in fingerprintPolicyChange
-		if decodeFingerprintInput(data, &in) != nil || (data["quality_policy"] != nil || data["affected_targets"] != nil) && (in.QualityPolicy == "" || in.Affected == nil) {
+		if decodeFingerprintInput(data, &in) != nil {
 			writeError(w, 400, "检测策略参数无效。")
 			return
 		}

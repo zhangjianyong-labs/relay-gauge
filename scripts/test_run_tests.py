@@ -4388,7 +4388,8 @@ class AffectedSelectionTests(unittest.TestCase):
                 ("web/review-reminders.js", "review"),
                 ("web/desktop-notifications.js", "desktop"),
                 ("web/model-fingerprint.js", "fingerprint"),
-                ("internal/relaygauge/codex_routes_override.go", "quality-override"),
+                ("internal/relaygauge/quality_closure.go", "quality-override"),
+                ("internal/relaygauge/codex_routes_quality.go", "quality-override"),
                 ("scripts/accept-service-nodes.py", "service-nodes")):
             with self.subTest(path=path):
                 selected = self.select(path)

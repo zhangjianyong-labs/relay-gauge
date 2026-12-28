@@ -317,7 +317,7 @@ func TestGenerationFingerprintAutomaticHTTPMySQL(t *testing.T) {
 		t.Fatal("expected supported route")
 	}
 	view.Policy.Enabled = true
-	change, _ := json.Marshal(map[string]any{"confirmed": true, "policy": view.Policy, "paused_models": view.PausedModels})
+	change, _ := json.Marshal(map[string]any{"confirmed": true, "policy": view.Policy})
 	cookie := &http.Cookie{Name: sessionCookie, Value: relay.handler.createSession()}
 	for _, status := range []int{200, 400} {
 		res := callWeb(relay.handler, newWebJSON("/api/model-fingerprint/policy", string(change)), cookie)

@@ -11,7 +11,7 @@
     fingerprint_avoided: "已触发避让", fingerprint_recovered: "自动恢复成功",
     fingerprint_exhausted: "恢复计划额度耗尽", fingerprint_budget: "每日自动检测额度不足",
     fingerprint_unsupported: "特征库不再收录该模型，恢复已暂停", fingerprint_released: "已人工解除避让",
-    fingerprint_paused: "严格模式已暂停转发",
+    fingerprint_paused: "因质量问题已暂停转发",
     fingerprint_fallback: "优先模式使用异常渠道兜底",
     fingerprint_grant_expired: "渠道临时放行已到期",
   };

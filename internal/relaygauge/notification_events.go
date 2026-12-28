@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math/rand/v2"
 	"strconv"
 )
 
@@ -35,6 +36,24 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 		return validationError("检测触发原因无效。")
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO notification_triggers(run_id,reason) VALUES (?,?)`, runID, trigger)
+	return err
+}
+
+// A node-local technical outage has no detection run. Use an independent
+// event ID and the existing frozen-target payload, without inventing evidence.
+func notifyTechnicalOutage(ctx context.Context, tx *sql.Tx, model string) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+		VALUES ('route_unavailable',?,'alert')`, rand.Int64())
+	if err != nil {
+		return err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	rememberNotificationID(ctx, id)
+	_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_notifications
+		(notification_id,station_id,station_name,group_id,group_name,model) VALUES (?,0,'',0,'',?)`, id, model)
 	return err
 }
 
@@ -86,6 +105,11 @@ func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
 
 func (item *notification) classify(automatic bool, trigger string) {
 	item.Link = "/#notification=" + strconv.FormatInt(item.ID, 10)
+	if item.Kind == "route_unavailable" {
+		item.Event = item.Kind
+		item.Run.ID = 0
+		return
+	}
 	if fingerprintNotificationTitles[item.Kind] != "" {
 		item.Event = item.Kind
 		if item.Kind == "fingerprint_fallback" && item.Run.ID < 0 {

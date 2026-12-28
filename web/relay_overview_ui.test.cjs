@@ -2237,6 +2237,19 @@ test("请求详情以选路快照解释首选、跳过、兜底及证据，不�
 });
 
 
+test("按顺序选路的快照不显示旧策略，保留被跳过渠道的关闭证据", async () => {
+  const route_reason = JSON.stringify({ version: 1, selected_group_id: 9, reason: "按配置顺序", channels: [
+    { position: 1, group_id: 8, group_name: "原分组", impact: "质量限制", closures: [{ reason: "manual", run_id: 21, revision: 2 }] },
+    { position: 2, group_id: 9, group_name: "备用分组", impact: "当前首选" },
+  ] });
+  const page = fixture([{ ...recordedRequest, route_reason, route_switched: true }]);
+  page.showPage("requests");
+  await settle();
+  requestButtons(page.list)[0].click();
+  assert.match(text(page.dialog), /按配置顺序.*人工评审关闭.*证据 #21.*修订 2.*未评审/);
+  assert.doesNotMatch(text(page.dialog), /全局质量策略|放行至/);
+});
+
 test("未切换的请求也展示仅提醒和请求时两项放行期限", async () => {
   const route_reason = JSON.stringify({ version: 1, policy: "notify_only", fingerprint_enabled: true,
     selected_group_id: 8, reason: "仅提醒，未改变选路", channels: [

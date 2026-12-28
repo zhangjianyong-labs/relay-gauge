@@ -62,7 +62,6 @@ type nodeConfig struct {
 	qualityWrite           *qualityWrite
 	fpWrite                *fingerprintWrite
 	judgments              map[qualityKey]detectionConclusion
-	quality                codexQualitySettings
 	fingerprint            fingerprintPolicy
 	fingerprintCycle       int64
 	auto                   autoPelicanSettings

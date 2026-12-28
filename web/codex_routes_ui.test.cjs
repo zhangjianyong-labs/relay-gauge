@@ -129,7 +129,7 @@ class Option extends Element {
 
 async function routePage({
   initialRoutes = {}, initialKeyID = "key-id", failRead = false, rankingOverrides = {},
-  quality, recovery, jointSite, channel = {}, avoiding = [],
+  jointSite, channel = {}, avoiding = [],
   sidebarStorage = new Map(), sidebarMobile = false,
 } = {}) {
   const document = new Element("document");
@@ -262,7 +262,8 @@ async function routePage({
           }
           const groups = state.stations.flatMap(station => station.groups.filter(group => group.codex_routable)
             .map(group => ({ id: group.id, station_id: station.id, station: station.name,
-              name: group.name, models: group.models })));
+              name: group.name, models: group.models, judgments: Object.fromEntries(state.detection_conclusions
+                .filter(c => c.group_id === group.id).map(c => [c.model, c.judgment])) })));
           const route_channels = Object.fromEntries([...routes].map(([model, id]) => [model, [id]]));
           return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups, route_channels });
         }
@@ -276,8 +277,10 @@ async function routePage({
             return Response.json({ groups, page: 1, total: groups.length, snapshot: "selected" });
           }
           const groups = state.stations.flatMap(station => station.groups
-            .filter(group => group.models.includes(model) && group.codex_routable && state.detection_conclusions.some(review =>
-              review.station_id === station.id && review.group_id === group.id && review.model === model && review.judgment === "pass"))
+            // This eligible group has no ranking sample.
+            .filter(group => group.id !== alternateUnreviewedGroup.id)
+            .filter(group => group.models.includes(model) && group.codex_routable && (!url.searchParams.has("passed_only") || state.detection_conclusions.some(review =>
+              review.station_id === station.id && review.group_id === group.id && review.model === model && review.judgment === "pass")))
             .map(group => ({ station_id: station.id, station_name: station.name, group_id: group.id,
               group_name: group.name, ...rankingMetrics.get(group.id), ...rankingOverrides[group.id] })));
           return Response.json({ groups });
@@ -308,24 +311,17 @@ async function routePage({
           channel.closures = channel.closures.filter(item => item.revision !== body.revision);
           return Response.json({ ok: true });
         }
-        case "/api/codex/quality": {
-          assert.equal(options.method, "POST");
-          const update = JSON.parse(options.body);
-          if (update.policy === "strict") assert.deepEqual(update.confirmed_pauses, [primaryModel]);
-          quality = { ...quality, ...update, needs_confirmation: false };
-          return Response.json(quality);
-        }
         case "/api/codex/routes": {
-          if (quality && !options.method) {
-            return Response.json({ quality, routes: [{ model: primaryModel, group_id: channel.group_id ?? primaryGroup.id,
-              quality_status: quality.policy === "strict" ? "paused" : "fail", strict_paused: true,
+          if (Object.keys(channel).length && !options.method) {
+            return Response.json({ routes: [{ model: primaryModel, group_id: channel.group_id ?? primaryGroup.id,
+              quality_status: channel.closures?.length ? "paused" : "fail",
               channels: [{ station_id: 1, station_name: "主站", group_id: primaryGroup.id, group_name: primaryGroup.name,
-                judgment: "fail", status: "available", recovery, ...channel }] }] });
+                judgment: "fail", status: "available", ...channel }] }] });
           }
           if (!options.method) {
             const items = [...routes].map(([model, group_id]) => ({model, group_id,
               quality_status: state.detection_conclusions.find(c => c.group_id === group_id && c.model === model)?.judgment || "pending"}));
-            return Response.json({quality: {policy: "notify_only"}, routes: items});
+            return Response.json({routes: items});
           }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
@@ -674,7 +670,7 @@ test("a Codex client key can be revealed on demand, copied, hidden, rotated, and
   assert.equal(page.revokeButton.disabled, true);
 });
 
-test("an empty route table can add a model from the all-history passed rankings", async () => {
+test("an empty route table can add a model from the all-history rankings", async () => {
   const page = await routePage();
   await page.open();
   assert.deepEqual(page.visibleModels(), []);
@@ -691,13 +687,14 @@ test("an empty route table can add a model from the all-history passed rankings"
   const [query] = page.rankingQueries();
   assert.equal(query.period, "all");
   assert.equal(query.model, primaryModel);
-  assert.equal(query.passed_only, "true");
-  assert.deepEqual(page.candidates(), [
-    { id: primaryGroup.id, name: "主站 / 主分组", metrics: ["0.8×", "1.1×", "1.2 秒", "32.0 Token/秒", "有效样本 4 / 10 笔"] },
-    { id: secondaryGroup.id, name: "备用站 / 备用分组", metrics: ["—", "0.9×", "—", "0.0 Token/秒", "暂无有效样本"] },
+  assert.equal(query.passed_only, undefined);
+  assert.deepEqual(page.candidates().slice(2).map(c => c.id), [unreviewedGroup.id, alternateUnreviewedGroup.id]);
+  assert.deepEqual(page.candidates().slice(0, 2), [
+    { id: primaryGroup.id, name: "主站 / 主分组过关", metrics: ["0.8×", "1.1×", "1.2 秒", "32.0 Token/秒", "有效样本 4 / 10 笔"] },
+    { id: secondaryGroup.id, name: "备用站 / 备用分组过关", metrics: ["—", "0.9×", "—", "0.0 Token/秒", "暂无有效样本"] },
   ]);
   page.chooseGroup(primaryGroup.id);
-  page.searchCandidates("备用站");
+  page.searchCandidates("备用站 / 备用分组");
   assert.deepEqual(page.candidates().map(candidate => candidate.id), [secondaryGroup.id]);
   assert.equal(page.saveButton.disabled, true);
   page.searchCandidates("");
@@ -741,16 +738,18 @@ test("editing a saved route uses all history and separates estimated and declare
   assert.equal(page.dialog.open, true);
   assert.equal(page.node("route-title").textContent, "修改路由");
   assert.equal(page.node("route-results").hidden, false);
-  assert.deepEqual(page.rankingQueries(), [{ period: "all", model: primaryModel, passed_only: "true" }]);
+  assert.deepEqual(page.rankingQueries(), [{ period: "all", model: primaryModel }]);
   assert.deepEqual(page.candidates("计算倍率 · 80% 基准").map(({ id, metrics }) => [id, ...metrics]), [
     [primaryGroup.id, "0.01×"],
     [secondaryGroup.id, "0.02×"],
     [unreviewedGroup.id, "—"],
+    [alternateUnreviewedGroup.id, "—"],
   ]);
   assert.deepEqual(page.candidates("标称倍率").map(({ id, metrics }) => [id, ...metrics]), [
     [primaryGroup.id, "0.12×"],
     [secondaryGroup.id, "0.25×"],
     [unreviewedGroup.id, "0.048×"],
+    [alternateUnreviewedGroup.id, "—"],
   ]);
   assert.deepEqual(page.mutations, []);
 });
@@ -770,7 +769,7 @@ test("zero multipliers stay visible and deleting the last route makes its model 
   assert.deepEqual(page.visibleModels(), []);
   page.node("route-add-empty").click();
   await page.chooseModel(primaryModel);
-  assert.deepEqual(page.candidates().map(({ metrics }) => metrics.slice(0, 2)), [["0×", "—"], ["0×", "0×"]]);
+  assert.deepEqual(page.candidates().slice(0, 2).map(({ metrics }) => metrics.slice(0, 2)), [["0×", "—"], ["0×", "0×"]]);
   page.chooseGroup(secondaryGroup.id);
   await page.save();
   assert.deepEqual(page.visibleModels(), [primaryModel]);
@@ -810,8 +809,9 @@ test("adding or editing a route without passing candidates visits matching group
       await settle();
     }
 
-    assert.deepEqual(page.candidates(), []);
-    assert.equal(page.node("route-no-groups").hidden, false);
+    assert.deepEqual(page.candidates().map(c => c.id), [unreviewedGroup.id, alternateUnreviewedGroup.id]);
+    assert.match(page.candidates()[1].name, /未评审/);
+    assert.equal(page.node("route-no-groups").hidden, true);
     assert.equal(page.saveButton.disabled, true);
     page.searchCandidates("待评审");
     page.detectButton.click();
@@ -846,7 +846,7 @@ test("adding or editing a route without passing candidates visits matching group
     assert.equal(page.node("detection-back").hidden, false);
     assert.equal(page.requests.includes("/api/detection/runs"), false);
 
-    await page.review(2, unreviewedGroup.id, unreviewedModel, "pass");
+
     page.node("detection-back").click();
     await settle();
     assert.equal(page.node("page-models").hidden, false);
@@ -855,42 +855,34 @@ test("adding or editing a route without passing candidates visits matching group
     assert.equal(page.node("route-target-model").textContent, unreviewedModel);
     assert.equal(page.node("route-search").value, "待评审");
     assert.deepEqual(page.rankingQueries()
-      .filter(query => query.period === "all" && query.passed_only === "true")
+      .filter(query => query.period === "all" && !query.passed_only && !query.group_ids)
       .map(query => query.model), [unreviewedModel, unreviewedModel]);
     assert.deepEqual(page.candidates().map(candidate => candidate.id), [unreviewedGroup.id]);
-    assert.deepEqual(page.mutations, []);
+    page.searchCandidates("");
+    page.chooseGroup(alternateUnreviewedGroup.id);
+    await page.save();
+    assert.deepEqual(page.mutations, [{ method: "POST", model: unreviewedModel, group_id: alternateUnreviewedGroup.id }]);
+    assert.match(page.row(unreviewedModel).status.textContent, /可用.*未评审/);
   }
 });
 
-test("available saved routes warn after a missing or failing manual review", async () => {
+test("available routes show unreviewed or explicitly restored status", async () => {
   const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id } });
   await page.open();
   await page.review(1, primaryGroup.id, primaryModel, "");
-  assert.match(page.row(primaryModel).status.textContent, /未评审.*仍在转发/);
+  assert.match(page.row(primaryModel).status.textContent, /可用.*未评审/);
   await page.review(1, primaryGroup.id, primaryModel, "fail");
-  assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
+  assert.match(page.row(primaryModel).status.textContent, /不过关.*已恢复/);
   assert.equal(page.row(primaryModel).retestButton.hidden, false);
   assert.deepEqual(page.mutations, []);
 });
 
-test("升级预览严格模式影响，确认后暂停并可立即复测或修改路由", async () => {
+test("质量关闭时可立即复测或修改路由，无策略切换", async () => {
   const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
-    quality: { policy: "notify_only", needs_confirmation: true } });
+    channel: { closures: [{ reason: "manual", revision: 8, run_id: 11 }] } });
   await page.open();
-  const policy = page.node("route-quality-policy");
-  assert.equal(policy.value, "notify_only");
-  assert.match(page.node("route-quality-preview").textContent, /升级.*不会自动切换.*严格模式可能暂停.*gpt-5/);
-  assert.match(page.row(primaryModel).status.textContent, /复测不过关.*仍在转发/);
-  policy.value = "strict";
-  policy.dispatchEvent(new Event("change"));
-  page.answerConfirmation(false);
-  page.node("route-quality-save").click();
-  assert.equal(page.requests.includes("/api/codex/quality"), false);
-  page.answerConfirmation(true);
-  page.node("route-quality-save").click();
-  await settle();
-  assert.equal(page.requests.filter(path => path === "/api/codex/quality").length, 1);
-  assert.match(page.row(primaryModel).status.textContent, /无过关渠道.*已关闭.*逐项手动恢复/);
+  assert.doesNotMatch(workspaceSource, /route-quality-policy|api\/codex\/quality/);
+  assert.match(page.row(primaryModel).status.textContent, /质量暂停.*已关闭.*逐项手动恢复/);
   assert.doesNotMatch(page.row(primaryModel).status.textContent, /仍在转发/);
   assert.equal(page.row(primaryModel).editButton.disabled, false);
   page.row(primaryModel).retestButton.click();
@@ -901,7 +893,7 @@ test("升级预览严格模式影响，确认后暂停并可立即复测或修�
 
 test("手动恢复只提交确认过的原因和修订，保留另一项关闭", async () => {
   const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
-    quality: { policy: "strict" }, channel: { closures: [
+    channel: { closures: [
       { reason: "manual", revision: 8, run_id: 11 }, { reason: "fingerprint", revision: 9, run_id: 15 },
     ] } });
   await page.open();
@@ -1117,7 +1109,6 @@ test("同一路由展开和收起联合探测时保留指纹证据和手动恢�
     initialRoutes: { [primaryModel]: secondaryGroup.id },
     jointSite: { mode: "auto", current: "direct", endpoint_id: 2, endpoint_name: "线路乙",
       routes: { "direct@2": { name: "直连", endpoint_id: 2, endpoint_name: "线路乙" } } },
-    quality: { policy: "strict", fingerprint_enabled: true },
     channel: { station_id: 2, station_name: "备用站", group_id: secondaryGroup.id, group_name: secondaryGroup.name,
       judgment: "pass", fingerprint_avoiding: true, fingerprint_run_id: 17, closures: [{ reason: "fingerprint", revision: 3, run_id: 17 }] },
   });
@@ -1133,17 +1124,15 @@ test("同一路由展开和收起联合探测时保留指纹证据和手动恢�
   assert.deepEqual(page.mutations, []);
 });
 
-test("仅提醒不把异常当跳过，保存前检查未加入路由的指纹异常", async () => {
+test("保存前检查新加入渠道的质量关闭，确认不会解除关闭", async () => {
   const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
-    quality: { policy: "notify_only", fingerprint_enabled: true }, channel: { fingerprint_avoiding: true, impact: "当前首选 · 仅提醒，未改变选路" }, avoiding: [secondaryGroup.id] });
+    avoiding: [secondaryGroup.id] });
   await page.open();
   const row = page.row(primaryModel);
-  assert.match(row.details.textContent, /当前首选.*仅提醒，未改变选路/);
-  assert.doesNotMatch(row.details.textContent, /跳过/);
   row.editButton.click();
   await settle();
   page.chooseGroup(secondaryGroup.id);
-  page.answerConfirmation(false);
+  page.answerConfirmation(false, /已关闭.*保存不会解除.*手动恢复/);
   page.saveButton.click();
   await settle();
   assert.equal(page.dialog.open, true);

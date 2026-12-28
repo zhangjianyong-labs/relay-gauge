@@ -187,8 +187,10 @@ func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte
 				VALUES (?, ?, ?, 1)`, runID, groupID, item.name); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, 'pass')`, runID); err != nil {
-				return err
+			if index != 0 {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, 'pass')`, runID); err != nil {
+					return err
+				}
 			}
 			routes[item.model] = groupID
 		}

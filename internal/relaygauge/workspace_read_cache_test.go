@@ -72,12 +72,12 @@ func TestWorkspaceReadCacheMySQL(t *testing.T) {
 	}
 	peer = &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	read(latencyReadPath, peer, 0)
-	group := saveCodexFixtureGroup(t, s, "read-cache", "gpt-5")
-	run := saveCodexRouteTestWork(t, db, group, "gpt-5", "2026-12-07T00:00:00Z")
+	group := saveCodexFixtureGroup(t, s, "read-cache", qualityModel)
+	run := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-07T00:00:00Z")
 	for i, post := range []*http.Request{
 		newWebJSON("/api/model-settings", `{"default_model":"gpt-5"}`),
 		newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", run), `{"judgment":"pass"}`),
-		newWebJSON("/api/codex/quality", `{"policy":"strict"}`),
+		newWebJSON("/api/codex/routes", fmt.Sprintf(`{"model":%q,"group_id":%d}`, qualityModel, group)),
 		newWebJSON("/api/notifications/reminder", `{"enabled":true,"interval_minutes":30}`),
 	} {
 		if i > 0 {

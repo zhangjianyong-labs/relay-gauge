@@ -14,7 +14,12 @@ type channelKey struct {
 	groupID int64
 }
 
+type routeAlert struct {
+	manual, fingerprint int64
+}
+
 type codexHealth struct {
+	alerts   map[string]routeAlert
 	mu       sync.Mutex
 	channels map[channelKey]*channelHealth
 }
@@ -37,6 +42,11 @@ func (s *store) publishRouteConfig(previous, next *nodeConfig) {
 	h := &s.health
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	for model := range h.alerts {
+		if !slices.Equal(previous.channels[model], next.channels[model]) {
+			delete(h.alerts, model)
+		}
+	}
 	for key := range h.channels {
 		a, b := previous.groups[key.groupID], next.groups[key.groupID]
 		if !slices.Contains(next.channels[key.model], key.groupID) ||
@@ -79,6 +89,9 @@ func (s *store) codexRouteHealthObserver(c *nodeConfig, model string, groupID in
 	}
 	return func(result responses.HealthResult) {
 		h.mu.Lock()
+		if h.channels[key] == state && result.Outcome == "success" && !state.until.After(time.Now()) {
+			delete(h.alerts, model)
+		}
 		frozen := h.channels[key] == state && state.observe(time.Now(), result)
 		h.mu.Unlock()
 		if frozen {

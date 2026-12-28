@@ -288,7 +288,7 @@ func TestFingerprintReviewStaleMySQL(t *testing.T) {
 			} else {
 				p := fpOverview(t, owner).Policy
 				p.ConfidencePercent++
-				if err := owner.saveFingerprintPolicy(p, true, nil); err != nil {
+				if err := owner.applyFingerprintPolicy(fingerprintPolicyChange{Policy: p, Confirmed: true}); err != nil {
 					t.Fatal(err)
 				}
 			}

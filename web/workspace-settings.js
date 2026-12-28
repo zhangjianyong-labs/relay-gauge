@@ -72,9 +72,7 @@
   let originalChannels = [];
   let routeDetails = new Map();
   let routeQuality = new Map();
-  let qualitySettings;
-  const qualityPolicy = byId("route-quality-policy");
-  const qualitySave = byId("route-quality-save");
+  let routeOverviewLoaded = false;
   let candidateRead;
   let keyRevoked = false;
   let keyViewVersion = 0;
@@ -141,7 +139,7 @@
     }
     window.scrollTo(0, 0);
     overview.showPage(page);
-    if (page === "overview" || (page === "models" && (!preserveRoutes || qualitySettings))) relaySettingsRead = readRelaySettings();
+    if (page === "overview" || (page === "models" && (!preserveRoutes || routeOverviewLoaded))) relaySettingsRead = readRelaySettings();
     if (page === "fingerprint") {
       fingerprints ??= createModelFingerprint();
       void fingerprints.open(fingerprint);
@@ -266,8 +264,6 @@
   }
 
   function updateRelayControls() {
-    qualityPolicy.disabled = reading || writing || !qualitySettings;
-    qualitySave.disabled = qualityPolicy.disabled || (!qualitySettings.needs_confirmation && qualitySettings.policy === qualityPolicy.value);
     for (const row of routeRows.values()) {
       for (const button of row.buttons) button.disabled = reading || writing;
     }
@@ -626,55 +622,13 @@
     if (!document.hidden && egressData?.sites.some(s => s.mode === "auto")) void readEgress();
   }, 5000);
 
-  function strictPauses() {
-    return [...routeQuality.values()].filter(route => route.strict_paused).map(route => route.model);
-  }
-
-  function qualityPreview() {
-    const affected = strictPauses();
-    return affected.length ? `严格模式可能暂停：${affected.join("、")}。` : "当前没有因严格模式暂停的模型。";
-  }
-
-  function showQualityPolicy() {
-    byId("route-quality").hidden = !qualitySettings;
-    if (!qualitySettings) return;
-    const hints = {
-      strict: "优先过关且无生效避让的渠道，其次是无生效避让的未评审历史渠道，已关闭的渠道不能参与转发。",
-      prefer_pass: "指纹开启且有可用渠道避让时，先按严格模式选择，再按单项、双重异常兜底；其他情况人工过关优先，无过关则按原顺序。",
-      notify_only: "仅提醒，未改变选路。按原顺序使用技术可用渠道。",
-    };
-    byId("route-quality-hint").textContent = `指纹避让：${qualitySettings.fingerprint_enabled ? "开启" : "关闭"}。${hints[qualityPolicy.value]}仅影响新请求。`;
-    const upgrade = qualitySettings.needs_confirmation;
-    const preview = upgrade || (qualityPolicy.value === "strict" && qualitySettings.policy !== "strict");
-    setMessage(byId("route-quality-preview"), preview ?
-      (upgrade ? "升级后保留仅提醒，不会自动切换。请选择并保存策略。" : "") + qualityPreview() : "", true);
-  }
-
   function applyRouteOverview(result) {
     const routes = Array.isArray(result?.routes) ? result.routes : [];
     routeDetails = new Map(routes.flatMap(route =>
       (route.channels || []).map(channel => [`${route.model}:${channel.group_id}`, channel])));
     routeQuality = new Map(routes.map(route => [route.model, route]));
-    qualitySettings = result?.quality;
-    if (qualitySettings) qualityPolicy.value = qualitySettings.policy;
-    showQualityPolicy();
+    routeOverviewLoaded = Array.isArray(result?.routes);
   }
-
-  qualityPolicy.addEventListener("change", () => {
-    showQualityPolicy();
-    updateRelayControls();
-  });
-  qualitySave.addEventListener("click", () => {
-    const policy = qualityPolicy.value;
-    if (policy === "strict" && !window.confirm(`${qualityPreview()}确认对所有新请求启用严格模式？`)) return;
-    void runRelayAction(async () => {
-      const confirmed_pauses = policy === "strict" && qualitySettings.policy !== policy ? strictPauses() : [];
-      await request("/api/codex/quality", { policy, confirmed_pauses });
-      applyRouteOverview(await request(routesPath));
-      renderRoutes();
-      setMessage(relayMessage, "质量策略已保存，所有入口的新请求已生效。");
-    });
-  });
 
   function renderClosures(parent, label, target, channel, buttons) {
     for (const { reason, revision, run_id } of channel.closures || []) {
@@ -717,15 +671,11 @@
       const selected = channels.find(channel => channel.group_id === route?.selected_group_id);
       const testChannel = channels.find(channel => channel.group?.models.includes(model) && channel.status === "available") ||
         channels.find(channel => channel.group?.models.includes(model));
-      const available = testChannel && route?.quality_status !== "unavailable";
       const judgment = route?.quality_status;
-      const pausedByFingerprint = channels.some(channel =>
-        channel.status === "available" && channel.fingerprint_avoiding);
-      const [label, tone] = judgment === "paused" ? [pausedByFingerprint ? "质量暂停" : "无过关渠道", "warn"] :
-        judgment === "fallback_single" ? ["单项异常兜底", "warn"] :
-        judgment === "fallback_double" ? ["双重异常兜底", "warn"] :
+      const available = testChannel && judgment !== "unavailable" && judgment !== "paused";
+      const [label, tone] = judgment === "paused" ? ["质量暂停", "warn"] :
         !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
-        judgment === "fail" ? ["复测不过关", "warn"] : ["未评审", "pending"];
+        judgment === "fail" ? ["不过关", "warn"] : ["可用 · 未评审", "pending"];
       const tr = element("tr");
       if (model === targetModel) {
         tr.setAttribute("aria-current", "true");
@@ -734,7 +684,7 @@
       const status = element("td");
       status.append(element("span", "route-tag " + tone, label));
       if (judgment === "paused") status.append(element("small", "", "已关闭，请核对证据后逐项手动恢复"));
-      else if (available && judgment !== "pass") status.append(element("small", "", "仍在转发，请复测"));
+      else if (available && judgment === "fail") status.append(element("small", "", "已恢复，可转发"));
       if (selected && selected !== primary) status.append(element("small", "", `当前使用渠道 ${selected.position}`));
       const actions = element("div", "route-actions");
       const edit = routeButton("修改", model, () => editRoute(model));
@@ -891,25 +841,29 @@
     const controller = new AbortController();
     candidateRead = controller;
     try {
-      const query = `period=all&model=${encodeURIComponent(model)}&passed_only=true`;
+      const query = `period=all&model=${encodeURIComponent(model)}`;
       const result = await request("/api/group-rankings?" + query, undefined, { signal: controller.signal });
       if (controller.signal.aborted || !routeDialog.open) return;
       // Preserve the server's estimated cost order, with missing estimates last.
       const supported = supportingGroups(model);
       const groups = new Map(supported.map(group => [group.id, group]));
-      const choices = result.groups.filter(item => groups.get(item.group_id)?.station_id === item.station_id && !groups.get(item.group_id)?.relay_unavailable);
-      for (const item of choices) candidates.append(candidateRow(item, groups.get(item.group_id)));
+      for (const item of result.groups) {
+        const group = groups.get(item.group_id);
+        if (group?.station_id !== item.station_id) continue;
+        candidates.append(candidateRow(item, group));
+        groups.delete(item.group_id);
+      }
+      // A channel with no ranking history can still serve its first request.
+      for (const group of groups.values()) candidates.append(candidateRow({}, group));
       setMessage(routeFeedback);
-      byId("route-results").hidden = !choices.length;
-      const other = choices.some(item => !draftChannels.includes(item.group_id));
-      byId("route-no-groups").hidden = other;
-      byId("route-empty-title").textContent = choices.length ? "暂无其他过关分组" : "暂无过关分组";
-      byId("route-empty-note").textContent = supported.length ? "为这个模型生成检测作品，判定过关后即可选择分组。" :
+      byId("route-results").hidden = !supported.length;
+      byId("route-no-groups").hidden = supported.some(group => !draftChannels.includes(group.id));
+      byId("route-empty-title").textContent = supported.length ? "暂无其他可添加分组" : "暂无可用分组";
+      byId("route-empty-note").textContent = supported.length ? "支持此模型的分组均已加入。" :
         "当前没有支持此模型的可用分组，请先导入或更新中转站。";
-      routeDetect.hidden = other;
       routeDetect.textContent = supported.length ? "去检测" : "前往中转站";
       filterChoices();
-      (choices.length ? routeSearch : routeDetect).focus();
+      (supported.length ? routeSearch : routeDetect).focus();
     } catch (error) {
       if (controller.signal.aborted) return;
       setMessage(routeFeedback, `读取分组失败。 ${error.message}`, true);
@@ -927,6 +881,8 @@
     const label = `${group.station} / ${group.name}`;
     row.dataset.search = label.toLowerCase();
     const name = element("b", "", label);
+    const judgment = group.judgments?.[dialogModel];
+    name.append(element("small", "", judgment === "pass" ? "过关" : judgment === "fail" ? "不过关" : "未评审"));
     if (radio.disabled) name.append(element("small", "", "当前分组"));
     row.append(radio, name);
     const rate = value => Number.isFinite(value) ? rankingNumberFormat.format(value) + "×" : "—";
@@ -1021,11 +977,11 @@
         if (targetModel === model) targetModel = "";
         setMessage(relayMessage, `已删除 ${model} 的路由。`);
       } else {
-        if (qualitySettings) {
+        if (routeOverviewLoaded) {
           const { avoiding } = await request(routesPath, { model, channels: saveChannels, preview: true });
           if (avoiding?.length) {
             const affected = saveChannels.filter(id => avoiding.includes(id)).map(routeGroupLabel);
-            if (!window.confirm(`${model} 的以下渠道存在指纹避让记录：${affected.join("、")}。保存不会解除避让，实际转发取决于开关和策略。继续保存？`)) return;
+            if (!window.confirm(`${model} 的以下渠道已关闭：${affected.join("、")}。保存不会解除质量关闭，需逐项手动恢复。继续保存？`)) return;
           }
         }
         const payload = saveChannels.length === 1 ? { model, group_id: saveChannels[0] } : { model, channels: saveChannels };
@@ -1038,7 +994,7 @@
         setMessage(relayMessage, `已保存 ${model} 的路由。`);
       }
       routeDialog.close();
-      if (qualitySettings) applyRouteOverview(await request(routesPath));
+      if (routeOverviewLoaded) applyRouteOverview(await request(routesPath));
       renderRoutes();
       (routeRows.get(model)?.tr || byId("codex-relay-models-title")).focus();
     }, routeFeedback);
@@ -1069,6 +1025,7 @@
   byId("route-confirm").addEventListener("click", () => changeRoute(true));
   routeDetect.addEventListener("click", () => {
     const model = dialogModel;
+    if (!supportingGroups(model).length) return goToStations();
     routeDialog.close();
     openWorkspaceGroupSelection(model, routeDetect, "模型与接入", () => editRoute(model, { preserveSearch: true }));
   });
@@ -1089,7 +1046,7 @@
   }
 
   refreshCodexRelayView = (stationsChanged) => {
-    if (settings && (stationsChanged || (currentPage === "models" && qualitySettings)) && !reading && !writing) {
+    if (settings && (stationsChanged || (currentPage === "models" && routeOverviewLoaded)) && !reading && !writing) {
       void readRelaySettings();
     }
     if (settings && currentPage === "models" && !reading) renderRoutes();
@@ -1291,7 +1248,7 @@
       void readRelaySettings();
     } else if (currentPage === "models") {
       void readEgress();
-      if (qualitySettings && !routeDialog.open) void readRelaySettings();
+      if (routeOverviewLoaded && !routeDialog.open) void readRelaySettings();
     } else if (currentPage === "requests" || overviewSubpages.has(currentPage)) {
       overview.pageVisibilityChanged(true);
     }

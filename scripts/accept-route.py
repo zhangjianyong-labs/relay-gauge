@@ -53,7 +53,7 @@ def check_workspace_guidance(page, station_name):
     for width in (375, 1440):
         page.set_viewport_size({"width": width, "height": 850})
         assert route.evaluate("el => el.scrollWidth <= el.clientWidth")
-        for text in ("实际渠道", "避让", "同档", "跳过冻结", "暂停转发", "新请求"):
+        for text in ("按配置顺序", "未评审", "已关闭", "跳过冻结", "暂停转发并提醒", "新请求"):
             assert text in route.inner_text(), text
     page.locator("#route-cancel").click()
 
@@ -151,6 +151,8 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
         fail(f"夹具模型路由行数为 {rows.count()}，预期 2")
     first_text = rows.nth(0).inner_text()
     second_text = rows.nth(1).inner_text()
+    if "人工：未评审" not in first_text or "人工：过关" not in second_text:
+        fail("两条路线应分别显示未评审和过关")
     if "gpt-5.5" not in first_text or "gpt-5.6-sol" not in second_text:
         fail(f"模型路由未按夹具显示: {first_text!r} / {second_text!r}")
 

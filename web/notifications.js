@@ -96,7 +96,7 @@ const fingerprintNotificationTitles = {
       } });
       return;
     }
-    if (item.event === "quality_paused" || item.event === "recovery_exhausted") {
+    if (item.event === "route_unavailable" || item.event === "quality_paused" || item.event === "recovery_exhausted") {
       openWorkspaceRoute(run.model);
       return;
     }
@@ -114,6 +114,12 @@ const fingerprintNotificationTitles = {
     button.dataset.unread = String(!item.read);
     button.addEventListener("click", () => void openItem(item));
     const details = [dateLabel(item.created_ms)];
+    if (item.event === "route_unavailable") {
+      button.dataset.status = "error";
+      button.append(element("strong", "", "模型路由 · 无可用渠道"),
+        element("span", "", run.model), element("small", "", details[0] + " · 查看模型与接入"));
+      return button;
+    }
     if (Object.hasOwn(fingerprintNotificationTitles, item.event)) {
       button.dataset.status = item.result === "resolved" ? "success" : "error";
       const target = item.event === "fingerprint_budget" ? "当日合并提醒 · 上海时间" : runTitle(run) + " · " + run.model;
@@ -127,7 +133,7 @@ const fingerprintNotificationTitles = {
     if (Number.isFinite(item.duration_ms)) details.push("耗时 " + durationLabel(item.duration_ms));
     if (run.error) details.push(run.error);
     let title = titles[run.status];
-    if (item.event === "quality_paused") title = "因质量暂停转发 · 无过关渠道";
+    if (item.event === "quality_paused") title = "因质量暂停转发 · 无可用渠道";
     else if (item.event === "recovery_exhausted") {
       title = "恢复额度耗尽 · " + (item.result === "fail" ? "仍不过关" : titles[run.status]);
       details.push("前往模型与接入处理计划");

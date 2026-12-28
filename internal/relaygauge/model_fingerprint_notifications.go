@@ -35,10 +35,8 @@ func fingerprintNotificationKey(kind string, runID, nowMS int64) (string, int64,
 	if kind == "budget" {
 		return event, fingerprintDay(nowMS), nil
 	}
-	// A fallback keyed by an uncovered manual failure uses the negated
-	// work ID, never the fingerprint evidence of an unrelated candidate.
-	if kind == "fallback" && runID < 0 {
-		return event, runID, nil
+	if kind == "fallback" || kind == "grant_expired" {
+		return "", 0, validationError("历史指纹通知仅供查看。")
 	}
 	if fingerprintNotificationTitles[event] == "" || runID <= 0 {
 		return "", 0, validationError("指纹通知事件或检测编号无效。")

@@ -410,9 +410,6 @@ func (s *store) initialize(ctx context.Context) error {
 		return errors.New("请先停写、备份并按部署文档升级日统计表。")
 	}
 
-	if err := s.initCodexQuality(ctx); err != nil {
-		return err
-	}
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{

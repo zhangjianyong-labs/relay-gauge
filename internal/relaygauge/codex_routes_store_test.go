@@ -84,15 +84,18 @@ func TestCodexRouteReviewAndAvailabilityMySQL(t *testing.T) {
 		}
 	}
 
-	const reviewRequired = "检测并判定过关"
-	// A review from another model or group cannot authorize this route.
+	// Reviews are not required for either route editor.
 	saveCodexRoutePassingWork(t, s, db, first, otherModel)
 	saveCodexRoutePassingWork(t, s, db, second, model)
-	save("/api/codex/routes", model, first, http.StatusBadRequest, reviewRequired)
-	save("/api/codex/relay-group", model, first, http.StatusBadRequest, reviewRequired)
-	// The legacy group-wide endpoint must not partially apply an unreviewed model.
-	call(newWebJSON("/api/codex/relay-group", fmt.Sprintf(`{"group_id":%d}`, first)), http.StatusBadRequest, reviewRequired)
-	requireSaved(0)
+	save("/api/codex/routes", model, first, http.StatusOK, "")
+	save("/api/codex/relay-group", model, first, http.StatusOK, "")
+	// The legacy group-wide endpoint still validates every model.
+	call(newWebJSON("/api/codex/relay-group", fmt.Sprintf(`{"group_id":%d}`, first)), http.StatusOK, "")
+	requireCodexRoutes(t, s, map[string]int64{model: first, otherModel: first})
+	if err := s.deleteResponsesRoute(otherModel); err != nil {
+		t.Fatal(err)
+	}
+	requireSaved(first)
 
 	older := saveCodexRouteTestWork(t, db, first, model, "2026-12-07T02:00:00+02:00")
 	judge(older, "pass")
@@ -100,18 +103,20 @@ func TestCodexRouteReviewAndAvailabilityMySQL(t *testing.T) {
 	save("/api/codex/routes", model, first, http.StatusOK, "")
 	requireSaved(first)
 	judge(newer, "fail")
+	call(httptest.NewRequest(http.MethodGet, "/api/codex/relay-settings", nil), http.StatusOK, fmt.Sprintf(`"%s":"fail"`, model))
+	call(newWebJSON("/api/codex/routes", fmt.Sprintf(`{"model":%q,"channels":[%d,%d],"preview":true}`, model, first, second)), http.StatusOK, fmt.Sprintf(`"avoiding":[%d]`, first))
 	judge(older, "pass")
-	save("/api/codex/routes", model, first, http.StatusBadRequest, reviewRequired)
+	save("/api/codex/routes", model, first, http.StatusOK, "")
 
 	key, _, err := s.issueCodexKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.responsesUpstream(key, model); !errors.Is(err, responses.ErrQualityUnavailable) {
-		t.Fatalf("strict routing after a failed review returned %v", err)
+		t.Fatalf("routing after a failed review returned %v", err)
 	}
 	catalog, err := s.responsesUpstream(key, "")
-	if err != nil || len(catalog.Models) != 1 || catalog.Models[0] != model {
+	if err != nil || len(catalog.Models) != 0 {
 		t.Fatalf("catalog after a failed review = %v, error %v", catalog.Models, err)
 	}
 
@@ -212,9 +217,8 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	const model = "gpt-6.3-astra"
 	first := saveCodexFixtureGroup(t, s, "ordered-first", model)
 	second := saveCodexFixtureGroup(t, s, "ordered-second", model)
-	for _, groupID := range []int64{first, second} {
-		saveCodexRoutePassingWork(t, s, db, groupID, model)
-	}
+	// Passing a review must not move a later channel ahead of the unreviewed first one.
+	saveCodexRoutePassingWork(t, s, db, second, model)
 	key, _, err := s.issueCodexKey()
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +229,7 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	if resp.Code != http.StatusOK {
 		t.Fatalf("save ordered channels = %d %s", resp.Code, resp.Body)
 	}
+	meter.Drain()
 	resp = callWeb(h, httptest.NewRequest(http.MethodGet, "/api/codex/routes", nil), cookie)
 	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"channels"`) {
 		t.Fatalf("ordered route response = %d %s", resp.Code, resp.Body)
@@ -233,7 +238,9 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	if err != nil || upstream.GroupID != first || upstream.Health == nil {
 		t.Fatalf("primary selection before health failures = group %d, callback %v, error %v", upstream.GroupID, upstream.Health != nil, err)
 	}
-	meter.Drain()
+	if upstream.BeforeSend(t.Context()) != nil {
+		t.Fatal("unreviewed primary was not authorized")
+	}
 	for range 3 {
 		upstream.Health(responses.HealthResult{Outcome: "error", Kind: "connect"})
 	}
@@ -245,8 +252,12 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	if upstream.BeforeSend == nil || !errors.Is(upstream.BeforeSend(t.Context()), responses.ErrUnavailable) {
 		t.Fatal("a channel frozen after selection must be rejected before sending")
 	}
+	backupAttempt, err := upstream.Backup()
+	if err != nil || backupAttempt.GroupID != second || backupAttempt.BeforeSend(t.Context()) != nil {
+		t.Fatal("available backup was not authorized")
+	}
 	if got := meter.Drain().Total; got.SQL != 0 || got.Received != 0 || got.Sent != 0 {
-		t.Fatalf("health observations used MySQL: SQL=%d received=%d sent=%d", got.SQL, got.Received, got.Sent)
+		t.Fatalf("selection, health or recheck used MySQL: SQL=%d received=%d sent=%d", got.SQL, got.Received, got.Sent)
 	}
 	backup, err := s.responsesUpstream(key, model)
 	if err != nil || backup.GroupID != second || backup.RoutePosition != 2 || !backup.RouteSwitched {
@@ -272,5 +283,35 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	}
 	if current, err := s.responsesUpstream(key, model); err != nil || current.GroupID != first {
 		t.Fatalf("late failures affected a re-added channel: group=%d error=%v", current.GroupID, err)
+	}
+	primary, err := s.responsesUpstream(key, model)
+	if err != nil || primary.Backup == nil {
+		t.Fatal("missing primary or backup")
+	}
+	fallback, err := primary.Backup()
+	if err != nil || fallback.GroupID != second {
+		t.Fatal("backup must exclude the rejected primary")
+	}
+	meter.Drain()
+	freezeCodexRouteForTest(t, s, model, second)
+	if !errors.Is(fallback.BeforeSend(t.Context()), responses.ErrUnavailable) || fallback.NotifyUnavailable == nil {
+		t.Fatal("frozen backup must be rejected at send time")
+	}
+	if got := meter.Drain().Total; got.SQL != 0 || got.Received != 0 || got.Sent != 0 {
+		t.Fatal("backup rejection accessed MySQL")
+	}
+	if err := fallback.NotifyUnavailable(); err != nil {
+		t.Fatal(err)
+	}
+	if feed, err := s.notificationFeed(0, 0, "exceptions"); err != nil || len(feed.Items) != 1 || feed.Items[0].Event != "route_unavailable" {
+		t.Fatal("a rejected primary cannot suppress the final backup outage alert")
+	}
+	freezeCodexRouteForTest(t, s, model, first)
+	meter.Drain()
+	if none, err := s.responsesUpstream(key, model); !errors.Is(err, responses.ErrUnavailable) || none.NotifyUnavailable == nil {
+		t.Fatal("all frozen channels must reject without forwarding")
+	}
+	if got := meter.Drain().Total; got.SQL != 0 || got.Received != 0 || got.Sent != 0 {
+		t.Fatal("unavailable route selection accessed MySQL")
 	}
 }

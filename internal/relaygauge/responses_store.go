@@ -22,11 +22,12 @@ import (
 )
 
 type codexRelayGroup struct {
-	StationID int64    `json:"station_id"`
-	ID        int64    `json:"id"`
-	Station   string   `json:"station"`
-	Name      string   `json:"name"`
-	Models    []string `json:"models"`
+	StationID int64             `json:"station_id"`
+	ID        int64             `json:"id"`
+	Station   string            `json:"station"`
+	Name      string            `json:"name"`
+	Models    []string          `json:"models"`
+	Judgments map[string]string `json:"judgments,omitempty"`
 }
 
 type codexRelaySettings struct {
@@ -257,7 +258,14 @@ func (s *store) codexRelaySettings() (codexRelaySettings, error) {
 		st := c.stations[id]
 		for _, g := range st.Groups {
 			if g.CodexRoutable {
-				settings.Groups = append(settings.Groups, codexRelayGroup{StationID: id, ID: g.ID, Station: st.Name, Name: g.Name, Models: slices.Clone(g.Models)})
+				group := codexRelayGroup{StationID: id, ID: g.ID, Station: st.Name, Name: g.Name, Models: slices.Clone(g.Models), Judgments: make(map[string]string)}
+				for _, model := range g.Models {
+					key := c.groups[g.ID].qualityKey(detectionTarget{id, g.ID, model}, "manual")
+					if verdict := c.judgments[key].Judgment; verdict != nil {
+						group.Judgments[model] = *verdict
+					}
+				}
+				settings.Groups = append(settings.Groups, group)
 			}
 		}
 	}
@@ -265,15 +273,13 @@ func (s *store) codexRelaySettings() (codexRelaySettings, error) {
 	return settings, nil
 }
 
-// Route selection checks the same station, group and exact model as the ranking filter.
-// Existing routes and legacy imports deliberately do not depend on a review.
-func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int64, model string) ([]string, error) {
+func (s *store) validateRouteModels(ctx context.Context, tx *sql.Tx, groupID int64, model string) ([]string, error) {
 	var cached, sealed []byte
 	var base, remote, remoteKey string
 	var conn int64
-	scope := detectionTarget{GroupID: groupID, Model: model}
+	var stationID int64
 	err := tx.QueryRowContext(ctx, "SELECT s.id, m.models_json, k.ciphertext,s.base_url,b.connection_id,b.remote_id,b.remote_key_id "+codexGroupSourceSQL+" AND g.id = ?", groupID).
-		Scan(&scope.StationID, &cached, &sealed, &base, &conn, &remote, &remoteKey)
+		Scan(&stationID, &cached, &sealed, &base, &conn, &remote, &remoteKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, validationError("请选择可用的已导入中转分组。")
 	}
@@ -292,7 +298,7 @@ func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int
 		return nil, err
 	}
 	g := local.groups[groupID]
-	if !g.active || !g.CodexRoutable || g.stationID != scope.StationID || local.stations[scope.StationID].BaseURL != base ||
+	if !g.active || !g.CodexRoutable || g.stationID != stationID || local.stations[stationID].BaseURL != base ||
 		!slices.Equal(g.Models, models) || g.credential != credentialVersion(sealed) || g.connectionID != conn ||
 		g.remoteID != remote || g.remoteKeyID != remoteKey {
 		return nil, errConfigConflict
@@ -310,16 +316,6 @@ func (s *store) reviewedRouteModels(ctx context.Context, tx *sql.Tx, groupID int
 			return nil, validationError("模型「" + name + "」没有对应的 Codex CLI 目录元数据，请更新模型目录映射后重试。")
 		}
 	}
-	passed, err := loadPassedDetectionTargets(ctx, tx, scope)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range models {
-		scope.Model = name
-		if !slices.Contains(passed, scope) {
-			return nil, validationError("请先完成模型「" + name + "」在此分组的检测并判定过关。")
-		}
-	}
 	return models, nil
 }
 
@@ -331,7 +327,7 @@ func (s *store) saveCodexRelayGroup(groupID int64) error {
 		if _, err := lockCodexModelRoutes(ctx, tx); err != nil {
 			return err
 		}
-		models, err := s.reviewedRouteModels(ctx, tx, groupID, "")
+		models, err := s.validateRouteModels(ctx, tx, groupID, "")
 		if err != nil {
 			return err
 		}
@@ -384,7 +380,7 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 			return err
 		}
 		for _, groupID := range groupIDs {
-			if _, err := s.reviewedRouteModels(ctx, tx, groupID, model); err != nil {
+			if _, err := s.validateRouteModels(ctx, tx, groupID, model); err != nil {
 				return err
 			}
 		}
@@ -585,7 +581,7 @@ func (s *store) availableCodexRouteModels(c *nodeConfig) []string {
 	exits := make(map[int64]relayExit)
 	for _, model := range slices.Sorted(maps.Keys(c.channels)) {
 		candidates := s.relayCandidates(c, model, c.channels[model], exits)
-		if choice, _ := chooseCodexRoute(candidates, codexQualitySettings{Policy: qualityNotify}); choice.GroupID != 0 {
+		if choice, _ := chooseCodexRoute(candidates); choice.GroupID != 0 {
 			models = append(models, model)
 		}
 	}
@@ -611,8 +607,7 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 	return s.selectRelay(c, model, nil)
 }
 
-func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) (responses.Upstream, error) {
-	var upstream responses.Upstream
+func (s *store) relayAttemptCandidates(c *nodeConfig, model string, rejected *relayTarget) ([]responsesRouteGroup, map[int64]relayExit) {
 	exits := make(map[int64]relayExit)
 	candidates := s.relayCandidates(c, model, c.channels[model], exits)
 	if rejected != nil {
@@ -622,11 +617,17 @@ func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) 
 			}
 		}
 	}
-	choice, status := chooseCodexRoute(candidates, c.quality)
-	upstream.RouteReason = codexRouteReasonSnapshot(candidates, c.quality, choice, status)
+	return candidates, exits
+}
+
+func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) (responses.Upstream, error) {
+	var upstream responses.Upstream
+	candidates, exits := s.relayAttemptCandidates(c, model, rejected)
+	choice, status := chooseCodexRoute(candidates)
+	upstream.RouteReason = codexRouteReasonSnapshot(candidates, c.fingerprint.Enabled, choice, status)
 	if choice.GroupID == 0 {
+		upstream.NotifyUnavailable = func() error { return s.notifyRelayUnavailable(model, candidates) }
 		if status == "paused" {
-			upstream.NotificationErr = s.notifyRelayQuality(model, candidates, choice, status, c.quality)
 			return upstream, responses.ErrQualityUnavailable
 		}
 		for _, candidate := range candidates {
@@ -674,6 +675,24 @@ func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) 
 	target := &relayTarget{digest: c.digest, model: model, channels: c.channels[model], group: g, base: upstream.BaseURL, snap: snap}
 	upstream.BeforeSend = func(ctx context.Context) error { return s.checkRelaySend(ctx, target) }
 	upstream.Prepare = s.prepareRelay(g.stationID, snap, upstream.BeforeSend)
+	// A previously valid destination can disappear during preparation or
+	// before the final send. Never report a model outage for a stale key.
+	upstream.NotifyUnavailable = func() error {
+		current, err := s.relayConfig(target)
+		if err != nil || len(current.channels[model]) == 0 {
+			return nil
+		}
+		channels, _ := s.relayAttemptCandidates(current, model, rejected)
+		for i := range channels {
+			if channels[i].GroupID == choice.GroupID && len(channels[i].Closures) == 0 {
+				channels[i].Status = "unavailable"
+			}
+		}
+		if next, _ := chooseCodexRoute(channels); next.GroupID != 0 {
+			return nil
+		}
+		return s.notifyRelayUnavailable(model, channels)
+	}
 	if rejected == nil && (len(candidates) > 1 || snap.auto) {
 		upstream.Backup = func() (responses.Upstream, error) {
 			current, err := s.relayConfig(target)
@@ -689,17 +708,13 @@ func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) 
 		upstream.Observe = s.requestObserver(choice.StationID, snap, trip)
 	}
 	upstream.Health = s.codexRouteHealthObserver(c, model, choice.GroupID)
-	upstream.NotificationErr = s.notifyRelayQuality(model, candidates, choice, status, c.quality)
 	return upstream, nil
 }
 
-func (s *store) notifyRelayQuality(model string, candidates []responsesRouteGroup, choice responsesRouteGroup, status string, quality codexQualitySettings) error {
+func (s *store) notifyRelayUnavailable(model string, candidates []responsesRouteGroup) error {
 	var pausedRunID int64
 	var alert responsesRouteGroup
 	var err error
-	if status != "paused" {
-		return nil
-	}
 	for _, candidate := range candidates {
 		if candidate.Status != "available" {
 			continue
@@ -712,14 +727,36 @@ func (s *store) notifyRelayQuality(model string, candidates []responsesRouteGrou
 			}
 		}
 	}
-	if alert.FingerprintRunID > 0 {
-		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	// Suppress repeated rejected requests locally; the database still
+	// deduplicates evidence shared by several nodes.
+	key := routeAlert{manual: pausedRunID, fingerprint: alert.FingerprintRunID}
+	h := &s.health
+	h.mu.Lock()
+	if previous, ok := h.alerts[model]; ok && previous == key {
+		h.mu.Unlock()
+		return nil
+	}
+	if h.alerts == nil {
+		h.alerts = make(map[string]routeAlert)
+	}
+	h.alerts[model] = key
+	h.mu.Unlock()
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		switch {
+		case alert.FingerprintRunID > 0:
 			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, "paused", alert.FingerprintRunID)
-		})
-	} else if pausedRunID != 0 {
-		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		case pausedRunID != 0:
 			return notifyQualityPaused(ctx, tx, pausedRunID)
-		})
+		default:
+			return notifyTechnicalOutage(ctx, tx, model)
+		}
+	})
+	if err != nil {
+		h.mu.Lock()
+		if h.alerts[model] == key {
+			delete(h.alerts, model)
+		}
+		h.mu.Unlock()
 	}
 	return err
 }

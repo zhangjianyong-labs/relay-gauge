@@ -203,7 +203,10 @@ func TestQualityClosureUpgradeMySQL(t *testing.T) {
 		}
 	}
 	exec("INSERT INTO run_detection(run_id, judgment) VALUES(?,'fail')", work)
-	exec("UPDATE codex_quality_settings SET policy='notify_only'")
+	// Only legacy installations have these tables; neither can exempt a closure.
+	exec("CREATE TABLE codex_quality_settings(id TINYINT PRIMARY KEY, policy VARCHAR(16), needs_confirmation BOOLEAN)")
+	exec("INSERT INTO codex_quality_settings VALUES(1,'notify_only',1)")
+	exec("CREATE TABLE codex_quality_overrides(station_id BIGINT, group_id BIGINT, model VARCHAR(255), expires_at DATETIME(3))")
 	exec("INSERT INTO codex_quality_overrides SELECT station_id,id,?,UTC_TIMESTAMP()+INTERVAL 1 DAY FROM station_groups WHERE id=?", qualityModel, group)
 	for i, model := range []string{qualityModel, "gpt-5.3", "gpt-5.4"} {
 		exec(`INSERT INTO model_fingerprint_progress(station_id,group_id,model,state_json,avoiding,affecting_run_id,due_ms)
@@ -545,4 +548,60 @@ func TestQualityClosureLateReviewMySQL(t *testing.T) {
 	post(`{"judgment":"fail","judgment_revision":2}`, 200)
 	restoreManualRoute(t, a, group)
 	post(`{"judgment":"pass","judgment_revision":1}`, 409)
+}
+
+func TestQualityClosureRestartRouteOrderMySQL(t *testing.T) {
+	a, b, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	})
+	if err := a.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fpToggle(t, a, true)
+	backup := saveCodexFixtureGroup(t, a, "unreviewed", target.Model)
+	// Use the same synthetic legacy model as the fingerprint sampler.
+	setPelicanTestRoutes(t, a, target, detectionTarget{Model: target.Model, GroupID: backup})
+	key, _, err := a.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check := func(node *store, want int64) {
+		t.Helper()
+		up, err := node.responsesUpstream(key, target.Model)
+		if err != nil || up.GroupID != want || up.BeforeSend(t.Context()) != nil || up.Backup == nil {
+			t.Fatalf("selected %d, want %d: %v", up.GroupID, want, err)
+		}
+		if want == backup {
+			if _, err := up.Backup(); err == nil {
+				t.Fatal("closed or frozen primary reused as backup")
+			}
+		}
+	}
+	sample := fingerprintManualSampler(t, a, a, db, target)
+	sample(1, 1)
+	sample(2, 1)
+	check(a, backup)
+	check(b, target.GroupID)
+	if err := b.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(b, target.GroupID)
+	b.close()
+	restarted := openQualityNode(t, db, "node-b")
+	check(restarted, backup)
+	routes, err := restarted.listResponsesRoutes()
+	if err != nil || len(routes) != 1 || len(routes[0].Channels[0].Closures) != 1 {
+		t.Fatal("missing inherited closure")
+	}
+	freezeCodexRouteForTest(t, restarted, target.Model, target.GroupID)
+	restoreChannel(t, restarted, target, routes[0].Channels[0].Closures[0], 200)
+	check(restarted, backup)
+	resetCodexRouteHealth(t, restarted, target.Model, target.GroupID)
+	check(restarted, target.GroupID)
+	check(a, backup)
+	a.close()
+	check(openQualityNode(t, db, "node-a"), target.GroupID)
 }
