@@ -284,6 +284,10 @@ type upgradeWriteGate struct {
 }
 
 func upgradeTestWriteGate(t *testing.T, bench sharedWorkbench) *upgradeWriteGate {
+	return upgradeTestGate(t, bench, false)
+}
+
+func upgradeTestGate(t *testing.T, bench sharedWorkbench, rollback bool) *upgradeWriteGate {
 	t.Helper()
 	origin, err := url.Parse(bench.baseURL)
 	if err != nil {
@@ -292,7 +296,8 @@ func upgradeTestWriteGate(t *testing.T, bench sharedWorkbench) *upgradeWriteGate
 	proxy := httputil.NewSingleHostReverseProxy(origin)
 	gate := &upgradeWriteGate{bench: bench}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if gate.paused.Load() && r.Method == http.MethodPost && r.URL.Path != "/api/relay/sync/browser/finish" {
+		if rollback && !allowRollbackRequest(r.Method, r.URL.Path) ||
+			gate.paused.Load() && r.Method == http.MethodPost && r.URL.Path != "/api/relay/sync/browser/finish" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

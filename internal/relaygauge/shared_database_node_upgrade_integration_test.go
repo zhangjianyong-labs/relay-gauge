@@ -48,11 +48,14 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	legacy.stop()
 	legacy.waitForExit(t)
 	seedUpgradeHistory(t, f.db, st, node, key.Value)
+	quality := seedUpgradeQuality(t, f.db, st)
+	requireUpgradeIsolation(t, f.db)
 	startOld := func(path string) sharedWorkbench {
 		upgradeRunCommand(t, old, path, "-check-db", "")
 		return f.startWithConfig(t, old, path, "A")
 	}
 	before := upgradeTestWriteGate(t, startOld(dir))
+	quality.legacyActions(t, before.bench)
 	history := upgradeHistory{
 		"owned":   {owner: "A", model: "gpt-upgrade-fixture", attempt: 1},
 		"unknown": {model: "gpt-upgrade-fixture"},
@@ -83,9 +86,17 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 		t.Logf("%s restored schema sha256=%s", name, digest)
 		return db, upgradeRestoreDir(t, target, f.key, restoreNode)
 	}
+	quality.checkPreview(t, f.db)
 	original, restoreDir := backup("before-upgrade", node)
-	requireUpgradeKeys(t, original, keys)
+	quality.checkPreview(t, original)
+	requireUpgradeIsolation(t, original)
+	requireUpgradeKeys(t, original, keys, "21")
 	recovered := startOld(restoreDir)
+	quality.checkHistory(t, recovered, 0, false)
+	if page := upgradeDesktop(t, recovered, "?after=0"); page.Cursor != quality.legacyCursor || len(page.Items) != 0 {
+		t.Fatal("legacy desktop claim lost on restore")
+	}
+	t.Log("quality preview: 3 reasons; only gpt-5 has all configured channels closed; released and unjudged evidence excluded")
 	history.check(t, recovered, false)
 	restored := maps.Clone(history)
 	restored.write(t, recovered, original, key.Value, "gpt-restored")
@@ -101,6 +112,8 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	historyListWriter(t, f.db)("INSERT INTO official_model_prices(model,data) VALUES('gpt-upgrade-fixture',?)", price)
 	dirB := writePreflightTestConfig(t, f.config, hex.EncodeToString(f.key))
 	a := upgradeFirstNode(t, f, binaries[0], dir, "A", dirB)
+	requireUpgradeKeys(t, f.db, keys, "21")
+	initial := quality.firstUpgrade(t, f.db, a)
 	for until := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		var count int
 		if err := f.db.QueryRow("SELECT COUNT(*) FROM official_price_backfills").Scan(&count); err != nil {
@@ -124,6 +137,7 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	added := upgradeRelay(t, f, nodeB, key.Value, conn, st)
 	gateA := upgradeTestWriteGate(t, a)
 	gateB := upgradeTestWriteGate(t, f.startWithConfig(t, binaries[1], dirB, "B"))
+	quality.candidateActions(t, gateB.bench, f.db, initial)
 	history[added] = upgradeRequest{owner: "B", model: "gpt-upgrade-fixture", attempt: 2}
 	history.write(t, gateA.bench, f.db, key.Value, "gpt-node-a")
 	history.write(t, gateB.bench, f.db, key.Value, "gpt-node-b")
@@ -134,6 +148,7 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	gateB.bench.stop()
 	gateB.bench.waitForExit(t)
 	b := f.startWithConfig(t, binaries[1], dirB, "B")
+	quality.checkRestored(t, b)
 	checkUpgradePause(t, b, job.JobID, st.ID)
 	checkUpgradePause(t, a, "", 0)
 	history.check(t, a, true)
@@ -144,17 +159,32 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	b.waitForExit(t)
 	a.stop()
 	a.waitForExit(t)
-	requireUpgradeKeys(t, f.db, keys)
+	requireUpgradeKeys(t, f.db, keys, "sub2api:21")
 	checkFacts := upgradeNodeFacts(t, f.db, node, nodeB)
+	checkQuality := quality.snapshot(t, f.db)
 	requireUpgradeCount(t, f.db, 3, "SELECT COUNT(*) FROM codex_relay_requests WHERE node_id IS NOT NULL AND finish_id IS NOT NULL")
 	preserved, preservedDir := backup("after-upgrade", nodeB)
 	checkFacts(preserved, false)
-	requireUpgradeKeys(t, preserved, keys)
+	checkQuality(preserved)
+	requireUpgradeKeys(t, preserved, keys, "sub2api:21")
 	copyB := f.startWithConfig(t, binaries[1], preservedDir, "B")
 	checkUpgradePause(t, copyB, job.JobID, st.ID)
 	history.check(t, copyB, true)
+	quality.checkRestored(t, copyB)
+	// Negative branch: only the isolated copy receives a new judgment.
+	copyB.call(t, http.MethodPost, fmt.Sprintf("/api/runs/%d/judgment", quality.pending), map[string]any{"judgment": "fail", "judgment_revision": 0}, 200)
 	copyB.stop()
 	copyB.waitForExit(t)
+	requireUpgradeCount(t, preserved, 1, "SELECT COUNT(*) FROM quality_closures WHERE active=1 AND reason='manual' AND run_id=?", quality.pending)
+	rollbackRequestSnapshots(t, preserved)
+	requireUpgradeCount(t, preserved, 0, "SELECT COUNT(*) FROM independent_node_cutover")
+	requireUpgradeCount(t, preserved, 1, "SELECT COUNT(*) FROM quality_closures WHERE active=1 AND reason='manual' AND run_id=?", quality.pending)
+	if rows := rollbackManifest(t, preserved); len(rows) != 0 || validateUpgradeAudit(rows, nil) == nil {
+		t.Fatal("active closure did not block legacy access")
+	}
+	t.Log("quality rollback blocked: active closure survived request reversal; empty manifest, no legacy process on this copy")
+
+	requireUpgradeCount(t, f.db, 0, "SELECT COUNT(*) FROM quality_closures WHERE active=1")
 	expectedDays := preflightTestRows(t, f.db, "SELECT JSON_ARRAY(node_id,start_day,revision+1) FROM codex_daily_state ORDER BY node_id,start_day")
 	rollbackRequestSnapshots(t, f.db)
 	requireUpgradeCount(t, f.db, 0, "SELECT COUNT(*) FROM independent_node_cutover")
@@ -165,7 +195,13 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	checkFacts(f.db, true)
 	requireUpgradeCount(t, f.db, 0, "SELECT COUNT(*) FROM codex_relay_requests WHERE node_id IS NOT NULL")
 	requireUpgradeCount(t, f.db, 1, "SELECT COUNT(*) FROM codex_relay_request_nodes WHERE request_id=? AND node_id=?", added, nodeB)
-	back := upgradeTestWriteGate(t, startOld(dir))
+	checkQuality(f.db)
+	requireUpgradeIsolation(t, f.db)
+	baseline := upgradeAudit(t, f.db, nil)
+	back := upgradeTestGate(t, startOld(dir), true)
+	back.bench.call(t, http.MethodPost, fmt.Sprintf("/api/runs/%d/judgment", quality.work), map[string]string{"judgment": "pass"}, http.StatusServiceUnavailable)
+	back.bench.call(t, http.MethodGet, "/api/notifications/browser?after=0", nil, http.StatusServiceUnavailable)
+	quality.checkHistory(t, back.bench, 0, true)
 	upgradeRequireSyncStatus(t, back.bench, sync.JobID, "completed")
 	history.check(t, back.bench, true)
 	history.write(t, back.bench, f.db, key.Value, "gpt-rollback")
@@ -173,11 +209,17 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	back.pause(t)
 	back.bench.stop()
 	back.bench.waitForExit(t)
+	upgradeRequireNoSessions(t, f, admin)
+	upgradeAudit(t, f.db, baseline)
+	checkQuality(f.db)
 	checkFacts(f.db, true)
-	requireUpgradeKeys(t, f.db, keys)
+	requireUpgradeKeys(t, f.db, keys, "sub2api:21")
 	t.Log("reverse conversion: legacy reads both generations and appends without consuming B's checkpoint")
 	replay, replayDir := backup("before-reupgrade", node)
 	checkFacts(replay, true)
+	checkQuality(replay)
+	upgradeAudit(t, replay, baseline)
+	t.Logf("quality rollback allowed: no active closures, isolated legacy writes, %d matching facts including epoch before and after restore", len(baseline))
 	requireUpgradeCount(t, replay, 7, "SELECT COUNT(*) FROM codex_relay_requests WHERE finished_at IS NOT NULL")
 	// Re-upgrade the restored rollback database using the original node IDs.
 	f.config = preflightTestTarget(t, replay)
@@ -195,6 +237,11 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	b = f.startWithConfig(t, binaries[1], replayB, "B")
 	history.check(t, a, true)
 	history.check(t, b, true)
+	a.call(t, http.MethodPost, fmt.Sprintf("/api/runs/%d/judgment", quality.work), map[string]any{"judgment": "pass", "judgment_revision": 1}, http.StatusConflict)
+	quality.checkRestored(t, a)
+	quality.checkRestored(t, b)
+	checkQuality(replay)
+	t.Log("quality re-upgrade: A/B retain alias, four closure records, revision 3, fingerprint history and cursor without redelivery")
 	checkUpgradePause(t, a, "", 0)
 	checkUpgradePause(t, b, job.JobID, st.ID)
 	checkFacts(replay, true)
@@ -212,7 +259,7 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 		t.Fatal("resume replaced the paused job")
 	}
 	upgradeFinishBrowserSync(t, b, resumed)
-	requireUpgradeKeys(t, replay, keys)
+	requireUpgradeKeys(t, replay, keys, "sub2api:21")
 	b.stop()
 	b.waitForExit(t)
 	a.stop()
@@ -282,6 +329,7 @@ func upgradeRelay(t *testing.T, f *sharedGenerationFixture, node, key string, co
 		t.Fatal(err)
 	}
 	defer s.close()
+	upgradeBrowserAlias(t, s, conn, st)
 	p := browserProgress{Plan: []string{"21", "22"}, Run: "interrupted", Done: map[string]browserCheckpoint{"21": {Checked: 1}}}
 	if err := s.saveBrowserProgress(t.Context(), conn.ID, p, 0); err != nil {
 		t.Fatal(err)
@@ -437,13 +485,15 @@ func checkUpgradePause(t *testing.T, b sharedWorkbench, job string, station int6
 
 func upgradeKeyState(t *testing.T, db *sql.DB) [][]string {
 	return [][]string{
-		preflightTestRows(t, db, `SELECT JSON_ARRAY(b.group_id,b.connection_id,b.remote_id,b.remote_key_id,SHA2(s.ciphertext,256)) FROM relay_group_bindings b JOIN station_group_secrets s ON s.group_id=b.group_id`),
+		preflightTestRows(t, db, `SELECT JSON_ARRAY(b.group_id,b.connection_id,b.remote_key_id,SHA2(s.ciphertext,256)) FROM relay_group_bindings b JOIN station_group_secrets s ON s.group_id=b.group_id`),
 		preflightTestRows(t, db, `SELECT JSON_ARRAY(HEX(operation_id),connection_id,HEX(active_group_hash),status,remote_key_id) FROM relay_key_operations`),
 	}
 }
 
-func requireUpgradeKeys(t *testing.T, db *sql.DB, keys [][]string) {
+func requireUpgradeKeys(t *testing.T, db *sql.DB, keys [][]string, remote string) {
 	t.Helper()
+	hash := relayIdentity(remote)
+	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM relay_group_bindings WHERE stable_id=1 AND remote_id=? AND remote_hash=?", remote, hash[:])
 	if len(keys[0]) != 1 || len(keys[1]) != 1 || !reflect.DeepEqual(keys, upgradeKeyState(t, db)) {
 		t.Fatal("dedicated key binding or pending operation changed")
 	}
