@@ -1,0 +1,58 @@
+name: Notify Feishu on reg merge
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [reg]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.pull_request.merged == true && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Send manual acceptance reminder
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        shell: python
+        run: |
+          import json
+          import os
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          webhook = os.environ.get("FEISHU_WEBHOOK_URL")
+          if not webhook:
+              raise SystemExit(0)
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              pr = json.load(event)["pull_request"]
+
+          # 保留单行纯文本，避免标题中的控制字符和飞书提及标签。
+          title = "".join(c if c.isprintable() else " " for c in pr["title"])
+          title = " ".join(title.split()).replace("<", "＜").replace(">", "＞")
+          text = (
+              f"RelayGauge 开发完成，已合入 reg（{pr['merge_commit_sha'][:7]}）\n"
+              f"PR #{pr['number']}  {title}\n"
+              f"{pr['html_url']}\n"
+              "可手动重新部署 reg 进行验收，CI 结果另行通知。"
+          )
+          payload = json.dumps({"msg_type": "text", "content": {"text": text}}).encode()
+          try:
+              request = urllib.request.Request(webhook, data=payload, headers={
+                  "Content-Type": "application/json; charset=utf-8",
+              })
+              if request.type != "https":
+                  raise ValueError
+              opener = urllib.request.build_opener(NoRedirect)
+              with opener.open(request, timeout=10) as response:
+                  if response.status != 200 or json.load(response).get("code") != 0:
+                      print("::warning::飞书未确认收到合并通知。")
+          except Exception:
+              # 异常及响应可能包含 Webhook 地址，不输出原文。
+              print("::warning::飞书合并通知投递失败，请检查机器人配置和网络。")
