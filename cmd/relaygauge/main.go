@@ -17,9 +17,6 @@ func main() {
 	if len(os.Args) == 2 && os.Args[1] == "-rollback-capability" {
 		fmt.Println("relaygauge:estimate-only:v1")
 		fmt.Println("relaygauge:multi-endpoint:v1")
-		if relaygauge.LocalDrainCapability != "" {
-			fmt.Println(relaygauge.LocalDrainCapability)
-		}
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "fingerprint-verify" {

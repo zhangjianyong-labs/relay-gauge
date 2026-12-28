@@ -5,16 +5,14 @@ usage() {
   cat <<EOF
 用法：$0 <选项>（每次只选一项）
 
-  --check      部署前检查。构建候选程序，核验数据库身份、服务健康、回滚来源
-               和自动排空能力。不替换程序，不重启服务。
-  --deploy     发布当前工作区版本，等待在途请求结束后替换程序并重启。
-               无安全回滚版本时须确认接受无法自动回滚的风险；
-               旧版无法自动排空时须暂停接入并确认请求已结束。
+  --check      部署前构建候选程序，核验数据库身份、服务健康和回滚来源。
+               不替换程序，不重启服务。
+  --deploy     发布当前工作区版本，无安全回滚版本时须确认接受无法自动回滚的风险。
   --rollback   手动切回已校验的安全版本并重启。不重新构建，不还原数据库。
   -h, --help   显示本说明，无需部署配置。
 
 日常发布：先运行 --check，通过后再运行 --deploy。
-除检查和帮助外，其他操作均可能短暂停服。构建包含未提交的改动。
+部署和回滚直接重启服务，不等待中转请求结束，可能中断请求。构建包含未提交的改动。
 操作手册：docs/deployment.md
 EOF
 }
@@ -131,8 +129,6 @@ stop_local() {
   if pgrep -x relaygauge >/dev/null; then return 1; else [[ $? == 1 ]]; fi
 }
 
-supports_drain() { LC_ALL=C grep -aFq 'relaygauge:local-drain:v1' -- "$1"; }
-
 confirm_deploy() {
   local answer
   [[ -t 0 ]] || fail '需要在交互终端确认，未停止服务或替换程序。'
@@ -140,12 +136,8 @@ confirm_deploy() {
     fail '已取消部署，未停止服务或替换程序。'
 }
 
-# Keep fd 8 locked across the transition to systemctl stop. A timeout must
-# exit before the automatic rollback trap (which would itself stop the unit).
-wait_relay_idle() {
-  local pid state seconds=${RELAYGAUGE_LOCAL_DRAIN_SECONDS-3}
-  timing_phase 等待中转请求结束
-  [[ $seconds =~ ^[1-9][0-9]{0,4}$ ]] || fail 'RELAYGAUGE_LOCAL_DRAIN_SECONDS 必须是 1 到 99999 的整数。'
+verify_stop_target() {
+  local pid state
   pid=$(systemctl --user show "$service" --property=MainPID --value) || fail '无法读取本机服务进程。'
   if [[ $pid == 0 ]]; then
     state=$(systemctl --user show "$service" --property=ActiveState --value) || fail '无法读取本机服务状态。'
@@ -153,21 +145,6 @@ wait_relay_idle() {
     return
   fi
   matches_service_pid "$pid" || fail '当前服务进程与目标程序不符。'
-  if ! supports_drain "$target"; then
-    [[ $mode == --deploy ]] || fail '旧版无法自动判断在途请求。手动回滚请先暂停接入、排空并停止旧服务。'
-    echo '[本机] 旧版无法自动判断在途请求。请暂停所有入口和直连客户端，待部署成功后再恢复。' >&2
-    confirm_deploy '已暂停接入并确认所有在途请求都已结束？'
-    [[ $(systemctl --user show "$service" --property=MainPID --value) == "$pid" ]] && matches_service_pid "$pid" ||
-      fail '确认期间服务进程发生变化，请重新核对。'
-    return
-  fi
-  exec 8<"/proc/$pid/fd" || fail '无法打开中转请求锁。'
-  flock -x -w "$seconds" -E 42 8 || {
-    if [[ $? == 42 ]]; then fail "等待在途中转请求结束超时（${seconds} 秒），未停止服务或替换程序。"; fi
-    fail '无法锁定中转请求，未停止服务或替换程序。'
-  }
-  [[ $(systemctl --user show "$service" --property=MainPID --value) == "$pid" &&
-     /proc/$pid/fd -ef /proc/$$/fd/8 ]] && matches_service_pid "$pid" || fail '等待期间服务进程发生变化，请重新核对。'
 }
 
 if [[ $mode == --rollback ]]; then
@@ -182,10 +159,9 @@ if [[ $mode == --rollback ]]; then
   ready_check && compatible_build "$target" && current_was_healthy=true
   timing_phase 保存当前版本
   if [[ $current_was_healthy == true ]]; then save_release "$target" "$current_digest"; fi
-  wait_relay_idle
+  verify_stop_target
   timing_phase 停止服务
   stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝回滚。'
-  exec 8<&-
   timing_phase 安装回滚版本
   install_binary "$rollback_binary" "$previous"
   timing_phase 启动回滚版本
@@ -207,9 +183,8 @@ work=$(mktemp -d "$target_dir/.relaygauge-deploy.XXXXXXXX")
 trap 'timing_finish "$?"; rm -rf -- "$work"' EXIT
 timing_phase 构建程序
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
-  -ldflags "-X relaygauge/internal/relaygauge.LocalDrainCapability=relaygauge:local-drain:v1" -o "$work/relaygauge" ./cmd/relaygauge
+  -o "$work/relaygauge" ./cmd/relaygauge
 compatible_build "$work/relaygauge" || fail "候选程序不支持仅估算和多端点。"
-supports_drain "$work/relaygauge" || fail "候选程序不支持等待中转请求结束。"
 timing_phase 核验数据库
 "$work/relaygauge" -config-dir "$config_dir" -check-db
 
@@ -219,7 +194,6 @@ if [[ $mode == --check ]]; then
   if ! compatible_build "$target" && ! (load_safe_previous) 2>/dev/null; then
     echo '[本机] 警告：未找到安全回滚版本，部署时需确认无法自动回滚。' >&2
   fi
-  supports_drain "$target" || echo '[本机] 旧版无法自动排空，部署时需人工确认已暂停接入并排空请求。' >&2
   echo "本机预检通过。可执行 --deploy；未停止服务或修改程序。"
   exit 0
 fi
@@ -245,7 +219,7 @@ elif ! previous=$(load_safe_previous && printf '%s' "$previous"); then
   echo '[本机] 如果新版本启动失败，将无法自动回滚。' >&2
   confirm_deploy '是否继续部署？'
 fi
-wait_relay_idle
+verify_stop_target
 rollback_on_exit=$current_was_healthy
 if [[ -z $previous ]]; then rollback_on_exit=false; fi
 rollback_deploy() {
@@ -285,7 +259,6 @@ trap 'exit 143' TERM HUP
 
 timing_phase 停止服务
 stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝替换程序。'
-exec 8<&-
 rollback_on_exit=true
 timing_phase 安装新版本
 install_binary "$work/relaygauge" "$(hash_file "$work/relaygauge")"
