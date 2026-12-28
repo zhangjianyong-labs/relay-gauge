@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner_evidence as evidence
+import runner_node
 import check_db_traffic
 from check_mysql_faults import verify_ci_self_tests
 from test_manifest import CI_ROLES, ci_plan, race_scope, traffic_scope
@@ -132,6 +133,14 @@ def verify_round(ctx, needs, root):
         lines.append(f"{role} 实跑（制品 {artifacts[role]}，报告 {report['run_id']}）："
                      + "、".join(report["planned_stages"]))
         for group, ref in report["ci"]["pending"].items():
+            if group == "node_tests":
+                files = runner_node.passed_files(actual["quick"]["node_results"])
+                require(role == "full" and ref == dict(source="quick", files=files),
+                        "full 未直接引用 quick 的完整 Node 实跑结果")
+                lines.append("full → quick：已核验 Node 逐项实跑通过：")
+                lines.extend(f"    {file} {json.dumps(path, ensure_ascii=False)}"
+                             for file, paths in files.items() for path in paths)
+                continue
             require(group == "orchestrator_tests" and ref == dict(source="delivery", cases=cases),
                     f"{role} 未直接引用 delivery 的完整实跑结果")
             lines.append(f"{role} → delivery：已核验 {group}，逐项见下方唯一实跑清单")
@@ -155,7 +164,7 @@ def main():
         verify_shard(context(job), action, report)
         if action == "traffic":
             print("\n".join(check_db_traffic.markdown(report["traffic"])))
-        print(f"{action} 实跑已核验，编排器引用待同轮汇总")
+        print(f"{action} 实跑已核验，引用待同轮汇总")
         return
     ctx = context("full")
     needs = json.loads(os.environ["CI_NEEDS"], object_pairs_hook=evidence.unique_fields)

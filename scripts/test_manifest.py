@@ -162,7 +162,7 @@ FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
     "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
-    "scripts/runner_preflight.py",
+    "scripts/runner_preflight.py", "scripts/runner_node.py",
     "scripts/run_python_suite.py",
     "testdata/db_traffic_views_test.go",
     "scripts/db_traffic.py", "scripts/check_db_traffic.py", "scripts/test_db_traffic_views.py",
@@ -186,6 +186,13 @@ FRAMEWORK_CASES = {
                     "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools",
                     "DeliverySelectionTests.test_ci_delivery_checks_each_start_and_pass_not_just_required_subset",
                     "ExecutionPolicyTests.test_ci_self_test_results_distinguish_imported_and_inherited_tests"),
+    "runner_node": ("DeliverySelectionTests.test_ci_node_reports_complete_paths_for_shared_test_bodies",
+                    "DeliverySelectionTests.test_ci_node_checks_current_names_without_running_declarations",
+                    "DeliverySelectionTests.test_ci_node_registration_must_be_unambiguous",
+                    "DeliverySelectionTests.test_ci_node_rejects_incomplete_or_inconsistent_tap",
+                    "DeliverySelectionTests.test_ci_node_early_exit_preserves_only_safe_diagnostics",
+                    "DeliverySelectionTests.test_ci_node_cancelled_child_and_unfinished_parent_are_not_passes",
+                    "DeliverySelectionTests.test_ci_round_full_needs_direct_quick_node_results"),
     "runner_frontend": ("DeliverySelectionTests.test_login_style_and_copy_are_checked_without_node_mysql_or_browser",
                         "AffectedSelectionTests.test_browser_coverage_and_full_package_are_not_lost"),
     "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
@@ -344,6 +351,13 @@ def ci_plan(role):
     pending = {}
     if role != "delivery":
         pending["orchestrator_tests"] = dict(source="delivery", cases=self_test_cases())
+    if role == "full":
+        from runner_evidence import Snapshot
+        import runner_node
+
+        source = Snapshot("HEAD")
+        files = {file: runner_node.declarations(file, source) for file in runner_node.files(source)}
+        pending["node_tests"] = dict(source="quick", files=files)
     return dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
                 suite=role if job == "mysql" else None, pending=pending)
 

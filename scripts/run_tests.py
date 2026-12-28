@@ -26,6 +26,7 @@ import runner_coordination
 import runner_docs
 import runner_evidence as evidence
 import runner_frontend
+import runner_node
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests, verify_ci_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
@@ -1199,15 +1200,21 @@ def captured(command, env, *, stderr=None):
 def run_node(files, env, report):
     counts = Counter()
     report.update(node="fail", node_files=files, node_results=[], node_counts=counts)
+    source = evidence.Snapshot(report["commit"]) if "ci" in report else None
     for path in files:
+        if source:
+            expected = runner_node.declarations(path, source)
         with child_scope(report):
-            node = captured(["node", "--test", "--test-reporter=tap", path], env, stderr=subprocess.DEVNULL)
+            node = captured(["node", "--test", "--test-reporter=tap", path], env,
+                            stderr=subprocess.PIPE if "ci" in report else subprocess.DEVNULL)
         summary = re.findall(r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)
         totals = {key: int(value) for key, value in summary}
         names = re.findall(r"^\s*ok \d+ - (.+)$", node.stdout, re.MULTILINE)
         cases = sum(name not in (path, './' + path, os.path.abspath(path)) for name in names)
         counts.update(totals)
         report["node_results"].append(dict(file=path, exit=node.returncode, counts=totals, cases=cases))
+        if source:
+            runner_node.collect(report["node_results"][-1], node.stdout, node.stderr.decode(errors="replace"), expected)
         if len(summary) != 6 or not evidence.node_passed(report["node_results"][-1]):
             raise RuntimeError(f"Node 失败、空跑、跳过或缺少完整结果：{path}")
     report["node"] = "pass"
@@ -1229,7 +1236,8 @@ def execute(args, selection, env, report):
         with measured_stage(report, "documentation_only"), child_scope(report):
             report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
-    if "orchestrator_tests" in evidence.stages(args.mode, selection, ci=report.get("ci")):
+    stages = evidence.stages(args.mode, selection, ci=report.get("ci"))
+    if "orchestrator_tests" in stages:
         with measured_stage(report, "orchestrator_tests"), child_scope(report):
             if "ci" in report:
                 run_framework_tests(ci_report=report)
@@ -1293,7 +1301,7 @@ def execute(args, selection, env, report):
     if selection and selection.get("frontend_static"):
         with measured_stage(report, "frontend_static"):
             report["frontend_static"] = runner_frontend.check_static(selection["frontend_static"])
-    if plan["node"]:
+    if "node_tests" in stages:
         with measured_stage(report, "node_tests"):
             if args.mode == "affected" and selection and not selection.get("node_all"):
                 files = sorted(selection.get("node_files", ()))

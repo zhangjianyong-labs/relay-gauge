@@ -18,6 +18,7 @@ import check_db_traffic
 import db_traffic
 import runner_docs
 import runner_frontend
+import runner_node
 import runner_preflight
 from check_mysql_faults import verify_ci_self_tests, verify_faults, verify_injections, verify_self_tests
 from test_manifest import (BROWSER_SCENARIOS, DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
@@ -534,15 +535,24 @@ def verify_execution(report, selection, source, *, historical=False, ci=None):
                 "页面静态检查凭证不符")
     else:
         require("frontend_static" not in report, "未选择页面静态检查却声称已执行")
-    if scope["node"]:
-        files = (sorted(path for path in source.files if re.fullmatch(r"(?:web|browser-extension)/[^/]*\.test\.cjs", path))
-                 if not selection or selection["node_all"] else selection["node_files"])
+    if "node_tests" in stages(mode, selection, ci=ci):
+        files = runner_node.files(source) if not selection or selection["node_all"] else selection["node_files"]
         results = report["node_results"]
+        if ci:
+            missing = set(files) - {item["file"] for item in results}
+            if missing:
+                raise Rejected("Node 缺少实跑文件：" + min(missing))
         require(files and sorted(report["node_files"]) == files == sorted(item["file"] for item in results)
                 and report["node"] == "pass" and all(node_passed(item) for item in results), "Node 未执行或覆盖不全")
         totals = {key: sum(item["counts"][key] for item in results) for key in results[0]["counts"]}
         require(report["node_counts"] == totals and all(type(value) is int for value in report["node_counts"].values()),
                 "Node 逐文件结果与汇总不一致")
+        if ci:
+            try:
+                for item in results:
+                    runner_node.verify_cases(item, runner_node.declarations(item["file"], source))
+            except RuntimeError as error:
+                raise Rejected(str(error)) from None
     elif ci or mode == "affected" and "frontend_static" in selection:
         require(not {"node", "node_files", "node_results", "node_counts"}.intersection(report),
                 "未选择 Node 测试却声称已执行")

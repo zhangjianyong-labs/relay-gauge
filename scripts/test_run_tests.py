@@ -1406,7 +1406,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
                      "runner_frontend.py", "runner_preflight.py", "runner_evidence.py", "runner_legacy.py",
-                     "runner_docs.py", "mysql_repeat.py", "test_mysql_repeat.py",
+                     "runner_docs.py", "runner_node.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         synthetic_storage(scripts)
@@ -1543,9 +1543,13 @@ elif __name__ == "__main__":"""))
             record.update(mode=mode, parallel=parallel, go_parallel=parallel, run_id=str(index) * 32,
                           ci=dict(deepcopy(reports["quick"]["ci"]), role=role, mode=mode, job=job, parallel=parallel,
                                   suite=role if job == "mysql" else None))
-            if role != "full":
-                for key in ("node", "node_files", "node_counts", "node_results", "mysql_faults",
-                            "mysql_fault_cleanup", "mysql_fault_evidence"):
+            for key in ("node", "node_files", "node_counts", "node_results"):
+                del record[key]
+            if role == "full":
+                record["ci"]["pending"]["node_tests"] = dict(
+                    source="quick", files={"web/fixture.test.cjs": [["first"], ["second"]]})
+            else:
+                for key in ("mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
                     del record[key]
                 del record["preflight"]["node"]
             if role == "accept":
@@ -1558,7 +1562,7 @@ elif __name__ == "__main__":"""))
             phases = ["mysql_lifecycle", "mysql_startup", "db_traffic" if role == "traffic" else "go_tests",
                       "mysql_cleanup"]
             if role == "full":
-                phases = ["node_tests", *phases[:2], "mysql_fault_tests", *phases[2:]]
+                phases = [*phases[:2], "mysql_fault_tests", *phases[2:]]
             self.record_stages(record, phases)
             record["planned_stages"].remove("orchestrator_tests")
             for key, field in (("stages", "name"), ("checkpoints", "point")):
@@ -1614,6 +1618,48 @@ elif __name__ == "__main__":"""))
             for role in ("race", "traffic"):
                 self.assertIn(role + " 免测", result.stdout)
             self.assertIn(needs["security"]["outputs"]["base"], result.stdout)
+
+    def test_ci_round_full_needs_direct_quick_node_results(self):
+        needs, reports = self.ci_reports(exempt=True)
+        root = self.tools / "artifacts"
+
+        def verify(ok, reason):
+            for index, role in enumerate(("delivery", "quick", "accept", "full"), 11):
+                folder = root / str(index)
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            self.assertIn(reason, result.stdout)
+            return result.stdout
+
+        self.assertIn("web/fixture.test.cjs", verify(True, "full → quick"))
+        quick = reports["quick"]
+        item, = quick["node_results"]
+        for state in ("failure", "cancelled", "skipped"):
+            with patch.dict(needs["quick"], result=state):
+                verify(False, "quick: " + state)
+        for change in (dict(path=["second"]), dict(path=["renamed"]), dict(status="running"),
+                       dict(status="skip"), dict(status="cancelled"), dict(status="todo"), dict(status="fail")):
+            with self.subTest(change=change), patch.dict(item["outcomes"][0], change):
+                verify(False, "first")
+        with patch.dict(item, outcomes=item["outcomes"][:1]):
+            verify(False, "second")
+        with patch.dict(quick, node_results=[]):
+            verify(False, "web/fixture.test.cjs")
+        with patch.dict(item["outcomes"][0], skipped=True):
+            verify(False, "web/fixture.test.cjs")
+        with patch.dict(item, reason="aborted"):
+            verify(False, "web/fixture.test.cjs")
+        full = reports["full"]
+        ref = full["ci"]["pending"]["node_tests"]
+        for change in (dict(source="accept"), dict(files={}), dict(files={"web/fixture.test.cjs": [["first"]]})):
+            with patch.dict(ref, change):
+                verify(False, "full")
+        with patch.dict(full, node_results=[item]):
+            verify(False, "full")
+        with patch.dict(full["preflight"], node={}):
+            verify(False, "full")
 
     def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
         needs, reports = self.ci_reports()
@@ -1681,6 +1727,158 @@ elif __name__ == "__main__":"""))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("编排器自测", result.stdout)
             self.assertFalse(report["python_counts"])
+
+    def node_quick(self, source, output):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        (self.repo / "web/fixture.test.cjs").write_text('const test = require("node:test");\n' + source)
+        self.tool("node", f"""case "$1:$3" in
+--test:--help) ;;
+--test:*) {output} ;;
+*) echo v24.0.0;; esac""")
+        self.ci_environment("quick", self.commit())
+        return self.reported("quick", "--ci-role", "quick")
+
+    def test_ci_node_reports_complete_paths_for_shared_test_bodies(self):
+        result, report = self.node_quick("""
+const check = value => async () => {};
+test("first", async (t) => {
+  await t.test("child", check(1));
+});
+test("second", async t => {
+  await t.test("child", check(2));
+});
+""", """echo 'TAP version 13
+# Subtest: first
+    # Subtest: child
+    ok 1 - child
+    1..1
+ok 1 - first
+# Subtest: second
+    # Subtest: child
+    ok 1 - child
+    1..1
+ok 2 - second
+1..2
+# tests 4
+# pass 4
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0'""")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        item, = report["node_results"]
+        self.assertEqual(item["outcomes"], [
+            dict(path=["first", "child"], status="pass"), dict(path=["first"], status="pass"),
+            dict(path=["second", "child"], status="pass"), dict(path=["second"], status="pass")])
+
+    def test_ci_node_checks_current_names_without_running_declarations(self):
+        result, report = self.node_quick("""
+throw new Error("must not load this file");
+test("first", async t => {
+  await t.test("renamed", () => {});
+});
+""", """echo 'TAP version 13
+# Subtest: first
+    # Subtest: old
+    ok 1 - old
+    1..1
+ok 1 - first
+1..1
+# tests 2
+# pass 2
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0'""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("web/fixture.test.cjs", result.stdout)
+        self.assertIn("renamed", result.stdout)
+        self.assertEqual(report["node"], "fail")
+        self.assertEqual(report["status"], "fail")
+
+    def test_ci_node_registration_must_be_unambiguous(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        file = self.repo / "web/fixture.test.cjs"
+        known = file.read_text()
+        for extra in ('test(name, check);', 'test("first", check);', 'await t.test("orphan", check);',
+                      't["test"](name, check);', 'const alias = test;', 'test.skip("skip", check);', r'test("a\\nb", check);',
+                      'test("parent", async context => {\n  await context.test(name, check);\n});'):
+            with self.subTest(extra=extra):
+                file.write_text(known + extra)
+                self.ci_environment("quick", self.commit())
+                result, _ = self.reported("quick", "--ci-role", "quick")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("web/fixture.test.cjs:4", result.stdout)
+
+    def test_ci_node_rejects_incomplete_or_inconsistent_tap(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        self.ci_environment("quick", self.commit())
+        tool = self.tools / "node"
+        original = tool.read_text()
+        for old, new in (("1..2", "1..3"), ("1..2", "# Subtest: extra\n1..2"),
+                         ("ok 1 - first", "ok 1 - other"), ("ok 1 - first", "ok 1 - first # SKIP"),
+                         ("ok 2", "ok 1"), ("ok 2", "    ok 2"), ("# Subtest: first", "")):
+            with self.subTest(new=new):
+                tool.write_text(original.replace(old, new))
+                result, report = self.reported("quick", "--ci-role", "quick")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(report["node"], "fail")
+                self.assertIn("web/fixture.test.cjs", result.stdout)
+
+    def test_ci_node_early_exit_preserves_only_safe_diagnostics(self):
+        result, report = self.node_quick('test("first", () => {});', """echo 'SyntaxError: private-marker' >&2; exit 7""")
+        self.assertNotEqual(result.returncode, 0)
+        item, = report["node_results"]
+        self.assertEqual((item["file"], item["exit"], item["outcomes"]), ("web/fixture.test.cjs", 7, []))
+        self.assertIn("SyntaxError", item["reason"])
+        self.assertIn("7", result.stdout)
+        self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+
+        self.tool("node", """case "$1:$3" in
+--test:--help) ;;
+--test:*) echo 'TAP version 13
+# Subtest: web/fixture.test.cjs
+not ok 1 - web/fixture.test.cjs
+  ---
+  exitCode: ~
+  signal: "SIGTERM"
+  error: private-marker
+  ...'
+exit 1;;
+*) echo v24.0.0;; esac""")
+        result, report = self.reported("quick", "--ci-role", "quick")
+        self.assertNotEqual(result.returncode, 0)
+        item, = report["node_results"]
+        self.assertEqual(item["outcomes"], [])
+        self.assertIn("SIGTERM", item["reason"])
+        self.assertIn("SIGTERM", result.stdout)
+        self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+
+    def test_ci_node_cancelled_child_and_unfinished_parent_are_not_passes(self):
+        result, report = self.node_quick("""
+test('parent', async t => {
+  await t.test('child', () => {});
+});
+""", """echo "TAP version 13
+# Subtest: parent
+    # Subtest: child
+    not ok 1 - child
+      ---
+      failureType: 'cancelledByParent'
+      error: 'private-marker'
+      ..."; exit 1""")
+        self.assertNotEqual(result.returncode, 0)
+        item, = report["node_results"]
+        self.assertEqual(item["outcomes"], [dict(path=["parent", "child"], status="cancelled"),
+                                             dict(path=["parent"], status="incomplete")])
+        self.assertIn("parent → child", result.stdout)
+        self.assertNotIn("private-marker", result.stdout + json.dumps(report))
 
     def test_ci_quick_is_pending_not_formal_and_still_checks_tools(self):
         self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
@@ -2235,7 +2433,8 @@ echo 本机升级回归通过
         (package / "fixture_test.go").write_text("".join(f"func {test}(t *testing.T) {{}}\n" for test in sorted(tests)))
         self.go_events(events)
         (self.repo / "web").mkdir()
-        (self.repo / "web/fixture.test.cjs").touch()
+        (self.repo / "web/fixture.test.cjs").write_text(
+            'const test = require("node:test");\ntest("first", () => {});\ntest("second", () => {});\n')
         self.tool("node", '''case "$1" in
 --test) test "$3" = --help || echo 'TAP version 13
 # Subtest: first

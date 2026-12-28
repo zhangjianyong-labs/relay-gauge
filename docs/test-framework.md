@@ -12,7 +12,7 @@
 
 ## 测试矩阵与覆盖审计
 
-本表区分每个入口的必要覆盖、按条件纳入的覆盖和与其他入口的重叠。测试入口相似不代表可以互相替代：应按风险选入口，而不是把所有命令串行跑一遍。
+本表按本机独立运行说明每个入口的必要覆盖、按条件纳入的覆盖和与其他入口的重叠。并行 CI 的实跑与引用分工见[持续集成](#持续集成)。测试入口相似不代表可以互相替代：应按风险选入口，而不是把所有命令串行跑一遍。
 
 | 入口 | 必要覆盖与主要风险 | MySQL / 浏览器 / 外部条件 | 与其他入口重叠及适用边界 |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@
 | `quick` | 编排器安全/选测自测、全部 Node 用例、全部 Go 包的快速测试；用于尽早发现语法、单元逻辑和常规回归 | 不启动 MySQL；不启动浏览器；Go 测试允许缓存，未配置的 DB/外部条件用例会跳过 | Node 与普通 Go 测试和 `full` 重叠，但不覆盖真实 MySQL 集成，不可代替 `full`；不属于推荐日常主入口，适合需要快速全局反馈时补跑 |
 | `affected` | 按改动合并静态检查、Node、Go、定向竞态、浏览器场景、模拟部署、脚本语法、Python 专项和编排器自测。[普通文档](#普通文档范围)单独检查 | 按需启动临时 MySQL、Chromium，不继承 `full` 专用变量，不访问真实站点或模型 | 本机默认入口，先用 `--dry-run` 确认选测理由和缺口，不自动扩大到全仓 |
 | `delivery` | 编排器自测和全部 Python 交付保障专项 | 不需要 MySQL 或浏览器；[工具要求与报告](test-environment.md#python-交付保障专项) | CI 的 `Python delivery` 使用；`quick`、`full`、`accept` 不重复跑这些专项 |
-| `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于 CI、全量故障复现或明确要求的验证 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界；此重复是必要的覆盖扩展。它不替代独立的浏览器验收 |
+| `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于 CI、全量故障复现或明确要求的验证 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界。它不替代独立的浏览器验收 |
 | `disk` | 与 `full` 相同的全量 Node/Go 回归，验证磁盘临时 MySQL 上的持久化语义并可作介质对照 | 独占私有磁盘临时 MySQL；不含浏览器；条件跳过与 `full` 相同 | 测试集合与 `full` 重复，变化的是存储介质。只在需验证落盘或做可比介质测量时运行，不作为每次合并前的额外必跑项 |
 | `race` | `internal/relaygauge` 整包 Go 测试启用 Race Detector，另挂载[页面回放](db-traffic.md#页面专项)夹具的回归用例 | 独占临时 MySQL（优先 tmpfs，必要时回退私有磁盘）；不启动浏览器；页面采样入口按基准跳过 | 与 `full` 中的 relaygauge 用例重叠，但 Race Detector 提供不同信号；不能替代其他 Go 包、Node、浏览器或完整 `full` |
 | `accept` | 默认运行完整浏览器验收，支持 [单场景](test-environment.md#浏览器自动验收)。覆盖临时工作台、正式扩展包、模拟接口、页面/导入/分组/限流/共享出口及持久化流程 | 需要 Playwright/Chromium 和独占临时 MySQL；真实官网由本地模拟响应，不访问真实站点、在线价格或模型 | 与 `affected` 的浏览器范围以及 CI `browser_accept` 有意重复；它是浏览器核心验收边界，不能因 `full` 通过而删除或拆成只跑 Node |
@@ -48,7 +48,7 @@
 
 - **日常本机** 默认 `./scripts/test.sh affected`。先用 `--dry-run` 预览，范围异常先查原因。只需调试一个浏览器行为时，用 `./scripts/test.sh accept --scenario review` 等单场景命令。
 - **扩大验证** `quick` 用于全局排查，`full` 用于全量故障复现或明确要求的验证。按需选择 `disk` 验证落盘、`race` 排查并发、完整 `accept` 排查跨场景问题。说明重型任务的原因和预期覆盖，不重复已委派的任务。
-- **CI**：推送到 `reg` 后，扫描通过后并行运行交付自测、快速检查、全量回归、数据库流量检查、竞态专项和浏览器验收。`quick` 与 `full` 的 Node/普通 Go 用例重叠，但保留为较早给出快速结果的独立 job；`full` 保证全 Node/Go 与隔离 MySQL，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
+- **CI**：推送到 `reg` 后，扫描通过后并行运行交付自测、快速检查、全量回归、数据库流量检查、竞态专项和浏览器验收。`quick` 独立提供全部 Node 和普通 Go 快速反馈；`MySQL / full` 引用同轮 Node 结果，独立执行数据库回归，汇总核对完整覆盖，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
 
 临时 MySQL 优先使用 tmpfs，不可用时自动选择本轮私有磁盘临时目录；`disk` 强制私有磁盘。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
 
@@ -111,7 +111,7 @@
 - `worktree` 为初始状态。`checkpoints` 在选测前、取得执行权后、预检和各主要阶段、测试和清理结束及定稿前记录版本、状态与策略。本机开发为 `observe`，正式报告和 CI 分片为 `enforce`。检查点之间短暂变化又恢复的情况不保证检出。`status` 是运行结果，`evidence.valid` 和 `evidence.reasons` 单列正式证据有效性和失效原因。开发结果不能事后升级。
 - `selection` 保留 affected 路径、理由和精确范围或 delivery 专项清单；`planned_stages` 给出阶段顺序，`stages` 记实际结果、边界和耗时，`not_run` 列出中途失败未启动的计划及原因。核验从原提交与基线的差异、原树中的同名文件和当前清单重新推导选测；不认可缺项、重复、额外阶段或仅有顶层通过状态。规则或源码布局改变导致不能重建旧计划时，不自动放行。
 - `affected` 命中 `deploy/` 时，`selection.deploy_local` 指定 `deploy/test-deploy-local.sh`。预检 `deploy_tools` 核对 `flock`、支持 `-k` 的 `timeout` 等本机工具，不要求真实服务或数据库客户端。只执行一次 `deploy_local` 阶段，脚本退出成功且输出「本机部署回归通过」才记录顶层 `deploy_local` 路径。核验要求原提交含该脚本、路径一致、阶段唯一且成功；仅部署回归也算实际选测。
-- `orchestrator_passed`、`checked_scripts`、`python_counts`、`node_files` 区分自测、语法检查和实际运行。Node 逐文件执行，`node_results` 记录退出码、非文件占位的 TAP 成功记录数及各项计数；每份文件须非空、无跳过且全部成功，逐文件合计须匹配 `node_counts`。不保存原始 TAP。
+- `orchestrator_passed`、`checked_scripts`、`python_counts`、`node_files` 区分自测、语法检查和实际运行。Node 逐文件执行，`node_results` 记录退出码、非文件占位的 TAP 成功记录数及各项计数；每份文件须非空、无跳过且全部成功，逐文件合计须匹配 `node_counts`。CI Quick 另保存 `node_results[].outcomes`，每项包含从顶层到自身的名称数组 `path` 和终态 `status`。进程提前退出时保留文件、退出码或信号及可识别的错误类别，不保存原始 TAP 或 stderr。
 - 正式 Go 禁用结果缓存；按原提交中项目约定的 `func Test…(` 顶层声明、包与过滤器核对 `go_started`、`go_packages`、`go_exit`、`go_parallel` 和 `tests`。开发和正式模式均检查异常跳过；按启用条件双向核对 CLI、历史程序、排名、流量窗口及在线价格用例。`quick_mysql` 仅限快速模式中有隔离库缺失提示的数据库测试（`MySQL` 后缀或清单列明，含子项）。正式数据库回归必须核对[实例和清理证据](mysql-test-environment.md)。
 - `process_cleanup` 单独记录本轮子进程与后代的回收结果，不能由数据库的 `cleanup` 代替。已退出待收割的后代正常收割；发现活残留时即使已成功回收，本轮仍失败。正式核验要求 `process_cleanup` 为 `pass` 且执行阶段成功。启用[真实 CLI 夹具](codex-cli.md#开发复验)时同样适用，不能仅凭 `go_exit` 为零判定通过。
 - `browser.selected`、`browser.status`、`browser.scenarios` 区分未选、选中未执行、失败和成功。命中时除 Chromium 预检外，还核对 `accept`、工作台 Go 用例、各选中场景的完成信号、必需子用例及其 Chromium、Playwright 版本。`full` 本身不证明浏览器通过。
@@ -303,6 +303,10 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 `Quick checks` 在 `./scripts/test.sh quick` 之外单独运行一次 `bash deploy/test-deploy-local.sh`，使用临时目录和模拟命令。其他 CI 任务及编排器自测不重复跑该脚本。本机 `affected` 对所有 `deploy/` 改动合并选测一次，排名或 SQL 改动仍追加原有 `billing` 专项。
 
+同轮仅 `Quick checks` 实跑 Node 单元测试。`MySQL / full` 仍预检 Node，但只在 `ci.pending.node_tests` 记录来源 `quick` 及按文件列出的完整路径，不记 Node 实跑阶段或结果。各端用 Python 和 Git 独立读取当前提交，汇总逐项核对引用和 Quick 实跑。缺文件、漏子项、同数错项、重复路径、跳过、TODO、取消或未完成均阻断，不能由模拟部署或浏览器验收抵扣。
+
+**Node 注册约定**：在 `web/`、`browser-extension/` 顶层的 `*.test.cjs` 中用 `const { test } = require("node:test");` 或默认导入。顶层 `test("名称", …);` 从行首开始，名称用无转义的单引号或双引号字面量。块式箭头回调的开头和注册同行，独立一行以同缩进的 `});` 收尾；子项用父回调参数 `t`，每层缩进两格，写成 `await t.test("名称", …);`。数据驱动场景逐行显式注册、复用测试体，例如 `await t.test("changed account", check(data));`。不使用别名、动态拼名或循环注册。无法枚举时按报错的文件和行号修正，不单独维护用例清单。
+
 `MySQL / full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`MySQL / full` 完成常规回归后用 `python3 -I -B scripts/ci_evidence.py full <报告文件>` 复核真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 
 `Security checks` 按竞态清单检查自冻结的 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`MySQL / race` 运行 `race --parallel 4 --ci-role race`，核验同一提交的竞态实跑、版本检查点及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
@@ -325,7 +329,7 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 ### 测试成本与信号
 
-**[CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/507)（编排器自测同轮核验已实施）** 本轮减少重复用例、重复执行和无效测试，不设耗时、降幅、资源用量或删减数量目标。目前 Quick 和 MySQL / full 仍各自执行原范围的 Node 和普通 Go，转交分别由 #529 和 #530 跟进。取舍依据见[规划 CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/503)。
+**[CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/507)（编排器自测和 Node 同轮核验已实施）** 本轮减少重复用例、重复执行和无效测试，不设耗时、降幅、资源用量或删减数量目标。Node 已由 Quick 统一实跑；普通 Go 转交由 #530 跟进。取舍依据见[规划 CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/503)。
 
 - [确定同一轮 CI 中哪些验证结果可以跨任务使用](https://github.com/zhangjianyong66/relay-gauge/issues/505#issuecomment-8144991873)规定，Security 扫描并判定范围后，各入口继续并行。仅 Python delivery 完整执行一次编排器自测，按全名记录 `orchestrator_started` 和 `orchestrator_passed`。其他任务独立验证自身环境和执行结果，未核实的引用标为待核验。
 - [确定 Quick 与 Full 必须分别提供哪些测试反馈](https://github.com/zhangjianyong66/relay-gauge/issues/504#issuecomment-8144509720)规定，Quick 执行全部 Node、原范围普通 Go 和模拟部署。MySQL / full 可引用 Node 和已证明等价的普通 Go 通过结果，独立执行其余回归。环境有差异或无法证明等价的用例保留原覆盖。
