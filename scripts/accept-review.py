@@ -52,6 +52,8 @@ def check_confirmation(page):
     remove = page.locator("#feishu-remove")
     expect(remove).to_have_attribute("aria-haspopup", "dialog")
     dialog = page.get_by_role("dialog", name="移除飞书机器人？")
+    # close() 立即隐藏弹窗，原生 close 事件移除节点时才释放本次确认。
+    pending = page.locator("dialog.action-confirm")
     cancel = dialog.get_by_role("button", name="取消")
     confirm = dialog.get_by_role("button", name="移除机器人")
     close = dialog.get_by_role("button", name="关闭")
@@ -70,7 +72,7 @@ def check_confirmation(page):
             cancel.click()
         else:
             page.keyboard.press(dismissal)
-        expect(dialog).to_have_count(0)
+        expect(pending).to_have_count(0)
         expect(remove).to_be_focused()
         expect(settings).to_be_visible()
         expect(webhook).to_have_value("fixture-address")
@@ -87,6 +89,7 @@ def check_confirmation(page):
     expect(remove).to_be_focused()
     page.keyboard.down("Escape")
     page.keyboard.up("Escape")
+    expect(pending).to_have_count(0)
     expect(remove).to_be_focused()
     assert not writes
 
