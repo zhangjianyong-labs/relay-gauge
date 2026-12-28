@@ -29,6 +29,7 @@ func (s *store) initializeEndpointMode(ctx context.Context) error {
 type endpointCutover struct {
 	dir           string
 	DatabaseID    string    `json:"database_id"`
+	RollbackEpoch string    `json:"rollback_epoch,omitempty"`
 	Nodes         []string  `json:"nodes"`
 	OldFenced     bool      `json:"old_fenced"`
 	WritesBlocked bool      `json:"writes_blocked"`
@@ -36,7 +37,7 @@ type endpointCutover struct {
 	Expires       time.Time `json:"expires"`
 }
 
-const endpointNeedsReview = validationError("请核对 endpoint-upgrade.json、旧版隔离、停写、在途排空和预期节点。")
+const endpointNeedsReview = validationError("请核对备份完整性、endpoint-upgrade.json、回退轮次、旧版隔离、停写、在途排空和预期节点。")
 
 func (s *store) readEndpointCutover(dir string) (*endpointCutover, error) {
 	path := filepath.Join(dir, "endpoint-upgrade.json")
@@ -65,9 +66,32 @@ func (s *store) readEndpointCutover(dir string) (*endpointCutover, error) {
 	return &c, nil
 }
 
-func (s *store) confirmCutover(c *endpointCutover) error {
+// An unexpired file from before the last rollback does not prove that
+// legacy writers were fenced again. Check before recovery and at commit.
+func (c *endpointCutover) checkEpoch(ctx context.Context, q upgradeQuerier, legacySchema bool) error {
+	var epoch string
+	err := q.QueryRowContext(ctx, "SELECT epoch FROM independent_cutover_epoch WHERE id=1 FOR SHARE").Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) || legacySchema && missingTable(err) {
+		if c.RollbackEpoch == "" {
+			return nil
+		}
+		return endpointNeedsReview
+	}
+	if err != nil {
+		return err
+	}
+	if len(epoch) != 32 || epoch != c.RollbackEpoch {
+		return endpointNeedsReview
+	}
+	return nil
+}
+
+func (s *store) confirmCutover(ctx context.Context, tx *sql.Tx, c *endpointCutover) error {
+	if err := c.checkEpoch(ctx, tx, false); err != nil {
+		return err
+	}
 	current, err := s.readEndpointCutover(c.dir)
-	if err != nil || current == nil || !current.Expires.Equal(c.Expires) || !slices.Equal(current.Nodes, c.Nodes) {
+	if err != nil || current == nil || current.RollbackEpoch != c.RollbackEpoch || !current.Expires.Equal(c.Expires) || !slices.Equal(current.Nodes, c.Nodes) {
 		return endpointNeedsReview
 	}
 	return nil
@@ -84,11 +108,11 @@ func (s *store) startupCutover(ctx context.Context, dir string) (bool, *endpoint
 		}
 		return false, nil, nil
 	}
-	if missingTable(err) {
+	legacySchema := missingTable(err)
+	if legacySchema {
 		var existing bool
 		if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.tables
-		 WHERE table_schema=DATABASE() AND table_name IN ('stations','runs','codex_relay_requests','model_fingerprint_runs',
-		 'endpoint_migration','relay_sync_batch','relay_browser_progress','independent_legacy_activity'))`).Scan(&existing); err != nil {
+		 WHERE table_schema=DATABASE() AND BINARY table_name<>'relaygauge_database_identity')`).Scan(&existing); err != nil {
 			return false, nil, err
 		}
 		if !existing {
@@ -104,13 +128,16 @@ func (s *store) startupCutover(ctx context.Context, dir string) (bool, *endpoint
 	if err != nil || c == nil {
 		return false, nil, endpointNeedsReview
 	}
+	if err := c.checkEpoch(ctx, s.conn, legacySchema); err != nil {
+		return false, nil, err
+	}
 	return true, c, nil
 }
 
 func (s *store) completeCutover(ctx context.Context, c *endpointCutover) error {
 	return inTransaction(ctx, s.conn, func(ctx context.Context, tx *sql.Tx) error {
 		if c != nil {
-			if err := s.checkCutover(ctx, tx, c, true); err != nil {
+			if err := s.checkCutover(ctx, tx, c, markHistory); err != nil {
 				return err
 			}
 		}
@@ -119,13 +146,13 @@ func (s *store) completeCutover(ctx context.Context, c *endpointCutover) error {
 	})
 }
 
-func (s *store) checkCutover(ctx context.Context, tx *sql.Tx, c *endpointCutover, mark bool) error {
-	if err := endpointJobsDrained(ctx, tx, mark); err != nil {
+func (s *store) checkCutover(ctx context.Context, tx *sql.Tx, c *endpointCutover, mode drainMode) error {
+	if err := endpointJobsDrained(ctx, tx, mode); err != nil {
 		return err
 	}
 	// The scan may take long enough for the confirmation to expire. A
 	// revoked assertion rolls back the entire transaction, including marks.
-	return s.confirmCutover(c)
+	return s.confirmCutover(ctx, tx, c)
 }
 
 func (s *store) upgradeEndpoints(ctx context.Context, dir string) error {
@@ -145,7 +172,7 @@ func (s *store) upgradeEndpoints(ctx context.Context, dir string) error {
 	if c != nil {
 		// Refuse before resolution and shadow writes if the evidence changed.
 		if err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			return s.checkCutover(ctx, tx, c, false)
+			return s.checkCutover(ctx, tx, c, inspectActivity)
 		}); err != nil {
 			return err
 		}

@@ -53,10 +53,10 @@ func (p *dailyRow) setAmount(special, amount sql.NullString) {
 	}
 }
 
-const dailyOwner = "COALESCE(r.node_id,owner.node_id,'')"
+const dailyOwner = codexOwnerSQL
 const dailyDate = "DATE(r.started_at + INTERVAL 8 HOUR)"
 const dailyProtocol = "COALESCE(NULLIF(IF(r.node_id IS NULL,d.protocol,r.protocol),''),'responses')"
-const dailyOwnerJoin = " LEFT JOIN codex_relay_request_nodes owner ON r.node_id IS NULL AND owner.request_id=r.id "
+const dailyOwnerJoin = codexOwnerJoin
 const dailyDimensions = "start_day,owner_id,station,grp,model_key,protocol_key,unit"
 
 func (q dailyRange) details(mixed bool) (string, []any) {

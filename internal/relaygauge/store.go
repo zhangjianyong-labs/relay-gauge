@@ -414,6 +414,9 @@ func (s *store) initialize(ctx context.Context) error {
  kind VARCHAR(16) CHARACTER SET ascii NOT NULL, record_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
  marked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY(kind,record_id)
  ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS independent_cutover_epoch (
+			id TINYINT PRIMARY KEY, epoch CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS independent_node_cutover (
 			id TINYINT PRIMARY KEY, database_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
 		) ENGINE=InnoDB`,

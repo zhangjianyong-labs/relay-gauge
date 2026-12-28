@@ -68,12 +68,12 @@ func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 		}, 400)
 	})
 	t.Run("pause", func(t *testing.T) {
-		database := newTestDatabase(t)
-		enrollTestDatabase(t, database, bytes.Repeat([]byte{73}, 32))
-		if _, err := database.Exec(`CREATE TABLE codex_quality_pauses (model VARCHAR(255) PRIMARY KEY, source_id BIGINT CHECK (source_id<0))`); err != nil {
+		entry, database := openRelayTestStore(t)
+		admin := rankingTestAdmin(t, database)
+		defer admin.Close()
+		if _, err := admin.Exec(`ALTER TABLE codex_quality_pauses ADD CHECK (source_id<0)`); err != nil {
 			t.Fatal(err)
 		}
-		entry := secondRelayTestStore(t, database)
 		group := saveCodexFixtureGroup(t, entry, "primary", qualityModel)
 		saveCodexRoutePassingWork(t, entry, database, group, qualityModel)
 		if err := entry.saveCodexModelRoute(qualityModel, group); err != nil {
