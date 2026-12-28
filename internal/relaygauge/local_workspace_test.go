@@ -211,8 +211,10 @@ func checkLocalFingerprintBatch(t *testing.T, db *sql.DB, key []byte, target dat
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer configureFingerprintRunner(peer)()
 	defer peer.close()
+	// Like the first node, run verification and scoring with the workbench
+	// executable, not the potentially race-instrumented test binary.
+	verifyBuiltinFixture(t, peer, builtinFingerprintFixture(t))
 	checkLocalModelCatalog(t, peer, bench)
 	saved, err := peer.saveStation(StationInput{Name: "独立指纹验收", BaseURL: server.URL, Groups: []GroupInput{
 		{Name: "目录组", Model: "gpt-5-mini", Models: []string{"gpt-5-mini"}, APIKey: "fixture-key"},
