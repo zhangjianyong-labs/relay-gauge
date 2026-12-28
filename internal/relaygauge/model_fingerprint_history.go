@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"time"
 )
 
 const fingerprintCancelledReason = "模型指纹运行已取消。"
@@ -143,7 +144,9 @@ func readFingerprintHistory(ctx context.Context, tx *sql.Tx, q fingerprintHistor
 		args = []any{string(ids)}
 		fields = `'null','null','null','null',` + fingerprintResultSummarySQL + `,0,0,0`
 	}
-	query = `SELECT r.id,COALESCE(r.source_work_id,0),r.station_id,r.group_id,r.model,r.status,COALESCE(st.reason,r.error),r.created_at,r.started_at,r.finished_at,
+	query = `SELECT r.id,COALESCE(r.source_work_id,0),r.station_id,r.group_id,r.model,r.status,COALESCE(st.reason,r.error),
+  CAST(UNIX_TIMESTAMP(r.created_at)*1000 AS SIGNED),CAST(UNIX_TIMESTAMP(r.started_at)*1000 AS SIGNED),
+  CAST(UNIX_TIMESTAMP(r.finished_at)*1000 AS SIGNED),
   r.package_version,` + fields + `,c.run_id IS NOT NULL,
   COALESCE(b.batch_id,''),COALESCE(b.round_number,1),IF(r.source_work_id IS NULL,r.initiator,'work'),
   COALESCE(e.decision,'null'),` + fingerprintWorkAvailableSQL + `
@@ -320,6 +323,16 @@ func fingerprintSummaryProbabilities(calibration string, size int, raw json.RawM
 	return probabilities
 }
 
+// MySQL renders TIMESTAMP in the session time zone, while the driver parses
+// date fields as UTC. Read epoch milliseconds and preserve missing events.
+func fingerprintTime(ms *int64) *time.Time {
+	if ms == nil {
+		return nil
+	}
+	t := time.UnixMilli(*ms).UTC()
+	return &t
+}
+
 func scanFingerprintHistory(ctx context.Context, tx *sql.Tx, query string, args []any, page *fingerprintHistoryPage, q fingerprintHistoryQuery) error {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -332,12 +345,16 @@ func scanFingerprintHistory(ctx context.Context, tx *sql.Tx, query string, args 
 			break
 		}
 		var run fingerprintRunView
+		var createdMS int64
+		var startedMS, finishedMS *int64
 		if err := rows.Scan(&run.ID, &run.WorkID, &run.StationID, &run.GroupID, &run.Model, &run.Status,
-			&run.Error, &run.CreatedAt, &run.StartedAt, &run.FinishedAt, &run.PackageVersion, &run.SourceRoute,
+			&run.Error, &createdMS, &startedMS, &finishedMS, &run.PackageVersion, &run.SourceRoute,
 			&run.SamplingRoute, &run.Parameters, &run.Price, &run.Result, &run.QueueMS, &run.TotalMS, &run.IdleMS,
 			&run.CancelRequested, &run.BatchID, &run.Round, &run.Source, &run.Decision, &run.WorkAvailable); err != nil {
 			return err
 		}
+		run.CreatedAt = time.UnixMilli(createdMS).UTC()
+		run.StartedAt, run.FinishedAt = fingerprintTime(startedMS), fingerprintTime(finishedMS)
 		if run.Error != nil {
 			run.Status = fingerprintHistoryStatus(run.Status, *run.Error)
 		}
@@ -383,7 +400,7 @@ func scanFingerprintHistory(ctx context.Context, tx *sql.Tx, query string, args 
 	if err != nil {
 		return err
 	}
-	actions, err := tx.QueryContext(ctx, `SELECT a.last_run_id,a.action,a.reason,a.created_at,a.snapshot FROM model_fingerprint_actions a
+	actions, err := tx.QueryContext(ctx, `SELECT a.last_run_id,a.action,a.reason,CAST(UNIX_TIMESTAMP(a.created_at)*1000 AS SIGNED),a.snapshot FROM model_fingerprint_actions a
    JOIN JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT PATH '$')) selected ON selected.id=a.last_run_id ORDER BY a.id`, string(raw))
 	if err != nil {
 		return err
@@ -391,10 +408,12 @@ func scanFingerprintHistory(ctx context.Context, tx *sql.Tx, query string, args 
 	defer actions.Close()
 	for actions.Next() {
 		var action fingerprintActionView
+		var createdMS int64
 		var snapshot []byte
-		if err := actions.Scan(&action.LastRunID, &action.Action, &action.Reason, &action.CreatedAt, &snapshot); err != nil {
+		if err := actions.Scan(&action.LastRunID, &action.Action, &action.Reason, &createdMS, &snapshot); err != nil {
 			return err
 		}
+		action.CreatedAt = time.UnixMilli(createdMS).UTC()
 		if err := json.Unmarshal(snapshot, &action.fingerprintActionSnapshot); err != nil {
 			return err
 		}
