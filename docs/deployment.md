@@ -108,7 +108,36 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o relaygauge ./cmd/rel
 
 1. 备份旧库并在隔离库演练还原，记录作品、评审、指纹进度、操作历史和路由的数量及关联。用旧版完整表结构执行[只读影响清单](../internal/relaygauge/quality_closure_preview.sql)，核对站点、分组、身份摘要、模型、原因和证据编号。`all_configured_closed=1` 表示该模型所有已配置渠道均命中关闭。与启动加载一致，模型集合和所有首选均与旧路由 JSON 相符时才计入渠道表中的备用渠道；任一不符则所有模型只看旧路由 JSON。其余模型也须逐节点检查剩余渠道的凭据、冻结、出口和模型支持。
 2. 按[首次切换要求](#多端点自动升级)停写、排空并隔离旧实例，准备部署确认，再次核对清单。首个新版节点在同一事务中写入 `quality_closures` 和一次性标记 `quality_closure_upgrade`。核对清单与有效关闭一致后再启动其余节点并开放业务。旧版仅提醒、兜底和临时放行均不豁免。未评审、疑似、已失效或明确解除的证据不回填。保留旧记录，禁止删除标记重跑或让旧实例继续写入。
-3. 回退前停写、排空并隔离所有节点。[请求反向转换](#服务节点与请求恢复)撤销的是节点切换标记，不转换质量记录，也不重置质量回填标记。保留并随库备份远端分组身份别名表 `quality_group_aliases` 和作品判断修订表 `run_judgment_revisions`，旧版不读取这两张表。没有新业务写入时可还原原库和原程序。有新增评审、检测、关闭或恢复时，先导出核验增量和关联，演练反向转换或在隔离备份上回放，逐项核对关闭、恢复及其他新增事实。旧版无法执行的限制须先阻断相关业务。无法无损转换则保持停写，禁止直接换回旧程序或用旧备份覆盖新数据。
+3. 回退前停写、排空并隔离所有节点，做含增量的全备并验证还原。保留关闭与恢复、远端分组别名 `quality_group_aliases`、作品改判修订 `run_judgment_revisions` 和一次性标记。[请求反向转换](#服务节点与请求恢复)只撤销节点切换标记，不转换这些质量记录。旧版不能执行新版的持久关闭。先查 `SELECT COUNT(*) FROM quality_closures WHERE active=1;`，非零或无法确认就禁止启用旧版，不得为回退而解除限制。无新增业务且原备份适合旧版时，才可还原原库和原程序。
+
+### 原地回退的质量核对
+
+即使没有有效关闭，也要隔离旧版的业务入口，禁止评审、分组导入、检测、自动复核和恢复等后台写入。无法证明已阻断就不要启动旧程序，只在隔离副本演练。以下检查不能代替隔离，也不证明其他业务可逆。
+
+在**本轮请求反向转换完成后、任何旧进程启动前**运行下列 Bash，`PHASE=before`。所有旧进程停止且不能重连后、**签发再升级确认前**用 `PHASE=after` 再运行一次。两次使用同一已核验目标库、客户端和时区；`QUALITY_CLIENT` 指向库外私有 MySQL 客户端配置（含目标库，不启用忽略错误），`QUALITY_AUDIT` 为本轮专用、仓库外尚不存在的私有目录路径。清单不得提交或外传。
+
+```bash
+set -eu
+umask 077
+: "${QUALITY_CLIENT:?}" "${QUALITY_AUDIT:?}"
+case "${PHASE:?}" in
+  before) mkdir -- "$QUALITY_AUDIT" ;;
+  after)  test -s "$QUALITY_AUDIT/before" ;;
+  *) exit 1 ;;
+esac
+out="$QUALITY_AUDIT/$PHASE"
+test ! -e "$out"
+mysql --defaults-extra-file="$QUALITY_CLIENT" --batch --raw --skip-column-names \
+  < deploy/quality-rollback-check.sql > "$out.tmp"
+test -s "$out.tmp"
+grep -Eq '^epoch:[0-9a-f]{64}$' "$out.tmp"
+mv -- "$out.tmp" "$out"
+if [ "$PHASE" = after ]; then cmp -s "$QUALITY_AUDIT/before" "$out"; fi
+```
+
+[只读清单](../deploy/quality-rollback-check.sql)逐行比较库与回退轮次、分组身份和别名、路由、作品、评审与修订、指纹证据与操作、关闭与恢复。旧版在已恢复的同一作品上改为过关再改回不过关，可能只改变评审计数 `workbench_versions.reviews`，不更新改判修订。再升级时若缺失回填标记，或最近有效不过关、未解除的正式指纹异常缺少对应的关闭历史，新版会拒绝启动。它不会重放已恢复的旧证据，也不能从相同终值推断改判顺序。首次升级预览和成功启动都不能代替两次核对。
+
+命令失败、清单为空、缺失或不同，均禁止放行旧版或签发再升级确认。保留转换前后全备和增量，在隔离库按站点、稳定身份、模型、原因、证据编号与修订核对，逐项验证恢复顺序和停转模型。只能用能保留约束的兼容版本恢复经验证的全备并回放已核实增量；无法无损转换则保持停写。不要补造基线、删除标记重跑或用旧备份覆盖新写入。
 
 ## 命名变更的升级边界
 

@@ -249,6 +249,21 @@ var qualityClosurePreview string
 // The marker and all backfilled revisions commit together. Never replay legacy
 // evidence after an explicit restoration, even when another node boots first.
 func migrateQualityClosures(ctx context.Context, tx *sql.Tx) error {
+	var migrated, reupgrade bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quality_closure_upgrade WHERE id=1),
+ EXISTS(SELECT 1 FROM independent_cutover_epoch WHERE id=1)
+ AND NOT EXISTS(SELECT 1 FROM independent_node_cutover WHERE id=1)`).Scan(&migrated, &reupgrade); err != nil {
+		return err
+	}
+	if reupgrade {
+		if !migrated {
+			return validationError("回退后缺少质量回填标记，请保持停写并核对备份。")
+		}
+		return checkRollbackQuality(ctx, tx)
+	}
+	if migrated {
+		return nil
+	}
 	result, err := tx.ExecContext(ctx, "INSERT IGNORE INTO quality_closure_upgrade VALUES(1)")
 	if err != nil {
 		return err
@@ -282,6 +297,40 @@ func migrateQualityClosures(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO quality_closures(station_id,group_id,group_key,model,reason,run_id) VALUES(?,?,UNHEX(?),?,?,?)`, v.StationID, v.GroupID, v.hash, v.Model, v.reason, v.run); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// A rollback leaves the one-time backfill intact. Do not replay it: an old
+// verdict may already have been explicitly restored. Reject unaccounted
+// evidence before cutover; the offline comparison also checks rejudgments
+// that leave the same final verdict and cannot be inferred from this DB.
+func checkRollbackQuality(ctx context.Context, tx *sql.Tx) error {
+	const query = `WITH reviewed AS (
+ SELECT g.station_id,g.group_key,r.model,r.id AS run_id,d.judgment,
+ ROW_NUMBER() OVER (PARTITION BY g.station_id,g.group_key,BINARY r.model ORDER BY ` + workTimeSQL + ` DESC,r.id DESC) AS pos
+ FROM runs r JOIN run_groups rg ON rg.run_id=r.id
+ JOIN ` + qualityGroups + ` g ON g.id=rg.group_id AND g.station_id=r.station_id
+ JOIN run_detection d ON d.run_id=r.id
+ WHERE r.status='success' AND d.judgment IS NOT NULL
+)
+SELECT EXISTS(SELECT 1 FROM reviewed e WHERE e.pos=1 AND e.judgment='fail'
+ AND NOT EXISTS(SELECT 1 FROM quality_closures q
+ WHERE q.station_id=e.station_id AND q.group_key=e.group_key AND q.model_key=UNHEX(SHA2(e.model,256))
+ AND q.reason='manual' AND q.run_id=e.run_id))
+ OR EXISTS(SELECT 1 FROM model_fingerprint_progress p
+ LEFT JOIN ` + qualityGroups + ` g ON g.station_id=p.station_id AND g.id=p.group_id
+ WHERE p.avoiding=1 AND NOT EXISTS(SELECT 1 FROM model_fingerprint_actions a
+ WHERE a.affecting_run_id=p.affecting_run_id AND a.action='release')
+ AND NOT EXISTS(SELECT 1 FROM quality_closures q
+ WHERE q.station_id=p.station_id AND q.group_key=g.group_key AND q.model_key=p.model_key
+ AND q.reason='fingerprint' AND q.run_id=p.affecting_run_id))`
+	var unsafe bool
+	if err := tx.QueryRowContext(ctx, query).Scan(&unsafe); err != nil {
+		return err
+	}
+	if unsafe {
+		return validationError("回退后质量记录不完整，请保持停写，核对质量增量及恢复修订。")
 	}
 	return nil
 }
