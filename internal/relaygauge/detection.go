@@ -72,19 +72,22 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 			ON DUPLICATE KEY UPDATE judgment = ?`, runID, judgment, judgment); err != nil {
 			return err
 		}
-		if err := reviewPelicanRecovery(ctx, tx, target, runID, judgment); err != nil {
-			return err
-		}
+
 		// Publish only the effective verdict of this target. Reviewing an older
 		// work must not import a newer verdict from another node.
-		conclusions, err := loadDetectionConclusions(ctx, tx, target, false)
+		conclusions, err := routeJudgments(ctx, tx, target)
 		if err != nil {
 			return err
 		}
-		for _, v := range conclusions {
+		for k, v := range conclusions {
 			if v.JudgedRunID != nil && *v.JudgedRunID == runID {
 				next.judgments = maps.Clone(next.judgments)
-				next.judgments[target] = v
+				next.judgments[k] = v
+				if judgment == "fail" {
+					if err := next.closeQuality(ctx, tx, k, target.GroupID, runID); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		_, err = tx.ExecContext(ctx, reviewsChanged)

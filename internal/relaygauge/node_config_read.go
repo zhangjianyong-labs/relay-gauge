@@ -64,7 +64,7 @@ func (s *store) readConfig(ctx context.Context, tx *sql.Tx, c *nodeConfig, scope
 	}
 	if scope&configReviews != 0 {
 		var err error
-		if c.judgments, err = routeJudgments(ctx, tx, ""); err != nil {
+		if c.judgments, err = routeJudgments(ctx, tx, detectionTarget{}); err != nil {
 			return err
 		}
 	}

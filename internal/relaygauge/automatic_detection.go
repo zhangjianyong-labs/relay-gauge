@@ -87,7 +87,16 @@ type detectionDemand struct {
 
 func (d detectionDemand) current(c *nodeConfig, k detectionKey, now time.Time) bool {
 	if k.fingerprint {
-		return c.fingerprint.Enabled && d.generation == uint64(c.fingerprintCycle) && (d.until.IsZero() || now.Before(d.until))
+		if !c.fingerprint.Enabled || d.generation != uint64(c.fingerprintCycle) {
+			return false
+		}
+		if d.until.IsZero() {
+			return true
+		}
+		// A threshold change can clear a suspicion without changing the enable cycle.
+		state := c.fpProgress[k.detectionTarget]
+		state.expire(c.fingerprint, now.UnixMilli())
+		return !state.Avoiding && state.Mismatches > 0 && now.Before(d.until)
 	}
 	return c.auto.Enabled && c.auto.Generation == d.generation
 }
@@ -125,9 +134,9 @@ func (s *store) observeAutomaticDetection(record responses.RequestRecord, select
 	if p.Enabled && record.CodexCLI {
 		key := detectionKey{t, false}
 		u := s.detections.progress(key)
-		latest := c.judgments[t]
+		latest := c.judgments[c.groups[t.GroupID].qualityKey(t, "manual")]
 		pending := p.PendingLimit && (latest.Pending || u.lastWork > latest.LatestWorkID)
-		s.observeUsage(key, detectionRules{p.ValidityMinutes, p.CooldownMinutes, int64(p.RequestThreshold)}, selected, pending, p.Generation)
+		s.observeUsage(c, key, detectionRules{p.ValidityMinutes, p.CooldownMinutes, int64(p.RequestThreshold)}, selected, pending, p.Generation)
 	}
 	f := c.fingerprint
 	pkg := s.fingerprintPackage
@@ -139,11 +148,11 @@ func (s *store) observeAutomaticDetection(record responses.RequestRecord, select
 			*u = detectionUsage{identity: identity}
 			delete(s.detections.waiting, key)
 		}
-		s.observeUsage(key, detectionRules{f.ValidityMinutes, f.CooldownMinutes, int64(f.SuccessThreshold)}, selected, false, uint64(c.fingerprintCycle))
+		s.observeUsage(c, key, detectionRules{f.ValidityMinutes, f.CooldownMinutes, int64(f.SuccessThreshold)}, selected, false, uint64(c.fingerprintCycle))
 	}
 }
 
-func (s *store) observeUsage(k detectionKey, rules detectionRules, selected, pending bool, generation uint64) {
+func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules, selected, pending bool, generation uint64) {
 	now := s.detections.now()
 	u := s.detections.progress(k)
 	reasons := u.observe(rules, now, selected)
@@ -153,7 +162,7 @@ func (s *store) observeUsage(k detectionKey, rules detectionRules, selected, pen
 	if len(reasons) == 0 {
 		return
 	}
-	if d, ok := s.detections.waiting[k]; ok && d.generation == generation {
+	if d, ok := s.detections.waiting[k]; ok && d.current(c, k, now) {
 		if !d.until.IsZero() {
 			return
 		}

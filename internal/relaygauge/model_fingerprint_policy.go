@@ -8,7 +8,6 @@ type fingerprintPolicy struct {
 	Revision          int64 `json:"revision"`
 	ConfidencePercent int   `json:"confidence_percent"`
 	MismatchThreshold int   `json:"mismatch_threshold"`
-	RecoveryThreshold int   `json:"recovery_threshold"`
 	WindowHours       int   `json:"window_hours"`
 	Enabled           bool  `json:"enabled"`
 	AllClients        bool  `json:"all_clients"`
@@ -20,12 +19,12 @@ type fingerprintPolicy struct {
 }
 
 func defaultFingerprintPolicy() fingerprintPolicy {
-	return fingerprintPolicy{ConfidencePercent: 90, MismatchThreshold: 2, RecoveryThreshold: 2, WindowHours: 24, ValidityMinutes: 120, SuccessThreshold: 200, CooldownMinutes: 15, ReviewMinutes: 5, Concurrency: 2}
+	return fingerprintPolicy{ConfidencePercent: 90, MismatchThreshold: 2, WindowHours: 24, ValidityMinutes: 120, SuccessThreshold: 200, CooldownMinutes: 15, ReviewMinutes: 5, Concurrency: 2}
 }
 
 func (p fingerprintPolicy) validate() error {
 	switch {
-	case p.ConfidencePercent < 80 || p.ConfidencePercent > 100 || p.MismatchThreshold < 2 || p.MismatchThreshold > 5 || p.RecoveryThreshold < 2 || p.RecoveryThreshold > 5 || p.WindowHours < 1 || p.WindowHours > 168:
+	case p.ConfidencePercent < 80 || p.ConfidencePercent > 100 || p.MismatchThreshold < 2 || p.MismatchThreshold > 5 || p.WindowHours < 1 || p.WindowHours > 168:
 		return validationError("置信度须为 80～100%，连续次数 2～5 次，证据窗口 1～168 小时。")
 	case !validPelicanValidity(p.ValidityMinutes):
 		return validationError(invalidValidity)
@@ -78,11 +77,4 @@ func (s *fingerprintProgress) reconcileVersion(version string) {
 	s.EffectiveVerdict, s.EffectiveRunID = "", 0
 	s.resetEvidence()
 	s.LastValidMS, s.WaitingMS = 0, 0
-}
-
-func (s *fingerprintProgress) failed(now int64) {
-	delays := [...]int64{5, 15, 30, 60}
-	s.BackoffMS = now + delays[min(s.Failures, len(delays)-1)]*time.Minute.Milliseconds()
-	s.Failures = min(s.Failures+1, len(delays))
-	s.WaitingMS = 0
 }

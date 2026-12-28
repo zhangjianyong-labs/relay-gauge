@@ -13,18 +13,17 @@ import (
 )
 
 type fingerprintManagementTarget struct {
-	fpState
-	LastResult        json.RawMessage `json:"last_result,omitempty"`
-	LastStatus        string          `json:"last_status,omitempty"`
-	LastSource        string          `json:"last_source,omitempty"`
-	LastFinishedAt    *time.Time      `json:"last_finished_at,omitempty"`
-	RunningRecoveryID int64           `json:"running_recovery_id,omitempty"`
-	Available         bool            `json:"available"`
-	Supported         bool            `json:"supported"`
-	TargetUsed        int             `json:"target_used"`
-	Reason            string          `json:"reason"`
-	OverrideUntil     string          `json:"override_until,omitempty"`
-	Judgment          string          `json:"judgment,omitempty"`
+	detectionTarget
+	fingerprintProgress
+	LastResult     json.RawMessage `json:"last_result,omitempty"`
+	LastStatus     string          `json:"last_status,omitempty"`
+	LastSource     string          `json:"last_source,omitempty"`
+	LastFinishedAt *time.Time      `json:"last_finished_at,omitempty"`
+	Available      bool            `json:"available"`
+	Supported      bool            `json:"supported"`
+	TargetUsed     int             `json:"target_used"`
+	Reason         string          `json:"reason"`
+	Judgment       string          `json:"judgment,omitempty"`
 }
 type fingerprintManagement struct {
 	Policy        fingerprintPolicy             `json:"policy"`
@@ -88,50 +87,12 @@ func (view *fingerprintManagement) costs(ctx context.Context, tx *sql.Tx, now in
 	return rows.Err()
 }
 
-// Keep progress for removed groups. Like fingerprintIdentity, a missing
-// station/group binding or secret yields an empty identity, not a missing row.
-func (s *store) addFingerprintProgress(ctx context.Context, tx *sql.Tx, targets map[detectionTarget]fingerprintManagementTarget, pkg fingerprintPackage, p fingerprintPolicy, now int64) error {
-	active, err := s.fingerprintCatalogActive(pkg)
-	if err != nil {
-		return err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT fp.station_id,fp.group_id,fp.model,fp.state_json,
- COALESCE(SHA2(CONCAT(?,`+fingerprintTargetBytesSQL+`),256),'')
- FROM model_fingerprint_progress fp
- LEFT JOIN station_groups g ON ? AND g.id=fp.group_id AND g.station_id=fp.station_id
- LEFT JOIN stations s ON s.id=g.station_id
- LEFT JOIN station_group_secrets k ON k.group_id=g.id
- LEFT JOIN station_generation_settings gs ON gs.station_id=s.id`, pkg.Version, active)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var row fingerprintManagementTarget
-		var data []byte
-		var identity string
-		if err := rows.Scan(&row.StationID, &row.GroupID, &row.Model, &data, &identity); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(data, &row.fingerprintProgress); err != nil {
-			return err
-		}
-		row.expire(p, now)
-		if active {
-			row.reconcileVersion(identity)
-		}
-		targets[row.detectionTarget] = row
-	}
-	return rows.Err()
-}
-
 // A cancelled, ineligible or switch-off round belongs to history, not to the
 // scheduling state. Only project it onto the read model, never back into state.
 func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detectionTarget]fingerprintManagementTarget) error {
 	rows, err := tx.QueryContext(ctx, `WITH latest AS (
  SELECT id, ROW_NUMBER() OVER(PARTITION BY station_id,group_id,BINARY model ORDER BY finished_at DESC,id DESC) AS pos
  FROM model_fingerprint_runs WHERE finished_at IS NOT NULL
- UNION ALL SELECT id,1 FROM model_fingerprint_runs WHERE status='running' AND initiator='recovery'
  ) SELECT r.station_id,r.group_id,r.model,r.id,r.status,IF(r.source_work_id IS NULL,r.initiator,'work'),
  CAST(UNIX_TIMESTAMP(r.finished_at)*1000 AS SIGNED),
  COALESCE(st.reason,r.error,''),COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.decision,'$.verdict')),''),'ignored'),
@@ -154,15 +115,11 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
 		}
 		row := targets[t]
 		row.detectionTarget = t
-		if status == "running" {
-			row.RunningRecoveryID = id
-		} else {
-			row.LastRunID, row.LastVerdict = id, verdict
-			row.LastStatus, row.LastSource, row.LastFinishedAt = fingerprintHistoryStatus(status, reason), source, fingerprintTime(finishedMS)
-			row.LastResult, err = summarizeFingerprintResult(result, t.Model, row.LastStatus)
-			if err != nil {
-				return err
-			}
+		row.LastRunID, row.LastVerdict = id, verdict
+		row.LastStatus, row.LastSource, row.LastFinishedAt = fingerprintHistoryStatus(status, reason), source, fingerprintTime(finishedMS)
+		row.LastResult, err = summarizeFingerprintResult(result, t.Model, row.LastStatus)
+		if err != nil {
+			return err
 		}
 		targets[t] = row
 	}
@@ -172,17 +129,19 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
 func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 	view := fingerprintManagement{Targets: []fingerprintManagementTarget{}}
 	pkg := s.fingerprintCatalog()
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		p, _, now, err := readFingerprintPolicy(ctx, tx)
-		if err != nil {
-			return err
-		}
+	c, err := s.currentConfig()
+	if err != nil {
+		return view, err
+	}
+	routes := s.routesFromConfig(c)
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		p := c.fingerprint
 		view.Policy = p
-		quality, err := readCodexQuality(ctx, tx)
-		if err != nil {
+		var now int64
+		if err := tx.QueryRowContext(ctx, "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)").Scan(&now); err != nil {
 			return err
 		}
-		view.QualityPolicy = quality.Policy
+		view.QualityPolicy = c.quality.Policy
 		q, counts, err := fingerprintUsage(ctx, tx, now)
 		if err != nil {
 			return err
@@ -192,14 +151,7 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 			return err
 		}
 		targets := map[detectionTarget]fingerprintManagementTarget{}
-		if err := s.addFingerprintProgress(ctx, tx, targets, pkg, p, now); err != nil {
-			return err
-		}
-		routes, err := s.savedQualityRoutes(ctx, tx)
-		if err != nil {
-			return err
-		}
-		view.PausedModels = fingerprintPausedModels(routes, quality)
+		view.PausedModels = []string{}
 		for _, route := range routes {
 			for _, c := range route.Channels {
 				if c.StationID == 0 {
@@ -209,7 +161,7 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 				row := targets[t]
 				row.detectionTarget = t
 				row.Available = c.Status == "available"
-				row.OverrideUntil = c.FingerprintOverrideUntil
+
 				row.Judgment = c.Judgment
 				targets[t] = row
 			}
@@ -218,6 +170,13 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 			return err
 		}
 		for t, row := range targets {
+			state := c.fpProgress[t]
+			state.reconcileVersion(c.fingerprintIdentity(t, pkg.Version))
+			state.expire(p, time.Now().UnixMilli())
+			state.LastRunID, state.LastVerdict = row.LastRunID, row.LastVerdict
+			v, closed := c.closures[c.groups[t.GroupID].qualityKey(t, "fingerprint")]
+			state.Avoiding, state.AffectingRunID = closed, v.RunID
+			row.fingerprintProgress = state
 			row.TargetUsed = counts[t]
 			row.Version = "" // The internal configuration identity must not leave the store.
 			row.Supported = pkg.supports(t.Model)
@@ -253,85 +212,12 @@ type fingerprintSettingsView struct {
 	Targets       []fingerprintSettingsTarget `json:"targets"`
 }
 
-func fingerprintPausedModels(routes []responsesRoute, current codexQualitySettings) []string {
-	if current.FingerprintEnabled || current.Policy != qualityStrict {
-		return []string{}
-	}
-	next := current
-	next.FingerprintEnabled = true
-	return newlyPausedModels(routes, current, next)
-}
-
-// The editor and the locked confirmation must use the same route snapshot rules.
-// Neither needs history, quota usage or per-question costs.
-func (s *store) fingerprintSwitchPreview(ctx context.Context, tx *sql.Tx, p fingerprintPolicy) (fingerprintSettingsView, error) {
-	view := fingerprintSettingsView{Policy: p, Targets: []fingerprintSettingsTarget{}}
-	quality, err := readCodexQuality(ctx, tx)
-	if err != nil {
-		return view, err
-	}
-	routes, err := s.savedQualityRoutes(ctx, tx)
-	if err != nil {
-		return view, err
-	}
-	view.QualityPolicy = quality.Policy
-	view.PausedModels = fingerprintPausedModels(routes, quality)
-	for _, route := range routes {
-		for _, c := range route.Channels {
-			if c.Status == "available" && c.FingerprintAvoiding {
-				id := detectionTarget{c.StationID, c.GroupID, route.Model}
-				view.Targets = append(view.Targets, fingerprintSettingsTarget{
-					fingerprintAffectedTarget: fingerprintAffectedTarget{id, c.FingerprintRunID}, Available: true, Avoiding: true,
-				})
-			}
-		}
-	}
-	return view, nil
-}
-
 type fingerprintPolicyChange struct {
 	Policy        fingerprintPolicy           `json:"policy"`
 	Confirmed     bool                        `json:"confirmed"`
 	Paused        []string                    `json:"paused_models"`
 	QualityPolicy string                      `json:"quality_policy"`
 	Affected      []fingerprintAffectedTarget `json:"affected_targets"`
-}
-
-func (s *store) checkFingerprintSwitch(ctx context.Context, tx *sql.Tx, current fingerprintPolicy, change fingerprintPolicyChange) error {
-	var paused []string
-	if change.Affected == nil { // Legacy confirmations only included the pause list.
-		var err error
-		paused, err = s.fingerprintRouteImpact(ctx, tx, change.Policy.Enabled)
-		if err != nil {
-			return err
-		}
-	} else {
-		view, err := s.fingerprintSwitchPreview(ctx, tx, current)
-		if err != nil {
-			return err
-		}
-		if view.QualityPolicy != change.QualityPolicy {
-			return validationError("全局质量策略已变化，请刷新后重新确认。")
-		}
-		paused = view.PausedModels
-		affected := make(map[fingerprintAffectedTarget]bool, len(view.Targets))
-		for _, target := range view.Targets {
-			affected[target.fingerprintAffectedTarget] = true
-		}
-		for _, target := range change.Affected {
-			if !affected[target] {
-				return validationError("避让组合已变化，请刷新后重新确认。")
-			}
-			delete(affected, target)
-		}
-		if len(affected) != 0 {
-			return validationError("避让组合已变化，请刷新后重新确认。")
-		}
-	}
-	if !slices.Equal(paused, change.Paused) {
-		return validationError("可能停转的模型已变化，请刷新后重新确认。")
-	}
-	return nil
 }
 
 func (s *store) saveFingerprintPolicy(next fingerprintPolicy, confirmed bool, paused []string) error {
@@ -353,7 +239,7 @@ func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
 		if _, err := tx.ExecContext(ctx, `SELECT id FROM model_fingerprint_policy WHERE id=1 FOR UPDATE`); err != nil {
 			return err
 		}
-		p, cycle, now, err := readFingerprintPolicy(ctx, tx)
+		p, cycle, _, err := readFingerprintPolicy(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -362,41 +248,7 @@ func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
 		}
 		next.Revision++
 		if p.Enabled != next.Enabled {
-			if err := s.checkFingerprintSwitch(ctx, tx, p, change); err != nil {
-				return err
-			}
 			cycle++
-		}
-		reset := p.Enabled != next.Enabled || p.ConfidencePercent != next.ConfidencePercent || p.MismatchThreshold != next.MismatchThreshold || p.RecoveryThreshold != next.RecoveryThreshold
-		states, err := fingerprintStates(ctx, tx, `FOR UPDATE`)
-		if err != nil {
-			return err
-		}
-		for _, row := range states {
-			before := row.fingerprintProgress
-			// A longer window cannot revive a streak already expired under the old policy.
-			row.expire(p, now)
-			if reset {
-				row.resetEvidence()
-			}
-			row.expire(next, now)
-			if !next.Enabled {
-				row.WaitingMS = 0
-			}
-			if before.Avoiding && before.PlanEnd == "" && p.Enabled != next.Enabled {
-				reason := "disabled"
-				if next.Enabled {
-					reason = "enabled"
-				}
-				if err := recordFingerprintAction(ctx, tx, before.AffectingRunID, before.LastRunID, "system", reason, &before.fingerprintEvidence, &row.fingerprintEvidence); err != nil {
-					return err
-				}
-			}
-			if row.fingerprintProgress != before {
-				if err := saveFingerprintProgress(ctx, tx, row.detectionTarget, row.fingerprintProgress); err != nil {
-					return err
-				}
-			}
 		}
 		data, err := json.Marshal(next)
 		if err != nil {
@@ -404,108 +256,6 @@ func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_policy SET enabled=?,cycle=?,settings=? WHERE id=1`, next.Enabled, cycle, string(data))
 		return err
-	})
-	if err == nil {
-		s.wakeScheduler()
-	}
-	return err
-}
-
-type fingerprintAction struct {
-	detectionTarget
-	Action         string `json:"action"`
-	PolicyRevision int64  `json:"policy_revision"`
-	PlanLimit      int    `json:"plan_limit"`
-	Confirmed      bool   `json:"confirmed"`
-	Reason         string `json:"reason"`
-	LastRunID      int64  `json:"last_run_id"`
-	AffectingRunID int64  `json:"affecting_run_id"`
-}
-
-func (s *store) manageFingerprint(in fingerprintAction) error {
-	if !in.Confirmed || in.StationID <= 0 || in.GroupID <= 0 || validateGPTModel(in.Model) != nil || in.LastRunID <= 0 || in.AffectingRunID <= 0 {
-		return validationError("请确认组合、最近结果和选路影响。")
-	}
-	if in.Action == "release" {
-		if !slices.Contains([]string{"verified", "false_positive", "unsupported", "other"}, in.Reason) {
-			return validationError("请选择人工解除原因。")
-		}
-	} else if in.Reason != "" {
-		return validationError("操作原因无效。")
-	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		p, _, now, err := readFingerprintPolicy(ctx, tx)
-		if err != nil {
-			return err
-		}
-		t := in.detectionTarget
-		pkg := s.fingerprintCatalog()
-		active, err := s.fingerprintCatalogActive(pkg)
-		if err != nil {
-			return err
-		}
-		state, err := lockFingerprintProgress(ctx, tx, t)
-		if err != nil {
-			return err
-		}
-		var latest int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM model_fingerprint_runs WHERE station_id=? AND group_id=? AND BINARY model=? AND finished_at IS NOT NULL ORDER BY finished_at DESC,id DESC LIMIT 1),?)`, t.StationID, t.GroupID, t.Model, state.LastRunID).Scan(&latest); err != nil {
-			return err
-		}
-		if !state.Avoiding || latest != in.LastRunID || state.AffectingRunID != in.AffectingRunID {
-			return validationError("避让状态或最近结果已变化，请刷新后再确认。")
-		}
-		if active {
-			identity, err := fingerprintIdentity(ctx, tx, t, pkg.Version)
-			if err != nil {
-				return err
-			}
-			state.reconcileVersion(identity)
-		}
-		state.expire(p, now)
-		before := state.fingerprintEvidence
-		switch {
-		case in.Action == "pause" && !state.Paused:
-			state.Paused = true
-		case in.Action == "resume" && state.Paused && state.PlanUsed < state.PlanLimit:
-			state.Paused = false
-		case in.Action == "restart" && state.PlanUsed >= state.PlanLimit:
-			if in.PolicyRevision != p.Revision || in.PlanLimit != p.RecoveryThreshold+2 {
-				return validationError("恢复策略或轮次额度已变化，请刷新后重新确认费用。")
-			}
-			var busy bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE group_id=? AND BINARY model=? AND status='running')`, t.GroupID, t.Model).Scan(&busy); err != nil {
-				return err
-			}
-			if busy {
-				return errGroupRunActive
-			}
-			state.restartPlan(p, now)
-		case in.Action == "release":
-			state.release("released", now)
-			state.EffectiveRunID = in.LastRunID
-			state.WaitingMS = 0
-			if err = notifyFingerprint(ctx, tx, t, "released", in.AffectingRunID); err != nil {
-				return err
-			}
-			if err = clearQualityOverrides(ctx, tx, t, qualityGrant{fingerprint: true}); err != nil {
-				return err
-			}
-		default:
-			return validationError("该操作不适用于当前恢复计划。")
-		}
-		if in.Action == "pause" || in.Action == "release" {
-			if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests(run_id) SELECT id FROM model_fingerprint_runs WHERE station_id=? AND group_id=? AND BINARY model=? AND status='running' AND initiator='recovery'`, t.StationID, t.GroupID, t.Model); err != nil {
-				return err
-			}
-		}
-		if err := saveFingerprintProgress(ctx, tx, t, state); err != nil {
-			return err
-		}
-		return recordFingerprintAction(ctx, tx, in.AffectingRunID, in.LastRunID, in.Action, in.Reason, &before, &state.fingerprintEvidence)
 	})
 	if err == nil {
 		s.wakeScheduler()
@@ -542,27 +292,17 @@ func (h *benchmarkHandler) fingerprintManagement(w http.ResponseWriter, path str
 		return
 	}
 	if settingsOnly {
+		c, err := s.currentConfig()
 		var view fingerprintSettingsView
-		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			p, _, _, err := readFingerprintPolicy(ctx, tx)
-			if err != nil {
-				return err
-			}
-			view, err = s.fingerprintSwitchPreview(ctx, tx, p)
-			return err
-		})
+		if err == nil {
+			view = fingerprintSettingsView{Policy: c.fingerprint, Targets: []fingerprintSettingsTarget{}, PausedModels: []string{}, QualityPolicy: c.quality.Policy}
+		}
 		writeStoreResult(w, 200, view, err)
 		return
 	}
 	if data != nil {
 		if path == "/api/model-fingerprint/action" {
-			var in fingerprintAction
-			if decodeFingerprintInput(data, &in) != nil {
-				writeError(w, 400, "操作参数无效。")
-				return
-			}
-			err := s.manageFingerprint(in)
-			writeStoreResult(w, 200, map[string]bool{"saved": true}, err)
+			writeError(w, 404, "请在路由中按关闭修订手动恢复。")
 			return
 		}
 		var in fingerprintPolicyChange

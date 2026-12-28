@@ -142,9 +142,7 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/quality":
 		h.codexQuality(w, r)
 		return
-	case "/api/codex/quality/override":
-		h.codexQualityOverride(w, r)
-		return
+
 	}
 
 	switch r.Method {
@@ -524,20 +522,21 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.notificationSettings(w, data)
 		return
 	}
-	if path == "/api/codex/quality/recovery/restart" {
+	if path == "/api/workbench/quality/restore" {
 		if h.workspace == nil {
-			writeError(w, http.StatusServiceUnavailable, "恢复计划暂不可用。")
+			writeStoreResult(w, 200, nil, errStoreUnavailable)
 			return
 		}
-		var confirm bool
-		if json.Unmarshal(data["confirm"], &confirm) != nil || !confirm {
-			writeError(w, http.StatusBadRequest, "请确认重启恢复计划。")
+		var reason string
+		var revision int64
+		if json.Unmarshal(data["reason"], &reason) != nil || reason != "manual" && reason != "fingerprint" || json.Unmarshal(data["revision"], &revision) != nil || revision <= 0 {
+			writeError(w, 400, "请核对关闭原因与修订。")
 			return
 		}
-		delete(data, "confirm")
-		target, valid := readDetectionTarget(w, data)
-		if valid {
-			writeStoreResult(w, http.StatusOK, target, h.workspace.restartPelicanRecovery(target))
+		delete(data, "reason")
+		delete(data, "revision")
+		if target, ok := readDetectionTarget(w, data); ok {
+			writeStoreResult(w, 200, target, h.workspace.restoreQuality(target, reason, revision))
 		}
 		return
 	}
@@ -755,7 +754,6 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			name, message string
 			value, set    *bool
 		}{
-			{"auto_pelican_recovery_enabled", "请指定自动恢复检测开关。", &auto.RecoveryEnabled, &auto.recoverySet},
 			{"auto_pelican_pending_limit", "请指定待评审限制开关。", &auto.PendingLimit, &auto.pendingLimitSet},
 			{"auto_pelican_enabled", "请指定自动鹈鹕测试开关。", &auto.Enabled, &auto.enabledSet},
 		} {
@@ -803,7 +801,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		}
 		if raw, ok := data["expected_auto_pelican"]; ok {
 			names := []string{"auto_pelican_enabled", "auto_pelican_validity_minutes", "auto_pelican_cooldown_minutes",
-				"auto_pelican_pending_limit", "auto_pelican_recovery_enabled", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
+				"auto_pelican_pending_limit", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
 			var fields map[string]json.RawMessage
 			if expectedFields == 3 || json.Unmarshal(raw, &fields) != nil || len(fields) != len(names) || json.Unmarshal(raw, &auto.expected) != nil {
 				writeError(w, http.StatusBadRequest, "自动鹈鹕设置快照无效。")

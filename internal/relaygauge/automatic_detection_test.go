@@ -63,7 +63,7 @@ func TestAutomaticDetectionMigrationDrain(t *testing.T) {
 	now := time.Now()
 	s.reviews.now = func() time.Time { return now }
 	s.scheduleReviewReminder(runTask{id: 3, stationID: 1, groupID: 2, model: "gpt-5"})
-	r := responses.RequestRecord{StationID: 1, GroupID: 2, Model: "gpt-5", FinishedAt: now.Add(time.Minute)}
+	r := responses.RequestRecord{StationID: 1, GroupID: 2, Model: "gpt-5", FinishedAt: now.Add(time.Minute), TotalTokens: codexOverviewTokens(7)}
 	s.observeCodexSuccess(r)
 	if len(s.reviews.pending) != 1 {
 		t.Fatal("missing local review reminder")
@@ -72,7 +72,11 @@ func TestAutomaticDetectionMigrationDrain(t *testing.T) {
 		t.Fatal("non-CLI success triggered a pelican check or reminder")
 	}
 	r.CodexCLI = true
+	r.TotalTokens = codexOverviewTokens(11)
 	s.observeCodexSuccess(r)
+	if got := s.rates.snapshot(r.FinishedAt); got.RPM != 2 || got.TPM != "18" {
+		t.Fatalf("each client success must count once: %d/%s", got.RPM, got.TPM)
+	}
 	if s.takeReviewReminder(now.Add(5*time.Minute)) != 3 {
 		t.Fatal("CLI success did not activate the local reminder")
 	}
@@ -245,11 +249,12 @@ func TestAutomaticDetectionLocalReview(t *testing.T) {
 	policy := defaultFingerprintPolicy()
 	policy.Enabled = true
 	c := &nodeConfig{fingerprint: policy, fingerprintCycle: 1}
-	s.config.current.Store(c)
 	task := fingerprintTask{StationID: 1, GroupID: 2, Model: "gpt-5", cycle: 1}
 	task.evidenceIdentity = c.fingerprintIdentity(task.target(), "")
 	var mismatch fingerprintDecision
-	mismatch.Verdict, mismatch.Mismatches = "mismatch", 1
+	mismatch.Verdict, mismatch.Mismatches, mismatch.SinceMS = "mismatch", 1, time.Now().UnixMilli()
+	c.fpProgress = map[detectionTarget]fingerprintProgress{task.target(): {fingerprintEvidence: mismatch.fingerprintEvidence}}
+	s.config.current.Store(c)
 	s.observeFingerprintDecision(task, mismatch)
 	var local fingerprintProgress
 	s.localFingerprintProgress(task.target(), &local)

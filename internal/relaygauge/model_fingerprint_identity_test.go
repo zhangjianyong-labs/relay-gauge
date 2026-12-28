@@ -182,16 +182,17 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not issue fixture client key")
 	}
+	configClient(t, one)(syncURL, "{}", 200)
 	fpToggle(t, one, true)
 	configClient(t, two)(syncURL, "{}", 200)
-	sample := fingerprintManualSampler(t, one, two, db, target)
+	sample := fingerprintManualSampler(t, one, one, db, target)
 	check := func(want string, avoiding bool) {
 		t.Helper()
 		routes, err := one.listResponsesRoutes()
 		if err != nil || len(routes) != 1 || len(routes[0].Channels) != 1 {
 			t.Fatal("missing route preview")
 		}
-		upstream, err := two.responsesUpstream(key, target.Model)
+		upstream, err := one.responsesUpstream(key, target.Model)
 		if (!avoiding && err != nil) || (avoiding && !errors.Is(err, responses.ErrQualityUnavailable)) {
 			t.Fatal("unexpected strict routing outcome")
 		}
@@ -208,7 +209,7 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	sample(1, 1)
 	syncGroup(original)
 	configClient(t, one)(syncURL, "{}", 200)
-	check("疑似异常，未避让", false)
+	check("疑似异常，未关闭", false)
 	syncGroup("fixture-replacement")
 	configClient(t, one)(syncURL, "{}", 200)
 	if row := fpOverview(t, one).Targets[0]; row.Mismatches != 0 || row.Avoiding {
@@ -218,11 +219,11 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	sample(2, 2)
 	matching.Store(true)
 	row := sample(3, 1)
-	check("恢复观察，仍避让", true)
+	check("指纹异常，已关闭", true)
 	syncGroup(original)
 	configClient(t, one)(syncURL, "{}", 200)
 	if after := fpOverview(t, one).Targets[0]; after.Matches != 0 || !after.Avoiding || after.AffectingRunID != row.AffectingRunID {
 		t.Fatal("credential change must reset partial recovery but preserve avoidance")
 	}
-	check("避让中", true)
+	check("指纹异常，已关闭", true)
 }

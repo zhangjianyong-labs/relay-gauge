@@ -648,7 +648,7 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 		return err
 	}
 	var decision fingerprintDecision
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	err = s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
 		result, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,started_at=FROM_UNIXTIME(?/1000),finished_at=CURRENT_TIMESTAMP(3)
  WHERE id=? AND status='queued' AND accepted_instance=?`, status, reason, payload, task.live.StartedAt.UnixMilli(), task.ID, s.instanceID)
 		if err != nil {
@@ -660,9 +660,9 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 		if _, err = tx.ExecContext(ctx, "UPDATE model_fingerprint_evidence SET started_day=? WHERE run_id=?", fingerprintDay(task.live.StartedAt.UnixMilli()), task.ID); err != nil {
 			return err
 		}
-		return finishFingerprintDecision(ctx, tx, task.ID, report, reason != "", reason == fingerprintCancelledReason, &decision)
+		return next.finishFingerprintDecision(ctx, tx, task, report, reason, &decision)
 	})
-	if err == nil {
+	if err == nil && decision.Verdict != "" {
 		s.observeFingerprintDecision(task, decision)
 	}
 	return err

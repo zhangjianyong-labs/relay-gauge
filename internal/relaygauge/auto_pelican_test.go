@@ -131,7 +131,7 @@ func autoSettingsAPI(t *testing.T, store *store, fields string) map[string]any {
 func TestAutoPelicanSettingsSharedMySQL(t *testing.T) {
 	first, second, _ := testNodePair(t)
 	initial, err := first.workspaceSettings()
-	if err != nil || initial.Enabled || initial.ValidityMinutes != 120 || initial.CooldownMinutes != 15 || initial.RequestThreshold != 200 || initial.RetryCount != 3 || !initial.PendingLimit || !initial.RecoveryEnabled {
+	if err != nil || initial.Enabled || initial.ValidityMinutes != 120 || initial.CooldownMinutes != 15 || initial.RequestThreshold != 200 || initial.RetryCount != 3 || !initial.PendingLimit {
 		t.Fatalf("unexpected new installation defaults: %v", err)
 	}
 	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":7,"auto_pelican_validity_minutes":1440`)

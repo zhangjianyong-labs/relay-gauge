@@ -24,11 +24,9 @@ type codexRouteSnapshot struct {
 func codexRouteReason(q codexQualitySettings, status string) string {
 	switch status {
 	case "paused":
-		return "质量限制未全部放行，严格模式暂停转发"
+		return "技术可用的渠道均已因质量问题关闭"
 	case "unavailable":
 		return "所有渠道技术不可用"
-	case "override":
-		return "所有生效限制均获临时放行，应急转发"
 	case "fallback_single":
 		return "单项质量限制仍生效，使用异常渠道兜底"
 	case "fallback_double":

@@ -123,9 +123,6 @@ func loadCodexRouteChannels(ctx context.Context, tx routeQueryer, data []byte) (
 }
 
 func writeCodexRouteChannels(ctx context.Context, tx *sql.Tx, channels map[string][]int64) error {
-	if err := clearRemovedFingerprintDemands(ctx, tx, channels); err != nil {
-		return err
-	}
 	legacy := make(map[string]int64, len(channels))
 	for model, list := range channels {
 		if len(list) > 0 && list[0] > 0 {
@@ -517,8 +514,27 @@ func (s *store) authorizeCodexKey(clientKey string) error {
 	return checkCodexKey(clientKey, c.digest)
 }
 
-func (c *nodeConfig) applyRelayQuality(target detectionTarget, channel *responsesRouteGroup) {
-	conclusion := c.judgments[target]
+func (c *nodeConfig) applyRelayQuality(target detectionTarget, channel *responsesRouteGroup, version string) {
+	for _, reason := range []string{"manual", "fingerprint"} {
+		if v, ok := c.closures[c.groups[target.GroupID].qualityKey(target, reason)]; ok {
+			channel.Closures = append(channel.Closures, v)
+			if reason == "fingerprint" {
+				channel.FingerprintAvoiding = true
+				channel.FingerprintRunID = v.RunID
+				channel.FingerprintStatus = "指纹异常，已关闭"
+			}
+		}
+	}
+	state := c.fpProgress[target]
+	if state.Version != "" {
+		state.reconcileVersion(c.fingerprintIdentity(target, version))
+	}
+	state.expire(c.fingerprint, time.Now().UnixMilli())
+	if state.Mismatches > 0 && !channel.FingerprintAvoiding {
+		channel.FingerprintStatus = "疑似异常，未关闭"
+	}
+	channel.FingerprintLastRunID = state.LastRunID
+	conclusion := c.judgments[c.groups[target.GroupID].qualityKey(target, "manual")]
 	if conclusion.Judgment != nil && conclusion.JudgedRunID != nil {
 		channel.Judgment = *conclusion.Judgment
 		channel.JudgedRunID = *conclusion.JudgedRunID
@@ -533,13 +549,14 @@ type relayExit struct {
 
 func (s *store) relayCandidates(c *nodeConfig, model string, groups []int64, exits map[int64]relayExit) []responsesRouteGroup {
 	channels := make([]responsesRouteGroup, len(groups))
+	version := s.fingerprintCatalog().Version
 	for i, id := range groups {
 		g := c.groups[id]
 		station := c.stations[g.stationID]
 		ch := &channels[i]
 		*ch = responsesRouteGroup{Position: i + 1, GroupID: id, GroupName: g.Name,
 			StationID: g.stationID, StationName: station.Name, Status: "unavailable"}
-		c.applyRelayQuality(detectionTarget{g.stationID, id, model}, ch)
+		c.applyRelayQuality(detectionTarget{g.stationID, id, model}, ch, version)
 		if until, reason := s.codexRouteFreeze(model, id); !until.IsZero() {
 			ch.Status, ch.FreezeReason = "frozen", reason
 			ch.FrozenUntil = until.UTC().Format(time.RFC3339Nano)
@@ -679,36 +696,25 @@ func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) 
 func (s *store) notifyRelayQuality(model string, candidates []responsesRouteGroup, choice responsesRouteGroup, status string, quality codexQualitySettings) error {
 	var pausedRunID int64
 	var alert responsesRouteGroup
-	var alertKind string
 	var err error
-	switch status {
-	case "fallback_single", "fallback_double":
-		// The channel enabling five-tier ranking need not be the winner.
-		// Only the winner's remaining restriction identifies this alert.
-		alert, alertKind = choice, "fallback"
-	case "paused":
-		for _, candidate := range candidates {
-			if candidate.Status == "available" && candidate.Judgment == "fail" && candidate.OverrideUntil == "" {
-				pausedRunID = max(pausedRunID, candidate.JudgedRunID)
-			}
+	if status != "paused" {
+		return nil
+	}
+	for _, candidate := range candidates {
+		if candidate.Status != "available" {
+			continue
 		}
-		if quality.FingerprintEnabled {
-			for _, c := range candidates {
-				if c.Status == "available" && c.FingerprintAvoiding && c.FingerprintOverrideUntil == "" && c.FingerprintRunID > 0 {
-					alert, alertKind = c, "paused"
-					break
-				}
+		for _, v := range candidate.Closures {
+			if v.Reason == "manual" {
+				pausedRunID = max(pausedRunID, v.RunID)
+			} else if alert.FingerprintRunID == 0 {
+				alert = candidate
 			}
 		}
 	}
-	if alertKind != "" {
+	if alert.FingerprintRunID > 0 {
 		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			source := alert.FingerprintRunID
-			if alertKind == "fallback" && (!alert.FingerprintAvoiding || alert.FingerprintOverrideUntil != "") {
-				// Pelican work IDs occupy a disjoint namespace from fingerprint run IDs.
-				source = -alert.JudgedRunID
-			}
-			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, alertKind, source)
+			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, "paused", alert.FingerprintRunID)
 		})
 	} else if pausedRunID != 0 {
 		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {

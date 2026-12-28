@@ -307,7 +307,7 @@ func (snapshot relayGroupSnapshot) resolveSelection(selection relaySelection, gr
 			return input, relayMatchRequired
 		}
 	case name != "":
-		input.CreateSeparate = binding.LocalGroupID != 0
+		input.CreateSeparate = !stableID
 	case binding.LocalGroupID != 0 || snapshot.nameConflict(group, 0):
 		return input, relayMatchRequired
 	}
