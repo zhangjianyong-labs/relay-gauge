@@ -803,6 +803,11 @@ func TestCodexRatesRestartMySQL(t *testing.T) {
 	if live.RequestRevision != 3 || live.RPM != 3 || live.TPM != "28" {
 		t.Fatal("initial overview does not match this node's completed requests")
 	}
+	var period codexPeriodResult
+	get("/api/codex/overview/period?scope=all&period=24h", true, 200, &period)
+	if period.RequestRevision != 3 {
+		t.Fatalf("all-node period has local request revision %d, want 3", period.RequestRevision)
+	}
 	// An out-of-band database change must not become a new event.
 	if _, err := db.Exec("UPDATE codex_relay_requests SET total_tokens=999 WHERE id='before'"); err != nil {
 		t.Fatal(err)

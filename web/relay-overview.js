@@ -83,7 +83,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   let overviewTimer;
   let ratesRead;
   let requestRevision;
-  let historyPending = false;
+  let livePending = false;
+  let periodPending = false;
   let overviewCountdown;
   let activeRequestRead;
   let activeRequestStream;
@@ -1132,7 +1133,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   function stopOverviewRefresh() {
-    historyPending ||= Boolean(overviewRead || periodRead);
+    livePending ||= Boolean(overviewRead);
+    periodPending ||= Boolean(periodRead);
     ratesRead?.abort();
     ratesRead = undefined;
     clearTimeout(overviewTimer);
@@ -1309,7 +1311,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       if (currentPage === "overview" && !document.hidden) {
         // Coalesce bursts and leave an in-flight snapshot alone. A later
         // completion still gets one follow-up on the next tick.
-        if (historyPending && !overviewRead && !periodRead) return refreshHome(true);
+        if (!overviewRead && !periodRead && refreshPendingHistory()) return;
         if (activeRequestRead) renderRequests(overviewRequests);
         else if (overviewRequests.records) renderRequests(overviewRequests);
         overviewCountdown = setTimeout(tick, activeRequestRefreshInterval);
@@ -1340,7 +1342,18 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const previous = requestRevision;
     requestRevision = revision;
     if (currentPage !== "overview") return;
-    if (previous !== undefined || (overviewData && revision > overviewData.request_revision)) historyPending = true;
+    const reset = revision < previous;
+    livePending ||= reset || revision > (overviewData?.request_revision ?? previous);
+    periodPending ||= reset || revision > (periodData?.request_revision ?? previous);
+  }
+
+  // A live read restarts the countdown; a period-only catch-up must leave
+  // both the timer and any open analysis alone.
+  function refreshPendingHistory() {
+    if (livePending && periodPending) refreshHome(true);
+    else if (livePending) void refreshOverview(true);
+    else if (periodPending) void refreshPeriod(true);
+    return Boolean(overviewRead);
   }
 
   function refreshHome(refresh = false) {
@@ -1351,7 +1364,6 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       periodRead?.abort();
       overviewRead = periodRead = undefined;
     }
-    historyPending = false;
     trendInRound = false;
     cacheInRound = undefined;
     const live = refreshOverview(refresh);
@@ -1365,7 +1377,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     if (currentPage !== "overview" || document.hidden || overviewRead) return;
     ratesRead?.abort();
     ratesRead = undefined;
-    const startingRevision = requestRevision;
+    livePending = false;
     clearTimeout(overviewTimer);
     clearTimeout(overviewCountdown);
     overviewTimer = undefined;
@@ -1392,13 +1404,13 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
           !validAverage(data.output_tps, "average_tps") || !validAverage(data.duration, "average_ms")) {
         throw new Error("工作台返回的实时指标无法识别。");
       }
-      if (startingRevision === undefined && requestRevision > data.request_revision) historyPending = true;
+      livePending = requestRevision > data.request_revision;
       overviewData = data;
       overviewStatus.hidden = true;
       overviewStatus.className = "relay-overview-note";
       overviewUpdated.hidden = false;
       renderMetrics();
-      if (cacheView && dialog.open && !detailOrigin?.cache) {
+      if (!livePending && cacheView && dialog.open && !detailOrigin?.cache) {
         cacheView.params.set("as_of", data.as_of);
         void readCacheDialog(cacheView, refresh);
       }
@@ -1448,6 +1460,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   async function refreshPeriod(refresh = false) {
     if (currentPage !== "overview" || document.hidden || periodRead) return;
+    periodPending = false;
     const params = new URLSearchParams({ scope: periodScope, period, granularity: periodGranularity });
     if (period === "custom") {
       if (!customFrom.value || !customTo.value || customTo.value <= customFrom.value) {
@@ -1473,6 +1486,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
             validCount(data[key].known_count) && validCount(data[key].missing_count))) {
         throw new Error("时段统计数据无法识别。");
       }
+      periodPending = requestRevision > data.request_revision;
       periodData = data;
       periodStatus.hidden = false;
       periodStatus.textContent = `时段更新 ${requestDateFormat.format(Date.parse(data.as_of))}`;
@@ -3270,7 +3284,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       detailOrigin?.read?.abort();
       currentPage = page;
       if (page === "overview") {
-        historyPending = true;
+        livePending = periodPending = true;
         if (document.hidden) return;
         refreshHome(true);
         startActiveRequestStream();
@@ -3298,8 +3312,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         void readChannelRequests(activeChannelView);
       }
       if (currentPage === "overview" && overviewTimer === undefined && !overviewRead) {
-        if (historyPending) refreshHome(true);
-        else {
+        if (!refreshPendingHistory()) {
           startOverviewCountdown();
           void refreshRates();
         }

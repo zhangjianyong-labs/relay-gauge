@@ -112,6 +112,22 @@ test("reject and history use the selected model and price errors stay visible", 
   f.ui.leave();
 });
 
+test("a price event supersedes a late initial schedule without reading history or polling", async () => {
+  const f = fixture();
+  let resolve;
+  f.response = new Promise(done => { resolve = done; });
+  const opening = f.ui.open();
+  f.response = { prices: [], schedule: { enabled: false, time: "03:00" } };
+  await f.ui.changed();
+  resolve({ prices: [], schedule: { enabled: true, time: "03:00" } });
+  await opening;
+  assert.match(f.byId("official-prices").textContent, /自动核查已关闭/);
+  assert.equal(f.timers.size, 0);
+  f.ui.leave();
+  await f.ui.changed();
+  assert.deepEqual(f.calls.map(c => c.path), ["/api/official-prices", "/api/official-prices"]);
+});
+
 test("sync and backfill progress update from node events without polling", async () => {
   const f = fixture();
   f.response = { prices: [], running: true, backfilling: true };

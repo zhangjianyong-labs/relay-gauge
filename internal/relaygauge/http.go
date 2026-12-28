@@ -107,6 +107,7 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		sessions:       make(map[string]time.Time),
 	}
 	if s != nil {
+		h.readCache.monitor = &s.workbench
 		h.verifyLogin = s.verifyWorkspaceLogin
 		h.responses = responses.NewProxy(s.authorizeCodexKey, s.responsesUpstream, safeRelayTransport)
 		h.responses.SetRecorder(s.recordCodexRequest)

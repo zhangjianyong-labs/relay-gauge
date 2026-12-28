@@ -84,19 +84,22 @@ func (h *benchmarkHandler) getCodexLive(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
 		return
 	}
-	// Capture the marker before taking the historical snapshot. A completion
-	// racing the first SSE subscription must still cause a follow-up.
-	m := &h.workspace.workbench
-	m.mu.Lock()
-	revision := m.requests
-	m.mu.Unlock()
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	if trend {
-		result, err := h.workspace.codexLiveTrend(r.Context(), now)
+		result, err := h.workspace.codexLiveTrend(r.Context(), time.Now().UTC().Truncate(time.Microsecond))
 		writeStoreResult(w, http.StatusOK, result, err)
 		return
 	}
+	revision := h.workspace.workbench.requestRevision()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	result, err := h.workspace.codexLiveSummary(r.Context(), minutes, now)
 	result.RequestRevision = revision
 	writeStoreResult(w, http.StatusOK, result, err)
+}
+
+// Read before taking either home snapshot, never after: a completion
+// racing the read must still be visible as a newer workbench event.
+func (m *workbenchMonitor) requestRevision() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.requests
 }

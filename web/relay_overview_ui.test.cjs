@@ -254,16 +254,16 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
         "/api/codex/overview/live": overviewResponse ?? liveOverview,
         "/api/codex/overview/trend": { as_of: (overviewResponse ?? liveOverview).as_of, trend: (overviewResponse ?? liveOverview).trend },
         "/api/codex/overview/latency": { as_of: liveOverview.as_of, samples: 0, average_ms: null, minutes: 5, requests: [] },
-        "/api/codex/overview/period": ((url) => {
+        "/api/codex/overview/period": (async (url) => {
           const selectedPeriod = url.searchParams.get("period");
           return {
-            period: selectedPeriod, as_of: liveOverview.as_of,
+            period: selectedPeriod, as_of: liveOverview.as_of, request_revision: 0,
             requests: { total: 0, success: 0, error: 0, disconnected: 0, interrupted: 0, running: 0 },
             input_tokens: { known_sum: "0", known_count: 0, missing_count: 0 },
             output_tokens: { known_sum: "0", known_count: 0, missing_count: 0 },
             total_tokens: { known_sum: "0", known_count: 0, missing_count: 0 },
             estimated_requests: 0, unestimated_requests: 0, estimates: [], estimate_reasons: [], trend: [], granularity: "minute",
-            ...periodStats,
+            ...await periodStats,
           };
         }),
         "/api/codex/overview/period/requests": periodRequests,
@@ -320,6 +320,8 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     intervals,
     get now() { return now; },
     finishRequest() {
+      overviewResponse = { ...(overviewResponse ?? liveOverview), request_revision: 1 };
+      periodStats = { ...periodStats, request_revision: 1 };
       controller.requestsChanged(1);
       this.runCountdown();
     },
@@ -1898,22 +1900,106 @@ test("history and period scopes are independent from the local stream", async ()
   assert.equal(page.requested.at(-1).url.searchParams.get("scope"), "current");
 });
 
+test("initial period taken before a completion catches up without replaying the current live summary", async () => {
+  const page = fixture();
+  page.setPeriod({ request_revision: 7 });
+  let resolve;
+  page.setOverview(() => new Promise(done => { resolve = done; }));
+  page.showPage("overview");
+  await settle();
+  resolve({ ...liveOverview, request_revision: 8 });
+  await settle();
+  page.controller.requestsChanged(8);
+  page.setPeriod({ request_revision: 8, requests: { total: 1, success: 1, error: 0, disconnected: 0, interrupted: 0, running: 0 } });
+  page.runCountdown();
+  await settle();
+  assert.deepEqual(page.requested.slice(2).map(r => [r.url.pathname, r.refresh]), [["/api/codex/overview/period", true]]);
+  assert.match(text(page.overview), /成功 1 · 失败 0/);
+  page.runCountdown();
+  assert.equal(page.reads, 3);
+});
+
 test("first workbench snapshot catches completions during initial history without replaying old events", async () => {
   for (const revision of [7, 8]) {
     const page = fixture();
     let resolve;
     page.setOverview(() => new Promise(done => { resolve = done; }));
+    page.setPeriod({ request_revision: 7 });
     page.showPage("overview");
     page.controller.requestsChanged(revision);
     resolve({ ...liveOverview, request_revision: 7 });
     await settle();
     page.setOverview({ ...liveOverview, request_revision: revision });
+    page.setPeriod({ request_revision: revision });
     page.runCountdown();
     await settle();
     page.controller.requestsChanged(revision);
     page.runCountdown();
     assert.equal(page.reads, revision === 7 ? 2 : 4);
   }
+});
+
+test("an event refresh with a lagging live snapshot only retries live, not the period or open trend", async () => {
+  const page = fixture();
+  page.showPage("overview");
+  await settle();
+  page.controller.requestsChanged(0);
+  await openMetricAnalysis(page, "RPM");
+  page.controller.requestsChanged(1);
+  page.setPeriod({ request_revision: 1 });
+  page.runCountdown();
+  await settle();
+  const afterEvent = page.reads;
+  page.setOverview({ ...liveOverview, rpm: 9, request_revision: 1 });
+  page.runCountdown();
+  await settle();
+  page.controller.requestsChanged(1);
+  page.runCountdown();
+  assert.deepEqual(page.requested.slice(afterEvent).map(r => [r.url.pathname, r.refresh]), [["/api/codex/overview/live", true]]);
+  assert.equal(metricCard(page.overview, "RPM").children[1].textContent, "9");
+});
+
+test("a second completion during an event read only catches up the delayed period", async () => {
+  const page = fixture();
+  page.showPage("overview");
+  await settle();
+  page.controller.requestsChanged(0);
+  let resolve;
+  page.setPeriod(new Promise(done => { resolve = done; }));
+  page.setOverview({ ...liveOverview, request_revision: 2 });
+  page.controller.requestsChanged(1);
+  page.runCountdown();
+  await settle();
+  page.controller.requestsChanged(2);
+  page.runCountdown();
+  assert.equal(page.reads, 4);
+  resolve({ request_revision: 1 });
+  await settle();
+  page.setPeriod({ request_revision: 2 });
+  page.runCountdown();
+  await settle();
+  page.controller.requestsChanged(2);
+  page.runCountdown();
+  assert.deepEqual(page.requested.slice(4).map(r => [r.url.pathname, r.refresh]), [["/api/codex/overview/period", true]]);
+});
+
+test("completion during a failed initial read retries missing live data but keeps a current period", async () => {
+  const page = fixture();
+  let fail;
+  page.controller.requestsChanged(4);
+  page.setOverview(() => new Promise((_, reject) => { fail = reject; }));
+  page.setPeriod({ request_revision: 5 });
+  page.showPage("overview");
+  await settle();
+  page.controller.requestsChanged(5);
+  fail(new Error("暂时不可用"));
+  await settle();
+  page.setOverview({ ...liveOverview, request_revision: 5 });
+  page.runCountdown();
+  await settle();
+  assert.deepEqual(page.requested.slice(2).map(r => r.url.pathname), ["/api/codex/overview/live"]);
+  page.runCountdown();
+  assert.equal(page.reads, 3);
 });
 
 test("visible overview reads each summary once per round and loads analyses only on demand", async () => {
@@ -1933,6 +2019,8 @@ test("visible overview reads each summary once per round and loads analyses only
   assert.deepEqual(paths(), round);
   page.controller.requestsChanged(1);
   page.controller.requestsChanged(2);
+  page.setOverview({ ...liveOverview, request_revision: 2 });
+  page.setPeriod({ request_revision: 2 });
   page.runCountdown();
   await settle();
   assert.deepEqual(paths(), [...round, ...round]);
