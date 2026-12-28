@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ type dailyRuntime struct {
 	mu            sync.Mutex
 	closedThrough time.Time
 	writers       map[time.Time]*dailyWriters
+	pending       map[time.Time][]string
 	builds        map[time.Time]*dailyBuild
 }
 type dailyWriters struct {
@@ -63,6 +65,35 @@ func (d *dailyRuntime) register(start time.Time) (bool, func()) {
 			close(w.done)
 		}
 	}
+}
+
+func (d *dailyRuntime) uncertain(start time.Time, id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pending == nil {
+		d.pending = make(map[time.Time][]string)
+	}
+	day := beijingDay(start)
+	d.pending[day] = append(d.pending[day], id)
+}
+
+// Called only after closing the day and draining its writers. Each point
+// read takes just the request lock and releases it before any day lock.
+// Retain the fence on timeout; a later build retries, never the upstream.
+func (d *dailyRuntime) settle(ctx context.Context, conn *sql.Conn, day time.Time) error {
+	d.mu.Lock()
+	ids := d.pending[day]
+	d.mu.Unlock()
+	for _, id := range ids {
+		var status string
+		if err := conn.QueryRowContext(ctx, "SELECT status FROM codex_relay_requests WHERE id=? FOR SHARE", id).Scan(&status); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	delete(d.pending, day)
+	d.mu.Unlock()
+	return nil
 }
 
 // No database session or lock is held while draining writers or sharing
@@ -116,8 +147,8 @@ func (d *dailyRuntime) build(ctx context.Context, day time.Time, compute func() 
 const dailyStatsDDL = `CREATE TABLE IF NOT EXISTS codex_daily_stats(
  node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
  start_day DATE NOT NULL, part INT NOT NULL, parts INT NOT NULL, requests BIGINT NOT NULL,
- station_id BIGINT NOT NULL, group_id BIGINT NOT NULL, model VARBINARY(1024) NOT NULL,
- protocol VARBINARY(64) NOT NULL, currency VARBINARY(64) NOT NULL, data MEDIUMBLOB NOT NULL,
+ station_id BIGINT NOT NULL, group_id BIGINT NOT NULL, model BLOB NOT NULL,
+ protocol VARBINARY(64) NOT NULL, currency VARBINARY(64) NOT NULL, data MEDIUMBLOB NOT NULL, data_crc INT UNSIGNED NOT NULL DEFAULT 0,
  PRIMARY KEY(node_id,start_day,part), KEY by_date(start_day,node_id)
 ) ENGINE=InnoDB`
 
@@ -141,6 +172,9 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 		if err := s.target.checkConnection(ctx, conn); err != nil {
 			return err
 		}
+	}
+	if err := s.daily.settle(ctx, conn, day); err != nil {
+		return err
 	}
 	id, date := s.nodeID, dayName(day)
 	// Commit the incomplete marker separately. Crashes or failed publications
@@ -174,7 +208,7 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 	// from a partial restore that lost all parts.
 	var values [][]any
 	if len(parts) == 0 {
-		values = append(values, []any{id, date, 0, 1, 0, 0, 0, "", "", "", ""})
+		values = append(values, []any{id, date, 0, 1, 0, 0, 0, "", "", "", "", 0})
 	}
 	for i := range parts {
 		p := &parts[i]
@@ -182,7 +216,7 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 		if err != nil {
 			return err
 		}
-		values = append(values, []any{id, date, i, len(parts), p.Stats.Total, p.Station, p.Group, p.Model, p.Protocol, p.Currency, raw})
+		values = append(values, []any{id, date, i, len(parts), p.Stats.Total, p.Station, p.Group, p.Model, p.Protocol, p.Currency, raw, crc32.ChecksumIEEE(raw)})
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -206,12 +240,12 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 	}
 	for len(values) > 0 {
 		n := min(len(values), 100)
-		args := make([]any, 0, n*11)
+		args := make([]any, 0, n*12)
 		for _, v := range values[:n] {
 			args = append(args, v...)
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO codex_daily_stats(node_id,start_day,part,parts,requests,station_id,group_id,model,protocol,currency,data) VALUES `+
-			strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?,?,?,?),", n), ","), args...)
+		_, err = tx.ExecContext(ctx, `INSERT INTO codex_daily_stats(node_id,start_day,part,parts,requests,station_id,group_id,model,protocol,currency,data,data_crc) VALUES `+
+			strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?,?,?,?,?),", n), ","), args...)
 		if err != nil {
 			return err
 		}

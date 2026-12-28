@@ -108,6 +108,7 @@ type runView struct {
 	Status            string          `json:"status"`
 	Error             *string         `json:"error"`
 	Judgment          *string         `json:"judgment"`
+	JudgmentRevision  int64           `json:"judgment_revision"`
 	Metrics           *openai.Metrics `json:"metrics,omitempty"`
 	PelicanReasons    []string        `json:"pelican_reasons,omitempty"`
 	UpstreamRequestID string          `json:"-"`
@@ -387,15 +388,21 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 func (s *store) initialize(ctx context.Context) error {
 	// Old ranking triggers keep queueing even without a worker. The application
 	// can see source columns but does not have (or need) TRIGGER privileges.
-	var marked bool
+	var marked, obsoleteDaily bool
 	if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns
  WHERE table_schema=DATABASE() AND column_name='ranking_changed' AND table_name IN
  ('codex_relay_requests','codex_relay_request_stations','codex_relay_request_details',
- 'codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates'))`).Scan(&marked); err != nil {
+ 'codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates')), EXISTS(
+ SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats'
+ GROUP BY table_name HAVING SUM(column_name='model' AND data_type='blob')<>1
+ OR SUM(column_name='data_crc' AND data_type='int' AND column_type LIKE '%unsigned')<>1)`).Scan(&marked, &obsoleteDaily); err != nil {
 		return err
 	}
 	if marked {
 		return errors.New("请先停写、备份并按部署文档退役旧排名触发器和标记列。")
+	}
+	if obsoleteDaily {
+		return errors.New("请先停写、备份并按部署文档升级日统计表。")
 	}
 
 	if err := s.initCodexQuality(ctx); err != nil {
@@ -408,6 +415,9 @@ func (s *store) initialize(ctx context.Context) error {
  kind VARCHAR(16) CHARACTER SET ascii NOT NULL, record_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
  marked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY(kind,record_id)
  ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS independent_cutover_epoch (
+			id TINYINT PRIMARY KEY, epoch CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS independent_node_cutover (
 			id TINYINT PRIMARY KEY, database_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
 		) ENGINE=InnoDB`,
@@ -978,6 +988,9 @@ func (s *store) initialize(ctx context.Context) error {
 			judgment ENUM('pass', 'fail') NULL,
 			timed_out TINYINT(1) NOT NULL DEFAULT 0
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS run_judgment_revisions (
+			run_id BIGINT NOT NULL PRIMARY KEY, revision BIGINT NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS run_generation_metrics (
 			run_id BIGINT NOT NULL PRIMARY KEY, started_at_ms BIGINT NOT NULL, last_output_at_ms BIGINT NULL, first_text_ms BIGINT NULL, duration_ms BIGINT NULL, character_count BIGINT NOT NULL, output_tokens BIGINT NULL, failure_kind VARCHAR(32) NOT NULL
 		) ENGINE=InnoDB`,
@@ -1224,15 +1237,15 @@ func (s *store) loadWorkbenchConfig(ctx context.Context, db workbenchReader, sta
 func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id int64) error {
 	query := `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
 			run_groups.group_name, run_groups.multiplier, runs.model, runs.created_at,
-			CASE WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
-			ELSE runs.status END, runs.error, run_detection.judgment, COALESCE(triggers.reasons,demand.reasons,IF(tr.reason IS NULL,NULL,JSON_ARRAY(tr.reason))),
+			CASE WHEN runs.status = 'error' AND d.timed_out = 1 THEN 'timeout'
+			ELSE runs.status END, runs.error, d.judgment, ` + judgmentRevisionSQL + `, COALESCE(triggers.reasons,demand.reasons,IF(tr.reason IS NULL,NULL,JSON_ARRAY(tr.reason))),
 			m.started_at_ms, m.last_output_at_ms, m.first_text_ms, m.duration_ms,
 			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json, ep.snapshot, COALESCE(ep.proxy_node_id,'')
 			FROM runs JOIN run_groups ON runs.id = run_groups.run_id
 			LEFT JOIN notification_trigger_sets triggers ON triggers.run_id=runs.id
 			LEFT JOIN notification_triggers tr ON tr.run_id=runs.id
 			LEFT JOIN pelican_demand_details demand ON demand.run_id = runs.id
-			LEFT JOIN run_detection ON run_detection.run_id = runs.id
+			LEFT JOIN run_detection d ON d.run_id = runs.id` + judgmentRevisionJoin + `
 			LEFT JOIN run_generation_metrics m ON m.run_id = runs.id
             LEFT JOIN run_generation_usage ru ON ru.run_id = runs.id
             LEFT JOIN run_generation_upstream_ids upstream ON upstream.run_id = runs.id
@@ -1262,7 +1275,7 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 		var endpointJSON []byte
 		var priceJSON sql.NullString
 		if err := runs.Scan(&item.ID, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.Multiplier,
-			&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &reasons,
+			&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &item.JudgmentRevision, &reasons,
 			&started, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS,
 			&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON, &endpointJSON, &item.ProxyNodeID); err != nil {
 			return err

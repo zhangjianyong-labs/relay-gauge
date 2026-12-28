@@ -1,12 +1,14 @@
 package relaygauge
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -178,7 +180,7 @@ func TestGroupRankingsDailyMixedMySQL(t *testing.T) {
 				t.Fatal("wrong node in drill-down")
 			}
 		}
-		if err := verifyRankings(t.Context(), db); err != nil {
+		if err := compareRankingWindows(t.Context(), db, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -294,5 +296,245 @@ func TestGroupRankingsDailySkipCompleteMySQL(t *testing.T) {
 	}
 	if err := s.catchUpDays(t.Context()); err != nil {
 		t.Fatal("empty day was retried", err)
+	}
+}
+
+func TestGroupRankingsDailyCacheEnrichmentMySQL(t *testing.T) {
+	t.Run("published", func(t *testing.T) { dailyCacheEnrichment(t, false) })
+	t.Run("publishing", func(t *testing.T) { dailyCacheEnrichment(t, true) })
+}
+
+func dailyCacheEnrichment(t *testing.T, during bool) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "seed", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	input, zero := int64(1000), int64(0)
+	c, err := a.currentConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := responses.RequestRecord{ID: "unenriched", StartedAt: day, FinishedAt: day.Add(time.Second), Status: "success", GroupID: group, Model: "gpt-5", InputTokens: &input, OutputTokens: &zero, CachedTokens: &zero}
+	r.CostSnapshot.StationID = 1
+	c.captureRequestPrice(&r.CostSnapshot, r.Model, group)
+	if err := a.recordCodexRequest(r); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		for _, fast := range []bool{false, true} {
+			page, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, fast)
+			if err != nil || len(page.Groups) != 1 {
+				t.Fatal("expected one group", err)
+			}
+			g := page.Groups[0]
+			if g.Total != 1 || g.EstimatedCount != want || want == 1 && (g.Multiplier == nil || math.Abs(*g.Multiplier-25./7) > 1e-10) {
+				t.Fatalf("summary=%v total=%d priced=%d want=%d", fast, g.Total, g.EstimatedCount, want)
+			}
+		}
+	}
+	if err := a.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	rates := seedPrices()
+	rate := rates["gpt-5"]
+	rate.Cached = "0.125"
+	observe := func() {
+		t.Helper()
+		current, err := b.currentConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rates["gpt-5"] = rate
+		if err := b.observePrices(current, rates, priceTime(time.Now())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if during {
+		if err := duringDailySnapshot(t, db, a, day, observe); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		observe()
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if err := a.rebuildDay(t.Context(), day, true); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	rate.Input = "2"
+	observe()
+	current, err := b.currentConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.changePrice("confirm", "gpt-5", current.prices["gpt-5"].CandidateID); err != nil {
+		t.Fatal(err)
+	}
+	// The old seed history itself had no cache rate.
+	check(0)
+}
+
+// A completed day can be "today" again if the clock moved back while stopped.
+func TestGroupRankingsDailyRestartClockMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	target := enrollTestDatabase(t, db, key)
+	open := func() *store {
+		s, err := startTestStoreOnNode(t, db, target, key, "clock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	now := time.Now().UTC()
+	if err := s.computeDay(t.Context(), beijingDay(now), true); err != nil {
+		s.close()
+		t.Fatal(err)
+	}
+	s.close()
+	s = open()
+	defer s.close()
+	if err := s.recordCodexRequest(responses.RequestRecord{ID: "after-restart", StartedAt: now, FinishedAt: now, Status: "error"}); err != nil {
+		t.Fatal(err)
+	}
+	var invalid bool
+	if err := db.QueryRow("SELECT NOT complete AND revision>published_revision FROM codex_daily_state").Scan(&invalid); err != nil || !invalid {
+		t.Fatal("clock rollback reused a completed day", err)
+	}
+}
+
+func TestGroupRankingsDailyLongModelMySQL(t *testing.T) {
+	a, _, db := testNodePair(t)
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	prefix := strings.Repeat("模", 21844)
+	for i, model := range []string{strings.Repeat("x", 1025), prefix + "型", prefix + "名"} {
+		if err := a.recordCodexRequest(responses.RequestRecord{ID: strconv.Itoa(i), StartedAt: day, FinishedAt: day, GroupID: []int64{0, 1, 1}[i], Model: model, Status: "error"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.rebuildDay(t.Context(), day, true); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	p, err := readDailyStats(t.Context(), tx, dailyRange{node: a.nodeID, model: prefix + "名"})
+	if err != nil || len(p) != 1 || p[0].Model != prefix+"名" || p[0].Stats.Failed != 1 {
+		t.Fatal("long model not matched exactly", err)
+	}
+}
+
+func TestGroupRankingsDailyWideTotalsMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "wide", "gpt-5")
+	day := beijingDay(time.Now()).Add(-72 * time.Hour)
+	for i, n := range []int64{math.MaxInt64, 1, math.MaxInt64, 1} {
+		s := []*store{a, a, b, b}[i]
+		at := day.AddDate(0, 0, i/2)
+		hits := int64(0)
+		if i >= 2 {
+			hits = n
+		}
+		r := responses.RequestRecord{ID: strconv.Itoa(i), StartedAt: at, FinishedAt: at.Add(time.Second), GroupID: group, Model: "gpt-5", Status: "success", InputTokens: &n, OutputTokens: &n, CachedTokens: &hits}
+		r.CostSnapshot = responses.CostSnapshot{StationID: 1, Currency: "USD", InputPricePerMillion: "1", OutputPricePerMillion: "1", CachedPrice: "0.1"}
+		if err := s.recordCodexRequest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range []*store{a, b} {
+		if err := s.catchUpDays(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fast := range []bool{true, false} {
+		page, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, fast)
+		if err != nil || len(page.Groups) != 1 {
+			t.Fatal("expected one group", err)
+		}
+		g := page.Groups[0]
+		if g.CacheRate == nil || *g.CacheRate != .5 || g.OutputTPS == nil || *g.OutputTPS != 1<<62 || g.EstimatedCount != 4 || g.RankingCacheRate == nil || *g.RankingCacheRate != .5 {
+			t.Fatalf("wrong merged speed or cache rate, summary=%v", fast)
+		}
+	}
+	// MySQL JSON extraction must not round a channel sum beyond uint64.
+	if _, err := db.Exec("UPDATE codex_relay_requests SET input_tokens=? WHERE node_id=?", int64(math.MaxInt64), a.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,started_at,status,input_tokens,cached_tokens,input_status,cached_status,station_id,protocol,currency) SELECT 'extra',node_id,group_id,group_name,model,started_at,status,3,0,input_status,cached_status,station_id,protocol,currency FROM codex_relay_requests WHERE id='0'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.rebuildDay(t.Context(), day, true); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	parts, err := readPublished(t.Context(), tx, dailyRange{today: beijingDay(time.Now()), node: a.nodeID, view: dailyChannel})
+	if err != nil || len(parts) != 1 || parts[0].Stats.Input.String() != "18446744073709551617" {
+		t.Fatal("wide channel projection lost precision", err)
+	}
+}
+
+// Varying token counts alone must not cause one pricing result per request.
+func TestGroupRankingsDailyPriceCardinalityMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	s, meter := meteredRequestStore(t, db)
+	group := saveCodexFixtureGroup(t, s, "tier", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,started_at,status,input_tokens,output_tokens,cached_tokens,
+ currency,standard_amount,input_price_per_million,output_price_per_million,long_context,long_context_threshold,long_context_input_multiplier,long_context_output_multiplier,basis)
+ WITH RECURSIVE nums AS (SELECT 1 i UNION ALL SELECT i+1 FROM nums WHERE i<1000)
+ SELECT CONCAT('varied-',i),?,?,'g','gpt-5',?,'success',i,i,0,
+ 'USD',IF(i>499,0,i*IF(i>250,5,3)*0.000001),1,2,TRUE,250,2,1.5,JSON_OBJECT('version',2,'cached_price','0.1','long_cached_price','0.3') FROM nums`, s.nodeID, group, day); err != nil {
+		t.Fatal(err)
+	}
+	// A historical rational amount must follow the exact non-decimal path.
+	if _, err := db.Exec("UPDATE codex_relay_requests SET standard_amount='3/1000000' WHERE id='varied-1'"); err != nil {
+		t.Fatal(err)
+	}
+	// A trailing newline must not turn an invalid amount into a valid one.
+	if _, err := db.Exec("UPDATE codex_relay_requests SET standard_amount=CONCAT('0.0025',CHAR(10)) WHERE id='varied-500'"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, false)
+	if err != nil || len(old.Groups) != 1 || old.Groups[0].EstimatedCount != 499 {
+		t.Fatal("wrong reference", err)
+	}
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), page: &HistoryPage{Page: 1, PageSize: 10}}}
+	for _, published := range []bool{false, true} {
+		if published {
+			if err := s.rebuildDay(t.Context(), day, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		meter.Drain()
+		got, err := queryGroupRankings(t.Context(), s.db, time.Time{}, "", false, true)
+		if err != nil || !sameRankings(old, got) {
+			t.Fatal("tier calculation changed", published, err)
+		}
+		checkSize := func(paged bool) {
+			t.Helper()
+			if n := meter.Drain().Total.Received; n > 32000 {
+				t.Fatalf("1000 distinct token amounts in two tiers returned %d bytes, published=%v paged=%v", n, published, paged)
+			}
+		}
+		checkSize(false)
+		page, err := queryRankings(t.Context(), s.db, filter, true)
+		if err != nil || len(page.Groups) != 1 || page.Groups[0].EstimatedCount != 499 {
+			t.Fatal("paged tier calculation changed", published, err)
+		}
+		checkSize(true)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
 	}
 }

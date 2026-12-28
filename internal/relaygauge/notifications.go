@@ -90,15 +90,18 @@ func (s *store) notifications(before, after int64) (notificationPage, error) {
 const workOrder = `CONVERT_TZ(LEFT(work.created,19),RIGHT(work.created,6),'+00:00') DESC,
         RPAD(SUBSTRING(work.created,21,CHAR_LENGTH(work.created)-26),9,'0') DESC,work.id DESC`
 const successfulWorks = `(SELECT id,station_id,model,REPLACE(created_at,'Z','+00:00') AS created FROM runs WHERE status='success'
-    ) work JOIN run_groups grp ON grp.run_id=work.id`
+    ) work JOIN run_groups grp ON grp.run_id=work.id
+    LEFT JOIN ` + qualityGroups + ` q ON q.station_id=work.station_id AND q.id=grp.group_id`
 
 const latestWorks = `SELECT work.id,ROW_NUMBER() OVER (
-    PARTITION BY work.station_id,grp.group_id,BINARY work.model ORDER BY ` + workOrder + `
+    PARTITION BY work.station_id,q.group_key,IF(q.group_key IS NULL,grp.group_id,NULL),BINARY work.model ORDER BY ` + workOrder + `
     ) AS position_in_group FROM ` + successfulWorks
 
 // Single-work rechecks use the same total order without ranking every group.
 const latestPendingRun = `d.judgment IS NULL AND r.id=(SELECT work.id FROM ` + successfulWorks + `
-    WHERE work.station_id=r.station_id AND grp.group_id=g.group_id AND BINARY work.model=BINARY r.model
+    WHERE work.station_id=r.station_id AND BINARY work.model=BINARY r.model
+    AND (grp.group_id=g.group_id OR q.group_key=(SELECT origin.group_key FROM ` + qualityGroups + ` origin
+        WHERE origin.station_id=r.station_id AND origin.id=g.group_id))
     ORDER BY ` + workOrder + ` LIMIT 1)`
 
 const pendingWork = `n.outcome='success' AND latest.position_in_group=1 AND d.judgment IS NULL`
@@ -142,12 +145,12 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			n.read_at IS NOT NULL OR (n.outcome='success' AND d.judgment IS NOT NULL),
 			n.source_id,n.outcome,COALESCE(f.station_id,r.station_id),COALESCE(f.station_name,r.station_name,''),
 			COALESCE(f.group_id,g.group_id),COALESCE(f.group_name,g.group_name,''),
-			COALESCE(g.multiplier,0),COALESCE(f.model,r.model),COALESCE(r.created_at,''),d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
+			COALESCE(g.multiplier,0),COALESCE(f.model,r.model),COALESCE(r.created_at,''),d.judgment,`+judgmentRevisionSQL+`,m.duration_ms,COALESCE(m.failure_kind, ''),
 			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons,COALESCE(grant_source.judged_run_id,0),COALESCE(grant_source.fingerprint_run_id,0)
 			FROM workspace_notifications n LEFT JOIN model_fingerprint_notifications f ON f.notification_id=n.id
  LEFT JOIN codex_quality_grant_evidence grant_source ON n.kind='fingerprint_grant_expired' AND grant_source.expiry_key=n.source_id
 			LEFT JOIN runs r ON f.notification_id IS NULL AND r.id=n.source_id
-			LEFT JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
+			LEFT JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id`+judgmentRevisionJoin+`
 			LEFT JOIN (`+latestWorks+`) latest ON latest.id=r.id
 			LEFT JOIN run_request_details details ON details.run_id=r.id
 			LEFT JOIN notification_triggers tr ON tr.run_id=r.id
@@ -169,7 +172,7 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			var automatic bool
 			r := &item.Run
 			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &item.Result,
-				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &item.Duration, &failure,
+				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &r.JudgmentRevision, &item.Duration, &failure,
 				&item.Pending, &automatic, &trigger, &reasons, &item.JudgedRunID, &item.OriginRunID); err != nil {
 				return err
 			}

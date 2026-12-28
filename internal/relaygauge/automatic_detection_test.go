@@ -252,17 +252,20 @@ func TestAutomaticDetectionLocalReview(t *testing.T) {
 	task := fingerprintTask{StationID: 1, GroupID: 2, Model: "gpt-5", cycle: 1}
 	task.evidenceIdentity = c.fingerprintIdentity(task.target(), "")
 	var mismatch fingerprintDecision
+	mismatch.EffectiveRunID = 41
 	mismatch.Verdict, mismatch.Mismatches, mismatch.SinceMS = "mismatch", 1, time.Now().UnixMilli()
 	c.fpProgress = map[detectionTarget]fingerprintProgress{task.target(): {fingerprintEvidence: mismatch.fingerprintEvidence}}
 	s.config.current.Store(c)
-	s.observeFingerprintDecision(task, mismatch)
+	w := fingerprintWrite{runID: 41, target: task.target(), cycle: task.cycle, identity: task.evidenceIdentity, at: time.Now(), decision: mismatch}
+	s.observeFingerprintDecision(w)
 	var local fingerprintProgress
 	s.localFingerprintProgress(task.target(), &local)
 	due := local.NextMS
 	if due == 0 || !s.localMigrationBusy() {
 		t.Fatal("suspected mismatch must schedule a review that blocks migration")
 	}
-	s.observeFingerprintDecision(task, fingerprintDecision{Verdict: "uncertain"})
+	w.decision = fingerprintDecision{Verdict: "uncertain"}
+	s.observeFingerprintDecision(w)
 	local.NextMS = 0
 	s.localFingerprintProgress(task.target(), &local)
 	if local.NextMS != due {
@@ -276,7 +279,8 @@ func TestAutomaticDetectionLocalReview(t *testing.T) {
 	if peer.NextMS != 0 {
 		t.Fatal("shared history advertised another node's pending review")
 	}
-	s.observeFingerprintDecision(task, fingerprintDecision{Verdict: "match"})
+	w.decision = fingerprintDecision{Verdict: "match"}
+	s.observeFingerprintDecision(w)
 	s.localFingerprintProgress(task.target(), &local)
 	if local.NextMS != 0 {
 		t.Fatal("conclusive match did not cancel pending review")

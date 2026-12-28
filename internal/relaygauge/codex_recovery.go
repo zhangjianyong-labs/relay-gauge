@@ -16,6 +16,14 @@ const localRunning = "r.status IN ('active','running') AND r.finished_at IS NULL
 // Only during startup, on the verified initialization session. No request
 // can be admitted under this identity until recovery commits.
 func (s *store) recoverCodexRequests(ctx context.Context) error {
+	// A restarted clock can fall back into an already published day.
+	var closed sql.NullTime
+	if err := s.conn.QueryRowContext(ctx, "SELECT MAX(start_day) FROM codex_daily_state WHERE node_id=? AND complete FOR SHARE", s.nodeID).Scan(&closed); err != nil {
+		return err
+	}
+	if closed.Valid {
+		s.daily.closedThrough = closed.Time.UTC().Add(-beijingOffset)
+	}
 	for {
 		count, err := s.recoverCodexBatch(ctx, s.conn)
 		if err != nil {

@@ -511,12 +511,14 @@ func TestGroupRankingsMySQL(t *testing.T) {
 			exec("INSERT INTO run_groups (run_id, group_id, group_name) VALUES (?, ?, 'fixture')", id, groupID)
 			return id
 		}
+		versions := make(map[int64]int64)
 		judge := func(id int64, judgment string) {
 			t.Helper()
-			request := newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", id), fmt.Sprintf(`{"judgment":%q}`, judgment))
+			request := newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", id), fmt.Sprintf(`{"judgment":%q,"judgment_revision":%d}`, judgment, versions[id]))
 			if response := callWeb(handler, request, session); response.Code != http.StatusOK {
 				t.Fatalf("judge work: %d %s", response.Code, response.Body)
 			}
+			versions[id]++
 		}
 		oldGPT := work(alphaStation, alpha, gpt, "2026-01-01T10:00:00+09:00")
 		judge(oldGPT, "fail")

@@ -89,7 +89,7 @@ func TestGroupRankingsBackfillLockOrderMySQL(t *testing.T) {
 		t.Fatalf("correct prices=%d want 201: %v", n, err)
 	}
 
-	if err := verifyRankings(t.Context(), db); err != nil {
+	if err := compareRankingWindows(t.Context(), db, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -177,7 +177,7 @@ func TestGroupRankingsBackfillLateCostMySQL(t *testing.T) {
 		t.Fatalf("retry failed to preserve late zero price: %v", err)
 	}
 
-	if err := verifyRankings(t.Context(), db); err != nil {
+	if err := compareRankingWindows(t.Context(), db, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -210,6 +210,30 @@ func TestGroupRankingsConcurrentBackfillMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	rebuildErr := duringDailySnapshot(t, db, a, day, func() {
+		if n, err := b.runPriceBatch(b.backfillPrices); err != nil || n != 1 {
+			t.Fatalf("peer backfilled %d: %v", n, err)
+		}
+	})
+	var pending bool
+	if err := db.QueryRow("SELECT COUNT(*)=1 AND MAX(node_id)=? AND MAX(start_day)=? AND MAX(revision)=1 AND NOT MAX(complete) FROM codex_daily_state", a.nodeID, date).Scan(&pending); err != nil || !pending || rebuildErr == nil {
+		t.Fatalf("lost peer invalidation: query=%v rebuild=%v", err, rebuildErr)
+	}
+	for range 2 {
+		var ranked groupRankings
+		historyReader(t, a)("/api/group-rankings?period=all&page_size=5", true, 200, &ranked)
+		if len(ranked.Groups) != 1 || ranked.Groups[0].EstimatedCount != 1 {
+			t.Fatal("lost or duplicated backfilled sample")
+		}
+		if err := a.rebuildDay(t.Context(), day, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Hold the first detail read after the revision read pins the RR snapshot.
+func duringDailySnapshot(t *testing.T, db *sql.DB, a *store, day time.Time, mutate func()) error {
+	t.Helper()
 	admin := rankingTestAdmin(t, db)
 	defer admin.Close()
 	blocker, err := admin.Conn(t.Context())
@@ -237,25 +261,10 @@ func TestGroupRankingsConcurrentBackfillMySQL(t *testing.T) {
 			t.Fatal("aggregation did not reach snapshot read")
 		}
 	}
-	if n, err := b.runPriceBatch(b.backfillPrices); err != nil || n != 1 {
-		t.Fatalf("peer backfilled %d: %v", n, err)
-	}
+	mutate()
 	if _, err = blocker.ExecContext(t.Context(), "UNLOCK TABLES"); err != nil {
 		t.Fatal(err)
 	}
 	wg.Wait()
-	var pending bool
-	if err := db.QueryRow("SELECT COUNT(*)=1 AND MAX(node_id)=? AND MAX(start_day)=? AND MAX(revision)=1 AND NOT MAX(complete) FROM codex_daily_state", a.nodeID, date).Scan(&pending); err != nil || !pending || rebuildErr == nil {
-		t.Fatalf("lost peer invalidation: query=%v rebuild=%v", err, rebuildErr)
-	}
-	for range 2 {
-		var ranked groupRankings
-		historyReader(t, a)("/api/group-rankings?period=all&page_size=5", true, 200, &ranked)
-		if len(ranked.Groups) != 1 || ranked.Groups[0].EstimatedCount != 1 {
-			t.Fatal("lost or duplicated backfilled sample")
-		}
-		if err := a.rebuildDay(t.Context(), day, true); err != nil {
-			t.Fatal(err)
-		}
-	}
+	return rebuildErr
 }

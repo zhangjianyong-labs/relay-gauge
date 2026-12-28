@@ -53,10 +53,10 @@ func (p *dailyRow) setAmount(special, amount sql.NullString) {
 	}
 }
 
-const dailyOwner = "COALESCE(r.node_id,owner.node_id,'')"
+const dailyOwner = codexOwnerSQL
 const dailyDate = "DATE(r.started_at + INTERVAL 8 HOUR)"
 const dailyProtocol = "COALESCE(NULLIF(IF(r.node_id IS NULL,d.protocol,r.protocol),''),'responses')"
-const dailyOwnerJoin = " LEFT JOIN codex_relay_request_nodes owner ON r.node_id IS NULL AND owner.request_id=r.id "
+const dailyOwnerJoin = codexOwnerJoin
 const dailyDimensions = "start_day,owner_id,station,grp,model_key,protocol_key,unit"
 
 func (q dailyRange) details(mixed bool) (string, []any) {
@@ -165,26 +165,24 @@ func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) (
 	if q.pricing && len(parts) > 0 {
 		// Exceptional amount strings may split one key. Add its pricing once.
 		costs := make(map[dailyKey]*rankingPricing)
-		var models []string
 		for i := range parts {
 			p := &parts[i]
 			if p.Group != 0 && p.Currency == "USD" && p.Stats.Success > 0 {
 				costs[p.dailyKey] = &p.Stats.Pricing
-				models = append(models, priceModel(p.Model))
 			}
 		}
-		if len(models) == 0 {
+		if len(costs) == 0 {
 			return parts, nil
 		}
 		joins := historyJoins + dailyOwnerJoin + " LEFT JOIN codex_cache_estimates cache ON cache.request_id=r.id LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id" + codexCacheUsageJoin
-		err = readPricing(ctx, tx, joins, where, args, models, func(k dailyKey) *rankingPricing { return costs[k] })
+		err = readPricing(ctx, tx, joins, where, args, true, func(k dailyKey) *rankingPricing { return costs[k] })
 	}
 	return parts, err
 }
 
 // Empty days also have one part. Check integrity before applying dimension
 // filters, so a partial restore cannot hide a node-day's missing requests.
-const intactDay = "MIN(p.parts)=COUNT(*) AND MAX(p.parts)=COUNT(*) AND MIN(p.part)=0 AND MAX(p.part)=COUNT(*)-1"
+const intactDay = "MIN(p.parts)=COUNT(*) AND MAX(p.parts)=COUNT(*) AND MIN(p.part)=0 AND MAX(p.part)=COUNT(*)-1 AND MIN(p.data_crc=CRC32(p.data))=1"
 
 // Pin the same day boundary for both queries, even across midnight.
 func (q dailyRange) wholeDays() (first, end time.Time) {
@@ -277,12 +275,73 @@ func (v dailyView) decode(raw []byte, p *dailyRow) bool {
 // The caller owns a single repeatable-read snapshot. Data and completion
 // markers are published together; invalid or missing days use details only.
 func readDailyStats(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, error) {
+	parts, err := dailySources(ctx, tx, q)
+	if err != nil || !q.pricing {
+		return parts, err
+	}
+	var models []string
+	for i := range parts {
+		if len(parts[i].Stats.Pricing.Deferred) > 0 {
+			models = append(models, priceModel(parts[i].Model))
+		}
+	}
+	if len(models) == 0 {
+		return parts, nil
+	}
+	if len(models) > 4096 {
+		models = nil
+	}
+	prices, err := estimatePrices(ctx, tx, models...)
+	if err != nil {
+		return nil, err
+	}
+	for i := range parts {
+		p := &parts[i].Stats.Pricing
+		for j := range p.Deferred {
+			t := &p.Deferred[j]
+			rate := prices[[2]string{priceModel(parts[i].Model), t.Version}]
+			if !samePrice(&t.BaseInput, rate.Input) || !samePrice(&t.BaseOutput, rate.Output) {
+				continue
+			}
+			price := rate.Cached
+			if t.Long {
+				price = rate.LongCached
+			}
+			v, ok := new(big.Rat).SetString(price)
+			if !ok || v.Sign() < 0 {
+				continue
+			}
+			p.Count += t.Count
+			p.Input.Add(&p.Input, &t.Input)
+			p.Hits.Add(&p.Hits, &t.Hits)
+			p.FullInput.Add(&p.FullInput, &t.FullInput)
+			p.Output.Add(&p.Output, &t.Output)
+			p.CachedInput.Add(&p.CachedInput, v.Mul(v, new(big.Rat).SetInt(&t.Input)))
+		}
+		p.Deferred = nil
+	}
+	return parts, nil
+}
+
+func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, error) {
 	if q.today.IsZero() {
 		q.today = beijingDay(time.Now())
 	}
 	if !q.hasWholeDays() {
 		return aggregateDaily(ctx, tx, q, false)
 	}
+	saved, err := readPublished(ctx, tx, q)
+	if err == errRankingPending {
+		return aggregateDaily(ctx, tx, q, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	live, err := aggregateDaily(ctx, tx, q, true)
+	return append(saved, live...), err
+}
+
+func readPublished(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, error) {
 	valid, args := q.validDays()
 	want := "p.requests>0"
 	var filters []any
@@ -314,13 +373,41 @@ func readDailyStats(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, 
 			if err := rows.Close(); err != nil {
 				return nil, err
 			}
-			return aggregateDaily(ctx, tx, q, false)
+			return nil, errRankingPending
 		}
 		saved = append(saved, p)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	live, err := aggregateDaily(ctx, tx, q, true)
-	return append(saved, live...), err
+	return saved, nil
 }
+
+// Validate each ordinary decimal amount at its own tier before summing.
+// With these bounds, the products fit DECIMAL(65,30) after the 1e-6
+// conversion (12+8+6 fractional digits). Exclude verified mismatches here;
+// NULL keeps exceptional representations for the original exact Go check.
+// ICU $ also matches before a final newline. Require a final ASCII digit.
+// MAX tokens only select the shared unit prices, never the batch tier.
+const dailyPricingSQL = `, tiers AS (
+ SELECT prices.*,long_context AND input_tokens>threshold_tokens AS extended
+ FROM prices WHERE input_tokens>=0 AND output_tokens>=0 AND cached_tokens BETWEEN 0 AND input_tokens
+ AND input_price_per_million>=0 AND output_price_per_million>=0
+ AND (NOT long_context OR threshold_tokens>0)
+), checked AS (
+ SELECT tiers.*,CASE WHEN input_price_per_million<1e12 AND output_price_per_million<1e12
+ AND (NOT extended OR (long_input<>'' AND long_output<>'' AND long_input+0 BETWEEN 0 AND 1000000 AND long_output+0 BETWEEN 0 AND 1000000))
+ AND ASCII(RIGHT(standard_cost,1)) BETWEEN 48 AND 57
+ AND CONVERT(standard_cost USING utf8mb4) REGEXP '^[0-9]{1,34}([.][0-9]{1,30})?$'
+ THEN CAST(standard_cost AS DECIMAL(65,30))>0 AND CAST(standard_cost AS DECIMAL(65,30))=
+ (input_tokens*input_price_per_million*IF(extended,CAST(long_input AS DECIMAL(18,8)),1)
+ +output_tokens*output_price_per_million*IF(extended,CAST(long_output AS DECIMAL(18,8)),1))*0.000001
+ ELSE NULL END AS verified
+ FROM tiers
+)
+ SELECT start_day,owner_id,station,protocol_key,verified IS TRUE,SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),
+ group_id,MAX(standard_cost),MAX(input_tokens),MAX(output_tokens),MAX(cached_tokens),model_key,version_key,
+ input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
+ FROM checked WHERE verified IS NOT FALSE GROUP BY start_day,owner_id,station,protocol_key,group_id,model_key,version_key,
+ input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,
+ extended,input_tokens=0,verified,IF(verified,NULL,id)`

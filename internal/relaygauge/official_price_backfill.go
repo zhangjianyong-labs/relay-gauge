@@ -60,13 +60,13 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	// LIMIT materializes the candidates. Lock request first, then recheck
 	// eligibility and use only the current values from the locking read.
 	rows, err := tx.QueryContext(ctx, `SELECT /*+ NO_BNL() NO_BKA() */ STRAIGHT_JOIN
- candidate.id, COALESCE(r.node_id,owner.node_id,''),COALESCE(DATE_FORMAT(r.started_at + INTERVAL 8 HOUR,'%Y-%m-%d'),''), COALESCE(p.model,''), COALESCE(IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),0), COALESCE(IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),0),
+ candidate.id, `+codexOwnerSQL+`,COALESCE(DATE_FORMAT(r.started_at + INTERVAL 8 HOUR,'%Y-%m-%d'),''), COALESCE(p.model,''), COALESCE(IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),0), COALESCE(IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),0),
  r.node_id IS NOT NULL,fees.request_id IS NOT NULL,IF(r.node_id IS NULL,fees.group_multiplier,r.group_multiplier),
  IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status),'')
  FROM (SELECT r.id FROM `+backfillSources+` WHERE `+backfillEligibility+`
  ORDER BY r.id LIMIT 200) candidate
  LEFT JOIN (`+backfillSources+`) ON r.id=candidate.id AND `+backfillEligibility+`
- LEFT JOIN codex_relay_request_nodes owner ON r.node_id IS NULL AND owner.request_id=r.id
+ `+codexOwnerJoin+`
  ORDER BY candidate.id FOR UPDATE OF r,d,u,fees,owner`)
 	if err != nil {
 		return 0, err

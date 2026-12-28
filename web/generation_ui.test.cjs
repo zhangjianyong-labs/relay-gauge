@@ -372,7 +372,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
           if (!review) throw new Error(`Unexpected request ${path}`);
           const body = JSON.parse(options.body);
           reviews.push({ runId: Number(review[1]), ...body });
-          return Response.json(body);
+          return Response.json({ ...body, judgment_revision: body.judgment_revision + 1 });
         }
       }
     },
@@ -1910,7 +1910,7 @@ test("group detection expands and focuses its model without submitting", async (
 });
 
 test("opening and changing a historical review keeps the newer conclusion and follows later server changes", async () => {
-  const oldest = { ...run(1, primary), judgment: "fail" };
+  const oldest = { ...run(1, primary), judgment: "fail", judgment_revision: 4 };
   const judged = { ...run(2, primary), judgment: "pass" };
   const pending = run(3, primary);
   const page = await generationPage([pending, judged, oldest], [primary]);
@@ -1931,11 +1931,11 @@ test("opening and changing a historical review keeps the newer conclusion and fo
   assert.equal(node("single-preview").src, "/api/runs/1/preview");
   assert.match(node("preview-judgment").textContent, /不过关/);
   node("preview-pass").click();
-  assert.deepEqual(page.reviews, [{ runId: 1, judgment: "pass" }]);
-  await page.refresh([pending, judged, { ...oldest, judgment: "pass" }], [conclusion]);
+  assert.deepEqual(page.reviews, [{ runId: 1, judgment: "pass", judgment_revision: 4 }]);
+  await page.refresh([pending, judged, { ...oldest, judgment: "pass", judgment_revision: 5 }], [conclusion]);
   assert.equal(node("preview-pass").getAttribute("aria-pressed"), "true");
   assert.match(page.historyRow(primary).conclusion.textContent, /上次过关 · 新作品待判断/);
-  await page.refresh([pending, judged, oldest], [conclusion]);
+  await page.refresh([pending, judged, { ...oldest, judgment_revision: 6 }], [conclusion]);
   assert.equal(node("preview-fail").getAttribute("aria-pressed"), "true");
   node("preview-dialog").close();
   assert.equal(node("page-groups").hidden, false);
@@ -1961,7 +1961,7 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
 
   page.node("preview-pass").click();
   await settle();
-  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass" }]);
+  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass", judgment_revision: 0 }]);
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
   assert.equal(page.node("preview-title").textContent, alternative.model);
   assert.equal(page.node("preview-detail").textContent.includes("主分组"), true);
@@ -1970,7 +1970,7 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
   page.node("preview-next").click();
   await settle();
   assert.equal(page.node("single-preview").src, "/api/runs/1/preview");
-  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass" }]);
+  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass", judgment_revision: 0 }]);
   page.node("preview-previous").click();
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
 });
@@ -1986,10 +1986,42 @@ test("没有更多待判断作品时保留当前预览并明确提示", async ()
   page.historyRow(primary).cards.get(2).preview.click();
   page.node("preview-pass").click();
   await settle();
-  assert.deepEqual(page.reviews, [{ runId: 2, judgment: "pass" }]);
+  assert.deepEqual(page.reviews, [{ runId: 2, judgment: "pass", judgment_revision: 0 }]);
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
   assert.match(page.node("preview-review-message").textContent, /已保存判断/);
   assert.match(page.node("preview-review-message").textContent, /没有更多待判断作品/);
+});
+
+test("评审冲突仅重读当前作品，重新核对后才能主动改判", async () => {
+  const work = run(1, primary);
+  const page = await generationPage([work], [primary]);
+  const originalFetch = page.context.fetch;
+  const posts = [];
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/runs/1/judgment") {
+      posts.push(JSON.parse(options.body));
+      if (posts.length === 1) return Response.json({ error: "判断已变化" }, { status: 409 });
+      return Response.json({ judgment: "fail", judgment_revision: 2 });
+    }
+    if (path === "/api/workbench/review?id=1" && posts.length) {
+      return Response.json({ current: { ...work, judgment: "pass", judgment_revision: 1 } });
+    }
+    return originalFetch(path, options);
+  };
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  await settle();
+  page.historyRow(primary).cards.get(1).preview.click();
+  page.node("preview-fail").click();
+  await settle();
+  assert.deepEqual(posts, [{ judgment: "fail", judgment_revision: 0 }]);
+  assert.match(page.node("preview-review-message").textContent, /判断已变化/);
+  assert.equal(page.node("preview-pass").getAttribute("aria-pressed"), "true");
+  page.node("preview-fail").click();
+  await settle();
+  assert.deepEqual(posts[1], { judgment: "fail", judgment_revision: 1 });
+  assert.equal(page.node("preview-fail").getAttribute("aria-pressed"), "true");
 });
 
 test("保存判断失败时不切换预览作品", async () => {

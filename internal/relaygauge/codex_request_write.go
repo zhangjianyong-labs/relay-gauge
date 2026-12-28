@@ -150,6 +150,11 @@ func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
 			return false, err
 		}
 		state, readErr := s.requestState(r.ID)
+		if committing && !historical && (readErr != nil || state.status == "active") {
+			// A failed or still-active plain read cannot prove that the server
+			// finished COMMIT. Preserve the row fence before releasing the writer.
+			s.daily.uncertain(r.StartedAt, r.ID)
+		}
 		if readErr != nil {
 			return false, errors.Join(err, readErr)
 		}

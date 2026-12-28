@@ -60,6 +60,7 @@ type nodeConfig struct {
 	fpProgress             map[detectionTarget]fingerprintProgress
 	closures               map[qualityKey]qualityClosure
 	qualityWrite           *qualityWrite
+	fpWrite                *fingerprintWrite
 	judgments              map[qualityKey]detectionConclusion
 	quality                codexQualitySettings
 	fingerprint            fingerprintPolicy
@@ -146,6 +147,7 @@ func (s *store) syncConfig(parent context.Context) error {
 	defer s.config.mu.Unlock()
 	previous := s.config.current.Load()
 	next := &nodeConfig{}
+	var settled *fingerprintWrite
 	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -174,6 +176,21 @@ func (s *store) syncConfig(parent context.Context) error {
 		}
 		if err = next.loadClosures(ctx, tx, previous); err != nil {
 			return err
+		}
+		if previous != nil && previous.fpWrite != nil {
+			w := previous.fpWrite
+			committed, err := w.committed(ctx, tx, s)
+			if err != nil {
+				return err
+			}
+			if committed {
+				next.fpProgress = maps.Clone(next.fpProgress)
+				if next.fpProgress == nil {
+					next.fpProgress = make(map[detectionTarget]fingerprintProgress)
+				}
+				next.fpProgress[w.target] = w.progress
+				settled = w
+			}
 		}
 		if err = next.release.load(ctx, tx); err != nil {
 			return err
@@ -211,6 +228,9 @@ func (s *store) syncConfig(parent context.Context) error {
 		next.catalogRevision = previous.catalogRevision + 1
 	}
 	s.publishConfigWithFingerprintControl(previous, next)
+	if settled != nil {
+		s.observeFingerprintDecision(*settled)
+	}
 	s.wakePrices()
 	signalBackground(s.rankingWake)
 	if previous != nil {
@@ -237,7 +257,7 @@ func (s *store) publishConfigWithFingerprintControl(previous, next *nodeConfig) 
 	if previous != nil && (previous.fingerprintCycle != next.fingerprintCycle || previous.fingerprint.ConfidencePercent != next.fingerprint.ConfidencePercent || previous.fingerprint.MismatchThreshold != next.fingerprint.MismatchThreshold) {
 		next.fpProgress = nil
 	} else if previous != nil && previous.fingerprint.WindowHours != next.fingerprint.WindowHours {
-		next.fpProgress = maps.Clone(previous.fpProgress)
+		next.fpProgress = maps.Clone(next.fpProgress)
 		now := time.Now().UnixMilli()
 		for t, v := range next.fpProgress {
 			v.expire(previous.fingerprint, now)
@@ -310,9 +330,10 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 		if !ready {
 			return err
 		}
-		if !s.confirmConfig(witness) {
+		if !s.confirmConfig(witness, next.fpWrite) {
 			old := *current
 			old.qualityWrite = next.qualityWrite
+			old.fpWrite = next.fpWrite
 			old.status.Pending = true
 			old.status.Error = errConfigPending.Error()
 			s.config.current.Store(&old)
@@ -320,18 +341,23 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 			return errConfigPending
 		}
 	}
+	settled := next.fpWrite
+	next.fpWrite = nil
 	next.qualityWrite = nil
 	next.revision++
 	if !reflect.DeepEqual(current.stations, next.stations) {
 		next.catalogRevision++
 	}
 	s.publishConfigWithFingerprintControl(current, &next)
+	if settled != nil {
+		s.observeFingerprintDecision(*settled)
+	}
 	s.retireEndpoints(current, &next)
 	s.signalWorkbench()
 	return nil
 }
 
-func (s *store) confirmConfig(stamp [16]byte) bool {
+func (s *store) confirmConfig(stamp [16]byte, fp *fingerprintWrite) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
 	defer cancel()
 	conn, err := s.db.Conn(ctx)
@@ -343,7 +369,14 @@ func (s *store) confirmConfig(stamp [16]byte) bool {
 		return false
 	}
 	saved, err := configWitness(ctx, conn)
-	return err == nil && slices.Equal(saved, stamp[:])
+	if err != nil {
+		return false
+	}
+	if fp != nil {
+		committed, err := fp.committed(ctx, conn, s)
+		return err == nil && committed
+	}
+	return slices.Equal(saved, stamp[:])
 }
 
 func configWitness(ctx context.Context, conn *sql.Conn) ([]byte, error) {

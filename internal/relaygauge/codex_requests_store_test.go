@@ -23,18 +23,40 @@ import (
 
 const codexRequestLockPrefix = "relaygauge:request:"
 
+type secondaryFailureLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *secondaryFailureLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *secondaryFailureLog) snapshot() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return bytes.Clone(l.buf.Bytes())
+}
+
 func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 	check := func(t *testing.T, event, phase string, request func() int, status int) {
 		t.Helper()
 		previous := slog.Default()
-		var output bytes.Buffer
+		var output secondaryFailureLog
 		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 		defer slog.SetDefault(previous)
 		if code := request(); code != status {
 			t.Fatalf("unexpected business status %d", code)
 		}
+		lines := output.snapshot()
+		for deadline := time.Now().Add(3 * time.Second); !bytes.Contains(lines, []byte(event)) && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+			lines = output.snapshot()
+		}
 		var warning, completed string
-		for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte{'\n'}) {
+		for _, line := range bytes.Split(bytes.TrimSpace(lines), []byte{'\n'}) {
 			var fields map[string]any
 			if err := json.Unmarshal(line, &fields); err != nil {
 				t.Fatal(err)
@@ -49,7 +71,7 @@ func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 				if fields["storage_phase"] != phase || fields["error_type"] == nil || fields["error"] != nil {
 					t.Error("missing diagnostic metadata or exposed raw error")
 				}
-				if phase == "notify_quality_paused" && (fields["mysql_code"] == nil || fields["sqlstate"] == nil) {
+				if fields["mysql_code"] == nil || fields["sqlstate"] == nil {
 					t.Error("missing MySQL metadata")
 				}
 			}
@@ -60,20 +82,24 @@ func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 	}
 	t.Run("selection", func(t *testing.T) {
 		entry, database := openRelayTestStore(t)
-		if _, err := database.Exec(`DELETE FROM pelican_trigger_settings`); err != nil {
+		autoSettingsAPI(t, entry, combinedPelicanFields)
+		target := pelicanTestTarget(t, entry, nil)
+		admin := rankingTestAdmin(t, database)
+		defer admin.Close()
+		if _, err := admin.Exec(`ALTER TABLE runs ADD CONSTRAINT reject_running CHECK (status <> 'running')`); err != nil {
 			t.Fatal(err)
 		}
 		check(t, "codex.pelican_submit_failed", "pelican_channel_selected", func() int {
-			return pelicanBusinessRequest(entry, detectionTarget{1, 1, qualityModel}, true, func() int { return 400 })
+			return pelicanBusinessRequest(entry, target, true, func() int { return 400 })
 		}, 400)
 	})
 	t.Run("pause", func(t *testing.T) {
-		database := newTestDatabase(t)
-		enrollTestDatabase(t, database, bytes.Repeat([]byte{73}, 32))
-		if _, err := database.Exec(`CREATE TABLE codex_quality_pauses (model VARCHAR(255) PRIMARY KEY, source_id BIGINT CHECK (source_id<0))`); err != nil {
+		entry, database := openRelayTestStore(t)
+		admin := rankingTestAdmin(t, database)
+		defer admin.Close()
+		if _, err := admin.Exec(`ALTER TABLE codex_quality_pauses ADD CHECK (source_id<0)`); err != nil {
 			t.Fatal(err)
 		}
-		entry := secondRelayTestStore(t, database)
 		group := saveCodexFixtureGroup(t, entry, "primary", qualityModel)
 		saveCodexRoutePassingWork(t, entry, database, group, qualityModel)
 		if err := entry.saveCodexModelRoute(qualityModel, group); err != nil {

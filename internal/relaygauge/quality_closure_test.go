@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -468,4 +470,79 @@ func TestQualityClosureOfficialIDMySQL(t *testing.T) {
 	for _, v := range old {
 		restoreChannel(t, restarted, target, v, 200)
 	}
+}
+
+func TestQualityClosurePreviewRoutesMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	closed := saveCodexFixtureGroup(t, s, "closed", qualityModel)
+	backup := saveCodexFixtureGroup(t, s, "backup", qualityModel)
+	work := saveCodexRouteTestWork(t, db, closed, qualityModel, "2026-12-08T00:00:00Z")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		var station, group, id int64
+		var hash, model, reason string
+		var paused bool
+		if err := db.QueryRow(qualityClosurePreview).Scan(&station, &group, &hash, &model, &reason, &id, &paused); err != nil || paused != want || id != work {
+			t.Fatalf("preview paused=%v, want %v: %v", paused, want, err)
+		}
+	}
+	exec("INSERT INTO run_detection(run_id,judgment) VALUES(?,'fail')", work)
+	exec("REPLACE INTO codex_model_routes(id,routes_json) VALUES(1,JSON_OBJECT(?,?))", qualityModel, closed)
+	exec("INSERT INTO codex_model_route_channels(model,position,group_id) VALUES(?,4,?)", qualityModel, backup)
+	check(true) // Legacy writer changed the primary.
+	exec("INSERT INTO codex_model_route_channels(model,position,group_id) VALUES(?,2,?)", qualityModel, closed)
+	check(false) // Compatible: include the backup.
+	exec("INSERT INTO codex_model_route_channels(model,position,group_id) VALUES('gpt-5-mini',1,?)", backup)
+	check(true) // A different model disappeared: discard the whole channel map.
+}
+
+func TestQualityClosureLateReviewMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "late", qualityModel)
+	saveCodexRoutePassingWork(t, a, db, group, qualityModel)
+	if err := a.saveCodexModelChannels(qualityModel, []int64{group}); err != nil {
+		t.Fatal(err)
+	}
+	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T00:00:00Z")
+	h := newHandler(a, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	post := func(body string, status int) {
+		t.Helper()
+		res := callWeb(h, newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", work), body), cookie)
+		if res.Code != status {
+			t.Fatalf("judgment HTTP %d want %d", res.Code, status)
+		}
+	}
+	const original = `{"judgment":"fail"}`
+	post(original, 200)
+	restoreManualRoute(t, a, group)
+	post(original, 200)
+	if err := b.saveDetectionJudgment(work, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	post(original, 409)
+	post(`{"judgment":"fail","judgment_revision":1}`, 409)
+	post(`{"judgment":"fail","judgment_revision":null}`, 400)
+	res := callWeb(h, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/workbench/review?id=%d", work), nil), cookie)
+	var data struct {
+		Current struct {
+			Judgment string `json:"judgment"`
+			Revision int64  `json:"judgment_revision"`
+		} `json:"current"`
+	}
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &data) != nil || data.Current.Judgment != "pass" || data.Current.Revision != 2 {
+		t.Fatalf("unexpected review: HTTP %d, %+v", res.Code, data.Current)
+	}
+	if routes, err := a.listResponsesRoutes(); err != nil || len(routes[0].Channels[0].Closures) != 0 {
+		t.Fatalf("stale retry closed restored channel: %v", err)
+	}
+	post(`{"judgment":"fail","judgment_revision":2}`, 200)
+	restoreManualRoute(t, a, group)
+	post(`{"judgment":"pass","judgment_revision":1}`, 409)
 }

@@ -13,7 +13,11 @@ import (
 const (
 	codexTrendMinutes = 60
 	codexMetricJoins  = ` FROM codex_relay_requests r LEFT JOIN codex_relay_request_stations s ON s.request_id=r.id` + codexRequestDetailsJoin
-	codexNodeScopeSQL = "COALESCE(r.node_id,(SELECT n.node_id FROM codex_relay_request_nodes n WHERE n.request_id=r.id))=?"
+	// A partial restore can leave two different owners. Neither can claim
+	// that request, including in the startup recovery UPDATE.
+	codexOwnerSQL     = "IF(r.node_id<>owner.node_id,'',COALESCE(r.node_id,owner.node_id,''))"
+	codexOwnerJoin    = " LEFT JOIN codex_relay_request_nodes owner ON owner.request_id=r.id "
+	codexNodeScopeSQL = "COALESCE((SELECT " + codexOwnerSQL + " FROM codex_relay_request_nodes owner WHERE owner.request_id=r.id),r.node_id)=?"
 )
 
 type codexOverview struct {
@@ -63,7 +67,7 @@ func queryCodexOverviewWithRecent(ctx context.Context, conn *sql.Conn, node stri
 	valid, args := q.validDays()
 	where, detailArgs := q.details(true)
 	totalSQL := "SELECT (SELECT COALESCE(SUM(p.requests),0) FROM (" + valid + ") covered JOIN codex_daily_stats p USING(node_id,start_day)) + " +
-		"(SELECT COUNT(*) FROM codex_relay_requests r" + dailyOwnerJoin + where + ")"
+		"(SELECT COUNT(*) FROM codex_relay_requests r" + codexOwnerJoin + where + ")"
 	if err := tx.QueryRowContext(ctx, totalSQL, append(args, detailArgs...)...).Scan(&result.Total); err != nil {
 		return codexOverview{}, err
 	}

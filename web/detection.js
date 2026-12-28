@@ -425,7 +425,9 @@
     }
     if (currentReview !== review || signal.aborted) return;
     review.navigation = data;
-    if (data.current) review.run = data.current;
+    if (data.current && (data.current.judgment_revision ?? 0) >= (review.run.judgment_revision ?? 0)) {
+      review.run = data.current;
+    }
     renderReview();
     return data;
   }
@@ -509,11 +511,15 @@
     setMessage("正在保存判断…");
     renderReview();
     try {
-      const result = await request(`/api/runs/${runId}/judgment`, { judgment });
-      review.run = { ...review.run, judgment: result.judgment };
-      runs = runs.map((run) => run.id === runId ? { ...run, judgment: result.judgment } : run);
+      const result = await request(`/api/runs/${runId}/judgment`, {
+        judgment, judgment_revision: review.run.judgment_revision ?? 0,
+      });
+      const update = run => run.id !== runId || run.judgment_revision > result.judgment_revision
+        ? run : { ...run, judgment: result.judgment, judgment_revision: result.judgment_revision };
+      review.run = update(review.run);
+      runs = runs.map(update);
       for (const { row } of historyGroups.values()) {
-        if (row?.history) row.history = row.history.map(run => run.id === runId ? { ...run, judgment: result.judgment } : run);
+        if (row?.history) row.history = row.history.map(update);
       }
       if (watchingGroups()) renderHistory();
       const refresh = watchingGroups() && loadState({ changed: true });
@@ -542,7 +548,13 @@
       }
       await refresh;
     } catch (error) {
-      if (currentReview?.run.id === runId) setMessage(error.message, true);
+      if (currentReview !== review) return;
+      setMessage(error.message, true);
+      try {
+        await readReview(review);
+      } catch {
+        if (currentReview === review) setMessage(`${error.message} 请重新打开作品核对判断。`, true);
+      }
     } finally {
       savingReviews.delete(runId);
       renderReview();
