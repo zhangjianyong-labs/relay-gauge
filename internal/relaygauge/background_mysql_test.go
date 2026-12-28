@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/proxysub"
@@ -61,9 +64,21 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-5"}]}`))}, nil
 				})
 			}
-			cost := func(label string) {
+			cost := func(label string) dbtraffic.Counts {
+				t.Helper()
 				got := meter.Drain().Total
-				t.Logf("%s (including fixture writes and observations): SQL=%d bytes=%d requests=%d", label, got.SQL, got.Sent+got.Received, requests.Load())
+				t.Logf("%s: SQL=%d failed=%d bytes=%d requests=%d", label, got.SQL, got.Failed, got.Sent+got.Received, requests.Load())
+				return got
+			}
+			checkStable := func(label string, want int64) {
+				t.Helper()
+				got := cost(label)
+				if got.SQL != 0 || got.Failed != 0 || got.Sent != 0 || got.Received != 0 {
+					t.Fatalf("%s: unchanged route should have no database traffic", label)
+				}
+				if n := requests.Load(); n != want {
+					t.Fatalf("%s: got %d requests, want %d", label, n, want)
+				}
 			}
 			meter.Drain()
 			var input StationInput
@@ -117,9 +132,7 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 				s.probes.wakeUp()
 				time.Sleep(15 * time.Millisecond)
 			}
-			if got := meter.Drain().Total; got.SQL != 0 || requests.Load() != first {
-				t.Fatalf("not due: %d SQL, %d bytes, %d requests", got.SQL, got.Sent+got.Received, requests.Load())
-			}
+			checkStable("not due", first)
 			input.ID = &id
 			input.Groups[0].APIKey = "changed-fixture"
 			if _, err := s.saveStation(input); err != nil {
@@ -147,16 +160,13 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 			due := time.Now().Add(400 * time.Millisecond)
 			armProbe(s, id, due)
 			wait(first + 2*round)
-			if late := time.Since(due); late < -time.Millisecond || late > time.Second || requests.Load() != first+2*round {
+			if late := time.Since(due); late < -time.Millisecond || late > time.Second {
 				t.Fatalf("periodic refresh: offset=%v requests=%d", late, requests.Load())
 			}
-			cost("due")
+			checkStable("due", first+2*round)
 			s.observeTrip(trafficKey{station: id, version: current.Version}, egressSnapshot{selectionVersion: current.SelectionVersion}, &routeTrip{status: 500}, false, 0)
 			wait(first + 3*round)
-			if requests.Load() != first+3*round {
-				t.Fatal("early test should only affect failed station")
-			}
-			cost("early")
+			checkStable("early", first+3*round)
 		})
 	}
 }
@@ -202,23 +212,82 @@ func waitDailyReady(t *testing.T, db *sql.DB, want int) {
 	t.Fatal("missing completed node-days")
 }
 
-func TestBackgroundRecoveryMySQL(t *testing.T) {
-	_, meter := meteredScheduler(t)
-	requestReads := func() int {
-		var reads int
-		for _, row := range meter.Drain().Rows {
-			if row.Business == "requests" && row.Kind == "read" {
-				reads += int(row.SQL)
-			}
-		}
-		return reads
+// "requests" includes schema checks as well as actual request reads. Observe
+// the startup statements on their way to the real, metered MySQL connection.
+type startupReadConnector struct {
+	driver.Connector
+	cutover, schema, recovery, rates atomic.Int64
+}
+
+type startupReadConn struct {
+	dbtraffic.MySQLConn
+	reads *startupReadConnector
+}
+
+func (c *startupReadConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if got := requestReads(); got != 1 {
-		t.Fatalf("empty startup: %d request reads, want one recovery check", got)
+	return &startupReadConn{conn.(dbtraffic.MySQLConn), c}, nil
+}
+
+func (c *startupReadConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	switch {
+	case strings.Contains(q, "information_schema.tables") && strings.Contains(q, "'codex_relay_requests'"):
+		c.reads.cutover.Add(1)
+	case strings.Contains(q, localRunning):
+		c.reads.recovery.Add(1)
+	case strings.Contains(q, "r.status='success' AND r.finished_at BETWEEN") && strings.Contains(q, codexNodeScopeSQL):
+		c.reads.rates.Add(1)
+	}
+	return c.MySQLConn.QueryContext(ctx, q, args)
+}
+
+func (c *startupReadConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(q, "FROM codex_relay_requests LIMIT 0") {
+		c.reads.schema.Add(1)
+	}
+	return c.MySQLConn.ExecContext(ctx, q, args)
+}
+
+func TestBackgroundRecoveryMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{8}, 32)
+	settings := preflightTestTarget(t, db)
+	target := enrollTestDatabase(t, db, key)
+	cfg := mysql.NewConfig()
+	cfg.Net, cfg.Addr = "unix", settings.Socket
+	cfg.DBName, cfg.User, cfg.Passwd = settings.Database, settings.User, settings.Password
+	cfg.InterpolateParams, cfg.ParseTime = true, true
+	meter := new(dbtraffic.Meter)
+	connector, err := meter.Connector(t.Context(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := &startupReadConnector{Connector: connector}
+	pool := sql.OpenDB(reads)
+	defer pool.Close()
+	s, err := startTestStoreOnNode(t, pool, target, key, "background")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+
+	var total int64
+	for _, row := range meter.Drain().Rows {
+		if row.Business == "requests" && row.Kind == "read" {
+			total += row.SQL
+		}
+	}
+	cutover, schema := reads.cutover.Load(), reads.schema.Load()
+	recovery, rates := reads.recovery.Load(), reads.rates.Load()
+	if total != 4 || cutover != 1 || schema != 1 || recovery != 1 || rates != 1 {
+		t.Fatalf("empty startup: %d request reads; cutover=%d schema=%d recovery=%d rates=%d, want one each", total, cutover, schema, recovery, rates)
 	}
 	time.Sleep(time.Second)
-	if got := requestReads(); got != 0 {
-		t.Fatalf("idle after startup: %d request reads", got)
+	if got := meter.Drain().Total.SQL; got != 0 {
+		t.Fatalf("idle after startup: %d SQL", got)
 	}
 }
 

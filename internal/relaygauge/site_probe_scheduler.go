@@ -224,19 +224,22 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error)
 	if err := s.persistChoice(site, now); err != nil {
 		slog.Warn("egress.save_failed", "station", id)
 	}
-	if site.pending() {
-		deadline = earlier(deadline, site.retryAt)
-	}
 	if job != nil {
 		if job.inputs.joint {
 			job.ctx, job.cancel = context.WithDeadline(s.ctx, job.started.Add(job.state.Budget.Period()*4/5))
 		} else {
 			job.ctx, job.cancel = context.WithCancel(s.ctx)
 		}
-		p.mu.Lock()
-		p.jobs[id] = job
-		p.mu.Unlock()
 	}
+	// pending reads the live route, including a value copy of probe progress.
+	p.mu.Lock()
+	if site.pending() {
+		deadline = earlier(deadline, site.retryAt)
+	}
+	if job != nil {
+		p.jobs[id] = job
+	}
+	p.mu.Unlock()
 	return job, deadline, nil
 }
 
