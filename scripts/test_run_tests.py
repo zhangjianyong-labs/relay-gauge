@@ -1331,13 +1331,6 @@ Path(sys.argv[2]).touch()
         self.assertEqual(report["mysql_faults"], ["initialize", "running"])
         self.assertIn(("mysql_fault_tests", "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
 
-    def test_framework_suite_runs_once_for_each_non_dry_run_entry(self):
-        selection = run_tests.affected_selection([])
-        with patch.object(run_tests, "run_framework_tests") as framework_tests:
-            run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
-            run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, {})
-        self.assertEqual(framework_tests.call_count, 2)
-
     def test_successful_empty_framework_suite_is_rejected(self):
         run = subprocess.run
         with patch.object(subprocess, "run", side_effect=lambda args, **opts: run([sys.executable, "-c", "pass"], **opts)), \
@@ -1655,6 +1648,31 @@ class Example(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(report["evidence"]["valid"])
 
+    def test_unknown_inputs_explain_gaps_and_never_pass_an_empty_run(self):
+        self.base = self.commit()
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(report["selection"]["gaps"])
+        script = self.repo / "scripts/new_helper.py"
+        script.write_text("value = 1\n")
+        plan = self.preview()
+        self.assertEqual(plan["python_tests"], [])
+        self.assertTrue(any("new_helper.py" in gap for gap in plan["gaps"]))
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("覆盖缺口", result.stdout)
+        self.assertEqual(report["checked_scripts"], ["scripts/new_helper.py"])
+        self.assertEqual(report["selection"]["gaps"], plan["gaps"])
+        self.base = self.commit()
+        script.unlink()
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("script_checks", report["planned_stages"])
+        (self.repo / "scripts/delivery_check_extra.py").touch()
+        plan = self.preview()
+        self.assertEqual(plan["python_tests"], ["scripts/test_delivery_check.py"])
+        self.assertTrue(any("delivery_check_extra" in gap for gap in plan["gaps"]))
+
     def test_formal_replays_selection_and_requires_completed_stages(self):
         self.gitleaks("8.30.1")
         base = self.commit()
@@ -1668,8 +1686,10 @@ class Example(unittest.TestCase):
         commit = self.commit()
         result, report = self.reported(*command)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.verify(report, commit)
+        self.assertIn("覆盖缺口", self.verify(report, commit))
+        self.assertTrue(any("unknown.md" in gap for gap in report["selection"]["gaps"]))
         for change in (dict(selection=dict(report["selection"], paths=[])),
+                       dict(selection=dict(report["selection"], gaps=[])),
                        dict(selection=dict(report["selection"], python_tests=[], reasons=[])),
                        dict(stages=report["stages"][:-1]), dict(stages=report["stages"] * 2),
                        dict(stages=[*report["stages"][:-1], dict(report["stages"][-1], status="skip")]),
@@ -2025,18 +2045,17 @@ printf'''))
         report.update(accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
         return scenarios
 
-    def test_verify_affected_full_selection_requires_mysql_fault_evidence(self):
+    def test_full_fault_evidence_cannot_replace_affected_selection(self):
         self.base = self.commit()
         report = self.mysql_report()
-        paths = self.git("diff", "--name-only", self.base, "HEAD").splitlines()
-        selection = dict(self.preview(), paths=paths)
-        self.assertTrue(selection["full"])
-        report.update(mode="affected", base=self.base, selection=selection)
-        self.add_browser_evidence(report)
-        flags = ("--mode", "affected", "--base", self.base, "--require-mysql", "--require-browser")
+        flags = ("--mode", "full", "--require-mysql")
         self.assertIn("MySQL 故障凭证：已核验", self.verify(report, "HEAD", *flags))
         for change in (dict(mysql_fault_evidence=[]), dict(mysql_fault_cleanup="unverified")):
             self.verify(dict(report, **change), "HEAD", *flags, code=1)
+        paths = self.git("diff", "--name-only", self.base, "HEAD").splitlines()
+        selection = dict(self.preview(), paths=paths, full=True)
+        report.update(mode="affected", base=self.base, selection=selection)
+        self.verify(report, "HEAD", "--mode", "affected", "--base", self.base, code=1)
 
     def test_browser_requires_both_executed_scenarios_and_versions(self):
         report = self.mysql_report()
@@ -2212,6 +2231,43 @@ printf'''))
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
         self.assert_sample_selection(self.preview(), self.github | {
             "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
+
+    def test_mixed_selector_keeps_required_go_and_node_checks(self):
+        go = self.repo / "internal/relaygauge"
+        go.mkdir(parents=True)
+        (go / "official_price_store_test.go").write_text(
+            "package relaygauge\nfunc TestOfficialPriceDecisions(t *testing.T) {}\n"
+            "func TestOfficialPriceScheduling(t *testing.T) {}\n")
+        web = self.repo / "web"
+        web.mkdir()
+        (web / "login.test.cjs").write_text("require('./login.js')\n")
+        self.base = self.commit()
+        (go / "official_price_store.go").touch()
+        self.git("add", "internal")
+        (web / "login.js").touch()
+        plan = self.preview()
+        self.assertIn("web/login.test.cjs", plan["node_files"])
+        for name in ("TestOfficialPriceDecisions", "TestOfficialPriceScheduling"):
+            self.assertIn(name, plan["go_regex"][0])
+        self.assertEqual(plan["framework_tests"], [])
+
+    def test_ordinary_affected_runs_selected_check_without_framework(self):
+        (self.repo / "scripts/test_run_tests.py").write_text("raise SystemExit(1)\n")
+        self.base = self.commit()
+        (self.repo / "scripts/test_issue_check.py").write_text(
+            "import unittest\nfrom pathlib import Path\nclass Smoke(unittest.TestCase):\n"
+            "    def test_result(self): self.assertEqual(Path('scripts/issue_check.py').read_bytes(), b'')\n")
+        commit = self.commit()
+        plan = self.preview()
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(plan, {key: value for key, value in report["selection"].items() if key != "paths"})
+        self.assertEqual(set(report["preflight"]), {"git", "python"})
+        self.assertEqual(report["python_counts"], {"scripts/test_issue_check.py": 1})
+        self.assertNotIn("orchestrator_tests", report["planned_stages"])
+        self.assertNotIn("orchestrator_passed", report)
+        self.verify(report, commit)
+        self.verify(dict(report, orchestrator_passed=[]), commit, code=1)
 
     def test_affected_executes_preview_and_reports_failure(self):
         suite = "scripts/test_delivery_check.py"
@@ -2542,8 +2598,11 @@ echo $! >>.git/children
             self.assertEqual(list(Path(backup).iterdir()), [])
             self.assertNotIn(backup, result.stdout + json.dumps(report))
             self.assertFalse((self.repo / ".git/started").exists())
+        self.base = self.commit()
+        (self.repo / "scripts/test_issue_check.py").write_text("# changed\n")
         result, report = self.reported("affected", "--base", self.base, "--preflight")
-        self.assertTrue(report["selection"]["full"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(report["selection"]["full"])
         self.assertNotIn("backup", report["preflight"])
         self.assertNotIn("workbench_legacy", report["preflight"])
 
@@ -2639,8 +2698,9 @@ class sync_playwright:
         with (self.repo / "scripts/runner_preflight.py").open("a") as stream:
             stream.write("\n")
         plan = self.preview()
-        self.assertTrue(plan["full"])
-        self.assert_sample_selection(plan, self.github | self.security)
+        self.assertFalse(plan["full"])
+        self.assertTrue(plan["framework_tests"])
+        self.assertEqual(plan["python_tests"], [])
 
     def test_preflight_bootstrap_does_not_disclose_failed_git_input(self):
         result = self.command("affected", "--preflight", "--base", "private-marker")
@@ -2689,26 +2749,28 @@ class sync_playwright:
                 self.assertNotIn("executed ", result.stdout)
                 self.assertEqual((self.tools / "gitleaks").exists(), bool(version))
 
-    def test_only_runner_fallback_includes_full_browser_regression(self):
-        helper = self.repo / "scripts/codex-catalog.py"
-        helper.write_text("pass\n")
-        self.assertEqual(self.preview()["python_tests"], [])
-        result = self.command("affected", "--base", self.base)
+    def test_runner_changes_execute_real_selector_smoke_and_require_every_case(self):
+        shutil.copy2("scripts/test_run_tests.py", self.repo / "scripts/test_run_tests.py")
+        self.base = self.commit()
+        manifest = self.repo / "scripts/test_manifest.py"
+        with manifest.open("a") as stream:
+            stream.write("\n")
+        commit = self.commit()
+        plan = self.preview()
+        self.assertFalse(plan["full"] or plan["accept"] or plan["python_tests"])
+        self.assertIn("DeliverySelectionTests.test_ordinary_affected_runs_selected_check_without_framework",
+                      plan["framework_tests"])
+        result, report = self.reported("affected", "--base", self.base, "--formal")
         self.assertEqual(result.returncode, 0, result.stdout)
-        for name, full in (("release_guard.sh", False), ("test_manifest.py", True), ("check_db_traffic.py", True),
-                           ("run_tests.py", True), ("test_mysql_lifecycle.py", True)):
-            path = self.repo / "scripts" / name
-            with self.subTest(name=name):
-                with path.open("a") as script:
-                    script.write("\n")
-                plan = self.preview()
-                self.assertTrue(self.github | self.security <= set(plan["python_tests"]))
-                self.assertEqual(plan["full"], full)
-                self.assertEqual(plan["accept"], full)
-            if full:
-                self.git("restore", str(path))
-            else:
-                path.unlink()
+        self.assertEqual(report["orchestrator_passed"], [case.split(".")[-1] for case in plan["framework_tests"]])
+        self.verify(report, commit)
+        self.verify(dict(report, orchestrator_passed=report["orchestrator_passed"][1:]), commit, code=1)
+        with manifest.open("a") as stream:
+            stream.write('PYTHON_SUITES["scripts/test_issue_check.py"] = set()\n')
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("test_shared_github_changes_explain_all_suites_once", result.stdout)
+        self.assertEqual(report["status"], "fail")
 
 
 class AffectedSelectionTests(unittest.TestCase):
@@ -2805,9 +2867,9 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertIn('./internal/relaygauge', selected['go_packages'])
         self.assertTrue(not selected['go_regex'] or any('DBTraffic' in regex for regex in selected['go_regex']))
 
-    def test_traffic_runner_requires_full_suite_and_opt_in_windows(self):
+    def test_traffic_runner_requires_traffic_self_tests_and_opt_in_windows(self):
         for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', 'scripts/db_traffic_pools.py', db_traffic.VIEW_SOURCE):
-            self.assertTrue(self.select(path)['full'])
+            self.assertTrue(any('Traffic' in case for case in self.select(path)['framework_tests']))
         for name in (test_manifest.TRAFFIC_WINDOW, test_manifest.TRAFFIC_READS, test_manifest.TRAFFIC_POOLS):
             self.assertEqual(test_manifest.OPTIONAL_TESTS[name], 'benchmark')
         self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))
@@ -2859,14 +2921,6 @@ class AffectedSelectionTests(unittest.TestCase):
                     git('commit', '-qm', name)
                     scope('true')
 
-    def test_runner_change_runs_full_suite(self):
-        selected = self.select("scripts/run_tests.py")
-        self.assertTrue(selected["full"])
-        self.assertTrue(selected["go"])
-        self.assertEqual(selected["go_packages"], {"./..."})
-        self.assertTrue(selected["tooling"])
-        self.assertTrue(selected["needs_mysql"])
-
     def test_docs_only_change_does_not_select_code_suites(self):
         selected = self.select("docs/mysql-test-environment.md")
         self.assertFalse(selected["node"])
@@ -2885,8 +2939,7 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_browser_coverage_and_full_package_are_not_lost(self):
         for path in ("web/index.html", "browser-extension/worker.js", "scripts/accept-route.py",
                      "scripts/seed-codex-overview-fixture.py", "internal/relaygauge/site_egress.go",
-                     "scripts/run_tests.py", "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py",
-                     "scripts/check_mysql_faults.py", "cmd/relaygauge/main.go"):
+                     "cmd/relaygauge/main.go"):
             with self.subTest(path=path):
                 self.assertTrue(self.select(path)["accept"])
                 self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
@@ -2990,17 +3043,14 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= expected)
         self.assertEqual(set(test_manifest.OPTIONAL_TESTS), run_tests.OPTIONAL)
 
-    def test_manifest_change_forces_full_regression(self):
-        selected = self.select("scripts/test_manifest.py")
-        self.assertTrue(selected["full"])
-        self.assertTrue(selected["needs_mysql"])
-        self.assertEqual(selected["go_packages"], {"./..."})
-
-    def test_framework_test_change_forces_full_regression(self):
+    def test_framework_paths_select_only_targeted_self_tests(self):
         for path in test_manifest.FULL_RUNNER_PATHS:
-            selected = self.select(path)
-            self.assertTrue(selected["full"])
-            self.assertTrue(selected["needs_mysql"])
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertTrue(selected["framework_tests"])
+                self.assertFalse(selected["full"] or selected["go"] or selected["node"] or selected["accept"])
+                self.assertFalse(selected["needs_mysql"])
+                self.assertEqual(selected["python_tests"], [])
 
 
 class CoverageResult(unittest.TextTestResult):

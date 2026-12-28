@@ -28,9 +28,9 @@ import runner_evidence as evidence
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
-from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
+from test_manifest import (OPTIONAL_TESTS,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           classify_go_path, go_packages, verify_python_suites)
+                           classify_go_path, framework_cases, go_packages, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -119,11 +119,12 @@ def node_companion_test(path, snapshot=None):
 def affected_selection(paths, source=None):
     whole_package = False
     python_tests = set()
+    framework = set()
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
         "go_packages": set(), "go_regex": [], "go_test_files": set(),
         "node_files": set(), "node_all": False, "reasons": [], "full": False,
-        "tooling": False, "accept": False,
+        "tooling": False, "accept": False, "framework_tests": [], "gaps": [],
     }
 
     def reason(message):
@@ -133,16 +134,23 @@ def affected_selection(paths, source=None):
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
         suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
-        if path in FULL_RUNNER_PATHS or path == ".github/workflows/ci.yml":
-            reason(f"{path} 编排或 CI 改动 → 全部 Python 专项")
-            python_tests.update(PYTHON_SUITES)
-        elif suites:
+        cases = framework_cases(path)
+        if cases:
+            framework.update(cases)
+            reason(f"{path} → 编排器定向自测，含临时仓库选测和真实入口冒烟")
+        if not cases and not suites and path.startswith("scripts/"):
+            module = Path(path).stem.replace("-", "_")
+            suites = {name for name in PYTHON_SUITES if module == Path(name).stem.removeprefix("test_")}
+            if not suites:
+                suites = {name for name in PYTHON_SUITES
+                          if module.startswith(Path(name).stem.removeprefix("test_") + "_")}
+            if suites:
+                reason(f"{path} 未登记依赖 → 扩至同名或同模块 Python 专项")
+                selection["gaps"].append(f"{path} 未登记专项依赖，需确认相关行为覆盖")
+        if suites:
             for suite in sorted(suites):
                 reason(f"{path} → Python 专项 {suite}")
             python_tests.update(suites)
-        elif path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
-            reason(f"{path} 未归类 → 全部 Python 专项")
-            python_tests.update(PYTHON_SUITES)
         if path == "requirements.txt":
             selection["accept"] = True
             reason("requirements.txt → 浏览器验收依赖")
@@ -163,14 +171,10 @@ def affected_selection(paths, source=None):
             continue
         if path in {"go.mod", "go.sum"} or path.startswith(("cmd/", "internal/")) and path.endswith(".go"):
             selection["go"] = True
-        if path in FULL_RUNNER_PATHS:
-            selection["full"] = True
-            selection["go"] = True
+        if (path.startswith("scripts/") and path.endswith((".py", ".sh"))
+                and (path in source if source is not None else Path(path).is_file())):
             selection["tooling"] = True
-            reason("测试编排器改动 → 编排器自测和完整回归")
-        elif path.startswith("scripts/"):
-            selection["tooling"] = True
-            reason("辅助脚本改动 → 编排器自测与改动脚本语法检查")
+            reason("辅助脚本改动 → 改动脚本语法检查")
         if path.startswith("deploy/"):
             selection["deploy_local"] = "deploy/test-deploy-local.sh"
             reason("部署文件改动 → 本机模拟部署与回滚回归")
@@ -231,6 +235,10 @@ def affected_selection(paths, source=None):
             selection["go"] = True
             selection["go_packages"].add(package)
             reason(f"{path} → {package} 测试")
+            continue
+        if not (cases or suites or path == "requirements.txt" or path.startswith(
+                ("scripts/accept-", "scripts/seed-codex-overview-", "testdata/test-upstream"))):
+            selection["gaps"].append(f"{path} 无对应的同名、模块或包测试，行为未验证")
 
     if selection["full"]:
         selection["node"] = True
@@ -259,6 +267,7 @@ def affected_selection(paths, source=None):
         selection["needs_mysql"] = True
     if whole_package:
         selection["go_test_files"].clear()
+    selection["framework_tests"] = sorted(framework)
     selection["python_tests"] = sorted(python_tests)
     return selection
 
@@ -963,10 +972,14 @@ def parse_args(argv=None):
 
 def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
-    scheduled = any(selection.get(key) for key in ("go", "node", "tooling", "python_tests", "deploy_local"))
+    scheduled = any(selection.get(key) for key in (
+        "go", "node", "tooling", "python_tests", "deploy_local", "framework_tests", "frontend_static"))
     if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
+        selection["gaps"].clear()
         selection["documentation_only"] = True
         selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
+    elif not scheduled:
+        selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}
 
 
@@ -1001,6 +1014,8 @@ def announce_selection(selection):
     print("affected 测试选择:")
     for reason in selection["reasons"] or ["没有匹配到代码改动"]:
         print(f"  - {reason}")
+    for gap in selection["gaps"]:
+        print(f"  - 覆盖缺口：{gap}")
     print(json.dumps({key: value for key, value in selection.items() if key != "paths"}, ensure_ascii=False, sort_keys=True))
 
 
@@ -1083,6 +1098,8 @@ def main():
     if report["status"] == "fail":
         raise RuntimeError("正式证据无效：" + "；".join(report["evidence"]["reasons"]))
     result = f"执行完成，流量判定：{report['traffic']['verdict']}" if args.mode == 'db-traffic' else '通过'
+    if args.mode == "affected" and selection["gaps"]:
+        result = f"已选检查通过，仍有 {len(selection['gaps'])} 项覆盖缺口"
     print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
@@ -1127,8 +1144,9 @@ def execute(args, selection, env, report):
         with measured_stage(report, "documentation_only"), child_scope(report):
             report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
-    with measured_stage(report, "orchestrator_tests"), child_scope(report):
-        report["orchestrator_passed"] = run_framework_tests()
+    if args.mode != "affected" or selection["framework_tests"]:
+        with measured_stage(report, "orchestrator_tests"), child_scope(report):
+            report["orchestrator_passed"] = run_framework_tests((selection or {}).get("framework_tests"))
     if args.mode in ("affected", "delivery"):
         if selection.get("deploy_local"):
             with measured_stage(report, "deploy_local"), child_scope(report):
@@ -1199,20 +1217,22 @@ def execute(args, selection, env, report):
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
-    if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"]
+    if args.mode == "affected" and not (plan["node"] or plan["go"] or report.get("checked_scripts")
+                                        or selection.get("frontend_static") or selection["framework_tests"]
                                         or selection["python_tests"] or selection.get("deploy_local")):
-        print("affected 未发现需要执行的代码测试。")
+        raise RuntimeError("affected 没有执行任何定向检查，不能判定通过")
 
 
-def run_framework_tests():
+def run_framework_tests(cases=None):
     """Test the test-selection and safety logic before invoking project tests."""
-    result = captured([sys.executable, "scripts/test_run_tests.py"], test_environment(os.environ, "quick"))
+    result = captured([sys.executable, "-B", "scripts/test_run_tests.py", *(cases or ())],
+                      test_environment(os.environ, "quick"))
     result.check_returncode()
     try:
         passed = json.loads(result.stdout)
     except ValueError:
         raise RuntimeError("编排器自测缺少有效结果") from None
-    verify_self_tests(passed)
+    verify_self_tests(passed, cases)
     return passed
 
 

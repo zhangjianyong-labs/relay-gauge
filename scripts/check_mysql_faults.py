@@ -113,9 +113,13 @@ REQUIRED_SELF_TESTS = frozenset({
 })
 
 
-def verify_self_tests(passed):
+def verify_self_tests(passed, cases=None):
     if not isinstance(passed, list) or not all(isinstance(name, str) for name in passed):
         raise RuntimeError("缺少编排器自测结果")
+    if cases is not None:
+        if not cases or passed != [case.rsplit(".", 1)[-1] for case in cases]:
+            raise RuntimeError("编排器定向自测空跑、漏选或结果不符")
+        return
     missing = REQUIRED_SELF_TESTS.difference(passed)
     if missing:
         raise RuntimeError("必要的 MySQL 自测未通过: " + ", ".join(sorted(missing)))

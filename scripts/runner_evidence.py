@@ -159,7 +159,10 @@ def stages(mode, selection, preflight_only=False):
         return names
     if mode == "affected" and selection.get("documentation_only"):
         return [*names, "documentation_only"]
-    names.append("go_build" if mode == "mysql-repeat" else "orchestrator_tests")
+    if mode == "mysql-repeat":
+        names.append("go_build")
+    elif mode != "affected" or selection.get("framework_tests") != []:
+        names.append("orchestrator_tests")
     if selection:
         if selection.get("deploy_local"):
             names.append("deploy_local")
@@ -207,10 +210,13 @@ def verify_stages(report, selection, source):
         }, "文档验收不能附带其他测试结果")
         return
     require("documentation_only" not in report, "非文档选测不接受文档凭证")
-    try:
-        verify_self_tests(report["orchestrator_passed"])
-    except RuntimeError:
-        raise Rejected("必要自测未通过") from None
+    if "orchestrator_tests" in names:
+        try:
+            verify_self_tests(report["orchestrator_passed"], (selection or {}).get("framework_tests"))
+        except RuntimeError:
+            raise Rejected("必要自测未通过") from None
+    else:
+        require("orchestrator_passed" not in report, "未选择编排器自测却声称已执行")
     counts = report["python_counts"]
     suites = selection["python_tests"] if selection else []
     require(sorted(counts) == suites and all(type(value) is int and value > 0 for value in counts.values()),
@@ -220,7 +226,9 @@ def verify_stages(report, selection, source):
     require(scripts == report["checked_scripts"], "缺少改动脚本检查")
     deploy = (selection or {}).get("deploy_local")
     require(report.get("deploy_local") == deploy and (not deploy or deploy in source), "模拟部署执行凭证不符")
-    require(deploy or scripts or suites or "go_tests" in names or "node_tests" in names or "db_traffic" in names, "没有实际选测")
+    require((selection or {}).get("framework_tests") or deploy or scripts or suites
+            or any(name in names for name in ("go_tests", "node_tests", "db_traffic", "frontend_static")),
+            "没有实际选测")
 
 
 def verify_preflight(report, selection, source):
@@ -589,6 +597,8 @@ def review(argv, select):
     if "documentation_only" in report:
         print(f"正式文档证据核验通过：affected documentation_only {target}；未执行业务回归")
         return 0
+    for gap in (report["selection"] or {}).get("gaps", []):
+        print(f"覆盖缺口：{gap}", file=sys.stderr)
     faults = "已核验" if "mysql_fault_tests" in report["planned_stages"] else "未选中"
     print(f"正式证据核验通过：{report['mode']} {target}；MySQL 故障凭证：{faults}")
     return 0
