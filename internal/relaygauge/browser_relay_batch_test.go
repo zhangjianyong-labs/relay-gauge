@@ -416,8 +416,13 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 		t.Fatalf("batch reassigned a binding whose remote ID still exists: %+v", result)
 	}
 	input.PresentGroups = input.PresentGroups[:2]
+	input.Keys[0].ID = "110"
+	if result := call("prepare"); len(result.Create) != 0 || result.Results[0].Code != "group_conflict" {
+		t.Fatal("batch claimed a same-name binding without the old Key")
+	}
+	input.Keys[0].ID = "101"
 	if result := call("prepare"); len(result.Create) != 1 || result.Create[0].KeyID != "101" || result.Results[0].LocalGroupID != base.ID {
-		t.Fatalf("batch did not reuse the dedicated key of a unique group name: %+v", result)
+		t.Fatalf("batch did not reuse the dedicated key of a confirmed binding: %+v", result)
 	}
 	if withoutReveal := call("sync").Results[0]; withoutReveal.OK || withoutReveal.Code != "key_required" {
 		t.Fatalf("batch synchronized without rereading the dedicated Key: %+v", withoutReveal)
@@ -525,9 +530,14 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 	input.Keys = append(input.Keys, browserRelayKey{ID: "107", Name: "relaygauge-manual", GroupID: "manual"})
 	input.GroupIDs = []string{"manual"}
 	input.PreparedKey = &browserRelayPreparedKey{ID: "107", Name: "relaygauge-manual", GroupID: "manual", Secret: "manual-site-fixture"}
+	if result := call("sync").Results[0]; result.Code != "group_conflict" || result.LocalGroupID != manual.ID {
+		t.Fatal("batch claimed an unconfirmed manual group")
+	}
+	input.ConfirmLocalGroupID = manual.ID
 	if matched := call("sync").Results[0]; !matched.OK || matched.LocalGroupID != manual.ID || matched.NewValue != "1×" {
 		t.Fatalf("batch did not match the manual group: %+v", matched)
 	}
+	input.ConfirmLocalGroupID = 0
 	assertQuote(manual.ID, nil)
 	if matched := call("sync").Results[0]; !matched.OK || matched.NewValue != "1×" {
 		t.Fatalf("batch did not preserve the local multiplier: %+v", matched)

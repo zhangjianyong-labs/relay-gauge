@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -342,7 +341,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 	if ranking.Load()-before != 4 {
 		t.Fatal("missing bulk routing for aggregates")
 	}
-	if _, err = s.workbenchRead(httptest.NewRequestWithContext(ctx, "GET", "/api/workbench/changes", nil), nil); err != nil {
+	if _, err = s.codexLiveSummary(ctx, 15, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.withConnection(func(ctx context.Context, c *sql.Conn) error { return c.PingContext(ctx) }); err != nil {

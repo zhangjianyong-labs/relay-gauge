@@ -85,6 +85,7 @@ type nodeGroup struct {
 	connectionID                    int64
 	remoteID, remoteKeyID, provider string
 	active, stableID                bool
+	qualityAlias                    []byte
 	quote                           sql.NullFloat64
 	quoteAt                         string
 }

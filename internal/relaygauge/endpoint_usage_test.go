@@ -441,9 +441,20 @@ func TestEndpointDetectionAdmissionMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	resume()
-	waitPelicanWorks(t, entry, workerCount+2, "success")
 	state, err := entry.state()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := state.(benchmarkState)
+	if len(waiting.Runs) != workerCount+1 || len(waiting.PelicanDemands) != 1 || waiting.PelicanDemands[0].detectionTarget != automatic || !slices.Equal(waiting.PelicanDemands[0].Reasons, []string{"first", "count"}) {
+		t.Fatal("full slots must leave one merged demand without creating an automatic run")
+	}
+	resume()
+	work := waitPelicanWorks(t, entry, workerCount+2, "success")
+	if work.Endpoint.EndpointURL != "https://new.fixture.example/v1" || !slices.Equal(work.PelicanReasons, []string{"first", "count"}) {
+		t.Fatal("automatic work must freeze the admitted endpoint and retain both triggers")
+	}
+	state, err = entry.state()
 	if err != nil {
 		t.Fatal(err)
 	}

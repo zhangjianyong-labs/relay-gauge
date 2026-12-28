@@ -113,6 +113,7 @@ func (s *store) recordCodexRequest(r responses.RequestRecord) error {
 			}
 			s.observeCodexSuccess(r)
 		}
+		s.workbench.advance(&s.workbench.requests)
 	}
 	return nil
 }

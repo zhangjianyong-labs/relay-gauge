@@ -37,6 +37,9 @@ type qualityClosure struct {
 }
 
 func (g nodeGroup) qualityKey(t detectionTarget, reason string) qualityKey {
+	if g.qualityAlias != nil {
+		return qualityKey{t.StationID, [32]byte(g.qualityAlias), t.Model, reason}
+	}
 	id := "local:" + strconv.FormatInt(t.GroupID, 10)
 	if g.stableID && g.remoteID != "" {
 		id = "remote:" + g.remoteID
@@ -104,19 +107,44 @@ func (c *nodeConfig) loadClosures(ctx context.Context, tx *sql.Tx, previous *nod
 	return rows.Err()
 }
 
+// Keep the original key immutable when an extension upgrades a proven
+// binding. A peer still using the old ID can write the same evidence key.
+const qualityAliasJoin = `LEFT JOIN quality_group_aliases qa ON qa.station_id=g.station_id
+ AND b.stable_id AND qa.remote_key=UNHEX(SHA2(CONCAT('remote:',b.remote_id),256))`
+
+const qualityGroups = `(SELECT g.station_id,g.id,COALESCE(qa.group_key,
+ UNHEX(SHA2(IF(b.stable_id AND b.remote_id<>'',CONCAT('remote:',b.remote_id),CONCAT('local:',g.id)),256))) AS group_key
+ FROM station_groups g LEFT JOIN relay_group_bindings b ON b.group_id=g.id ` + qualityAliasJoin + `)`
+
+func aliasQualityGroup(ctx context.Context, tx *sql.Tx, station, group int64, remote string) error {
+	// Do not merge two independent histories, including retired bindings.
+	result, err := tx.ExecContext(ctx, `INSERT INTO quality_group_aliases(station_id,remote_key,group_key)
+ SELECT g.station_id,UNHEX(SHA2(CONCAT('remote:',?),256)),g.group_key FROM `+qualityGroups+` g
+ WHERE g.station_id=? AND g.id=? AND NOT EXISTS (
+ SELECT 1 FROM relay_group_bindings b JOIN station_groups s ON s.id=b.group_id
+ WHERE s.station_id=g.station_id AND b.stable_id AND BINARY b.remote_id=?)`, remote, station, group, remote)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return browserRelayGroupConflict
+	}
+	return nil
+}
+
 // Use the persisted binding even when the work was created on a node whose
 // group has not yet been loaded here. History pages still group by local ID.
 func routeJudgments(ctx context.Context, tx *sql.Tx, scope detectionTarget) (map[qualityKey]detectionConclusion, error) {
-	const identity = `UNHEX(SHA2(IF(b.stable_id AND b.remote_id<>'',CONCAT('remote:',b.remote_id),CONCAT('local:',g.id)),256))`
-	const partition = `PARTITION BY r.station_id,` + identity + `,BINARY r.model ORDER BY `
+	const partition = `PARTITION BY r.station_id,g.group_key,BINARY r.model ORDER BY `
 	const newest = workTimeSQL + ` DESC,r.id DESC`
 	query := `SELECT id,station_id,group_id,model,judgment,group_key,latest FROM (
- SELECT r.id,r.station_id,g.id group_id,r.model,d.judgment, ` + identity + ` AS group_key,
+ SELECT r.id,r.station_id,g.id group_id,r.model,d.judgment,g.group_key,
  ROW_NUMBER() OVER (` + partition + newest + `) AS latest,
  ROW_NUMBER() OVER (` + partition + `d.judgment IS NULL,` + newest + `) AS judged
  FROM runs r JOIN run_groups rg ON rg.run_id=r.id
- JOIN station_groups g ON g.id=rg.group_id AND g.station_id=r.station_id
- LEFT JOIN relay_group_bindings b ON b.group_id=g.id
+ JOIN ` + qualityGroups + ` g ON g.id=rg.group_id AND g.station_id=r.station_id
  LEFT JOIN run_detection d ON d.run_id=r.id
  WHERE r.status='success'`
 	var args []any

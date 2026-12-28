@@ -13,7 +13,6 @@ function createOfficialPrices() {
   const events = { seed: "导入原有价格", enabled: "首次自动收录", pending: "发现价格变更", confirmed: "确认启用", rejected: "保留原价", superseded: "报价已更新" };
   let data;
   let active = false;
-  let timer;
   let readVersion = 0;
   let writing = false;
   let search = "";
@@ -404,11 +403,6 @@ function createOfficialPrices() {
     renderList();
   }
 
-  function schedule() {
-    clearTimeout(timer);
-    if (active) timer = setTimeout(() => void refresh(), data?.running || data?.backfilling ? 2000 : 30000);
-  }
-
   async function refresh() {
     const version = ++readVersion;
     refreshButton.disabled = true;
@@ -424,7 +418,6 @@ function createOfficialPrices() {
     } finally {
       if (version === readVersion) {
         refreshButton.disabled = false;
-        schedule();
       }
     }
   }
@@ -448,6 +441,7 @@ function createOfficialPrices() {
 
   return {
     open() { active = true; return refresh(); },
-    leave() { active = false; readVersion += 1; clearTimeout(timer); dialog.close(); },
+    changed() { if (active) return refresh(); },
+    leave() { active = false; readVersion += 1; dialog.close(); },
   };
 }

@@ -778,12 +778,31 @@ func TestCodexRatesRestartMySQL(t *testing.T) {
 			t.Fatalf("current rates %d/%s; want %d/%s", got.RPM, got.TPM, rpm, tpm)
 		}
 	}
+	checkRevision := func(want uint64) {
+		t.Helper()
+		var changes struct{ Requests uint64 }
+		get("/api/workbench/changes", false, 200, &changes)
+		if changes.Requests != want {
+			t.Fatalf("request revision = %d, want %d", changes.Requests, want)
+		}
+	}
+	checkRevision(0)
 	check(1, "23")
 	for range 2 {
 		codexOverviewFixture(t, restarted, "after", start, now, "success", codexOverviewTokens(5))
 	}
+	checkRevision(1)
 	codexOverviewFixture(t, restarted, "unknown", start, now, "success", nil)
+	checkRevision(2)
+	codexOverviewFixture(t, restarted, "failed", start, now, "error", nil)
+	codexOverviewFixture(t, b, "other", start, now, "success", nil)
+	checkRevision(3)
 	check(3, "28")
+	var live codexLiveSummary
+	get("/api/codex/overview/live?scope=current&minutes=5", true, 200, &live)
+	if live.RequestRevision != 3 || live.RPM != 3 || live.TPM != "28" {
+		t.Fatal("initial overview does not match this node's completed requests")
+	}
 	// An out-of-band database change must not become a new event.
 	if _, err := db.Exec("UPDATE codex_relay_requests SET total_tokens=999 WHERE id='before'"); err != nil {
 		t.Fatal(err)

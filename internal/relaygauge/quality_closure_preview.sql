@@ -20,11 +20,22 @@ WITH identities AS (
  WHERE p.avoiding=1 AND p.affecting_run_id>0 AND NOT EXISTS (
    SELECT 1 FROM model_fingerprint_actions a WHERE a.affecting_run_id=p.affecting_run_id AND a.action='release')
  GROUP BY i.station_id,i.group_key,BINARY p.model
+), legacy AS (
+ SELECT m.model,CAST(JSON_UNQUOTE(JSON_EXTRACT(r.routes_json,CONCAT('$.',JSON_QUOTE(m.model)))) AS SIGNED) AS group_id
+ FROM codex_model_routes r JOIN JSON_TABLE(JSON_KEYS(NULLIF(r.routes_json,'')),'$[*]' COLUMNS(model TEXT PATH '$')) m
+ WHERE r.id=1
+), channels AS (
+ SELECT model,group_id,ROW_NUMBER() OVER (PARTITION BY BINARY model ORDER BY position) AS pos
+ FROM codex_model_route_channels
+), compatibility AS (
+ -- 与 loadCodexRouteChannels 一致：模型集合和每个首选都相同才使用整张渠道表。
+ SELECT (SELECT COUNT(*) FROM legacy)=(SELECT COUNT(*) FROM channels WHERE pos=1)
+ AND NOT EXISTS (SELECT 1 FROM legacy l LEFT JOIN channels c
+ ON BINARY c.model=BINARY l.model AND c.pos=1 AND c.group_id=l.group_id WHERE c.model IS NULL) AS compatible
 ), configured AS (
- SELECT model, group_id FROM codex_model_route_channels
+ SELECT model,group_id FROM channels JOIN compatibility ON compatible
  UNION ALL
- SELECT m.model,JSON_EXTRACT(r.routes_json,CONCAT('$.',JSON_QUOTE(m.model)))
- FROM codex_model_routes r JOIN JSON_TABLE(JSON_KEYS(r.routes_json),'$[*]' COLUMNS(model TEXT PATH '$')) m
+ SELECT model,group_id FROM legacy JOIN compatibility ON NOT compatible
 ), impact AS (
  SELECT BINARY c.model AS model_key, MIN(a.run_id IS NOT NULL) AS all_configured_closed
  FROM configured c LEFT JOIN identities i ON i.group_id=c.group_id

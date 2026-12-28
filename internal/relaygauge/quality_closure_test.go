@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -394,4 +396,153 @@ func TestQualityClosureUnstableBindingMySQL(t *testing.T) {
 	if _, err := s.saveRelayGroup(t.Context(), input); err == nil {
 		t.Fatal("changing an unresolved identity bypassed an active closure")
 	}
+}
+
+func TestQualityClosureOfficialIDMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	c, err := a.saveRelayConnection(relayConnection{Name: "browser", Provider: browserRelayProvider, PanelURL: browserRelayOrigin, BaseURL: browserRelayGateway, AccountID: browserAccountID("aff", "42"), Session: []byte("{}")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := relayGroupInput{ConnectionID: c.ID, Revision: c.Revision, Browser: true, StableID: true, Name: "legacy", RemoteID: "legacy", RemoteKeyID: "101", Model: "gpt-5", Models: []string{"gpt-5"}, APIKey: "fixture-browser", Multiplier: 1}
+	g, err := a.saveRelayGroup(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = a.loadRelayConnection(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := detectionTarget{c.StationID, g.ID, input.Model}
+	setPelicanTestRoutes(t, a, target)
+	a.queueMu.Lock()
+	a.fingerprintPackage = fingerprintPackage{Version: "synthetic", Candidates: []string{"gpt-5", "gpt-5.4"}, Calibrated: true}
+	a.fingerprintRunner = func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	}
+	a.queueMu.Unlock()
+	fpToggle(t, a, true)
+	fingerprintManualSampler(t, a, a, db, target)(1, 2)
+	work := saveCodexRouteTestWork(t, db, g.ID, target.Model, "2026-12-08T00:00:00Z")
+	if err := a.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(node *store, n int) []qualityClosure {
+		t.Helper()
+		routes, err := node.listResponsesRoutes()
+		if err != nil || len(routes) != 1 || len(routes[0].Channels) != 1 {
+			t.Fatalf("missing route: %v", err)
+		}
+		ch := routes[0].Channels[0]
+		if len(ch.Closures) != n || ch.JudgedRunID != work || routes[0].SelectedGroupID != 0 {
+			t.Fatalf("lost closure or judgment after binding change: %v, judgment %d", ch.Closures, ch.JudgedRunID)
+		}
+		return ch.Closures
+	}
+	old := check(a, 2)
+	input.LocalGroupID, input.RemoteID, input.BrowserSnapshotKeys = g.ID, "sub2api:81", []string{"101"}
+	if updated, err := a.saveRelayGroup(t.Context(), input); err != nil || updated.ID != g.ID {
+		t.Fatalf("upgrade: %v", err)
+	}
+	check(a, 2)
+	if err := b.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(b, 1)
+	b.close()
+	restarted := openQualityNode(t, db, "node-b")
+	if !slices.Equal(check(restarted, 2), old) {
+		t.Fatal("upgrade replaced the original evidence")
+	}
+	if _, err := db.Exec("UPDATE relay_group_bindings SET remote_hash=NULL,unavailable=1 WHERE group_id=?", g.ID); err != nil {
+		t.Fatal(err)
+	}
+	input.LocalGroupID, input.Name, input.RemoteKeyID = 0, "renamed", "201"
+	fresh, err := restarted.saveRelayGroup(t.Context(), input)
+	if err != nil || fresh.ID == g.ID {
+		t.Fatalf("reimport: %v", err)
+	}
+	target.GroupID = fresh.ID
+	setPelicanTestRoutes(t, restarted, target)
+	if !slices.Equal(check(restarted, 2), old) {
+		t.Fatal("reimport changed evidence")
+	}
+	for _, v := range old {
+		restoreChannel(t, restarted, target, v, 200)
+	}
+}
+
+func TestQualityClosurePreviewRoutesMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	closed := saveCodexFixtureGroup(t, s, "closed", qualityModel)
+	backup := saveCodexFixtureGroup(t, s, "backup", qualityModel)
+	work := saveCodexRouteTestWork(t, db, closed, qualityModel, "2026-12-08T00:00:00Z")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		var station, group, id int64
+		var hash, model, reason string
+		var paused bool
+		if err := db.QueryRow(qualityClosurePreview).Scan(&station, &group, &hash, &model, &reason, &id, &paused); err != nil || paused != want || id != work {
+			t.Fatalf("preview paused=%v, want %v: %v", paused, want, err)
+		}
+	}
+	exec("INSERT INTO run_detection(run_id,judgment) VALUES(?,'fail')", work)
+	exec("REPLACE INTO codex_model_routes(id,routes_json) VALUES(1,JSON_OBJECT(?,?))", qualityModel, closed)
+	exec("INSERT INTO codex_model_route_channels(model,position,group_id) VALUES(?,4,?)", qualityModel, backup)
+	check(true) // Legacy writer changed the primary.
+	exec("INSERT INTO codex_model_route_channels(model,position,group_id) VALUES(?,2,?)", qualityModel, closed)
+	check(false) // Compatible: include the backup.
+	exec("INSERT INTO codex_model_route_channels(model,position,group_id) VALUES('gpt-5-mini',1,?)", backup)
+	check(true) // A different model disappeared: discard the whole channel map.
+}
+
+func TestQualityClosureLateReviewMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "late", qualityModel)
+	saveCodexRoutePassingWork(t, a, db, group, qualityModel)
+	if err := a.saveCodexModelChannels(qualityModel, []int64{group}); err != nil {
+		t.Fatal(err)
+	}
+	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T00:00:00Z")
+	h := newHandler(a, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	post := func(body string, status int) {
+		t.Helper()
+		res := callWeb(h, newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", work), body), cookie)
+		if res.Code != status {
+			t.Fatalf("judgment HTTP %d want %d", res.Code, status)
+		}
+	}
+	const original = `{"judgment":"fail"}`
+	post(original, 200)
+	restoreManualRoute(t, a, group)
+	post(original, 200)
+	if err := b.saveDetectionJudgment(work, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	post(original, 409)
+	post(`{"judgment":"fail","judgment_revision":1}`, 409)
+	post(`{"judgment":"fail","judgment_revision":null}`, 400)
+	res := callWeb(h, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/workbench/review?id=%d", work), nil), cookie)
+	var data struct {
+		Current struct {
+			Judgment string `json:"judgment"`
+			Revision int64  `json:"judgment_revision"`
+		} `json:"current"`
+	}
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &data) != nil || data.Current.Judgment != "pass" || data.Current.Revision != 2 {
+		t.Fatalf("unexpected review: HTTP %d, %+v", res.Code, data.Current)
+	}
+	if routes, err := a.listResponsesRoutes(); err != nil || len(routes[0].Channels[0].Closures) != 0 {
+		t.Fatalf("stale retry closed restored channel: %v", err)
+	}
+	post(`{"judgment":"fail","judgment_revision":2}`, 200)
+	restoreManualRoute(t, a, group)
+	post(`{"judgment":"pass","judgment_revision":1}`, 409)
 }

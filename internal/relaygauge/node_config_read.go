@@ -108,9 +108,9 @@ func (s *store) readStations(ctx context.Context, tx *sql.Tx, c *nodeConfig) err
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT g.id,g.station_id,g.active,k.ciphertext,COALESCE(b.connection_id,0),COALESCE(b.remote_id,''),COALESCE(b.remote_key_id,''),COALESCE(b.stable_id,0),q.multiplier,q.multiplier,r.identity_hash,COALESCE(sc.endpoint_id,0),COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),'')
+	rows, err = tx.QueryContext(ctx, `SELECT g.id,g.station_id,g.active,k.ciphertext,COALESCE(b.connection_id,0),COALESCE(b.remote_id,''),COALESCE(b.remote_key_id,''),COALESCE(b.stable_id,0),qa.group_key,q.multiplier,q.multiplier,r.identity_hash,COALESCE(sc.endpoint_id,0),COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),'')
  FROM station_groups g LEFT JOIN station_group_secrets k ON k.group_id=g.id AND g.active
- LEFT JOIN relay_group_bindings b ON b.group_id=g.id LEFT JOIN relay_group_quotes q ON q.group_id=g.id
+ LEFT JOIN relay_group_bindings b ON b.group_id=g.id `+qualityAliasJoin+` LEFT JOIN relay_group_quotes q ON q.group_id=g.id
  LEFT JOIN relay_connections r ON r.id=b.connection_id LEFT JOIN endpoint_stale_catalogs sc ON sc.group_id=g.id
  LEFT JOIN relay_quote_times qt ON qt.group_id=g.id AND qt.multiplier=q.multiplier`)
 	if err != nil {
@@ -120,7 +120,7 @@ func (s *store) readStations(ctx context.Context, tx *sql.Tx, c *nodeConfig) err
 	for rows.Next() {
 		var v nodeGroup
 		var sealed []byte
-		if err = rows.Scan(&v.ID, &v.stationID, &v.active, &sealed, &v.connectionID, &v.remoteID, &v.remoteKeyID, &v.stableID, &v.quote, &v.quoteExact, &v.identity, &v.staleEndpointID, &v.quoteAt); err != nil {
+		if err = rows.Scan(&v.ID, &v.stationID, &v.active, &sealed, &v.connectionID, &v.remoteID, &v.remoteKeyID, &v.stableID, &v.qualityAlias, &v.quote, &v.quoteExact, &v.identity, &v.staleEndpointID, &v.quoteAt); err != nil {
 			return err
 		}
 		conn := c.connections[v.stationID]

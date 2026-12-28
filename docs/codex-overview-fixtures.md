@@ -30,7 +30,7 @@ python3 scripts/seed-codex-overview-fixture.py status
 
 ## 验收正在请求和当前并发
 
-普通 `seed` 写入的 `running` 记录不计入终态历史，也不会出现在本进程内存中的当前并发和正在请求列表。实时验收需通过本机模拟上游保持实际中转请求。仅在验证旧版请求锁兼容性时使用：
+`seed` 和 `clean` 只改请求历史，不会更新已运行节点内存中的实时 RPM、TPM。写入的 `running` 记录不计入终态历史，也不会出现在当前并发和正在请求列表。实时验收需通过本机模拟上游保持实际中转请求。仅在验证旧版请求锁兼容性时使用：
 
 ```bash
 python3 scripts/seed-codex-overview-fixture.py seed --hold-active 300

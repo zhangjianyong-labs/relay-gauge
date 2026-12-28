@@ -34,6 +34,8 @@ def check(context, connection, works):
             SELECT @work;
         """)
         works.append(int(result))
+        # This fixture inserts outside the node. Reconcile just as opening the bell would.
+        assert context.request.get(BASE + "api/notifications/summary", headers={"Cache-Control": "no-cache"}).ok
         return works[-1]
 
     def tick(count):

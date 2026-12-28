@@ -10,7 +10,7 @@ import (
 
 type reviewReminder struct {
 	id                  int64
-	target              detectionTarget
+	target              qualityKey
 	generated, firstUse time.Time
 }
 
@@ -23,7 +23,7 @@ type reviewSchedule struct {
 	wake     chan struct{}
 	timer    *time.Timer
 	pending  []*reviewReminder
-	byTarget map[detectionTarget][]*reviewReminder
+	byTarget map[qualityKey][]*reviewReminder
 }
 
 func (q *reviewSchedule) reschedule(enabled bool) {
@@ -48,10 +48,11 @@ func (s *store) scheduleReviewReminder(task runTask) {
 	if err != nil || !c.reminders.Enabled {
 		return
 	}
-	target := detectionTarget{StationID: task.stationID, GroupID: task.groupID, Model: task.model}
+	combo := detectionTarget{StationID: task.stationID, GroupID: task.groupID, Model: task.model}
+	target := c.groups[task.groupID].qualityKey(combo, "manual")
 	work := &reviewReminder{id: task.id, target: target, generated: q.now()}
 	if q.byTarget == nil {
-		q.byTarget = make(map[detectionTarget][]*reviewReminder)
+		q.byTarget = make(map[qualityKey][]*reviewReminder)
 	}
 	q.byTarget[target] = append(q.byTarget[target], work)
 	q.pending = append(q.pending, work)
@@ -64,7 +65,14 @@ func (s *store) observeReviewActivity(target detectionTarget, finished time.Time
 	q := &s.reviews
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for _, work := range q.byTarget[target] {
+	if len(q.byTarget) == 0 {
+		return
+	}
+	c, err := s.currentConfig()
+	if err != nil {
+		return
+	}
+	for _, work := range q.byTarget[c.groups[target.GroupID].qualityKey(target, "manual")] {
 		if finished.After(work.generated) {
 			// Keep the earliest qualifying completion so shortening the
 			// interval never counts use outside the new window.

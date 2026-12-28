@@ -33,6 +33,7 @@ const fingerprintNotificationTitles = {
   let timer;
   let polling = false;
   let pending = false;
+  let reconcile = true;
   let listVersion = 0;
   let refreshNeeded = true;
 
@@ -174,7 +175,8 @@ const fingerprintNotificationTitles = {
     }
   }
 
-  async function poll(snapshot) {
+  async function poll(snapshot, refresh = false) {
+    reconcile ||= refresh;
     window.clearTimeout(timer);
     if (document.visibilityState === "hidden") return;
     if (polling) {
@@ -182,8 +184,10 @@ const fingerprintNotificationTitles = {
       return;
     }
     polling = true;
+    const history = reconcile;
+    reconcile = false;
     try {
-      const summary = snapshot ?? await request(endpoint + "/summary");
+      const summary = history || !snapshot ? await request(endpoint + "/summary", undefined, { refresh: history }) : snapshot;
       if (summary.latest_id !== latest) window.relaygaugeDesktop?.seen(summary.latest_id);
       if (summary.latest_id !== latest || summary.unread !== unread || summary.judged !== judged) refreshNeeded = true;
       judged = summary.judged;
@@ -200,6 +204,7 @@ const fingerprintNotificationTitles = {
           latest = item.id;
           if (!item.read && panel.hidden && (item.result !== "success" || item.pending)) toast(item);
         }
+        if (page.blocked) throw new Error("等待较早通知提交");
         if (!page.more || !page.items.length) {
           latest = Math.max(latest, summary.latest_id);
           break;
@@ -207,14 +212,14 @@ const fingerprintNotificationTitles = {
       }
       if (!panel.hidden && refreshNeeded) await loadPage();
     } catch {
-      // Keep the last known count and list. Retry on the next visible tick.
+      // Retry a failed delta, not the whole history, and never poll on success.
+      if (document.visibilityState !== "hidden") timer = window.setTimeout(poll, 5000);
     } finally {
       polling = false;
-      // The groups page already receives a counter snapshot in its change check.
-      if (document.visibilityState !== "hidden" && (pending || !watchingGroups())) {
-        timer = window.setTimeout(poll, pending ? 0 : 5000);
+      if (pending) {
+        pending = false;
+        void poll();
       }
-      pending = false;
     }
   }
 
@@ -223,7 +228,8 @@ const fingerprintNotificationTitles = {
     toasts.replaceChildren();
     panel.hidden = false;
     bell.setAttribute("aria-expanded", "true");
-    void loadPage();
+    refreshNeeded = true;
+    void poll(undefined, true);
   });
   for (const name of views) {
     byId("notification-" + name).addEventListener("click", () => {

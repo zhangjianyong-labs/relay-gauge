@@ -338,3 +338,41 @@ func TestReviewReminderLocalOnlyMySQL(t *testing.T) {
 		t.Fatal("peer activity caused a reminder")
 	}
 }
+
+func TestReviewReminderReimportMySQL(t *testing.T) {
+	first, peer, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, first, "reminder", qualityModel, "gpt-5-mini")
+	list, err := first.listRelayConnections()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := list[0]
+	target := detectionTarget{c.StationID, group, qualityModel}
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	old := reminderWork(t, first, at, target, "manual")
+	other := detectionTarget{c.StationID, group, "gpt-5-mini"}
+	active := reminderWork(t, first, at, other, "manual")
+	reminderUse(t, first, at.Add(time.Minute), target, "fixture-use")
+	if _, err := db.Exec("UPDATE relay_group_bindings SET remote_hash=NULL,unavailable=1 WHERE group_id=?", group); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := first.saveRelayGroup(t.Context(), relayGroupInput{ConnectionID: c.ID, Revision: c.Revision,
+		RemoteID: "reminder", RemoteKeyID: "new-id", Name: "renamed", Model: qualityModel,
+		Models: []string{qualityModel, other.Model}, APIKey: "fixture-replacement", Multiplier: 1, StableID: true})
+	if err != nil || fresh.ID == group {
+		t.Fatalf("reimport: %v", err)
+	}
+	target.GroupID, other.GroupID = fresh.ID, fresh.ID
+	reminderUse(t, first, at.Add(time.Minute), other, "fixture-new-id")
+	newer := reminderWork(t, peer, at.Add(2*time.Minute), target, "manual")
+	if err := first.processReviewReminders(at.Add(15 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	items := reminderFeed(t, peer, 0)
+	if len(items) < 3 || items[0].Run.ID != old || items[0].Pending || items[2].Run.ID != newer || !items[2].Pending {
+		t.Fatal("reimport left an obsolete work pending")
+	}
+	if len(items) != 4 || items[3].Round != 2 || items[3].Run.ID != active {
+		t.Fatal("only the still-current work with local activity should receive a second reminder")
+	}
+}

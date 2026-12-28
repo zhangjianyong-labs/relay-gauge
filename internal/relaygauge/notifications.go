@@ -35,8 +35,9 @@ type notification struct {
 }
 
 type notificationPage struct {
-	Items []notification `json:"items"`
-	More  bool           `json:"more"`
+	Items   []notification `json:"items"`
+	More    bool           `json:"more"`
+	Blocked bool           `json:"blocked,omitempty"`
 }
 
 type notificationStore interface {
@@ -50,12 +51,59 @@ const notificationSummarySQL = `SELECT (SELECT COALESCE(MAX(id),0) FROM workspac
 			LEFT JOIN run_detection d ON n.outcome='success' AND d.run_id=n.source_id
 			WHERE n.read_at IS NULL AND (n.outcome<>'success' OR d.judgment IS NULL)`
 
-func (s *store) notificationSummary() (notificationSummary, error) {
+// Notification writers and explicit reloads use the same work connection.
+// Never wait for SQL while holding the monitor lock. Publish only on commit,
+// and only one event even when a transaction generated several notifications.
+type notificationBatch struct {
+	ids     []int64
+	summary *notificationSummary
+	review  bool
+}
+
+func (m *workbenchMonitor) publishNotifications(batch notificationBatch) {
+	if batch.summary == nil && len(batch.ids) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	before := m.bell
+	if batch.summary != nil {
+		m.bell = *batch.summary
+	} else {
+		for _, id := range batch.ids {
+			m.bell.Latest = max(m.bell.Latest, id)
+			m.bell.Unread++
+		}
+	}
+	if batch.review {
+		m.reviews++
+	}
+	if batch.review || before != m.bell {
+		m.signalLocked()
+	}
+}
+
+func (s *store) cachedNotifications() notificationSummary {
+	s.workbench.mu.Lock()
+	defer s.workbench.mu.Unlock()
+	return s.workbench.bell
+}
+
+// Reconcile shared history on explicit reads and when a write can affect
+// several notifications (e.g. both rounds of one reviewed work).
+func refreshBell(ctx context.Context, tx *sql.Tx, review bool) error {
+	batch := ctx.Value(notificationBatchKey{}).(*notificationBatch)
+	batch.review = review
 	var summary notificationSummary
+	batch.summary = &summary
+	return tx.QueryRowContext(ctx, notificationSummarySQL).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
+}
+
+func (s *store) notificationSummary() (notificationSummary, error) {
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, notificationSummarySQL).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
+		return refreshBell(ctx, tx, false)
 	})
-	return summary, err
+	return s.cachedNotifications(), err
 }
 
 var notificationFailureReasons = map[string]string{
@@ -90,15 +138,18 @@ func (s *store) notifications(before, after int64) (notificationPage, error) {
 const workOrder = `CONVERT_TZ(LEFT(work.created,19),RIGHT(work.created,6),'+00:00') DESC,
         RPAD(SUBSTRING(work.created,21,CHAR_LENGTH(work.created)-26),9,'0') DESC,work.id DESC`
 const successfulWorks = `(SELECT id,station_id,model,REPLACE(created_at,'Z','+00:00') AS created FROM runs WHERE status='success'
-    ) work JOIN run_groups grp ON grp.run_id=work.id`
+    ) work JOIN run_groups grp ON grp.run_id=work.id
+    LEFT JOIN ` + qualityGroups + ` q ON q.station_id=work.station_id AND q.id=grp.group_id`
 
 const latestWorks = `SELECT work.id,ROW_NUMBER() OVER (
-    PARTITION BY work.station_id,grp.group_id,BINARY work.model ORDER BY ` + workOrder + `
+    PARTITION BY work.station_id,q.group_key,IF(q.group_key IS NULL,grp.group_id,NULL),BINARY work.model ORDER BY ` + workOrder + `
     ) AS position_in_group FROM ` + successfulWorks
 
 // Single-work rechecks use the same total order without ranking every group.
 const latestPendingRun = `d.judgment IS NULL AND r.id=(SELECT work.id FROM ` + successfulWorks + `
-    WHERE work.station_id=r.station_id AND grp.group_id=g.group_id AND BINARY work.model=BINARY r.model
+    WHERE work.station_id=r.station_id AND BINARY work.model=BINARY r.model
+    AND (grp.group_id=g.group_id OR q.group_key=(SELECT origin.group_key FROM ` + qualityGroups + ` origin
+        WHERE origin.station_id=r.station_id AND origin.id=g.group_id))
     ORDER BY ` + workOrder + ` LIMIT 1)`
 
 const pendingWork = `n.outcome='success' AND latest.position_in_group=1 AND d.judgment IS NULL`
@@ -142,12 +193,12 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			n.read_at IS NOT NULL OR (n.outcome='success' AND d.judgment IS NOT NULL),
 			n.source_id,n.outcome,COALESCE(f.station_id,r.station_id),COALESCE(f.station_name,r.station_name,''),
 			COALESCE(f.group_id,g.group_id),COALESCE(f.group_name,g.group_name,''),
-			COALESCE(g.multiplier,0),COALESCE(f.model,r.model),COALESCE(r.created_at,''),d.judgment,m.duration_ms,COALESCE(m.failure_kind, ''),
+			COALESCE(g.multiplier,0),COALESCE(f.model,r.model),COALESCE(r.created_at,''),d.judgment,`+judgmentRevisionSQL+`,m.duration_ms,COALESCE(m.failure_kind, ''),
 			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons,COALESCE(grant_source.judged_run_id,0),COALESCE(grant_source.fingerprint_run_id,0)
 			FROM workspace_notifications n LEFT JOIN model_fingerprint_notifications f ON f.notification_id=n.id
  LEFT JOIN codex_quality_grant_evidence grant_source ON n.kind='fingerprint_grant_expired' AND grant_source.expiry_key=n.source_id
 			LEFT JOIN runs r ON f.notification_id IS NULL AND r.id=n.source_id
-			LEFT JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
+			LEFT JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id`+judgmentRevisionJoin+`
 			LEFT JOIN (`+latestWorks+`) latest ON latest.id=r.id
 			LEFT JOIN run_request_details details ON details.run_id=r.id
 			LEFT JOIN notification_triggers tr ON tr.run_id=r.id
@@ -169,7 +220,7 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			var automatic bool
 			r := &item.Run
 			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &item.Result,
-				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &item.Duration, &failure,
+				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &r.JudgmentRevision, &item.Duration, &failure,
 				&item.Pending, &automatic, &trigger, &reasons, &item.JudgedRunID, &item.OriginRunID); err != nil {
 				return err
 			}
@@ -189,7 +240,28 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			}
 			page.Items = append(page.Items, item)
 		}
-		return rows.Err()
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Auto-increment allocation is not commit order. An all-events
+		// cursor must not skip a lower ID still being committed by a peer.
+		if after >= 0 && view == "all" {
+			for i, item := range page.Items {
+				next, err := nextNotificationID(ctx, tx, after, item.ID)
+				if err != nil {
+					return err
+				}
+				if !next {
+					page.Items, page.More, page.Blocked = page.Items[:i], false, true
+					break
+				}
+				after = item.ID
+			}
+		}
+		return nil
 	})
 	return page, err
 }
@@ -201,7 +273,10 @@ func (s *store) markNotificationsRead(id int64, all bool) error {
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, "UPDATE workspace_notifications SET read_at=CURRENT_TIMESTAMP(3) WHERE read_at IS NULL AND "+predicate, id)
-		return err
+		if err != nil {
+			return err
+		}
+		return refreshBell(ctx, tx, false)
 	})
 }
 
@@ -212,6 +287,10 @@ func (h *benchmarkHandler) getNotifications(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.URL.Path == "/api/notifications/summary" {
+		if h.workspace != nil && !workspaceRefresh(r) {
+			writeJSON(w, http.StatusOK, h.workspace.cachedNotifications())
+			return
+		}
 		result, err := db.notificationSummary()
 		writeStoreResult(w, http.StatusOK, result, err)
 		return

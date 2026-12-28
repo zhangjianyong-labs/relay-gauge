@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 func TestBrowserNotificationsSharedClaimMySQL(t *testing.T) {
@@ -14,25 +16,36 @@ func TestBrowserNotificationsSharedClaimMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	robotWork(t, first, 1, "first", "success")
-	pages := make(chan desktopPage, 2)
-	for _, entry := range []*store{first, second} {
-		go func() {
-			page, err := entry.desktopNotifications(0)
-			if err != nil {
-				t.Error(err)
-			}
-			pages <- page
-		}()
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	left, right := <-pages, <-pages
-	if left.Cursor != 1 || right.Cursor != 1 || len(left.Items)+len(right.Items) != 1 {
-		t.Fatalf("expected one shared desktop delivery: %+v %+v", left, right)
+	if _, err := second.notificationSummary(); err != nil {
+		t.Fatal(err)
+	}
+	for _, subscriber := range []string{"", "00000000-0000-4000-8000-000000000001"} {
+		pages := make(chan desktopPage, 2)
+		for _, entry := range []*store{first, second} {
+			go func() {
+				page, err := entry.desktopDelivery(0, subscriber)
+				if err != nil {
+					t.Error(err)
+				}
+				pages <- page
+			}()
+		}
+		left, right := <-pages, <-pages
+		if left.Cursor != 1 || right.Cursor != 1 || len(left.Items)+len(right.Items) != 1 {
+			t.Fatalf("expected one shared desktop delivery: %+v %+v", left, right)
+		}
 	}
 }
 
 func TestBrowserNotificationsCommitGapMySQL(t *testing.T) {
 	first, second, database := testNodePair(t)
 	if err := first.saveNotificationSubscription("browser", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	work := robotWork(t, first, 1, "first", "success")
@@ -45,6 +58,13 @@ func TestBrowserNotificationsCommitGapMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	robotWork(t, second, 2, "first", "success")
+	if _, err := first.notificationSummary(); err != nil {
+		t.Fatal(err)
+	}
+	feed, err := first.notificationFeed(0, 1, "all")
+	if err != nil || !feed.Blocked || len(feed.Items) != 0 {
+		t.Fatal("bell advanced past an unresolved notification")
+	}
 	page, err := first.desktopNotifications(1)
 	if err != nil || page.Cursor != 1 || len(page.Items) != 0 {
 		t.Fatalf("advanced past an unresolved notification: %+v %v", page, err)
@@ -96,6 +116,9 @@ func TestBrowserNotificationsMySQL(t *testing.T) {
 	seed(`INSERT INTO run_groups(run_id,group_id,group_name) VALUES (1,1,'one'),(2,1,'one'),(3,2,'two')`)
 	seed(`INSERT INTO notification_triggers(run_id,reason) VALUES (1,'first'),(2,'expired')`)
 	seed(`INSERT INTO workspace_notifications(id,kind,source_id,outcome) VALUES (1,'detection',1,'success')`)
+	if _, err := entry.notificationSummary(); err != nil {
+		t.Fatal(err)
+	}
 	if page := read("?after=0"); page.Cursor != 1 || len(page.Items) != 0 {
 		t.Fatal("disabled poll should skip history")
 	}
@@ -117,4 +140,108 @@ func TestBrowserNotificationsMySQL(t *testing.T) {
 	if page := read("?after=3"); page.Cursor != 5 || len(page.Items) != 0 {
 		t.Fatal("reviewed work still produced a reminder")
 	}
+}
+
+func TestDesktopIndependentSubscribersMySQL(t *testing.T) {
+	entry, _ := openRelayTestStore(t)
+	handler := newHandler(entry, false)
+	session := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	if err := entry.saveNotificationSubscription("browser", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	robotWork(t, entry, 1, "first", "success")
+	check := func(binding string, count int) {
+		t.Helper()
+		const path = "/api/notifications/browser?after=0&subscriber="
+		resp := callWeb(handler, httptest.NewRequest(http.MethodGet, path+binding, nil), session)
+		var page desktopPage
+		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &page) != nil || page.Cursor != 1 || len(page.Items) != count {
+			t.Fatalf("desktop status=%d cursor=%d items=%d, want %d", resp.Code, page.Cursor, len(page.Items), count)
+		}
+	}
+	const a = "00000000-0000-4000-8000-000000000001"
+	const b = "00000000-0000-4000-8000-000000000002"
+	check(a, 1)
+	check(b, 1)
+	check(a, 0)
+	check(b, 0)
+}
+
+func TestWorkbenchNotificationTrafficMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := make([]byte, 32)
+	cfg := preflightTestTarget(t, db)
+	cfg.Target = enrollTestDatabase(t, db, key)
+	cfg.meter = new(dbtraffic.Meter)
+	policy, err := connectionPolicyFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := cfg.openRuntimePool(policy, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s, err := startTestStore(t, pool, cfg.Target, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	h := newHandler(s, false)
+	session := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	if err := s.saveNotificationSubscription("browser", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string, out any) {
+		t.Helper()
+		resp := callWeb(h, httptest.NewRequest(http.MethodGet, path, nil), session)
+		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), out) != nil {
+			t.Fatalf("%s: HTTP %d", path, resp.Code)
+		}
+	}
+	const desktop = "/api/notifications/browser?subscriber=00000000-0000-4000-8000-000000000001&after="
+	var page desktopPage
+	idle := func(cursor string, want notificationSummary) {
+		t.Helper()
+		cfg.meter.Drain()
+		for range 2 {
+			var summary notificationSummary
+			get("/api/notifications/summary", &summary)
+			var snapshot struct{ Notifications notificationSummary }
+			get("/api/workbench/changes", &snapshot)
+			if snapshot.Notifications != want {
+				t.Fatal("inconsistent event summary")
+			}
+			get("/api/workbench/detections", new(map[string]any))
+			get("/api/workbench/config", new(map[string]any))
+			get("/api/codex/overview/rates?scope=current", new(any))
+			get("/api/site-egress", new(any))
+			get("/api/official-prices", new(any))
+			get(desktop+cursor, &page)
+			if summary != want || page.Cursor != want.Latest || len(page.Items) != 0 {
+				t.Fatalf("bell=%+v, cursor=%d, items=%d", summary, page.Cursor, len(page.Items))
+			}
+		}
+		if cost := cfg.meter.Drain().Total; cost.SQL != 0 || cost.Received != 0 || cost.Sent != 0 {
+			t.Fatalf("idle SQL=%d received=%d sent=%d", cost.SQL, cost.Received, cost.Sent)
+		}
+	}
+	idle("0", notificationSummary{})
+	id := robotWork(t, s, 1, "first", "success")
+	get(desktop+"0", &page)
+	if len(page.Items) != 1 || cfg.meter.Drain().Total.SQL == 0 {
+		t.Fatal("expected a real delivery")
+	}
+	idle("0", notificationSummary{Latest: 1, Unread: 1}) // A retry after a lost response is not another delivery.
+	idle("1", notificationSummary{Latest: 1, Unread: 1})
+	if err := s.saveDetectionJudgment(id, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	idle("1", notificationSummary{Latest: 1, Judged: 1})
+	robotWork(t, s, 2, "first", "error")
+	idle("2", notificationSummary{Latest: 2, Judged: 1, Unread: 1})
+	if resp := callWeb(h, newWebJSON("/api/notifications/read-all", `{"through_id":2}`), session); resp.Code != 200 {
+		t.Fatal(resp.Code)
+	}
+	idle("2", notificationSummary{Latest: 2, Judged: 1})
 }
