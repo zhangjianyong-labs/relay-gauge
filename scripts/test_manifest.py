@@ -99,6 +99,12 @@ ENDPOINT_FILTER = "^Test(Chat|Models)Endpoint$"
 CATALOG_FILTER = "Catalog|Capability|Astra|DisplayPartialReview"
 
 
+def go_command(mode, parallel, *, fresh):
+    timeout = "0" if mode == "serve" else "40m"
+    base = ["go", "test", "-json", "-trimpath", f"-timeout={timeout}", f"-parallel={parallel}"]
+    return base + (["-count=1"] if fresh else [])
+
+
 def go_packages(mode, selection):
     if mode == "affected":
         return selection["go_packages"]
@@ -161,8 +167,8 @@ def heavy_run(mode, selection):
 FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
-    "scripts/runner_evidence.py", "scripts/runner_docs.py",
-    "scripts/runner_preflight.py",
+    "scripts/ci_go.py", "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
+    "scripts/runner_preflight.py", "scripts/runner_node.py",
     "scripts/run_python_suite.py",
     "testdata/db_traffic_views_test.go",
     "scripts/db_traffic.py", "scripts/check_db_traffic.py", "scripts/test_db_traffic_views.py",
@@ -180,6 +186,27 @@ SELECTOR_SMOKE = {
     "AffectedSelectionTests.test_framework_paths_select_only_targeted_self_tests",
 }
 FRAMEWORK_CASES = {
+    "ci_go": ("DeliverySelectionTests.test_ci_go_requires_every_compiled_package",
+              "DeliverySelectionTests.test_ci_go_transfers_only_complete_reviewed_roots",
+              "DeliverySelectionTests.test_ci_go_rejects_incomplete_or_conflicting_evidence",
+              "DeliverySelectionTests.test_ci_go_round_uses_executor_build_and_requires_complete_fallback",
+              "DeliverySelectionTests.test_ci_go_review_drift_restores_full_subtree",
+              "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools"),
+    "ci_evidence": ("DeliverySelectionTests.test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt",
+                    "DeliverySelectionTests.test_ci_exempt_round_needs_fresh_evidence_after_rerun",
+                    "DeliverySelectionTests.test_ci_scope_is_frozen_and_exemption_requires_same_round_steps",
+                    "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools",
+                    "DeliverySelectionTests.test_ci_delivery_checks_each_start_and_pass_not_just_required_subset",
+                    "ExecutionPolicyTests.test_ci_required_method_belongs_to_its_module_and_class",
+                    "ExecutionPolicyTests.test_ci_self_test_results_distinguish_imported_and_inherited_tests"),
+    "runner_node": ("DeliverySelectionTests.test_ci_node_reports_complete_paths_for_shared_test_bodies",
+                    "DeliverySelectionTests.test_ci_node_checks_current_names_without_running_declarations",
+                    "DeliverySelectionTests.test_ci_node_empty_rows_cannot_hide_context_registration",
+                    "DeliverySelectionTests.test_ci_node_registration_must_be_unambiguous",
+                    "DeliverySelectionTests.test_ci_node_rejects_incomplete_or_inconsistent_tap",
+                    "DeliverySelectionTests.test_ci_node_early_exit_preserves_only_safe_diagnostics",
+                    "DeliverySelectionTests.test_ci_node_cancelled_child_and_unfinished_parent_are_not_passes",
+                    "DeliverySelectionTests.test_ci_round_full_needs_direct_quick_node_results"),
     "runner_frontend": ("DeliverySelectionTests.test_login_style_and_copy_are_checked_without_node_mysql_or_browser",
                         "AffectedSelectionTests.test_browser_coverage_and_full_package_are_not_lost"),
     "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
@@ -202,13 +229,18 @@ FRAMEWORK_CASES = {
     "run_python_suite": ("DeliverySelectionTests.test_affected_and_ci_reject_skipped_cases",
                          "DeliverySelectionTests.test_affected_and_ci_reject_clean_exit_during_suite_loading"),
     "mysql_repeat": ("DeliverySelectionTests.test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",),
-    "mysql_lifecycle": ("MySQLLifecycleTests.test_guard_interruption_reaps_server",
+    "mysql_lifecycle": ("ExecutionPolicyTests.test_ci_required_method_belongs_to_its_module_and_class",
+                        "MySQLLifecycleTests.test_guard_interruption_reaps_server",
                         "MySQLLifecycleTests.test_unconfirmed_exit_preserves_directory"),
-    "db_traffic": ("TrafficTests.test_report_requires_consistent_stages_and_self_tests",
+    "db_traffic": ("TrafficTests.test_ci_traffic_requires_the_declaring_class_for_each_protocol",
+                   "TrafficTests.test_report_binds_billing_contract_to_each_build",
+                   "TrafficTests.test_report_requires_consistent_stages_and_self_tests",
                    "TrafficViewTests.test_page_window_must_use_the_shared_fixture"),
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
-    "test_manifest": ("AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
+    "test_manifest": ("AffectedSelectionTests.test_optional_skips_have_a_report_category",
+                      "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
+                      "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
     "run_tests": ("AffectedSelectionTests.test_affected_race_covers_background_and_mysql_lock_behavior",
                   "AffectedSelectionTests.test_embedded_catalog_selects_responses_with_or_without_generator",
@@ -299,7 +331,70 @@ def classify_go_path(path):
     return None
 
 
-def race_scope():
+def self_test_id(test):
+    return test.id().replace("__main__.", "test_run_tests.", 1)
+
+
+def self_test_cases():
+    """在执行和汇总各自的干净签出中加载同一入口；只枚举，不运行。"""
+    import unittest
+    import test_run_tests
+
+    def cases(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from cases(item)
+            else:
+                yield self_test_id(item)
+
+    loader = unittest.TestLoader()
+    names = sorted(cases(loader.loadTestsFromModule(test_run_tests)))
+    if loader.errors or not names or len(names) != len(set(names)):
+        raise RuntimeError("编排器自测清单无法加载、为空或重复")
+    return names
+
+
+# job、统一入口模式、Go 并行度。mysql 另核对实际矩阵行。
+CI_ROLES = {
+    "delivery": ("delivery", "delivery", 8),
+    "quick": ("quick", "quick", 8),
+    "accept": ("browser_accept", "accept", 8),
+    "full": ("mysql", "full", 4),
+    "traffic": ("mysql", "db-traffic", 8),
+    "race": ("mysql", "race", 4),
+}
+
+
+def ci_plan(role, *, executor=None):
+    job, mode, parallel = CI_ROLES[role]
+    pending = {}
+    if role != "delivery":
+        pending["orchestrator_tests"] = dict(source="delivery", cases=self_test_cases())
+    if role == "full":
+        from runner_evidence import Snapshot
+        import runner_node
+
+        source = Snapshot("HEAD")
+        files = {file: runner_node.declarations(file, source) for file in runner_node.files(source)}
+        pending["node_tests"] = dict(source="quick", files=files)
+    plan = dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
+                suite=role if job == "mysql" else None, pending=pending)
+    if role in ("quick", "full"):
+        import ci_go
+        ci_go.assign(plan, executor)
+    return plan
+
+
+def traffic_scope(base="refs/remotes/origin/main"):
+    try:
+        comparison = subprocess.run(["git", "diff", "--quiet", base + "...HEAD", "--", *TRAFFIC_PATHS],
+                                    stderr=subprocess.DEVNULL)
+        return "true" if comparison.returncode else "false"
+    except OSError:
+        return "true"
+
+
+def race_scope(base="refs/remotes/origin/main"):
     """仅普通文档和页面样式可以免测，未知范围也执行完整竞态专项。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from runner_docs import DOCUMENTS
@@ -308,7 +403,7 @@ def race_scope():
         # 使用共同祖先以来的净改动。拆开重命名，防止仅看到新文件名。
         diff = subprocess.check_output([
             'git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
-            '--ignore-submodules=none', '--merge-base', 'refs/remotes/origin/main', 'HEAD', '--',
+            '--ignore-submodules=none', '--merge-base', base, 'HEAD', '--',
         ], stderr=subprocess.DEVNULL).decode()
     except (OSError, subprocess.CalledProcessError, UnicodeError):
         return 'unknown'
@@ -330,7 +425,6 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--race-scope']:
         print('race=' + race_scope())
     elif sys.argv[1:] == ['--traffic-scope']:
-        comparison = subprocess.run(['git', 'diff', '--quiet', 'refs/remotes/origin/main...HEAD', '--', *TRAFFIC_PATHS])
-        print('traffic=true' if comparison.returncode else 'traffic=false')
+        print('traffic=' + traffic_scope())
     else:
         sys.exit('usage: test_manifest.py --traffic-scope | --race-scope')

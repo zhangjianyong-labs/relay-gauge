@@ -1,5 +1,6 @@
 """以真实批量 CLI 和临时 Git 仓库核对模拟 gh 的读写顺序和整批请求量。"""
 
+import base64
 import json
 from pathlib import Path
 import shutil
@@ -85,7 +86,18 @@ atexit.register(event, 'end')
                 self.assertEqual(active, {'read': 0, 'write': 1})
         self.assertEqual(active, {'read': 0, 'write': 0})
 
+    def test_ten_issues_request_budget_without_local_workflow(self):
+        (self.root / "git").unlink()
+        key = ROOT + "/contents/.github/workflows/ci.yml?ref=" + MERGE
+        self.data[key] = dict(type="file", path=".github/workflows/ci.yml", encoding="base64",
+                              content=base64.b64encode(self.workflow.read_bytes()).decode())
+        self.check_ten_issues_budget()
+        self.assertIn("GET " + key, self.requests())
+
     def test_ten_issues_request_budget(self):
+        self.check_ten_issues_budget()
+
+    def check_ten_issues_budget(self):
         children = (322, 323, 324, 326, 327, 328, 329, 330, 331)
         self.group(children)
         # 逆序依赖：仅按子单列表顺序写入会过早关闭 #322。
@@ -115,6 +127,7 @@ atexit.register(event, 'end')
         self.assertEqual(self.report['confirmed'], 30)
         self.assertCountEqual(before['children'], children)
         log = self.requests()
+        self.assertNotIn('GET ' + ROOT + '/branches/reg', log)
         parent_close = max(i for i, request in enumerate(log) if request == 'PATCH close')
         self.assertEqual(before['stats']['actual'], parent_close)
         self.assertEqual(init['retries'] + apply['retries'], 0)
@@ -304,6 +317,20 @@ atexit.register(event, 'end')
                                                  PARENT + BLOCKERS: [[reopened]]}]
         self.apply(1)
         self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
+
+    def test_invalid_first_graph_tip_cannot_be_hidden_by_later_page(self):
+        self.group((322, 323))
+        self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
+        for tip in ("bad", HEAD):
+            with self.subTest(tip=tip):
+                self.data['graph_changes'] = [{ROOT + '/branches/reg': dict(commit=dict(sha=value))}
+                                              for value in (tip, MERGE)]
+                self.data[f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'] = dict(
+                    status='diverged', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha='c' * 40))
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325')
+                self.assertNotIn('GET ' + EXACT, self.requests())
+                self.assertFalse(self.plan.exists())
+                self.assertFalse(self.writes())
 
     def test_branch_advance_during_pagination_checks_new_tip(self):
         self.group((322, 323))

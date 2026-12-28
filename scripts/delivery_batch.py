@@ -102,12 +102,11 @@ def completed(issue):
 
 def refresh(scope):
     actor, body, tips, rows = read_group(scope.repository, scope.parent, scope.numbers, scope.pr)
-    for tip in tips:
-        require(audit.sha(tip), '批量目标分支提交异常')
-        if tip != scope.tip:
-            require(tip == scope.merge or audit.contains_merge(scope.merge, tip, strict=True),
-                    '无法证明目标分支包含合并提交')
-            scope.tip = tip
+    scope.tip = audit.checked_group_tip(scope.merge, tips, scope.tip)
+    load_issues(scope, actor, body, rows)
+
+
+def load_issues(scope, actor, body, rows):
     scope.actor, scope.rows = actor, rows
     scope.issues = {n: parse_issue(rows[n][0]) for n in scope.numbers}
     result = audit.AuditResult()
@@ -152,17 +151,17 @@ def snapshot(parent, number, previous, plan=None, *, joint=False):
     numbers = [parent, *sorted(n for n in numbers if n != parent)]
     pr, merge = pr_info(number, repo)
     result = audit.AuditResult()
-    tip = audit.branch_tip('reg')
-    run = audit.check_ci(repo, 'reg', merge, pr.get('merged_at'), result, tip=tip, strict=True, include_candidates=joint)
+    actor, body, tips, rows = read_group(repo, parent, numbers, number)
+    run = audit.check_ci(repo, 'reg', merge, pr.get('merged_at'), result, tips=tips, strict=True, include_candidates=joint)
     require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
     commits = audit.pr_commits(pr)
     head = pr['head']['sha']
     require(audit.sha(head) and head in commits, 'PR 源提交与提交列表不符')
-    scope = SimpleNamespace(repository=repo, parent=parent, pr=number, merge=merge, tip=tip, previous=previous,
+    scope = SimpleNamespace(repository=repo, parent=parent, pr=number, merge=merge, tip=tips[-1], previous=previous,
                             history=history_note(previous, repo, merge), numbers=numbers,
                             commits=commits, commits_digest=digest([head, pr['merged_at'], sorted(commits)]),
                             ci=run_version(run, repo, merge))
-    refresh(scope)
+    load_issues(scope, actor, body, rows)
     audit.check_scope(pr, list(scope.issues.values()), result)
     require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
     scope.order = order(parent, {n: [d for d in deps if d in scope.graph] for n, deps in scope.graph.items()})
