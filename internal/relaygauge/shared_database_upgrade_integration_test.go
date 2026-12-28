@@ -623,6 +623,11 @@ func upgradeExpandRequests(t *testing.T, db *sql.DB) {
 // Only call after fencing the old processes, draining writes and verifying the backup.
 func upgradeFirstNode(t *testing.T, f *sharedGenerationFixture, binary, dir, source string, peers ...string) sharedWorkbench {
 	t.Helper()
+	return upgradeNodeWithProof(t, f, binary, dir, source, "", peers...)
+}
+
+func upgradeNodeWithProof(t *testing.T, f *sharedGenerationFixture, binary, dir, source, epoch string, peers ...string) sharedWorkbench {
+	t.Helper()
 	var nodes []string
 	for _, path := range append([]string{dir}, peers...) {
 		id, err := loadOrCreateNodeID(path)
@@ -631,17 +636,29 @@ func upgradeFirstNode(t *testing.T, f *sharedGenerationFixture, binary, dir, sou
 		}
 		nodes = append(nodes, id)
 	}
-	data, err := json.Marshal(map[string]any{
+	proof := map[string]any{
 		"database_id": f.config.Target.DatabaseID, "nodes": nodes, "expires": time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339),
 		"old_fenced": true, "writes_blocked": true, "drained": true,
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "endpoint-upgrade.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
+	writeProof := func() {
+		t.Helper()
+		data, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	if epoch != "" {
+		// A fresh expiry alone must not let an earlier proof authorize re-upgrade.
+		upgradeRunCommand(t, binary, dir, "", "endpoint-upgrade.json")
+		writeProof()
+		upgradeRunCommand(t, binary, dir, "", "endpoint-upgrade.json")
+		proof["rollback_epoch"] = epoch
+	}
+	writeProof()
 	upgradeRunCommand(t, binary, dir, "-check-db", "")
 	a := f.startWithConfig(t, binary, dir, source)
 	if err := os.Remove(path); err != nil {

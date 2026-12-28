@@ -148,14 +148,21 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	checkFacts := upgradeNodeFacts(t, f.db, node, nodeB)
 	requireUpgradeCount(t, f.db, 3, "SELECT COUNT(*) FROM codex_relay_requests WHERE node_id IS NOT NULL AND finish_id IS NOT NULL")
 	preserved, preservedDir := backup("after-upgrade", nodeB)
-	checkFacts(preserved)
+	checkFacts(preserved, false)
 	requireUpgradeKeys(t, preserved, keys)
 	copyB := f.startWithConfig(t, binaries[1], preservedDir, "B")
 	checkUpgradePause(t, copyB, job.JobID, st.ID)
 	history.check(t, copyB, true)
 	copyB.stop()
 	copyB.waitForExit(t)
+	expectedDays := preflightTestRows(t, f.db, "SELECT JSON_ARRAY(node_id,start_day,revision+1) FROM codex_daily_state ORDER BY node_id,start_day")
 	rollbackRequestSnapshots(t, f.db)
+	requireUpgradeCount(t, f.db, 0, "SELECT COUNT(*) FROM independent_node_cutover")
+	requireUpgradeCount(t, f.db, 0, "SELECT COUNT(*) FROM codex_daily_state WHERE complete")
+	if !reflect.DeepEqual(expectedDays, preflightTestRows(t, f.db, "SELECT JSON_ARRAY(node_id,start_day,revision) FROM codex_daily_state ORDER BY node_id,start_day")) {
+		t.Fatal("reverse conversion must invalidate every day before legacy writes")
+	}
+	checkFacts(f.db, true)
 	requireUpgradeCount(t, f.db, 0, "SELECT COUNT(*) FROM codex_relay_requests WHERE node_id IS NOT NULL")
 	requireUpgradeCount(t, f.db, 1, "SELECT COUNT(*) FROM codex_relay_request_nodes WHERE request_id=? AND node_id=?", added, nodeB)
 	back := upgradeTestWriteGate(t, startOld(dir))
@@ -166,23 +173,31 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	back.pause(t)
 	back.bench.stop()
 	back.bench.waitForExit(t)
-	checkFacts(f.db)
+	checkFacts(f.db, true)
 	requireUpgradeKeys(t, f.db, keys)
 	t.Log("reverse conversion: legacy reads both generations and appends without consuming B's checkpoint")
 	replay, replayDir := backup("before-reupgrade", node)
-	checkFacts(replay)
+	checkFacts(replay, true)
 	requireUpgradeCount(t, replay, 7, "SELECT COUNT(*) FROM codex_relay_requests WHERE finished_at IS NOT NULL")
 	// Re-upgrade the restored rollback database using the original node IDs.
 	f.config = preflightTestTarget(t, replay)
 	replayB := upgradeRestoreDir(t, f.config, f.key, nodeB)
-	a = upgradeFirstNode(t, f, binaries[0], replayDir, "A", replayB)
+	var epoch string
+	if err := replay.QueryRow("SELECT epoch FROM independent_cutover_epoch WHERE id=1").Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := hex.DecodeString(epoch); err != nil || len(raw) != 16 || epoch != strings.ToLower(epoch) {
+		t.Fatal("invalid rollback epoch")
+	}
+	a = upgradeNodeWithProof(t, f, binaries[0], replayDir, "A", epoch, replayB)
+	requireUpgradeCount(t, replay, 1, "SELECT COUNT(*) FROM independent_node_cutover WHERE id=1")
 	checkPendingUpgradeKey(t, replay, f.key, nodeB, conn)
 	b = f.startWithConfig(t, binaries[1], replayB, "B")
 	history.check(t, a, true)
 	history.check(t, b, true)
 	checkUpgradePause(t, a, "", 0)
 	checkUpgradePause(t, b, job.JobID, st.ID)
-	checkFacts(replay)
+	checkFacts(replay, true)
 	for _, pair := range []struct {
 		bench sharedWorkbench
 		clock string
@@ -434,26 +449,30 @@ func requireUpgradeKeys(t *testing.T, db *sql.DB, keys [][]string) {
 	}
 }
 
-func upgradeNodeFacts(t *testing.T, db *sql.DB, a, b string) func(*sql.DB) {
+func upgradeNodeFacts(t *testing.T, db *sql.DB, a, b string) func(*sql.DB, bool) {
 	t.Helper()
 	requireUpgradeCount(t, db, 2, "SELECT COUNT(*) FROM official_price_schedules WHERE NOT enabled AND ((node_id=? AND check_time='04:20') OR (node_id=? AND check_time='05:30'))", a, b)
 	requireUpgradeCount(t, db, 2, "SELECT COUNT(*) FROM codex_daily_state WHERE start_day='2026-12-11' AND node_id IN (?, '') AND revision>0", a)
 	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM config_commit WHERE id=1")
 	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM relay_node_sync_progress WHERE node_id=? AND pending", b)
 	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM relay_node_sync_batch WHERE node_id=?", b)
-	snapshot := func(db *sql.DB) [][]string {
+	snapshot := func(db *sql.DB, afterRollback bool) [][]string {
+		revision := "revision"
+		if afterRollback {
+			revision = "revision-1"
+		}
 		return [][]string{
 			preflightTestRows(t, db, "SELECT HEX(stamp) FROM config_commit"),
 			preflightTestRows(t, db, "SELECT JSON_ARRAY(node_id,enabled,check_time) FROM official_price_schedules ORDER BY node_id"),
-			preflightTestRows(t, db, "SELECT JSON_ARRAY(node_id,start_day,revision) FROM codex_daily_state WHERE start_day='2026-12-11' ORDER BY node_id"),
+			preflightTestRows(t, db, "SELECT JSON_ARRAY(node_id,start_day,"+revision+") FROM codex_daily_state WHERE start_day='2026-12-11' ORDER BY node_id"),
 			preflightTestRows(t, db, "SELECT SHA2(state,256) FROM relay_node_sync_progress ORDER BY node_id,connection_id"),
 			preflightTestRows(t, db, "SELECT SHA2(state,256) FROM relay_node_sync_batch ORDER BY node_id"),
 		}
 	}
-	want := snapshot(db)
-	return func(db *sql.DB) {
+	want := snapshot(db, false)
+	return func(db *sql.DB, afterRollback bool) {
 		t.Helper()
-		if !reflect.DeepEqual(snapshot(db), want) {
+		if !reflect.DeepEqual(snapshot(db, afterRollback), want) {
 			t.Fatal("node schedules, config, day revisions or sync checkpoints changed")
 		}
 	}
