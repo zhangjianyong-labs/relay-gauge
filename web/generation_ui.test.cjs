@@ -216,7 +216,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 },
     auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
     auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
-    auto_pelican_pending_limit: true, auto_pelican_recovery_enabled: true,
+    auto_pelican_pending_limit: true,
   };
   const workspaceSaves = [];
   let saveError;
@@ -587,7 +587,6 @@ test("combined checks save and restore each review switch independently", async 
   const page = await generationPage();
   const slowdown = page.node("auto-pelican-pass-slowdown");
   const limit = page.node("auto-pelican-pending-limit");
-  const recovery = page.node("auto-pelican-recovery-enabled");
   const open = async () => {
     page.node("detection-timeout-open").click();
     await settle();
@@ -601,7 +600,6 @@ test("combined checks save and restore each review switch independently", async 
   assert.match(indexSource, /<div id="auto-pelican-review-fields">/);
   assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, true);
-  assert.equal(recovery.checked, true);
   slowdown.checked = false;
   const first = await save();
   assert.equal(first.auto_pelican_pass_slowdown, false);
@@ -611,18 +609,12 @@ test("combined checks save and restore each review switch independently", async 
   const second = await save();
   assert.equal(second.auto_pelican_pending_limit, false);
   assert.equal(second.auto_pelican_pass_slowdown, undefined);
-  recovery.checked = false;
-  const third = await save();
-  assert.equal(third.auto_pelican_recovery_enabled, false);
-  assert.equal(third.auto_pelican_pending_limit, undefined);
   page.node("detection-timeout-close").click();
   page.workspaceSettings.auto_pelican_pass_slowdown = true;
   page.workspaceSettings.auto_pelican_pending_limit = false;
-  page.workspaceSettings.auto_pelican_recovery_enabled = false;
   await open();
   assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, false);
-  assert.equal(recovery.checked, false);
 });
 
 test("workspace settings save retry-only changes without overwriting the shared threshold", async () => {
@@ -3634,7 +3626,7 @@ function fpOverview() {
   return {
     policy: { revision: 3, enabled: true, all_clients: false, validity_minutes: 120, success_threshold: 200,
       cooldown_minutes: 15, review_minutes: 5, daily_limit: 30, target_limit: 12, reserve_percent: 20, concurrency: 2,
-      confidence_percent: 90, mismatch_threshold: 2, recovery_threshold: 2, window_hours: 24 },
+      confidence_percent: 90, mismatch_threshold: 2, window_hours: 24 },
     used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1, quality_policy: "strict", paused_models: [],
     targets: [target, { ...target, group_id: secondary.id, model: secondary.model, avoiding: false, affecting_run_id: 0,
       matches: 0, mismatches: 1, last_verdict: "uncertain", plan_limit: 0, plan_used: 0 }],
@@ -3691,7 +3683,7 @@ test("自动检测：保存鹈鹕开关不提交指纹和时限草稿，撤销�
     expected_auto_pelican: {
       auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
       auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
-      auto_pelican_pending_limit: true, auto_pelican_recovery_enabled: true,
+      auto_pelican_pending_limit: true,
     },
   } }]);
   assert.match(node("auto-pelican-saved").textContent, /已开启/);
@@ -3884,7 +3876,7 @@ test("自动检测：两个入口读取各自开关，打开设置不发起检�
   fp("save").click();
   assert.equal(fp("approval").open, true);
   assert.ok(!fp("approval").closest("[hidden]"));
-  assert.match(fp("approval-detail").textContent, /严格模式.*测试站.*主分组.*gpt-5-nano/);
+  assert.match(fp("approval-detail").textContent, /不解除已有关闭/);
   fp("dismiss").click();
   assert.equal(fp("approval").open, false);
   assert.equal(node("detection-timeout-dialog").open, true);
@@ -3992,9 +3984,9 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   assert.match(fp("metrics").textContent, /8\/30.*剩余22 轮.*6\/24.*待测1.*疑似降智1.*避让中1/);
   assert.match(fp("expense").textContent, /23 次.*0\.01234000 USD.*未知费用 1/);
   assert.doesNotMatch(fp("expense").textContent, /重置|账单/);
-  assert.match(fp("routing").textContent, /严格模式.*避让不参与选路/);
+  assert.match(fp("routing").textContent, /关闭.*手动恢复/);
   assert.doesNotMatch(fp("routing").textContent, /置信度/);
-  assert.match(fp("thresholds").textContent, /90%.*24 小时.*2 次避让.*2 次恢复/);
+  assert.match(fp("thresholds").textContent, /90%.*24 小时.*2 次关闭/);
   fp("settings").click();
   await settle();
   change(node("auto-pelican-enabled"), true);
@@ -4007,15 +3999,15 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   change(fp("enabled"), true);
   change(fp("clients"), "all");
   for (const [field, invalid, valid] of [["cooldown-minutes", "121", "15"], ["confidence-percent", "79", "95"],
-    ["recovery-threshold", "1.5", "3"], ["reserve-percent", "", "25"], ["concurrency", "5", "4"]]) {
+    ["reserve-percent", "", "25"], ["concurrency", "5", "4"]]) {
     edit(field, invalid);
     assert.equal(fp("save").disabled, true);
     edit(field, valid);
     assert.equal(fp("save").disabled, false);
   }
   fp("save").click();
-  assert.match(fp("approval-detail").textContent, /1 个避让组合.*主分组.*gpt-5-nano.*避让依据 #12/);
-  assert.match(fp("approval-detail").textContent, /全部符合条件.*暂停转发.*gpt-5-nano.*清零.*90 次额外请求.*普通最多 22 轮/);
+  assert.match(fp("approval-detail").textContent, /不解除已有关闭/);
+  assert.match(fp("approval-detail").textContent, /全部符合条件.*清零.*90 次额外请求.*普通最多 22 轮/);
   change(fp("ack"), true);
   fp("dismiss").click();
   assert.match(fp("saved").textContent, /已关闭.*未保存/);
@@ -4026,94 +4018,29 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   fp("apply").click();
   fp("apply").click();
   await settle();
-  assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, paused_models: view.paused_models,
-    quality_policy: "strict", affected_targets: [{ station_id: 7, group_id: 9, model: primary.model, affecting_run_id: 12 }], policy: { ...view.policy, enabled: true, all_clients: true,
-    confidence_percent: 95, recovery_threshold: 3, reserve_percent: 25, concurrency: 4 } } }]);
+  assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, policy: { ...view.policy, enabled: true, all_clients: true,
+    confidence_percent: 95, reserve_percent: 25, concurrency: 4 } } }]);
   assert.match(fp("saved").textContent, /已开启/);
   assert.doesNotMatch(fp("saved").textContent, /未保存/);
   assert.equal(node("auto-pelican-enabled").checked, true);
   assert.match(fp("policy-title").textContent, /已开启/);
   change(fp("enabled"), false);
   fp("save").click();
-  assert.match(fp("approval-detail").textContent, /关闭.*保留避让记录.*手动结果只留历史.*可能重新参与选路.*主分组.*gpt-5-nano/);
+  assert.match(fp("approval-detail").textContent, /关闭.*不解除已有关闭/);
   fp("dismiss").click();
   node("detection-timeout-close").click();
   fp("new").click();
   assert.match(fp("cost").textContent, /1 个目标 × 3 轮.*影响选路/);
 });
 
-test("指纹恢复：筛选、暂停、继续、重启费用与人工解除均绑定当前组合和两项证据编号", async () => {
+test("指纹关闭后复测匹配仍提示在路由中手动恢复", async () => {
   const view = fpOverview();
-  const t = view.targets[0];
-  const { fp, click, change, writes, requests } = await fpManagementPage(view, (route, data) => {
-    if (route !== "action") return;
-    t.paused = data.action === "pause";
-    if (data.action === "resume") t.plan_used = t.plan_limit;
-    if (data.action === "restart") t.plan_used = 0;
-    if (data.action === "release") t.avoiding = false;
-    return Response.json({ saved: true });
-  });
+  Object.assign(view.targets[0], { last_verdict: "match", matches: 2, avoiding: true });
+  const { fp } = await fpManagementPage(view);
   fp("recovery").click();
   await settle();
-  assert.equal(fp("targets").children.length, 2);
-  change(fp("state"), "避让中");
-  assert.equal(fp("targets").children.length, 1);
-  assert.match(fp("detail").textContent, /恢复观察中.*质量限制.*#18 匹配.*#12.*恢复匹配 1\/2.*剩余 2 轮.*自动恢复/);
-  change(fp("state"), "人工暂停");
-  assert.equal(fp("targets").children.length, 0);
-  fp("clear-filters").click();
-  for (const [label, action, warning] of [[/暂停计划/, "pause", /不解除避让/], [/继续计划/, "resume", /6 次额外请求/],
-    [/重新启动计划/, "restart", /30 分钟.*4 轮、12 次额外请求.*不重置每日额度/], [/人工解除/, "release", /可能重新参与中转.*不改写为匹配/]]) {
-    const count = writes.length;
-    click("detail", label);
-    assert.match(fp("approval-detail").textContent, /主分组.*gpt-5-nano.*#18 匹配.*#12/);
-    assert.match(fp("approval-detail").textContent, warning);
-    assert.equal(fp("apply").disabled, true);
-    change(fp("ack"), true);
-    if (action === "release") {
-      change(fp("release-reason"), "invalid");
-      fp("apply").click();
-      assert.equal(writes.length, count);
-      change(fp("release-reason"), "false_positive");
-    }
-    fp("apply").click();
-    await settle();
-    assert.deepEqual(writes[count], { route: "action", data: { action, confirmed: true, reason: action === "release" ? "false_positive" : "",
-      station_id: station.id, group_id: primary.id, model: primary.model, last_run_id: 18, affecting_run_id: 12,
-      ...(action === "restart" ? { policy_revision: 3, plan_limit: 4 } : {}) } });
-  }
-  assert.equal(requests.filter(path => path === "/api/model-fingerprint/policy").length, 5);
-  assert.equal(fp("targets").children.length, 1);
-  assert.match(fp("targets").textContent, /备用分组.*疑似降智/);
-  assert.doesNotMatch(fp("detail").textContent, /主分组|人工解除/);
-});
-
-test("指纹放行：明确时长及单一范围，保留人工限制，刷新后不重复放行", async () => {
-  const view = fpOverview();
-  const { fp, click, change, writes } = await fpManagementPage(view, route => {
-    if (route === "/api/codex/quality/override") {
-      view.targets[0].override_until = "2026-01-01T00:00:00Z";
-      return Response.json({});
-    }
-  });
-  fp("recovery").click();
-  await settle();
-  const duration = fp("detail").querySelector("select");
-  change(duration, "9");
-  click("detail", /临时放行/);
-  assert.ok(!fp("approval").open);
-  change(duration, "60");
-  click("detail", /临时放行/);
-  assert.match(fp("approval-detail").textContent, /仅放行指纹限制 60 分钟.*人工评审限制.*恢复计划/);
-  assert.equal(writes.length, 0);
-  change(fp("ack"), true);
-  fp("apply").click();
-  await settle();
-  assert.deepEqual(writes, [{ route: "/api/codex/quality/override", data: {
-    station_id: station.id, group_id: primary.id, model: primary.model, minutes: 60, manual: false, fingerprint: true,
-  } }]);
-  assert.match(fp("detail").textContent, /人工评审不过关.*指纹放行至/);
-  assert.doesNotMatch(fp("detail").textContent, /临时放行/);
+  assert.match(fp("detail").textContent, /避让依据 #12.*手动恢复/);
+  assert.doesNotMatch(fp("detail").textContent, /临时放行|重新启动计划|继续计划|暂停计划/);
 });
 
 test("指纹判定：按服务端采纳结论呈现，不按显示概率重算；历史定位组合并安全预填复测", async () => {
@@ -4161,32 +4088,6 @@ test("指纹通知定位：已恢复目标不误跳到其他避让；预算入�
   assert.equal(writes.length, 0);
 });
 
-test("指纹策略：迟到响应不污染新视图，过期证据写入失败后须重新读取，不能重复执行", async () => {
-  const view = fpOverview(), late = deferred();
-  let first = true;
-  const { fp, change, click, writes } = await fpManagementPage(view, route => {
-    if (route === "policy" && first) { first = false; return late.promise; }
-    if (route === "action") return Response.json({ error: "最近结果已变化" }, { status: 400 });
-  });
-  fp("auto").click();
-  fp("recovery").click();
-  await settle();
-  late.resolve(Response.json({ ...view, targets: [] }));
-  await settle();
-  click("detail", /人工解除/);
-  change(fp("release-reason"), "other");
-  change(fp("ack"), true);
-  fp("apply").click();
-  await settle();
-  assert.match(fp("message").textContent, /刷新核对.*最近结果已变化/);
-  assert.equal(fp("management").hidden, true);
-  fp("apply").click();
-  fp("refresh").click();
-  await settle();
-  assert.equal(fp("management").hidden, false);
-  assert.equal(writes.length, 1);
-});
-
 test("指纹历史：逐轮列出管理操作、时间、依据和解除原因，空判定不伪造匹配", async () => {
   const actions = ["pause", "resume", "restart", "release"].map((action, i) => ({
     action, reason: action === "release" ? "unsupported" : "", last_run_id: 30,
@@ -4205,19 +4106,6 @@ test("指纹历史：逐轮列出管理操作、时间、依据和解除原因�
   assert.equal(writes.length, 0);
 });
 
-test("指纹恢复：末轮已占额度但仍在执行，可暂停且不能重启", async () => {
-  const view = fpOverview();
-  Object.assign(view.targets[0], { plan_used: 4, running_recovery_id: 23, next_ms: 0 });
-  const { fp, click } = await fpManagementPage(view);
-  fp("recovery").click();
-  await settle();
-  assert.match(fp("detail").textContent, /末轮执行中 #23/);
-  assert.doesNotMatch(fp("detail").textContent, /计划额度耗尽|重新启动计划/);
-  assert.match(fp("metrics").textContent, /计划额度耗尽0/);
-  click("detail", /暂停计划/);
-  assert.match(fp("approval-detail").textContent, /末轮执行中 #23.*停止后续自动恢复/);
-});
-
 test("指纹概览：所测模型与首位分列，最新轮未采纳仍保留当前避让，刷新失败轮不沿用旧概率", async () => {
   const view = fpOverview();
   const target = view.targets[0];
@@ -4229,7 +4117,7 @@ test("指纹概览：所测模型与首位分列，最新轮未采纳仍保留�
   fp("auto").click();
   await settle();
   const [ignored, adopted] = fp("targets").children;
-  assert.match(ignored.textContent, /测试站.*主分组.*gpt-5-nano.*恢复观察中.*新请求.*质量限制/);
+  assert.match(ignored.textContent, /测试站.*主分组.*gpt-5-nano.*避让中.*新请求.*质量限制/);
   assert.match(ignored.textContent, /08:04:00.*有排名.*未采纳/);
   assert.match(ignored.textContent, /所测模型.*库内概率.*8\.40%.*第 2 名.*首位.*alpha.*91\.60%/);
   assert.match(adopted.textContent, /疑似降智.*已采纳.*0\.00%.*第 4 名/);
@@ -4237,7 +4125,7 @@ test("指纹概览：所测模型与首位分列，最新轮未采纳仍保留�
   fp("refresh").click();
   await settle();
   const failed = fp("targets").children[0];
-  assert.match(failed.textContent, /恢复观察中.*质量限制.*#19.*失败.*无排名.*未采纳/);
+  assert.match(failed.textContent, /避让中.*质量限制.*#19.*失败.*无排名.*未采纳/);
   assert.doesNotMatch(failed.textContent, /%|alpha/);
   assert.equal(requests.some(path => path.includes("/model-fingerprint/history")), false);
   assert.equal(writes.length, 0);
@@ -4271,9 +4159,9 @@ test("指纹排查：最近失败仍保留有效判定，对照原首选和新�
   const view = fpOverview();
   const target = view.targets[1];
   Object.assign(target, { mismatches: 0, last_status: "error", last_verdict: "error", effective_run_id: 16, effective_verdict: "match" });
-  const route = { model: target.model, group_id: primary.id, selected_group_id: target.group_id, quality_status: "override", channels: [
+  const route = { model: target.model, group_id: primary.id, selected_group_id: target.group_id, quality_status: "pass", channels: [
     { station_id: station.id, group_id: primary.id, status: "available", judgment: "fail", impact: "质量限制" },
-    { station_id: station.id, group_id: target.group_id, status: "available", judgment: "fail", override_until: "2026-01-01T00:30:00Z", impact: "当前首选 · 临时放行" },
+    { station_id: station.id, group_id: target.group_id, status: "available", judgment: "pass", impact: "当前首选" },
   ] };
   const { fp, change } = await fpManagementPage(view, path => path === "/api/codex/routes" && Response.json({ routes: [route] }));
   fp("recovery").click();
@@ -4281,7 +4169,7 @@ test("指纹排查：最近失败仍保留有效判定，对照原首选和新�
   change(fp("state"), "最近失败");
   await settle();
   const detail = fp("detail").textContent;
-  assert.match(detail, /备用分组.*匹配.*当前首选.*临时放行.*人工放行至/);
+  assert.match(detail, /备用分组.*匹配.*当前首选/);
   assert.match(detail, /有效判定 #16.*匹配/);
   assert.match(detail, /原首选.*主分组.*新请求首选.*备用分组/);
   assert.doesNotMatch(detail, /实际渠道|暂停计划|人工解除/);
@@ -4323,14 +4211,12 @@ test("指纹恢复：队列仅为选中组合显示详情和操作，刷新后�
   assert.match(fp("detail").textContent, /主分组.*避让依据 #12/);
   click("targets", /备用分组/);
   assert.equal(fp("targets").querySelectorAll("button")[1].getAttribute("aria-pressed"), "true");
-  assert.match(fp("detail").textContent, /备用分组.*避让依据 #42.*plan-b.*创建.*剩余 3 轮/);
+  assert.match(fp("detail").textContent, /备用分组.*避让依据 #42.*手动恢复/);
   assert.doesNotMatch(fp("detail").textContent, /主分组/);
   fp("refresh").click();
   await settle();
-  click("detail", /人工解除/);
-  assert.match(fp("approval-detail").textContent, /备用分组.*#43.*#42/);
-  fp("dismiss").click();
-  change(fp("state"), "人工暂停");
+  assert.match(fp("detail").textContent, /备用分组.*#42/);
+  change(fp("state"), "疑似降智");
   assert.equal(fp("detail").hidden, true);
   assert.doesNotMatch(fp("detail").textContent, /人工解除/);
 });

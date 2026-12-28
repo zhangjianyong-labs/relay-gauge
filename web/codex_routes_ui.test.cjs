@@ -301,17 +301,11 @@ async function routePage({
           keyID = "";
           return Response.json({ ok: true });
         }
-        case "/api/codex/quality/recovery/restart": {
+        case "/api/workbench/quality/restore": {
           assert.equal(options.method, "POST");
-          mutations.push(JSON.parse(options.body));
-          recovery = { state: "waiting", remaining: 3, due_ms: 1798191000000 };
-          return Response.json({ ok: true });
-        }
-        case "/api/codex/quality/override": {
-          const grant = JSON.parse(options.body);
-          mutations.push({ method: options.method, ...grant });
-          if (grant.fingerprint) channel.fingerprint_override_until = "2026-12-10T09:30:00Z";
-          if (options.method === "DELETE") delete channel.fingerprint_override_until;
+          const body = JSON.parse(options.body);
+          mutations.push(body);
+          channel.closures = channel.closures.filter(item => item.revision !== body.revision);
           return Response.json({ ok: true });
         }
         case "/api/codex/quality": {
@@ -905,55 +899,24 @@ test("升级预览严格模式影响，确认后暂停并可立即复测或修�
   assert.deepEqual(page.mutations, []);
 });
 
-test("恢复计划区分待评审、技术退避和耗尽，只有确认后才能重启", async () => {
-  const open = async recovery => {
-    const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
-      quality: { policy: "strict", needs_confirmation: false }, recovery });
-    await page.open();
-    return page;
-  };
-  const pending = await open({ state: "review", remaining: 0 });
-  assert.match(pending.row(primaryModel).details.textContent, /等待人工评审/);
-  assert.doesNotMatch(pending.row(primaryModel).details.textContent, /耗尽|重启/);
-  const failed = await open({ state: "backoff", remaining: 2, due_ms: 1798191000000 });
-  assert.match(failed.row(primaryModel).details.textContent, /技术退避.*2026.*剩余 2/);
-  const page = await open({ state: "exhausted", remaining: 0 });
-  const status = () => page.row(primaryModel).details;
-  assert.match(status().textContent, /恢复额度耗尽/);
-  const restart = status().querySelectorAll("button").find(button => button.textContent === "重启恢复计划");
-  page.answerConfirmation(false, /3 个任务.*含重试.*最多 33 次.*可能收费/);
-  restart.click();
+test("手动恢复只提交确认过的原因和修订，保留另一项关闭", async () => {
+  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
+    quality: { policy: "strict" }, channel: { closures: [
+      { reason: "manual", revision: 8, run_id: 11 }, { reason: "fingerprint", revision: 9, run_id: 15 },
+    ] } });
+  await page.open();
+  const details = () => page.row(primaryModel).details;
+  assert.match(details().textContent, /人工评审.*#11.*指纹异常.*#15/);
+  const action = details().querySelectorAll("button").find(b => b.textContent === "手动恢复指纹异常");
+  page.answerConfirmation(false, /指纹异常.*#15.*其他/);
+  action.click();
   assert.deepEqual(page.mutations, []);
   page.answerConfirmation(true);
-  restart.click();
-  await settle();
-  assert.deepEqual(page.mutations, [{ station_id: 1, group_id: primaryGroup.id, model: primaryModel, confirm: true }]);
-  assert.match(status().textContent, /等待复测.*剩余 3/);
-});
-
-test("暂停提示拒绝无效时长，取消临时放行不提交", async () => {
-  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
-    quality: { policy: "strict", needs_confirmation: false } });
-  await page.open();
-  const status = page.row(primaryModel).details;
-  assert.deepEqual(page.visibleModels(), [primaryModel]);
-  const scopes = status.querySelectorAll("input");
-  assert.equal(scopes.length, 1);
-  assert.match(scopes[0].getAttribute("aria-label"), /^放行人工评审/);
-  assert.equal(scopes[0].checked, false);
-  const duration = status.querySelector("select");
-  const action = status.querySelector(".route-override").querySelector("button");
-  assert.match(action.getAttribute("aria-label"), /临时放行.*主站.*主分组.*gpt-5/);
-  duration.value = "45";
-  action.click();
-  assert.match(page.node("codex-relay-message").textContent, /有效的临时放行时长/);
-  duration.value = "60";
-  status.querySelector("input").checked = true;
-  page.answerConfirmation(false);
   action.click();
   await settle();
-  assert.equal(page.requests.includes("/api/codex/quality/override"), false);
-  assert.match(page.row(primaryModel).status.textContent, /无过关渠道/);
+  assert.deepEqual(page.mutations, [{ station_id: 1, group_id: primaryGroup.id, model: primaryModel, reason: "fingerprint", revision: 9 }]);
+  assert.match(details().textContent, /手动恢复人工评审/);
+  assert.doesNotMatch(details().textContent, /手动恢复指纹异常|放行|恢复计划/);
 });
 
 test("an unavailable saved route can be rebound and requires confirmation to delete", async () => {
@@ -1149,53 +1112,25 @@ test("legacy probe details keep five-minute expiry and original switching rules"
   assert.doesNotMatch(detail.textContent,/20 ms|10%|间隔至少一周期/);
 });
 
-test("同一路由展开和收起联合探测时保留指纹证据和已勾选的放行项", async () => {
+test("同一路由展开和收起联合探测时保留指纹证据和手动恢复入口", async () => {
   const page = await routePage({
     initialRoutes: { [primaryModel]: secondaryGroup.id },
     jointSite: { mode: "auto", current: "direct", endpoint_id: 2, endpoint_name: "线路乙",
       routes: { "direct@2": { name: "直连", endpoint_id: 2, endpoint_name: "线路乙" } } },
     quality: { policy: "strict", fingerprint_enabled: true },
     channel: { station_id: 2, station_name: "备用站", group_id: secondaryGroup.id, group_name: secondaryGroup.name,
-      judgment: "pass", fingerprint_avoiding: true, fingerprint_run_id: 17 },
+      judgment: "pass", fingerprint_avoiding: true, fingerprint_run_id: 17, closures: [{ reason: "fingerprint", revision: 3, run_id: 17 }] },
   });
   await page.open();
   const row = () => page.row(primaryModel);
-  const check = row().details.querySelector("input");
-  assert.match(check.getAttribute("aria-label"), /^放行指纹避让/);
-  check.checked = true;
   row().outlet.querySelector(".button-text").click();
   const table = page.node("codex-relay-models");
   assert.match(table.querySelector(".eg-detail").textContent, /实际组合：直连 × 线路乙/);
   assert.match(row().details.textContent, /指纹：避让中.*指纹证据 #17/);
   row().outlet.querySelector(".button-text").click();
   assert.equal(table.querySelectorAll(".eg-expanded").length, 0);
-  assert.equal(row().details.querySelector("input").checked, true);
+  assert.match(row().details.textContent, /手动恢复指纹异常/);
   assert.deepEqual(page.mutations, []);
-});
-
-test("双重异常逐项确认，部分放行仍可补选或提前结束", async () => {
-  const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id },
-    quality: { policy: "strict", fingerprint_enabled: true }, channel: { fingerprint_avoiding: true, fingerprint_run_id: 17, impact: "质量限制" } });
-  await page.open();
-  const details = () => page.row(primaryModel).details;
-  assert.match(details().textContent, /人工：不过关.*指纹：避让中.*质量限制.*指纹证据 #17/);
-  const checks = details().querySelectorAll("input");
-  assert.deepEqual(checks.map(check => check.checked), [false, false]);
-  const action = details().querySelector(".route-override").querySelector("button");
-  action.click();
-  assert.match(page.message.textContent, /勾选/);
-  assert.deepEqual(page.mutations, []);
-  checks[1].checked = true;
-  page.answerConfirmation(true);
-  action.click();
-  await settle();
-  const target = { station_id: 1, group_id: primaryGroup.id, model: primaryModel };
-  assert.deepEqual(page.mutations, [{ method: "POST", ...target, minutes: 30, manual: false, fingerprint: true }]);
-  assert.match(details().textContent, /指纹避让放行至/);
-  assert.equal(details().querySelectorAll("input").length, 1);
-  details().querySelector(".route-override").querySelector("button").click();
-  await settle();
-  assert.deepEqual(page.mutations[1], { method: "DELETE", ...target });
 });
 
 test("仅提醒不把异常当跳过，保存前检查未加入路由的指纹异常", async () => {
@@ -1217,26 +1152,4 @@ test("仅提醒不把异常当跳过，保存前检查未加入路由的指纹�
   page.saveButton.click();
   await settle();
   assert.deepEqual(page.mutations, [{ method: "POST", model: primaryModel, group_id: secondaryGroup.id }]);
-});
-
-
-test("指纹单项限制仅在开关启用时可选，路由明细不增加模型行数", async () => {
-  for (const enabled of [false, true]) {
-    const page = await routePage({ initialRoutes: { [primaryModel]: primaryGroup.id, [secondaryModel]: secondaryGroup.id },
-      quality: { policy: "strict", fingerprint_enabled: enabled }, channel: { judgment: "pass", fingerprint_avoiding: true } });
-    await page.open();
-    assert.deepEqual(page.visibleModels(), [primaryModel, secondaryModel]);
-    const details = page.row(primaryModel).details;
-    const scopes = details.querySelectorAll("input");
-    if (enabled) {
-      assert.match(page.row(primaryModel).status.textContent, /质量暂停/);
-      assert.doesNotMatch(page.row(primaryModel).status.textContent, /无过关渠道/);
-      assert.equal(scopes.length, 1);
-      assert.match(scopes[0].getAttribute("aria-label"), /^放行指纹避让/);
-      assert.equal(scopes[0].checked, false);
-    } else {
-      assert.match(details.textContent, /开关已关，不生效/);
-      assert.equal(scopes.length, 0);
-    }
-  }
 });

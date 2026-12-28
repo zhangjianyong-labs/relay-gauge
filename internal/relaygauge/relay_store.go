@@ -844,6 +844,17 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			return err
 		}
 
+		// An unstable identifier can change with the remote name. Require an
+		// explicit mapping or an expressly separate group when closures exist.
+		if group.ID == 0 && !input.StableID && !input.CreateSeparate {
+			var closed bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM quality_closures WHERE station_id=? AND active=1)", connection.StationID).Scan(&closed); err != nil {
+				return err
+			}
+			if closed {
+				return relayMatchRequired
+			}
+		}
 		if input.catalog != nil && group.ID != input.catalog.group {
 			return relayConnectionChanged
 		}
@@ -852,13 +863,21 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			var currentModel string
 			var currentMultiplier float64
 			var stationID int64
-			err := tx.QueryRowContext(ctx, `SELECT station_id, model, position, multiplier FROM station_groups WHERE id = ? FOR UPDATE`, group.ID).
-				Scan(&stationID, &currentModel, &position, &currentMultiplier)
+			var localClosed bool
+			err := tx.QueryRowContext(ctx, `SELECT g.station_id, g.model, g.position, g.multiplier,
+				EXISTS(SELECT 1 FROM quality_closures q WHERE q.station_id=g.station_id
+					AND q.group_key=UNHEX(SHA2(CONCAT('local:',g.id),256)) AND q.active=1)
+				FROM station_groups g WHERE g.id = ? FOR UPDATE`, group.ID).
+				Scan(&stationID, &currentModel, &position, &currentMultiplier, &localClosed)
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && stationID != connection.StationID) {
 				return validationError("指定分组不属于该站点。")
 			}
 			if err != nil {
 				return err
+			}
+			// Rebinding a local identity must not orphan an active closure.
+			if input.StableID && localClosed {
+				return validationError("原分组存在尚未恢复的质量关闭，无法更改分组身份。请先核对原分组及关闭证据。")
 			}
 			if input.BrowserBatch && currentMultiplier != input.BrowserExpectedMultiplier {
 				return validationError("分组倍率已更改，请刷新后重新同步。")

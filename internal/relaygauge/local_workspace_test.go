@@ -353,8 +353,11 @@ func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) func() {
 	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-4o','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	return func() {
-		if samples.Load() != 24 || works.Load() != 1 || business.Load() != 5 {
+		if samples.Load() != 24 || works.Load() != 1 || business.Load() != 7 {
 			t.Fatalf("unexpected loopback calls: samples=%d work=%d business=%d", samples.Load(), works.Load(), business.Load())
 		}
 	}

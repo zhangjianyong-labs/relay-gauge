@@ -161,7 +161,7 @@
     // An ignored run can have a plan snapshot without an effective decision.
     if (d.last_run_id || (d.verdict && d.verdict !== "ignored")) {
       if (Number.isInteger(d.mismatches)) facts.push(`连续异常 ${d.mismatches} 次`);
-      if (Number.isInteger(d.matches)) facts.push(`恢复匹配 ${d.matches} 次`);
+      if (d.matches > 0) facts.push(`恢复匹配 ${d.matches} 次`);
       if (typeof d.avoiding === "boolean") facts.push(d.avoiding ? "当时避让中" : "当时未避让");
     }
     const summary = [...facts, historicalPlan(d)].filter(Boolean).join(" · ");

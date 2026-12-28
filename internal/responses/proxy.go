@@ -37,7 +37,7 @@ var (
 	ErrServiceStopping    = errors.New("中转服务停止，请求已中断。")
 	ErrUnauthorized       = errors.New("RelayGauge 客户端 Key 无效。")
 	ErrUnavailable        = errors.New("当前中转分组不可用或不支持该模型。")
-	ErrQualityUnavailable = errors.New("没有符合质量策略的可用渠道，严格模式已暂停转发。请联系管理员在「模型与接入」复测、修改路由或临时放行。")
+	ErrQualityUnavailable = errors.New("可用渠道因质量问题已关闭。请联系管理员在「模型与接入」复测、修改路由或手动恢复。")
 	ErrUnconfigured       = errors.New("模型未配置中转分组。")
 )
 

@@ -106,71 +106,12 @@ func TestFingerprintContinuousEvidence(t *testing.T) {
 		t.Fatal("inconclusive result changed valid evidence")
 	}
 	s.apply(p, now+2, 3, "batch", classify(.95, "another"))
-	if !s.Avoiding || s.AffectingRunID != 3 || s.PlanLimit != 4 || s.NextMS != now+2+30*fpMinute {
-		t.Fatal("missing avoidance")
+	if !s.Avoiding || s.AffectingRunID != 3 || s.NextMS != 0 {
+		t.Fatal("expected closure without automatic recovery")
 	}
-	s.PlanUsed = 1
-	s.apply(p, now+3, 4, fpRecovery, "mismatch")
-	if s.NextMS != now+3+60*fpMinute {
-		t.Fatal("first recovery backoff")
-	}
-	s.PlanUsed++
-	s.apply(p, now+4, 5, fpRecovery, "match")
-	if !s.Avoiding || s.Matches != 1 || s.NextMS != now+4+5*fpMinute {
-		t.Fatal("missing quick confirmation")
-	}
-	s.PlanUsed++
-	s.apply(p, now+5, 6, fpRecovery, "mismatch")
-	if s.Matches != 0 || s.NextMS != now+5+120*fpMinute {
-		t.Fatal("lost backoff staircase")
-	}
-	s.apply(p, now+6, 7, "manual", "match")
-	s.PlanUsed++
-	if s.apply(p, now+7, 8, fpRecovery, "match") != "recovered" || s.Avoiding || s.NextMS != 0 {
-		t.Fatal("exhausted before assessing last result")
-	}
-	s.apply(p, now+8, 9, "batch", "mismatch")
-	s.apply(p, now+8+24*60*fpMinute, 10, "manual", "mismatch")
-	if s.Mismatches != 1 || s.Avoiding {
-		t.Fatal("expired evidence contributed")
-	}
-	s.reconcileVersion("replacement")
-	if s.Mismatches != 0 || s.NextMS != 0 {
-		t.Fatal("old version evidence persisted")
-	}
-}
-func TestFingerprintRecoveryBoundaries(t *testing.T) {
-	p := defaultFingerprintPolicy()
-	p.Enabled = true
-	var s fingerprintProgress
-	s.apply(p, 1, 1, fpFirst, "mismatch")
-	s.NextMS = 0
-	s.apply(p, 2, 2, fpReview, "error")
-	if s.Mismatches != 1 || s.due() != 0 {
-		t.Fatal("review failure retried")
-	}
-	s.scored(3, 0)
-	s.apply(p, 3, 3, "manual", "mismatch")
-	s.apply(p, 4, 4, "manual", "match")
-	s.reconcileVersion("new")
-	if !s.Avoiding || s.Matches != 0 || s.NextMS != 4+30*fpMinute {
-		t.Fatal("version reset released avoidance or kept fast confirmation")
-	}
-	s.PlanUsed++
-	s.apply(p, 5, 5, fpRecovery, "error")
-	if !s.Avoiding || s.NextMS != 5+5*fpMinute {
-		t.Fatal("technical recovery delay")
-	}
-	s.apply(p, 6, 6, "manual", "uncertain")
-	s.apply(p, 7, 7, "batch", "error")
-	if s.NextMS != 5+5*fpMinute {
-		t.Fatal("manual inconclusive result changed recovery plan")
-	}
-	s.PlanUsed = s.PlanLimit
-	if s.apply(p, 8, 8, fpRecovery, "match") != "exhausted" || !s.Avoiding || s.due() != 0 {
-		t.Fatal("exhausted plan rearmed")
-	}
-	if s.apply(p, 9, 9, "batch", "match") != "recovered" {
-		t.Fatal("manual match did not release exhausted plan")
+	s.apply(p, now+3, 4, "manual", "match")
+	s.apply(p, now+4, 5, "manual", "match")
+	if !s.Avoiding || s.due() != 0 {
+		t.Fatal("match reopened or scheduled closed channel")
 	}
 }

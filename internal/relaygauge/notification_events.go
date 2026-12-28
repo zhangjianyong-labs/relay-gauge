@@ -54,15 +54,18 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 
 func notifyQualityPaused(ctx context.Context, tx *sql.Tx, runID int64) error {
 	claim, err := tx.ExecContext(ctx, `INSERT INTO codex_quality_pauses(model,source_id)
-		SELECT r.model,r.id FROM runs r JOIN run_detection d ON d.run_id=r.id
-		WHERE r.id=? AND d.judgment='fail' ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
+		SELECT model,id FROM runs WHERE id=? ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
 	if err != nil {
 		return err
 	}
 	if created, err := claim.RowsAffected(); err != nil || created == 0 {
 		return err
 	}
-	return notifyReviewException(ctx, tx, "quality_paused", runID)
+	// The caller supplies the blocking revision's work. Its current judgment
+	// may have changed since it closed this channel.
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+		VALUES ('quality_paused',?,'fail') ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
+	return recordNotification(ctx, result, err)
 }
 
 func clearRecoveredPause(ctx context.Context, tx *sql.Tx, target detectionTarget) error {

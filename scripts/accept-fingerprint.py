@@ -153,7 +153,7 @@ def check_avoidance(page, origin, measured):
     expect(detail.locator('.fp-run-percent')).to_have_text(measured)
     expect(detail).to_contain_text(f'避让依据 #{origin}')
     expect(detail).to_contain_text(f'避让证据 #{origin}')
-    expect(detail).to_contain_text('已用 0/4 轮')
+    expect(detail).to_contain_text('需在模型路由中手动恢复')
     expect(find(f'#fp-timeline [data-run-id="{origin}"]')).to_contain_text('作品旁证')
     a, b = queue.bounding_box(), detail.bounding_box()
     if page.viewport_size['width'] <= 760:
@@ -161,19 +161,10 @@ def check_avoidance(page, origin, measured):
     else:
         assert a['x'] + a['width'] <= b['x']
     fits(page)
-    for action in ('暂停计划', '继续计划'):
-        detail.get_by_text(action, exact=True).click()
-        approval = find('#fp-approval-detail')
-        expect(approval).to_contain_text(f'{STATION} · {PRIMARY} · {MODEL}')
-        if action == '继续计划':
-            expect(approval).to_contain_text('最多 12 次额外请求')
-        find('#fp-ack').check()
-        find('#fp-apply').click()
-    expect(detail).to_contain_text('暂停计划')
     detail.get_by_text('查看路由', exact=True).click()
     lines = find('#codex-relay-models .route-channel-line')
     primary = lines.filter(has_text=PRIMARY)
-    expect(primary).to_contain_text('指纹：避让中')
+    expect(primary).to_contain_text('指纹：指纹异常，已关闭')
     expect(primary).to_contain_text('人工：过关')
     expect(lines.filter(has_text=BACKUP)).to_contain_text('当前首选')
     primary.get_by_text(f'指纹证据 #{origin}', exact=True).click()
@@ -202,19 +193,19 @@ def check_failed_latest(page, origin):
     fits(page)
 
 
-def check_recovery(page, cycle):
+def check_recovery(page, cycle, key):
     find = page.locator
     find('#fp-new').click()
     find('#fp-search').fill(PRIMARY)
     find('#fp-select').click()
-    row = submit_one(page, '恢复匹配 1 次')
+    row = submit_one(page, '本轮结论：匹配 · 已采纳')
     expect(row).to_contain_text('当时避让中')
     find('#fp-recovery').click()
     detail = find('#fp-detail > .fp-run')
-    expect(detail).to_contain_text('恢复匹配 1/2')
+    expect(detail).to_contain_text('避让中')
     detail.get_by_text('立即复测', exact=True).click()
-    row = submit_one(page, '恢复匹配 2 次')
-    expect(row).to_contain_text('当时未避让')
+    row = submit_one(page, '本轮结论：匹配 · 已采纳')
+    expect(row).to_contain_text('当时避让中')
     measured = row.locator('.fp-run-percent')
     expect(measured).to_be_visible()
     row.get_by_text('本轮明细', exact=True).click()
@@ -223,7 +214,19 @@ def check_recovery(page, cycle):
     fits(page)
     find('#fp-auto').click()
     expect(find('#fp-expense')).to_contain_text(f'今日指纹请求 {7 + 12 * (cycle + 1)} 次')
-    expect(find('#fp-metrics')).to_contain_text('0/30')
+    expect(find('#fp-metrics').locator('strong').first).to_have_text('0')
+    find('#fp-recovery').click()
+    relay(page, key, 'fixture-second')
+    detail.get_by_text('查看路由', exact=True).click()
+    primary = find('#codex-relay-models .route-channel-line').filter(has_text=PRIMARY)
+    restore = primary.get_by_role('button', name='手动恢复指纹异常')
+    page.once('dialog', lambda dialog: dialog.accept())
+    with page.expect_response('**/api/workbench/quality/restore') as restored:
+        restore.click()
+    assert restored.value.ok
+    expect(restore).to_have_count(0)
+    expect(primary).to_contain_text('当前首选')
+    navigate(page, 'fingerprint')
     find('#fp-recovery').click()
     expect(find('#fp-matches')).to_contain_text('暂无符合条件的组合')
     expect(find('#fp-targets .fp-queue-item')).to_have_count(0)
@@ -235,7 +238,7 @@ def check_trace(page, origin, cycle):
     find('#notification-bell').click()
     find('#notification-all').click()
     items = find('#notification-list .notification-item').filter(has_text=STATION)
-    expect(items.filter(has_text='自动恢复成功')).to_have_count(cycle + 1)
+    expect(items.filter(has_text='已人工解除避让')).to_have_count(cycle + 1)
     items.filter(has_text='已触发避让').first.click()
     expect(find('#fp-matches')).to_contain_text(f'已定位 {STATION} · {PRIMARY} · {MODEL}')
     expect(find('#fp-origin')).to_have_text(f'通知依据 #{origin}')
@@ -244,7 +247,7 @@ def check_trace(page, origin, cycle):
     navigate(page, 'requests')
     find('#relay-requests tr').filter(has_text=BACKUP).first.locator('button[data-request-id]').click()
     dialog = find('#relay-request-dialog')
-    for fact in ('原首选', PRIMARY, '实际渠道', BACKUP, '指纹：避让中'):
+    for fact in ('原首选', PRIMARY, '实际渠道', BACKUP, '指纹：指纹异常，已关闭'):
         expect(dialog).to_contain_text(fact)
     dialog.get_by_text(f'指纹证据 #{origin}', exact=True).click()
     check_origin(page, origin)
@@ -282,7 +285,7 @@ def check_flow(page, target, work_id):
         check_avoidance(page, origin, measured)
         check_failed_latest(page, origin)
         relay(page, key, 'fixture-second')
-        check_recovery(page, cycle)
+        check_recovery(page, cycle, key)
         relay(page, key, 'fixture-first')
         check_trace(page, origin, cycle)
         runs = history(page, target)
@@ -290,7 +293,7 @@ def check_flow(page, target, work_id):
         current = runs[:4][::-1]
         assert [r['source'] for r in current] == ['manual', 'work', 'manual', 'manual']
         assert [r['decision']['verdict'] for r in current] == ['mismatch', 'mismatch', 'match', 'match']
-        assert [r['decision']['avoiding'] for r in current] == [False, True, True, False]
+        assert [r['decision']['avoiding'] for r in current] == [False, True, True, True]
         for run in current:
             result = run['result']
             assert result['estimate_usd'] == '0.00198'
@@ -331,7 +334,6 @@ def save_fingerprint(page, enabled):
 
 def check_switches(page, work_id):
     find = page.locator
-    policy = page.request.get('/api/model-fingerprint/policy').json()['quality_policy']
     find('#fp-settings').click()
     check_settings(page, False, False)
     find('#auto-pelican-enabled').check()
@@ -341,7 +343,7 @@ def check_switches(page, work_id):
     find('#fp-enabled').check()
     find('#fp-save').click()
     expect(find('#fp-apply')).to_be_disabled()
-    expect(find('#fp-approval-detail')).to_contain_text('最多 24 轮')
+    expect(find('#fp-approval-detail')).to_contain_text('开启自动指纹检测')
     fits(page)
     find('#fp-dismiss').click()
     expect(find('#fp-saved')).to_contain_text('已关闭')
@@ -358,7 +360,6 @@ def check_switches(page, work_id):
     find('#fp-auto').click()
     expect(find('#fp-policy-title')).to_contain_text('已开启')
     expect(find('#fp-expense')).to_contain_text('今日指纹请求 7 次')
-    assert page.request.get('/api/model-fingerprint/policy').json()['quality_policy'] == policy
 
 
 def login(browser, port):
@@ -428,7 +429,7 @@ with sync_playwright() as pw:
     find('#fp-auto').click()
     expect(find('#fp-policy-title')).to_contain_text('已关闭')
     expect(find('#fp-expense')).to_contain_text('今日指纹请求 7 次')
-    expect(find('#fp-metrics')).to_contain_text('0/30')
+    expect(find('#fp-metrics').locator('strong').first).to_have_text('0')
     peer = login(browser, sys.argv[1])
     target, work_id = prepare_reviewed_work(peer)
     peer.close()
@@ -437,7 +438,7 @@ with sync_playwright() as pw:
     fits(page)
     page.set_viewport_size({'width': 1366, 'height': 800})
     find('#fp-recovery').click()
-    expect(find('#fp-target-title')).to_contain_text('避让与恢复')
+    expect(find('#fp-target-title')).to_contain_text('异常排查')
     expect(find('#fp-targets .fp-queue-item')).to_have_count(0)
     page.close()
     page = login(browser, sys.argv[1])

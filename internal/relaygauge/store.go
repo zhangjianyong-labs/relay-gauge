@@ -190,7 +190,6 @@ type store struct {
 	fingerprintSlots         int
 	schedulerWake            chan struct{}
 	autoWake                 chan struct{}
-	reminderWake             chan struct{}
 	feishu                   feishuDispatch
 	reviews                  reviewSchedule
 	rankingWake              chan struct{}
@@ -340,7 +339,6 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.rankingWake = make(chan struct{}, 1)
 	s.schedulerWake = make(chan struct{}, 1)
 	s.autoWake = make(chan struct{}, 1)
-	s.reminderWake = make(chan struct{}, 1)
 	s.reviews.wake = make(chan struct{}, 1)
 	s.reviews.now = time.Now
 	s.feishu.wake = make(chan struct{}, 1)
@@ -377,7 +375,6 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	go s.scheduleProbes()
 	go s.scheduleGenerations()
 
-	s.group.Go(func() { runBackground(s.ctx, s.reminderWake, s.reminderTick) })
 	s.group.Go(s.runReviewReminders)
 	go s.scheduleProxySubscriptions()
 	go s.watchLease()
@@ -874,6 +871,8 @@ func (s *store) initialize(ctx context.Context) error {
 		`INSERT IGNORE INTO pelican_recovery_settings (id) VALUES (1)`,
 		pelicanProgressSchema,
 		pelicanRecoverySchema,
+		qualityClosureSchema,
+		`CREATE TABLE IF NOT EXISTS quality_closure_upgrade (id TINYINT PRIMARY KEY) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
 			id TINYINT NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',
@@ -1008,7 +1007,7 @@ func (s *store) initialize(ctx context.Context) error {
 		if err := migratePelicanSettings(ctx, tx); err != nil {
 			return err
 		}
-		return nil
+		return migrateQualityClosures(ctx, tx)
 	})
 }
 

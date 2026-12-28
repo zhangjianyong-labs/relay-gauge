@@ -1,0 +1,397 @@
+package relaygauge
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"slices"
+	"sync/atomic"
+	"testing"
+)
+
+func TestQualityClosureMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "primary", qualityModel)
+	saveCodexRoutePassingWork(t, a, db, group, qualityModel)
+	if err := a.saveCodexModelChannels(qualityModel, []int64{group}); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := a.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncNode := func(s *store) {
+		t.Helper()
+		if err := s.syncConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncNode(b)
+	available := func(s *store, want bool) {
+		t.Helper()
+		u, err := s.responsesUpstream(key, "")
+		if err != nil || slices.Contains(u.Models, qualityModel) != want {
+			t.Fatalf("catalog available=%v: %v", !want, err)
+		}
+		_, err = s.responsesUpstream(key, qualityModel)
+		if (err == nil) != want {
+			t.Fatalf("selection: %v", err)
+		}
+	}
+	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T00:00:00Z")
+	judge := func(id int64, value string) {
+		t.Helper()
+		if err := a.saveDetectionJudgment(id, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	available(a, true)
+	queued, err := a.responsesUpstream(key, qualityModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-09T00:00:00Z")
+	judge(work, "fail")
+	available(a, false)
+	if queued.BeforeSend(t.Context()) == nil {
+		t.Fatal("sent after closure")
+	}
+	available(b, true)
+	syncNode(b)
+	available(b, false)
+	routes, err := a.listResponsesRoutes()
+	if err != nil || len(routes[0].Channels[0].Closures) != 1 {
+		t.Fatalf("closures: %v", err)
+	}
+	ch := routes[0].Channels[0]
+	target := detectionTarget{ch.StationID, group, qualityModel}
+	for _, node := range []*store{a, b} {
+		c, err := node.currentConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := c.judgments[c.groups[group].qualityKey(target, "manual")]
+		if !v.Pending || v.LatestWorkID != pending || v.JudgedRunID == nil || *v.JudgedRunID != work {
+			t.Fatal("latest pending work must coexist with the effective judgment")
+		}
+	}
+	old := ch.Closures[0]
+	restoreChannel(t, a, target, old, 200)
+	available(a, true)
+	available(b, false)
+	syncNode(b)
+	available(b, true)
+	judge(work, "fail")
+	earlier := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-07T23:00:00Z")
+	judge(earlier, "fail")
+	available(a, true)
+	judge(work, "pass")
+	judge(work, "fail")
+	restoreChannel(t, a, target, old, 400)
+	available(a, false)
+	judge(work, "pass")
+	available(a, false)
+}
+
+func restoreChannel(t *testing.T, s *store, target detectionTarget, v qualityClosure, want int) {
+	t.Helper()
+	h := newHandler(nil, false)
+	h.workspace = s
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	req := newWebJSON("/api/workbench/quality/restore", fmt.Sprintf(`{"station_id":%d,"group_id":%d,"model":%q,"revision":%d,"reason":%q}`, target.StationID, target.GroupID, target.Model, v.Revision, v.Reason))
+	if res := callWeb(h, req, cookie); res.Code != want {
+		t.Fatalf("restore HTTP %d want %d", res.Code, want)
+	}
+}
+
+func openQualityNode(t *testing.T, db *sql.DB, id string) *store {
+	t.Helper()
+	s, err := startTestStoreOnNode(t, db, readTestTarget(t, db), bytes.Repeat([]byte{73}, 32), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.close)
+	return s
+}
+
+func TestQualityClosureFingerprintMySQL(t *testing.T) {
+	var match atomic.Bool
+	a, b, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(match.Load()), nil
+	})
+	syncNode := func(s *store) {
+		t.Helper()
+		if err := s.syncConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncNode(a)
+	fpToggle(t, a, true)
+	syncNode(b)
+	check := func(s *store, n int) []qualityClosure {
+		t.Helper()
+		routes, err := s.listResponsesRoutes()
+		if err != nil || len(routes) != 1 {
+			t.Fatalf("route: %v", err)
+		}
+		ch := routes[0].Channels[0]
+		if len(ch.Closures) != n || (routes[0].SelectedGroupID != 0) != (n == 0) {
+			t.Fatalf("closures=%v want %d, selected=%d", ch.Closures, n, routes[0].SelectedGroupID)
+		}
+		return ch.Closures
+	}
+	sample := fingerprintManualSampler(t, a, a, db, target)
+	sample(1, 1)
+	fingerprintManualSampler(t, b, b, db, target)(2, 1)
+	check(b, 0)
+	sample(3, 1)
+	old := check(a, 1)[0]
+	if fpOverview(t, b).Targets[0].Avoiding {
+		t.Fatal("history imported peer closure")
+	}
+	syncNode(b)
+	check(b, 0)
+	b.close()
+	c := openQualityNode(t, db, "node-b")
+	check(c, 1)
+	match.Store(true)
+	sample(4, 2)
+	check(a, 1)
+	match.Store(false)
+	sample(5, 2)
+	restoreChannel(t, c, target, old, 400)
+	work := saveCodexRouteTestWork(t, db, target.GroupID, target.Model, "2026-12-09T00:00:00Z")
+	if err := a.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	closures := check(a, 2)
+	restoreChannel(t, a, target, closures[1], 200)
+	check(a, 1)
+	syncNode(c)
+	check(c, 2)
+	d := openQualityNode(t, db, "node-d")
+	check(d, 1)
+	restoreChannel(t, a, target, closures[0], 200)
+	syncNode(c)
+	check(c, 1)
+	c.close()
+	check(openQualityNode(t, db, "node-b"), 0)
+	sample(6, 2)
+	check(a, 1)
+	check(openQualityNode(t, db, "node-f"), 1)
+}
+
+func TestQualityClosureUpgradeMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "upgrade", qualityModel)
+	saveCodexRoutePassingWork(t, a, db, group, qualityModel)
+	if err := a.saveCodexModelChannels(qualityModel, []int64{group}); err != nil {
+		t.Fatal(err)
+	}
+	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T00:00:00Z")
+	saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-09T00:00:00Z")
+	a.close()
+	b.close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("INSERT INTO run_detection(run_id, judgment) VALUES(?,'fail')", work)
+	exec("UPDATE codex_quality_settings SET policy='notify_only'")
+	exec("INSERT INTO codex_quality_overrides SELECT station_id,id,?,UTC_TIMESTAMP()+INTERVAL 1 DAY FROM station_groups WHERE id=?", qualityModel, group)
+	for i, model := range []string{qualityModel, "gpt-5.3", "gpt-5.4"} {
+		exec(`INSERT INTO model_fingerprint_progress(station_id,group_id,model,state_json,avoiding,affecting_run_id,due_ms)
+			SELECT station_id,id,?,JSON_OBJECT(),?,?,0 FROM station_groups WHERE id=?`, model, i != 2, 42+i, group)
+	}
+	exec("INSERT INTO model_fingerprint_actions(affecting_run_id,last_run_id,action,reason,snapshot) VALUES(43,43,'release','verified',JSON_OBJECT())")
+	rows, err := db.Query(qualityClosurePreview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var affected int
+	for rows.Next() {
+		var station, id, run int64
+		var hash, model, reason string
+		var paused bool
+		if err := rows.Scan(&station, &id, &hash, &model, &reason, &run, &paused); err != nil || !paused || model != qualityModel || id != group {
+			t.Fatalf("preview: paused=%v model=%s group=%d err=%v", paused, model, id, err)
+		}
+		affected++
+	}
+	if err := rows.Close(); err != nil || rows.Err() != nil || affected != 2 {
+		t.Fatalf("preview rows=%d: %v %v", affected, err, rows.Err())
+	}
+	exec("DELETE FROM quality_closure_upgrade")
+	exec("UPDATE relay_group_bindings SET remote_hash=NULL,unavailable=1 WHERE group_id=?", group)
+	s := openQualityNode(t, db, "node-b")
+	routes, err := s.listResponsesRoutes()
+	if err != nil || len(routes) != 1 || len(routes[0].Channels[0].Closures) != 2 || routes[0].SelectedGroupID != 0 {
+		t.Fatalf("missing upgrade closures: %v", err)
+	}
+	ch := routes[0].Channels[0]
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM quality_closures").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("unexpected backfill count %d: %v", count, err)
+	}
+	connections, err := s.listRelayConnections()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := connections[0]
+	input := relayGroupInput{ConnectionID: c.ID, Revision: c.Revision, RemoteID: "upgrade", RemoteKeyID: "new-id", Name: "renamed", Model: qualityModel, Models: []string{qualityModel}, APIKey: "fixture-replacement", Multiplier: 1, StableID: true}
+	ambiguous := input
+	ambiguous.StableID, ambiguous.RemoteID = false, "unknown"
+	if _, err := s.saveRelayGroup(t.Context(), ambiguous); err != relayMatchRequired {
+		t.Fatalf("expected manual identity confirmation: %v", err)
+	}
+	g, err := s.saveRelayGroup(t.Context(), input)
+	if err != nil || g.ID == group {
+		t.Fatalf("reimport: %v", err)
+	}
+	setPelicanTestRoutes(t, s, detectionTarget{ch.StationID, g.ID, qualityModel})
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	routes, err = s.listResponsesRoutes()
+	if err != nil || len(routes[0].Channels[0].Closures) != 2 || routes[0].SelectedGroupID != 0 {
+		t.Fatalf("reimport bypass: %v", err)
+	}
+	for _, v := range ch.Closures {
+		restoreChannel(t, s, detectionTarget{ch.StationID, g.ID, qualityModel}, v, 200)
+	}
+	older := saveCodexRouteTestWork(t, db, g.ID, qualityModel, "2026-12-07T00:00:00Z")
+	if err := s.saveDetectionJudgment(older, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	restarted := openQualityNode(t, db, "node-a")
+	routes, err = restarted.listResponsesRoutes()
+	if err != nil || routes[0].SelectedGroupID != g.ID || routes[0].Channels[0].JudgedRunID != work {
+		t.Fatalf("replayed old evidence: %v", err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM model_fingerprint_progress").Scan(&count); err != nil || count != 3 {
+		t.Fatal("lost legacy data")
+	}
+}
+
+func TestQualityClosureBackupMySQL(t *testing.T) {
+	a, _, db := testNodePair(t)
+	first := saveCodexFixtureGroup(t, a, "first", qualityModel)
+	second := saveCodexFixtureGroup(t, a, "second", qualityModel)
+	for _, id := range []int64{first, second} {
+		saveCodexRoutePassingWork(t, a, db, id, qualityModel)
+	}
+	if err := a.saveCodexModelChannels(qualityModel, []int64{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := a.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := a.responsesUpstream(key, qualityModel)
+	if err != nil || req.GroupID != first || req.Backup == nil {
+		t.Fatal("missing primary")
+	}
+	backup, err := req.Backup()
+	if err != nil || backup.GroupID != second {
+		t.Fatal("missing backup")
+	}
+	if err := a.saveDetectionJudgment(saveCodexRouteTestWork(t, db, second, qualityModel, "2026-12-09T00:00:00Z"), "fail"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := req.Backup(); err == nil || backup.BeforeSend(t.Context()) == nil {
+		t.Fatal("closed backup selectable")
+	}
+	routes, err := a.listResponsesRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := routes[0].Channels[1]
+	freezeCodexRouteForTest(t, a, qualityModel, second)
+	restoreChannel(t, a, detectionTarget{ch.StationID, second, qualityModel}, ch.Closures[0], 200)
+	if _, err := req.Backup(); err == nil {
+		t.Fatal("restore bypassed technical freeze")
+	}
+}
+
+func restoreManualRoute(t *testing.T, s *store, id int64) {
+	t.Helper()
+	routes, err := s.listResponsesRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range routes {
+		for _, ch := range route.Channels {
+			if ch.GroupID == id && len(ch.Closures) == 1 && ch.Closures[0].Reason == "manual" {
+				restoreChannel(t, s, detectionTarget{ch.StationID, id, route.Model}, ch.Closures[0], 200)
+				return
+			}
+		}
+	}
+	t.Fatal("missing manual closure")
+}
+
+func TestQualityClosureUncertainCommitMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, a, "pending", qualityModel)
+	saveCodexRoutePassingWork(t, a, db, group, qualityModel)
+	if err := a.saveCodexModelChannels(qualityModel, []int64{group}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Lose the commit acknowledgement and let another write replace the witness.
+	err := a.commitConfig(t.Context(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+		g := next.groups[group]
+		k := g.qualityKey(detectionTarget{g.stationID, group, qualityModel}, "fingerprint")
+		if err := next.closeQuality(ctx, tx, k, group, 13); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE config_commit SET stamp=RANDOM_BYTES(16) WHERE id=1"); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != errConfigPending {
+		t.Fatalf("wanted pending commit: %v", err)
+	}
+	for _, s := range []*store{a, b} {
+		if err := s.syncConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		view, err := s.listResponsesRoutes()
+		if err != nil || len(view) != 1 || (view[0].SelectedGroupID == 0) != (s == a) {
+			t.Fatalf("reconciliation lost local closure or imported peer: %v", err)
+		}
+	}
+}
+
+func TestQualityClosureUnstableBindingMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "unconfirmed", qualityModel)
+	if _, err := db.Exec("UPDATE relay_group_bindings SET stable_id=0,remote_hash=NULL,unavailable=1 WHERE group_id=?", group); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T00:00:00Z")
+	if err := s.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.listRelayConnections()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := relayGroupInput{ConnectionID: list[0].ID, Revision: list[0].Revision, LocalGroupID: group,
+		RemoteID: "stable", RemoteKeyID: "new", StableID: true, ConfirmMatch: true, Name: "renamed",
+		Model: qualityModel, ExpectedModel: qualityModel, Models: []string{qualityModel}, APIKey: "fixture-replacement", Multiplier: 1}
+	if _, err := s.saveRelayGroup(t.Context(), input); err == nil {
+		t.Fatal("changing an unresolved identity bypassed an active closure")
+	}
+}

@@ -619,10 +619,6 @@
   byId("egress-refresh").addEventListener("click", () => void readEgress());
   window.setInterval(() => {
     if (!document.hidden && egressData?.sites.some(s => s.mode === "auto")) void readEgress();
-    if (!document.hidden && currentPage === "models" && !routeDialog.open &&
-        [...routeDetails.values()].some(channel => Date.parse(channel.override_until) <= Date.now() || Date.parse(channel.fingerprint_override_until) <= Date.now())) {
-      void readRelaySettings();
-    }
   }, 5000);
 
   function strictPauses() {
@@ -638,7 +634,7 @@
     byId("route-quality").hidden = !qualitySettings;
     if (!qualitySettings) return;
     const hints = {
-      strict: "优先过关且无生效避让的渠道，其次是无生效避让的未评审历史渠道，最后使用全部限制均已放行的渠道；否则暂停。",
+      strict: "优先过关且无生效避让的渠道，其次是无生效避让的未评审历史渠道，已关闭的渠道不能参与转发。",
       prefer_pass: "指纹开启且有可用渠道避让时，先按严格模式选择，再按单项、双重异常兜底；其他情况人工过关优先，无过关则按原顺序。",
       notify_only: "仅提醒，未改变选路。按原顺序使用技术可用渠道。",
     };
@@ -675,96 +671,23 @@
     });
   });
 
-  const overrideMinutes = [15, 30, 60, 120];
-
-  function renderQualityOverride(parent, model, channel, buttons) {
-    const scopes = [
-      ["manual", "人工评审", channel.judgment === "fail", channel.override_until],
-      ["fingerprint", "指纹避让", channel.fingerprint_avoiding && qualitySettings?.fingerprint_enabled, channel.fingerprint_override_until],
-    ];
-    const active = scopes.filter(([, , , until]) => until);
-    const options = scopes.filter(([, , applies, until]) => applies && !until && channel.status === "available" && qualitySettings?.policy !== "notify_only");
-    if (!active.length && !options.length) return;
-    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
-    const controls = element("div", "route-override");
-    const submit = (ending, grant = {}) => void runRelayAction(async () => {
-      const target = { station_id: channel.station_id, group_id: channel.group_id, model, ...grant };
-      await request("/api/codex/quality/override", target, { method: ending ? "DELETE" : "POST" });
-      applyRouteOverview(await request(routesPath));
-      renderRoutes();
-      setMessage(relayMessage, `${label} 已${ending ? "结束临时放行" : "临时放行"}，仅影响新请求。`);
-    });
-    if (active.length) {
-      for (const [, name, , until] of active) controls.append(element("small", "", `${name}放行至 ${clock(Date.parse(until))}`));
-      const end = routeButton("提前结束", label, () => submit(true));
-      buttons.push(end);
-      controls.append(end);
-    }
-    if (options.length) {
-      const checks = options.map(([key, name]) => {
-        const option = element("label");
-        const check = element("input");
-        check.type = "checkbox";
-        check.checked = false;
-        check.setAttribute("aria-label", `放行${name} ${label}`);
-        option.append(check, element("span", "", name));
-        controls.append(option);
-        buttons.push(check);
-        return { key, name, check };
-      });
-      const duration = element("select");
-      duration.setAttribute("aria-label", `放行时长 ${label}`);
-      duration.append(...overrideMinutes.map(minutes => new Option(`${minutes} 分钟`, String(minutes))));
-      duration.value = "30";
-      const action = routeButton("临时放行", label, () => {
-        if (!overrideMinutes.some(minutes => String(minutes) === duration.value)) {
-          setMessage(relayMessage, "请选择有效的临时放行时长。", true);
-          return;
-        }
-        const selected = checks.filter(({ check }) => check.checked);
-        if (!selected.length) {
-          setMessage(relayMessage, "请勾选要放行的限制。", true);
-          return;
-        }
-        const grant = { minutes: Number(duration.value), manual: false, fingerprint: false };
-        for (const { key } of selected) grant[key] = true;
-        if (!window.confirm(`临时放行「${label}」的${selected.map(s => s.name).join("、")}限制 ${grant.minutes} 分钟？未勾选的限制仍生效，不改变结论、技术限制和恢复计划。`)) return;
-        submit(false, grant);
-      });
-      buttons.push(duration, action);
-      controls.append(duration, action);
-    }
-    parent.append(controls);
-  }
-
-  function renderRecovery(parent, model, channel, buttons, multiple) {
-    const plan = channel.recovery;
-    if (!plan) return;
-    const labels = { waiting: "等待复测", running: "恢复检测中", review: "等待人工评审", backoff: "技术退避", exhausted: "恢复额度耗尽" };
-    const controls = element("div", "route-override");
-    const due = plan.due_ms ? ` · 最早 ${clock(plan.due_ms)}` : "";
-    controls.append(element("small", "", `${labels[plan.state]}${due} · 剩余 ${plan.remaining}/3`));
-    const target = { station_id: channel.station_id, group_id: channel.group_id, model };
-    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
-    if (multiple && channel.group?.models.includes(model)) {
-      const manual = routeButton("复测此渠道", label, trigger => openWorkspaceDetection(target, trigger, "模型与接入"));
-      buttons.push(manual);
-      controls.append(manual);
-    }
-    if (plan.state === "exhausted") {
-      const restart = routeButton("重启恢复计划", label, () => {
-        if (!window.confirm(`为「${label}」重启恢复计划？30 分钟后可自动复测，重新获得 3 个任务额度。含重试最多 33 次额外请求，可能收费。`)) return;
+  function renderClosures(parent, label, target, channel, buttons) {
+    for (const { reason, revision, run_id } of channel.closures || []) {
+      const name = reason === "manual" ? "人工评审" : "指纹异常";
+      const controls = element("div", "route-closure");
+      const restore = routeButton("手动恢复" + name, label, () => {
+        if (!window.confirm(`确认恢复「${label}」的${name}关闭（证据 #${run_id}，修订 ${revision}）？其他关闭原因和技术限制仍生效。`)) return;
         void runRelayAction(async () => {
-          await request("/api/codex/quality/recovery/restart", { ...target, confirm: true });
+          await request("/api/workbench/quality/restore", { ...target, reason, revision });
           applyRouteOverview(await request(routesPath));
           renderRoutes();
-          setMessage(relayMessage, `${label} 已重启恢复计划。`);
+          setMessage(relayMessage, `${label} 已恢复${name}。其他节点${reason === "manual" ? "同步或重启" : "重启"}后加载。`);
         });
       });
-      buttons.push(restart);
-      controls.append(restart);
+      controls.append(element("small", "", `${name}已关闭 · 证据 #${run_id} · 修订 ${revision}`), restore);
+      buttons.push(restore);
+      parent.append(controls);
     }
-    parent.append(controls);
   }
 
   function renderRoutes() {
@@ -791,10 +714,9 @@
         channels.find(channel => channel.group?.models.includes(model));
       const available = testChannel && route?.quality_status !== "unavailable";
       const judgment = route?.quality_status;
-      const pausedByFingerprint = qualitySettings?.fingerprint_enabled && channels.some(channel =>
-        channel.status === "available" && channel.fingerprint_avoiding && !channel.fingerprint_override_until);
+      const pausedByFingerprint = channels.some(channel =>
+        channel.status === "available" && channel.fingerprint_avoiding);
       const [label, tone] = judgment === "paused" ? [pausedByFingerprint ? "质量暂停" : "无过关渠道", "warn"] :
-        judgment === "override" ? ["临时放行中", "warn"] :
         judgment === "fallback_single" ? ["单项异常兜底", "warn"] :
         judgment === "fallback_double" ? ["双重异常兜底", "warn"] :
         !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
@@ -806,8 +728,7 @@
       }
       const status = element("td");
       status.append(element("span", "route-tag " + tone, label));
-      if (judgment === "paused") status.append(element("small", "", "已暂停，请复测、修改路由或临时放行"));
-      else if (judgment === "override") status.append(element("small", "", "质量限制已放行，应急转发中"));
+      if (judgment === "paused") status.append(element("small", "", "已关闭，请核对证据后逐项手动恢复"));
       else if (available && judgment !== "pass") status.append(element("small", "", "仍在转发，请复测"));
       if (selected && selected !== primary) status.append(element("small", "", `当前使用渠道 ${selected.position}`));
       const actions = element("div", "route-actions");
@@ -849,8 +770,7 @@
         const review = channel.judgment === "pass" ? "过关" : channel.judgment === "fail" ? "不过关" : "未评审";
         const manual = element("div", channel.judgment === "fail" ? "route-channel-frozen" : "", `人工：${review}`);
         const fp = channel.fingerprint_status || (channel.fingerprint_avoiding ? "避让中" : "无避让记录");
-        const disabled = channel.fingerprint_avoiding && !qualitySettings?.fingerprint_enabled;
-        const fingerprint = element("div", channel.fingerprint_avoiding ? "route-channel-frozen" : "", `指纹：${fp}${disabled ? "（开关已关，不生效）" : ""}`);
+        const fingerprint = element("div", channel.fingerprint_avoiding ? "route-channel-frozen" : "", `指纹：${fp}`);
         const impact = element("div", "", channel.impact || "—");
         const evidence = element("div", "route-channel-actions");
         if (channel.station_id) {
@@ -868,8 +788,7 @@
           }
         }
         item.append(title, manual, fingerprint, impact, evidence);
-        renderQualityOverride(item, model, channel, buttons);
-        renderRecovery(item, model, channel, buttons, channels.length > 1);
+        renderClosures(item, label, target, channel, buttons);
         channelDetails.append(item);
       });
       const routeLabels = ["模型", "中转站", "分组", "状态", "站点出口", "操作"];
@@ -1458,7 +1377,6 @@
     auto_pelican_enabled: byId("auto-pelican-enabled"),
     auto_pelican_pass_slowdown: byId("auto-pelican-pass-slowdown"),
     auto_pelican_pending_limit: byId("auto-pelican-pending-limit"),
-    auto_pelican_recovery_enabled: byId("auto-pelican-recovery-enabled"),
   };
   const pelicanFields = { ...pelicanNumbers, ...pelicanSwitches };
   const workspacePath = "/api/workspace-settings";
@@ -1484,7 +1402,7 @@
     const retries = pelicanNumbers.auto_pelican_retry_count.value;
     const limit = retries && Number.isInteger(Number(retries)) && retries >= 0 && retries <= 10 ?
       `每个任务最多 ${Number(retries) + 1} 次额外请求（含重试）。` : "重试次数须为 0～10 的整数。";
-    byId("auto-pelican-cost").textContent = limit + "即使业务失败也可能计费，恢复检测可在无流量时运行。";
+    byId("auto-pelican-cost").textContent = limit + "即使业务失败也可能计费。";
     setMessage(pelicanMessage);
   }
 

@@ -1,7 +1,6 @@
 package relaygauge
 
 import (
-	"crypto/rand"
 	"time"
 )
 
@@ -44,47 +43,13 @@ type fingerprintDecision struct {
 }
 
 func (e *fingerprintEvidence) resetEvidence() {
-	if e.Matches > 0 {
-		e.NextMS = e.RegularMS
-	}
-	if !e.Avoiding {
-		e.NextMS = 0
-	}
+	e.NextMS = 0
 	e.Matches, e.Mismatches, e.SinceMS = 0, 0, 0
 }
 func (e *fingerprintEvidence) expire(p fingerprintPolicy, now int64) {
 	if e.SinceMS > 0 && now-e.SinceMS >= int64(p.WindowHours)*60*fpMinute {
 		e.resetEvidence()
 	}
-}
-func (e *fingerprintEvidence) scheduleRegular(now int64) {
-	e.RegularMS = now + (30<<e.Step)*fpMinute
-	e.NextMS = e.RegularMS
-}
-func (e *fingerprintEvidence) startPlan(p fingerprintPolicy, now int64) {
-	e.resetEvidence()
-	e.restartPlan(p, now)
-}
-
-// Renew only the allowance and cadence, not the evidence window.
-func (e *fingerprintEvidence) restartPlan(p fingerprintPolicy, now int64) {
-	e.fingerprintPlan = fingerprintPlan{PlanID: rand.Text(), PlanCreatedMS: now}
-	e.Avoiding, e.Paused = true, false
-	e.Step, e.PlanUsed, e.PlanLimit = 0, 0, p.RecoveryThreshold+2
-	e.scheduleRegular(now)
-}
-func (e *fingerprintEvidence) finishPlan(reason string, now int64) {
-	e.BlockedBy = ""
-	e.PlanEnd, e.PlanEndedMS, e.NextMS = reason, now, 0
-}
-func (e *fingerprintEvidence) release(reason string, now int64) {
-	e.finishPlan(reason, now)
-	if reason == "released" {
-		e.EffectiveVerdict = "released"
-	}
-	e.Avoiding, e.Paused = false, false
-	e.resetEvidence()
-	e.AffectingRunID, e.RegularMS = 0, 0
 }
 
 // The runner has already validated all three questions and the entire ranking.
@@ -110,76 +75,34 @@ func (d *fingerprintDecision) classify(p fingerprintPolicy, model string, r fing
 // mismatch can schedule a further review, never an inconclusive answer.
 func (s *fingerprintProgress) apply(p fingerprintPolicy, now, id int64, source, verdict string) string {
 	s.expire(p, now)
-	if !s.Avoiding && s.PlanEnd != "" {
-		// Do not attach later independent rounds to the last closed plan.
-		s.fingerprintPlan = fingerprintPlan{}
-		s.PlanLimit, s.PlanUsed, s.Step = 0, 0, 0
-	}
 	s.LastRunID, s.LastVerdict = id, verdict
 	if verdict == "match" || verdict == "mismatch" {
 		s.EffectiveVerdict, s.EffectiveRunID = verdict, id
 	}
-	quick := now + int64(p.ReviewMinutes)*fpMinute
 	switch verdict {
 	case "mismatch":
-		if s.Avoiding {
-			s.resetEvidence()
-			s.Step = min(2, s.Step+1)
-			s.scheduleRegular(now)
-		} else {
-			if s.Mismatches == 0 {
-				s.SinceMS = now
-			}
-			s.Mismatches++
-			s.NextMS = quick
-			if s.Mismatches >= p.MismatchThreshold {
-				s.AffectingRunID = id
-				s.startPlan(p, now)
-				return "avoided"
-			}
-		}
-	case "match":
-		if !s.Avoiding {
-			s.resetEvidence()
-			return ""
-		}
-		if s.Matches == 0 {
+		if s.Mismatches == 0 {
 			s.SinceMS = now
 		}
-		s.Matches++
-		s.scheduleRegular(now)
-		s.NextMS = quick
-		if s.Matches >= p.RecoveryThreshold {
-			s.release("recovered", now)
-			return "recovered"
+		s.Mismatches++
+		if s.Mismatches >= p.MismatchThreshold {
+			s.resetEvidence()
+			s.Avoiding, s.AffectingRunID = true, id
+			return "avoided"
 		}
-	case "uncertain":
-		if source == fpRecovery {
-			s.scheduleRegular(now)
+		if !s.Avoiding {
+			s.NextMS = now + int64(p.ReviewMinutes)*fpMinute
 		}
-	case "error":
-		if source == fpRecovery || source == fpFirst || source == fpExpired || source == fpReview || source == fpCount {
-			s.failed(now)
-			if source == fpRecovery {
-				s.NextMS = s.BackoffMS
-			}
-		}
-	}
-	if s.Avoiding && s.PlanUsed >= s.PlanLimit {
-		s.NextMS = 0
-		if source == fpRecovery {
-			s.finishPlan("exhausted", now)
-			return "exhausted"
-		}
+	case "match":
+		s.resetEvidence()
 	}
 	return ""
 }
-
 func (s fingerprintProgress) due() int64 {
-	if s.Avoiding || s.Mismatches > 0 {
-		if s.Paused || s.Avoiding && s.PlanUsed >= s.PlanLimit {
-			return 0
-		}
+	if s.Avoiding {
+		return 0
+	}
+	if s.Mismatches > 0 {
 		return s.NextMS
 	}
 	return s.WaitingMS
@@ -188,9 +111,6 @@ func (s *fingerprintProgress) reasons(p fingerprintPolicy, now int64) []string {
 	s.expire(p, now)
 	if !p.Enabled || s.due() == 0 || s.due() > now {
 		return nil
-	}
-	if s.Avoiding {
-		return []string{fpRecovery}
 	}
 	if s.Mismatches > 0 {
 		return []string{fpReview}

@@ -15,9 +15,6 @@ func startPelicanRun(ctx context.Context, tx *sql.Tx, runID int64) error {
 		SET d.run_id=a.run_id WHERE a.run_id=?`, runID); err != nil {
 		return err
 	}
-	if err := startPelicanRecovery(ctx, tx, runID); err != nil {
-		return err
-	}
 	_, err := tx.ExecContext(ctx, "UPDATE generation_jobs SET phase = 'running' WHERE run_id = ?", runID)
 	return err
 }
@@ -25,9 +22,6 @@ func startPelicanRun(ctx context.Context, tx *sql.Tx, runID int64) error {
 func finishPelicanRun(ctx context.Context, tx *sql.Tx, runID int64, outcome string) error {
 	if outcome == "success" {
 		if err := recordPelicanSuccess(ctx, tx, runID); err != nil {
-			return err
-		}
-		if err := pausePelicanRecovery(ctx, tx, runID); err != nil {
 			return err
 		}
 	}
@@ -39,10 +33,7 @@ func finishPelicanRun(ctx context.Context, tx *sql.Tx, runID int64, outcome stri
 	if err != nil {
 		return err
 	}
-	if err := updatePelicanBackoff(ctx, tx, runID, outcome); err != nil || outcome == "success" {
-		return err
-	}
-	return failPelicanRecovery(ctx, tx, runID)
+	return updatePelicanBackoff(ctx, tx, runID, outcome)
 }
 
 func finishInterruptedPelicanRuns(ctx context.Context, tx *sql.Tx, instance string) error {

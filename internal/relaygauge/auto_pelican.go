@@ -11,7 +11,6 @@ type autoPelicanSettings struct {
 	CooldownMinutes  int    `json:"auto_pelican_cooldown_minutes"`
 	PassSlowdown     bool   `json:"auto_pelican_pass_slowdown"`
 	PendingLimit     bool   `json:"auto_pelican_pending_limit"`
-	RecoveryEnabled  bool   `json:"auto_pelican_recovery_enabled"`
 	RequestThreshold uint32 `json:"auto_pelican_request_threshold"`
 	RetryCount       int    `json:"auto_pelican_retry_count"`
 	Generation       uint64 `json:"-"`
@@ -19,7 +18,6 @@ type autoPelicanSettings struct {
 	retryCountSet    bool
 	passSlowdownSet  bool
 	pendingLimitSet  bool
-	recoverySet      bool
 	expected         *autoPelicanSettings // Present only for an automatic-only update.
 }
 
@@ -43,10 +41,10 @@ func validPelicanCooldown(minutes, validity int) bool {
 }
 
 const pelicanSettingsSQL = `SELECT a.enabled,r.request_threshold,r.retry_count,g.generation,p.validity_minutes,p.cooldown_minutes,
-	v.pass_slowdown,v.pending_limit,c.enabled FROM auto_pelican_settings a
+	v.pass_slowdown,v.pending_limit FROM auto_pelican_settings a
 	JOIN auto_pelican_request_settings r ON r.id=1 JOIN auto_pelican_generations g ON g.id=1
 	JOIN pelican_trigger_settings p ON p.id=1 JOIN pelican_review_settings v ON v.id=1
-	JOIN pelican_recovery_settings c ON c.id=1 WHERE a.id=1`
+	WHERE a.id=1`
 
 func readAutoPelican(ctx context.Context, tx *sql.Tx, lock bool) (autoPelicanSettings, error) {
 	query := pelicanSettingsSQL
@@ -56,7 +54,7 @@ func readAutoPelican(ctx context.Context, tx *sql.Tx, lock bool) (autoPelicanSet
 	var settings autoPelicanSettings
 	err := tx.QueryRowContext(ctx, query).Scan(&settings.Enabled, &settings.RequestThreshold,
 		&settings.RetryCount, &settings.Generation, &settings.ValidityMinutes, &settings.CooldownMinutes,
-		&settings.PassSlowdown, &settings.PendingLimit, &settings.RecoveryEnabled)
+		&settings.PassSlowdown, &settings.PendingLimit)
 	return settings, err
 }
 
@@ -107,16 +105,6 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 		if _, err := tx.ExecContext(ctx, `UPDATE pelican_trigger_settings SET validity_minutes=?, cooldown_minutes=? WHERE id=1`,
 			settings.ValidityMinutes, settings.CooldownMinutes); err != nil {
 			return err
-		}
-	}
-	if settings.recoverySet && settings.RecoveryEnabled != previous.RecoveryEnabled {
-		if _, err := tx.ExecContext(ctx, `UPDATE pelican_recovery_settings SET enabled=? WHERE id=1`, settings.RecoveryEnabled); err != nil {
-			return err
-		}
-		if !settings.RecoveryEnabled {
-			if err := cancelQueuedRecoveries(ctx, tx); err != nil {
-				return err
-			}
 		}
 	}
 	if !settings.passSlowdownSet {

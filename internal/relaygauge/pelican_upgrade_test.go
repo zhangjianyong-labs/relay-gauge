@@ -202,7 +202,7 @@ func TestPelicanUpgradeMySQL(t *testing.T) {
 			}
 			for _, entry := range entries {
 				settings, err := entry.workspaceSettings()
-				if err != nil || settings.Enabled != legacy.enabled || int(settings.RequestThreshold) != legacy.want || settings.RetryCount != legacy.retries || settings.ValidityMinutes != 120 || settings.CooldownMinutes != 15 || !settings.PassSlowdown || !settings.PendingLimit || !settings.RecoveryEnabled {
+				if err != nil || settings.Enabled != legacy.enabled || int(settings.RequestThreshold) != legacy.want || settings.RetryCount != legacy.retries || settings.ValidityMinutes != 120 || settings.CooldownMinutes != 15 || !settings.PassSlowdown || !settings.PendingLimit {
 					t.Fatalf("unexpected migrated settings: threshold %d retries %d: %v", settings.RequestThreshold, settings.RetryCount, err)
 				}
 				if policy := qualityAdminSettings(t, entry, "", 200); policy.Policy != "notify_only" || !policy.NeedsConfirmation {

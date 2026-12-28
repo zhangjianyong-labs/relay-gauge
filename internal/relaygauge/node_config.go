@@ -57,7 +57,10 @@ type nodeConfig struct {
 	groupID                int64
 	channels               map[string][]int64
 	prices                 map[string]*modelPrice
-	judgments              map[detectionTarget]detectionConclusion
+	fpProgress             map[detectionTarget]fingerprintProgress
+	closures               map[qualityKey]qualityClosure
+	qualityWrite           *qualityWrite
+	judgments              map[qualityKey]detectionConclusion
 	quality                codexQualitySettings
 	fingerprint            fingerprintPolicy
 	fingerprintCycle       int64
@@ -165,6 +168,12 @@ func (s *store) syncConfig(parent context.Context) error {
 		if err = s.readConfig(ctx, tx, next, configAll); err != nil {
 			return err
 		}
+		if previous != nil {
+			next.fpProgress = previous.fpProgress
+		}
+		if err = next.loadClosures(ctx, tx, previous); err != nil {
+			return err
+		}
 		if err = next.release.load(ctx, tx); err != nil {
 			return err
 		}
@@ -223,6 +232,17 @@ func (s *store) publishConfigWithFingerprintControl(previous, next *nodeConfig) 
 	}
 	if previous != nil && (previous.reminders != next.reminders || previous.status.Pending) {
 		defer s.reviews.reschedule(next.reminders.Enabled)
+	}
+	if previous != nil && (previous.fingerprintCycle != next.fingerprintCycle || previous.fingerprint.ConfidencePercent != next.fingerprint.ConfidencePercent || previous.fingerprint.MismatchThreshold != next.fingerprint.MismatchThreshold) {
+		next.fpProgress = nil
+	} else if previous != nil && previous.fingerprint.WindowHours != next.fingerprint.WindowHours {
+		next.fpProgress = maps.Clone(previous.fpProgress)
+		now := time.Now().UnixMilli()
+		for t, v := range next.fpProgress {
+			v.expire(previous.fingerprint, now)
+			v.expire(next.fingerprint, now)
+			next.fpProgress[t] = v
+		}
 	}
 	if previous == nil || previous.release.enabled == next.release.enabled && maps.Equal(previous.release.revoked, next.release.revoked) {
 		s.publishConfig(next)
@@ -291,6 +311,7 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 		}
 		if !s.confirmConfig(witness) {
 			old := *current
+			old.qualityWrite = next.qualityWrite
 			old.status.Pending = true
 			old.status.Error = errConfigPending.Error()
 			s.config.current.Store(&old)
@@ -298,6 +319,7 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 			return errConfigPending
 		}
 	}
+	next.qualityWrite = nil
 	next.revision++
 	if !reflect.DeepEqual(current.stations, next.stations) {
 		next.catalogRevision++

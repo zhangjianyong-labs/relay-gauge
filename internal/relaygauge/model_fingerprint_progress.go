@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
+	"time"
 )
 
 func readFingerprintPolicy(ctx context.Context, tx *sql.Tx) (fingerprintPolicy, int64, int64, error) {
@@ -100,43 +102,6 @@ func fingerprintStates(ctx context.Context, tx *sql.Tx, where string, args ...an
 	return states, rows.Err()
 }
 
-func clearRemovedFingerprintDemands(ctx context.Context, tx *sql.Tx, channels map[string][]int64) error {
-	previous, err := fingerprintRoutes(ctx, tx)
-	if err != nil {
-		return err
-	}
-	states, err := fingerprintStates(ctx, tx, `WHERE due_ms>0 OR avoiding=1 FOR UPDATE`)
-	if err != nil {
-		return err
-	}
-	for _, s := range states {
-		included := slices.Contains(channels[s.Model], s.GroupID)
-		if s.Avoiding && s.PlanEnd == "" && included != slices.Contains(previous[s.Model], s.GroupID) {
-			reason := "route_removed"
-			if included {
-				reason = "route_restored"
-			}
-			// Membership is external to the plan. Never treat a route change as
-			// an administrator pause, or resume a manually paused plan.
-			if err := recordFingerprintAction(ctx, tx, s.AffectingRunID, s.LastRunID, "system", reason, nil, &s.fingerprintEvidence); err != nil {
-				return err
-			}
-		}
-		if included || s.Avoiding && s.WaitingMS == 0 {
-			continue
-		}
-		s.WaitingMS = 0
-		// Removing a route cancels a review, but only suspends recovery.
-		if !s.Avoiding {
-			s.NextMS = 0
-		}
-		if err := saveFingerprintProgress(ctx, tx, s.detectionTarget, s.fingerprintProgress); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // After the business snapshot commits, persist the selection cycle and
 // update each success marker atomically with its fingerprint progress.
 func (s *store) observeFingerprintRequest(ctx context.Context, tx *sql.Tx, t detectionTarget, id string, now int64, cli, selected, success bool) (bool, error) {
@@ -210,106 +175,58 @@ func registerFingerprintEvidence(ctx context.Context, tx *sql.Tx, task fingerpri
 	return err
 }
 
-func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fingerprintResult, failed, cancelled bool) error {
-	var t detectionTarget
-	var hash, version, source, event string
-	var admitted, snapshot int64
-	var data []byte
-	// The runner already checked its frozen release against local controls.
-	// A peer may have revoked it without this node having synchronized yet.
-	err := tx.QueryRowContext(ctx, `SELECT r.station_id,r.group_id,r.model,r.package_version,r.initiator,e.cycle,e.identity_hash,e.successes,e.decision
- FROM model_fingerprint_evidence e JOIN model_fingerprint_runs r ON r.id=e.run_id WHERE e.run_id=?`, id).Scan(&t.StationID, &t.GroupID, &t.Model, &version, &source, &admitted, &hash, &snapshot, &data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var d fingerprintDecision
-	if err = json.Unmarshal(data, &d); err != nil {
-		return err
-	}
-	p, cycle, now, err := readFingerprintPolicy(ctx, tx)
-	if err != nil {
-		return err
-	}
-	d.Verdict = "ignored"
+// The queued -> terminal CAS and the evidence and closure writes share one
+// transaction. A replay that lost the CAS never advances a streak or revision.
+func (c *nodeConfig) finishFingerprintDecision(ctx context.Context, tx *sql.Tx, task fingerprintTask, r fingerprintResult, failure string, out *fingerprintDecision) error {
+	t, p := task.target(), c.fingerprint
+	d := fingerprintDecision{Verdict: "ignored", Triggers: task.triggers, ConfidencePercent: task.confidence}
 	switch {
-	case admitted < 0:
+	case task.cycle < 0:
 		d.Reason = "提交时自动检测未开启"
 	case !p.Enabled:
 		d.Reason = "自动检测已关闭"
-	case admitted != cycle:
+	case task.cycle != c.fingerprintCycle:
 		d.Reason = "自动检测开启周期已变化"
-	case cancelled:
+	case failure == fingerprintCancelledReason:
 		d.Reason = "已取消"
-	case hash == "":
+	case task.evidenceIdentity == "":
 		d.Reason = "未收录或校准不可用"
+	case c.groups[t.GroupID].stationID != t.StationID || task.evidenceIdentity != c.fingerprintIdentity(t, task.Package.Version):
+		d.Reason = "目标或凭据已变化"
 	default:
-		actual, err := fingerprintIdentity(ctx, tx, t, version)
-		if err != nil {
-			return err
-		}
-		if actual != hash {
-			d.Reason = "目标或凭据已变化"
-			break
-		}
-		state, err := lockFingerprintProgress(ctx, tx, t)
-		if err != nil {
-			return err
-		}
-		state.reconcileVersion(hash)
-		if failed {
+		state := c.fpProgress[t]
+		state.reconcileVersion(task.evidenceIdentity)
+		if failure != "" {
 			d.Verdict, d.Reason = "error", "检测失败，未计入连续判定"
 		} else {
 			d.classify(p, t.Model, r)
-			if d.Verdict != "ignored" {
-				state.scored(now, snapshot)
-			}
 		}
-		previous := state.AffectingRunID
-		event = state.apply(p, now, id, source, d.Verdict)
-		d.fingerprintEvidence = state.fingerprintEvidence
-		if event == "recovered" {
-			if err := clearQualityOverrides(ctx, tx, t, qualityGrant{fingerprint: true}); err != nil {
+		now := time.Now().UnixMilli()
+		if state.apply(p, now, task.ID, task.live.Source, d.Verdict) == "avoided" {
+			if err := c.closeQuality(ctx, tx, c.groups[t.GroupID].qualityKey(t, "fingerprint"), t.GroupID, task.ID); err != nil {
 				return err
 			}
-			d.AffectingRunID = previous
-			d.Matches = p.RecoveryThreshold
+			if err := notifyFingerprint(ctx, tx, t, "avoided", task.ID); err != nil {
+				return err
+			}
 		}
-		if event == "avoided" {
+		v, closed := c.closures[c.groups[t.GroupID].qualityKey(t, "fingerprint")]
+		state.Avoiding, state.AffectingRunID = closed, v.RunID
+		d.fingerprintEvidence = state.fingerprintEvidence
+		if v.RunID == task.ID {
 			d.Mismatches = p.MismatchThreshold
 		}
-		if err = saveFingerprintProgress(ctx, tx, t, state); err != nil {
-			return err
+		c.fpProgress = maps.Clone(c.fpProgress)
+		if c.fpProgress == nil {
+			c.fpProgress = make(map[detectionTarget]fingerprintProgress)
 		}
+		c.fpProgress[t] = state
 	}
-	// A cancelled or otherwise ineligible recovery still spent an attempt at
-	// start. Report exhaustion only if the restriction survived this round.
-	// An ignored result must not otherwise change the evidence or the plan.
-	if source == fpRecovery && d.Verdict == "ignored" && event == "" {
-		rows, err := fingerprintStates(ctx, tx, `WHERE `+fpTargetSQL+` AND avoiding=1 FOR UPDATE`, t.StationID, t.GroupID, t.Model)
-		if err != nil {
-			return err
-		}
-		if len(rows) == 1 && rows[0].PlanID == d.PlanID && rows[0].PlanLimit > 0 && rows[0].PlanUsed >= rows[0].PlanLimit {
-			event = "exhausted"
-			rows[0].finishPlan(event, now)
-			d.fingerprintEvidence = rows[0].fingerprintEvidence
-			if err := saveFingerprintProgress(ctx, tx, t, rows[0].fingerprintProgress); err != nil {
-				return err
-			}
-		}
-	}
-	if event != "" {
-		if err = notifyFingerprint(ctx, tx, t, event, id); err != nil {
-			return err
-		}
-	}
-	data, err = json.Marshal(d)
+	data, err := json.Marshal(d)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_evidence SET decision=? WHERE run_id=?`, string(data), id)
+	*out = d
+	_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_evidence SET decision=? WHERE run_id=?`, string(data), task.ID)
 	return err
 }

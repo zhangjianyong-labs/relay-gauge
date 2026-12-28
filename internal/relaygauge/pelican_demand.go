@@ -149,21 +149,6 @@ func (s *store) eligiblePelicanDemand(ctx context.Context, tx *sql.Tx, id int64,
 	if err != nil {
 		return false, err
 	}
-	if settings.RecoveryEnabled {
-		recoverable, err := s.recoveryDue(ctx, tx, demand.detectionTarget)
-		if err != nil {
-			return false, err
-		}
-		if recoverable {
-			due = append(due, "recovery")
-			if !slices.Contains(demand.Reasons, "recovery") {
-				if err := mergePelicanDemand(ctx, tx, demand.detectionTarget, "recovery"); err != nil {
-					return false, err
-				}
-				demand.Reasons = append(demand.Reasons, "recovery")
-			}
-		}
-	}
 	reasons := slices.DeleteFunc(demand.Reasons, func(reason string) bool {
 		return !slices.Contains(due, reason)
 	})

@@ -158,7 +158,7 @@
         <button type="button" class="button" id="fp-records">检测历史</button>
         <button type="button" class="button" id="fp-auto">检测概览</button>
         <button type="button" class="button button-outline" id="fp-settings" aria-haspopup="dialog">自动检测</button>
-        <button type="button" class="button" id="fp-recovery">避让与恢复</button>
+        <button type="button" class="button" id="fp-recovery">异常排查</button>
         <button type="button" class="button button-text" id="fp-last" hidden>返回批次进度</button>
       </div>
       <p id="fp-message" class="action-message" role="status" hidden></p>
@@ -243,12 +243,6 @@
         <div class="fp-stack">
           <h2 id="fp-approval-title" tabindex="-1" autofocus></h2>
           <div class="fp-stack" id="fp-approval-detail"></div>
-          <label id="fp-release-field">解除原因
-            <select id="fp-release-reason">
-              <option value="">请选择原因</option><option value="verified">其他方式确认正常</option>
-              <option value="false_positive">疑似误判</option><option value="unsupported">特征库不适用</option><option value="other">其他</option>
-            </select>
-          </label>
           <label class="fp-check"><input type="checkbox" id="fp-ack"><span id="fp-ack-label"></span></label>
           <div class="fp-bar">
             <button type="button" class="button button-outline" id="fp-dismiss">取消</button>
@@ -737,7 +731,6 @@
                   <div class="settings-timeout-fields">
                     <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
                     <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
-                    <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
                   </div>
                   <small class="field-note">不过关后可自动复测，最多 3 个任务，含各自重试。生成后等你评审，重开不补额度。</small>
                   <small class="field-note">降频：连过 3–5 次阈值翻倍，6 次起为 4 倍，不过关重置。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>

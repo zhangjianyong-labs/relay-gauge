@@ -147,26 +147,7 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	saveCodexRouteTestWork(t, db, primary, qualityModel, "2026-12-09T00:00:00Z")
 	saveCodexRoutePassingWork(t, admin, db, primary, "gpt-6.3-astra")
 	check("backup")
-	qualityAdmin(t, admin, "notify_only", 200)
-	check("primary")
-	qualityAdmin(t, admin, "prefer_pass", 200)
-	check("backup")
 	freezeCodexRouteForTest(t, relay, qualityModel, backup)
-	check("primary")
-	freezeCodexRouteForTest(t, admin, qualityModel, backup)
-	qualityAdmin(t, admin, "strict", 400)
-	check("primary")
-	handler := newHandler(admin, false)
-	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
-	for _, preview := range []struct {
-		model  string
-		status int
-	}{{"gpt-other", 400}, {qualityModel, 200}} {
-		req := newWebJSON("/api/codex/quality", fmt.Sprintf(`{"policy":"strict","confirmed_pauses":[%q]}`, preview.model))
-		if response := callWeb(handler, req, cookie); response.Code != preview.status {
-			t.Fatalf("confirm pauses: HTTP %d", response.Code)
-		}
-	}
 	check("relay_quality_unavailable")
 	resetCodexRouteHealth(t, relay, qualityModel, backup)
 	resetCodexRouteHealth(t, admin, qualityModel, backup)
@@ -180,6 +161,8 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	if err := admin.saveDetectionJudgment(recovered, "pass"); err != nil {
 		t.Fatal(err)
 	}
+	check("relay_quality_unavailable")
+	restoreManualRoute(t, admin, backup)
 	check("backup")
 	settings := requireCodexRoutes(t, admin, map[string]int64{qualityModel: primary})
 	if !slices.Equal(settings.RouteChannels[qualityModel], order) {
@@ -215,6 +198,7 @@ func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
 			t.Fatalf("route view should show %q, strict pause %t, got %+v", want, strictPaused, result.Routes)
 		}
 	}
+	configClient(t, admin)(syncURL, "{}", 200)
 	checkStatus("unreviewed", false)
 	configClient(t, relay)(syncURL, "{}", 200)
 	done := make(chan int, 1)
@@ -251,8 +235,7 @@ func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
 	if <-done != 200 || post().Code != 503 {
 		t.Fatal("only new requests should be paused")
 	}
-	qualityAdmin(t, admin, "notify_only", 200)
-	checkStatus("fail", true)
+
 }
 
 func TestCodexRouteQualitySharedPauseMySQL(t *testing.T) {
@@ -297,6 +280,8 @@ func TestCodexRouteQualitySharedPauseMySQL(t *testing.T) {
 	judge(primary, 10, "fail")
 	paused(admin, 1)
 	judge(primary, 11, "pass")
+	paused(relay, 1)
+	restoreManualRoute(t, admin, primary)
 	judge(primary, 12, "fail")
 	paused(relay, 2)
 }
@@ -310,6 +295,9 @@ func TestCodexRouteQualityPauseNotificationMySQL(t *testing.T) {
 	}
 	work := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-08T01:00:00Z")
 	if err := admin.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.saveDetectionJudgment(work, "pass"); err != nil {
 		t.Fatal(err)
 	}
 	saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-09T01:00:00Z")
@@ -349,6 +337,7 @@ func TestCodexRouteQualityPolicyMySQL(t *testing.T) {
 	}
 	qualityAdmin(t, second, "prefer_pass", 200)
 	qualityAdmin(t, first, "invalid", 400)
+	configClient(t, first)(syncURL, "{}", 200)
 	if got := qualityAdmin(t, first, "", 200); got != "prefer_pass" {
 		t.Fatalf("shared policy = %q", got)
 	}
@@ -375,6 +364,7 @@ func TestCodexRouteQualityUpgradeMySQL(t *testing.T) {
 		t.Fatalf("upgraded policy = %q", got)
 	}
 	qualityAdmin(t, first, "strict", 200)
+	configClient(t, second)(syncURL, "{}", 200)
 	if got := qualityAdmin(t, second, "", 200); got != "strict" {
 		t.Fatalf("confirmed policy = %q", got)
 	}

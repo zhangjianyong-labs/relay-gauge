@@ -16,7 +16,7 @@ RelayGauge 是一个可自部署的模型中转与质量检测工作台。你可
 | 模型检测 | 用同一道「鹈鹕骑自行车」题目生成 SVG 动画，跨分组对比，或回看同一模型的历史作品。 |
 | 模型指纹检测 | 用内置特征库独立检测、批量复测、查看历史，可开启自动检测与路由避让。 |
 | 分组比较 | 按模型和时段对比计算倍率、缓存命中率、首字耗时、输出速度和成功率。 |
-| 模型路由 | 为每个模型安排多个渠道，跳过冻结渠道，并按[全局质量策略](docs/codex-cli.md#全局质量策略)处理人工评审和已开启的指纹避让。 |
+| 模型路由 | 为每个模型安排多个渠道，跳过冻结及[因质量关闭](docs/codex-cli.md#质量关闭与手动恢复)的渠道。 |
 | 客户端接入 | 通过统一的 Base URL 和客户端 Key 转发 Responses 和 Chat Completions 请求。 |
 | 用量与费用 | 查看实时负载、请求趋势和单笔 Token 用量，按请求时的价格和分组报价估算费用。 |
 | 代理与线路 | 管理代理节点和[站点 API 端点](docs/relay-stations.md#多-api-端点与授权)，按模型覆盖和目录延迟选择直连或代理与端点的组合。 |
@@ -78,7 +78,7 @@ flowchart LR
 | 任务 | 指南 |
 | --- | --- |
 | 维护站点 | [同步分组](docs/relay-stations.md#同步已导入的站点) · [排查导入失败](docs/relay-stations.md#导入失败与日志) · [代理与线路](docs/relay-stations.md#工作台设置与上游代理) |
-| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [模型指纹检测（内置特征库）](docs/relay-stations.md#模型指纹检测) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
+| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [模型指纹检测（内置特征库）](docs/relay-stations.md#模型指纹检测) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [手动恢复](docs/relay-stations.md#手动恢复) |
 | 配置 Codex | [思考强度与详细程度](docs/codex-cli.md#配置-gpt-63-astra-的推理强度) · [逐模型对照](docs/astra-capability-baseline.md#逐模型对照) · [恢复目录和退出高级模式](docs/codex-cli.md#排障恢复目录和退出高级模式) |
 | 分析请求 | [实时负载](docs/codex-cli.md#查看实时负载和分钟趋势) · [缓存指标](docs/codex-cli.md#查看缓存指标) · [渠道统计](docs/codex-cli.md#查看渠道统计) |
 | 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与排名](docs/request-billing.md) · [术语表](GLOSSARY.md) |
