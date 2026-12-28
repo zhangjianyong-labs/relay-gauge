@@ -83,7 +83,6 @@ func TestFingerprintAutomaticPeerRestartMySQL(t *testing.T) {
 		fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","model":"gpt-5.5","usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150}}}`+"\n\n")
 	})
 	one, two, _ := testNodePair(t)
-	registerFingerprintNodes(t, one, two)
 	verifyBuiltinFixture(t, one, pkg)
 	verifyBuiltinFixture(t, two, pkg)
 	target := recoveryRelay(t, one, "https://restart.fixture.example", "restart", "gpt-5.5")
@@ -109,9 +108,9 @@ func TestFingerprintAutomaticPeerRestartMySQL(t *testing.T) {
 	if route.NodeName == two.nodeID {
 		owner, peer = two, one
 	}
-	registerFingerprintNodes(t, peer)
-	if owner.fingerprintAvailable() {
-		t.Fatal("admitted new work during peer restart")
+	verifyBuiltinFixture(t, peer, releaseFixture(t, "replacement"))
+	if !owner.fingerprintAvailable() {
+		t.Fatal("peer upgrade blocked local work")
 	}
 	close(proceed)
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
@@ -151,7 +150,6 @@ func TestFingerprintRunnerWithdrawsDamagedCopyMySQL(t *testing.T) {
 		fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","model":"gpt-5-mini"}}`+"\n\n")
 	})
 	owner, peer, db := testNodePair(t)
-	registerFingerprintNodes(t, owner, peer)
 	verifyBuiltinFixture(t, owner, local)
 	verifyBuiltinFixture(t, peer, releaseFixture(t, local.Version))
 	target := recoveryRelay(t, owner, "https://runner.fixture.example", "runner", "gpt-5-mini")
@@ -163,12 +161,11 @@ func TestFingerprintRunnerWithdrawsDamagedCopyMySQL(t *testing.T) {
 	if sent.Load() != 1 || len(result.Questions) != 2 || !result.Questions[0].Completed || result.Questions[1].Sent {
 		t.Fatal("runner did not stop between questions")
 	}
-	// Do not poll the owner: its package status check would withdraw the vote itself.
-	if _, err := peer.startFingerprintRun(work, "384a5ca3-a9cb-48a0-a552-8820b85b14c5"); !errors.Is(err, errFingerprintDisabled) {
-		t.Fatalf("peer admission after runner detected damage: got %v, want disabled", err)
+	if _, err := owner.startFingerprintRun(work, "384a5ca3-a9cb-48a0-a552-8820b85b14c5"); !errors.Is(err, errFingerprintDisabled) {
+		t.Fatal("damaged local copy admitted another run")
 	}
-	if status := peer.fingerprintPackageStatus(); status.Enabled || status.Ready != 1 || status.Required != 2 {
-		t.Fatal("expected only the healthy peer to remain ready")
+	if !releaseRequest(t, peer, "", 200).Enabled {
+		t.Fatal("a damaged copy blocked the healthy peer")
 	}
 }
 

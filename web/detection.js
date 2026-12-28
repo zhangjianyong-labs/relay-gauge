@@ -309,7 +309,7 @@
     const library = currentReview.library;
     const models = library?.models || [];
     byId("preview-fingerprint-library").textContent = library?.version
-      ? `内置特征库 ${library.version} · 节点 ${library.ready_nodes}/${library.required_nodes} 就绪 · 收录 ${models.length} 个模型`
+      ? `本节点内置特征库 ${library.version} · ${library.enabled ? "就绪" : "未就绪或已停用"} · 收录 ${models.length} 个模型`
       : "内置特征库暂不可用";
     byId("preview-fingerprint-models").textContent = models.map(model => model.id).join("、");
     const history = currentReview.history || [];

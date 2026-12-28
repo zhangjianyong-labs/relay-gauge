@@ -86,7 +86,9 @@ func meteredFingerprintReader(t *testing.T, owner *store, db *sql.DB) (*store, *
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return &store{conn: conn, cipher: owner.cipher, nodeID: owner.nodeID, fingerprintPackage: owner.fingerprintCatalog()}, config.meter
+	reader := &store{ctx: owner.ctx, conn: conn, cipher: owner.cipher, nodeID: owner.nodeID, fingerprintPackage: owner.fingerprintCatalog()}
+	reader.config.current.Store(owner.config.current.Load())
+	return reader, config.meter
 }
 
 func TestFingerprintOverviewCostsMySQL(t *testing.T) {

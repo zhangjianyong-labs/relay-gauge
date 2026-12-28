@@ -76,16 +76,16 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 	if err != nil {
 		return nil, err
 	}
-	// Read the cluster's version in the same snapshot as the credentials. Only
-	// synthetic runners without an installed package use a local version.
-	var fallbackVersion any
-	if pkg := s.fingerprintCatalog(); pkg.Digest == "" && pkg.Version != "" {
-		fallbackVersion = pkg.Version
+	// Describe streaks only for the local catalog. An existing restriction is
+	// independent of the currently installed scoring version.
+	var localVersion any
+	if pkg := s.fingerprintCatalog(); pkg.Version != "" {
+		localVersion = pkg.Version
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT saved.group_id, COALESCE(s.id,0), COALESCE(s.name,''),
 		COALESCE(g.name,''), o.expires_at, fo.expires_at, COALESCE(fp.avoiding,0), COALESCE(fp.affecting_run_id,0), fp.state_json,
 		CASE WHEN fp.group_id IS NULL THEN NULL WHEN k.group_id IS NULL THEN ''
-			ELSE SHA2(CONCAT(COALESCE(fc.package_version,?),`+fingerprintTargetBytesSQL+`),256) END,
+			ELSE SHA2(CONCAT(?,`+fingerprintTargetBytesSQL+`),256) END,
 		CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),
 		(SELECT JSON_EXTRACT(settings,'$.window_hours') FROM model_fingerprint_policy WHERE id=1),
 		IF(b.group_id IS NULL,NULL,k.ciphertext), m.models_json,
@@ -96,14 +96,13 @@ func (s *store) routeCandidates(ctx context.Context, tx *sql.Tx, model string, g
 		LEFT JOIN codex_quality_overrides o ON o.station_id=s.id AND o.group_id=g.id AND o.model=? AND o.expires_at>UTC_TIMESTAMP(3)
 		LEFT JOIN codex_quality_fingerprint_overrides fo ON fo.station_id=s.id AND fo.group_id=g.id AND fo.model=? AND fo.expires_at>UTC_TIMESTAMP(3)
 		LEFT JOIN model_fingerprint_progress fp ON fp.station_id=s.id AND fp.group_id=g.id AND fp.model_key=UNHEX(SHA2(?,256)) AND BINARY fp.model=?
-		LEFT JOIN model_fingerprint_control fc ON fc.id=1
 		LEFT JOIN station_generation_settings gs ON gs.station_id=s.id
 		LEFT JOIN relay_group_bindings b ON b.group_id=g.id AND g.active=1 AND b.unavailable=0 AND b.remote_key_id<>''
 		LEFT JOIN station_group_secrets k ON k.group_id=g.id
 		LEFT JOIN station_group_models m ON m.group_id=b.group_id AND BINARY m.base_url=BINARY s.base_url
 		LEFT JOIN station_egress_settings e ON e.node_id=? AND e.station_id=s.id
 		LEFT JOIN proxy_nodes n ON n.node_id=e.node_id AND n.id=e.current_proxy_node_id
-		ORDER BY saved.pos`, fallbackVersion, string(data), model, model, model, model, s.nodeID)
+		ORDER BY saved.pos`, localVersion, string(data), model, model, model, model, s.nodeID)
 	if err != nil {
 		return nil, err
 	}

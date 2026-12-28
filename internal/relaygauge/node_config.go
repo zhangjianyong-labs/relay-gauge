@@ -36,6 +36,7 @@ type nodeCatalog struct {
 }
 
 type nodeConfig struct {
+	release                fingerprintReleaseControl
 	catalogRevision        int64
 	catalogs               map[[2]int64]nodeCatalog
 	status                 configStatus
@@ -163,6 +164,9 @@ func (s *store) syncConfig(parent context.Context) error {
 		if err = s.readConfig(ctx, tx, next, configAll); err != nil {
 			return err
 		}
+		if err = next.release.load(ctx, tx); err != nil {
+			return err
+		}
 		if next.clientSecret != nil {
 			key, err := s.openRelayValue("codex-client-key", next.digest, next.clientSecret)
 			if err != nil || checkCodexKey(string(key), next.digest) != nil {
@@ -195,7 +199,7 @@ func (s *store) syncConfig(parent context.Context) error {
 		next.revision = previous.revision + 1
 		next.catalogRevision = previous.catalogRevision + 1
 	}
-	s.publishConfig(next)
+	s.publishConfigWithFingerprintControl(previous, next)
 	s.wakePrices()
 	if previous != nil {
 		s.retireEndpoints(previous, next)
@@ -208,6 +212,24 @@ func (s *store) syncConfig(parent context.Context) error {
 		s.signalWorkbench()
 	}
 	return nil
+}
+
+// Publish a restriction and stop affected work under the same lock as
+// admission and terminal decisions. Even a subsequent resume must not restart
+// a frozen round. Never wait for the queue while holding a database connection.
+func (s *store) publishConfigWithFingerprintControl(previous, next *nodeConfig) {
+	if previous == nil || previous.release.enabled == next.release.enabled && maps.Equal(previous.release.revoked, next.release.revoked) {
+		s.publishConfig(next)
+		return
+	}
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	s.publishConfig(next)
+	for _, task := range s.fingerprintPending {
+		if err := next.release.check(task.Package); err != nil {
+			s.stopFingerprintLocked(task, err.Error())
+		}
+	}
 }
 
 // Take the config writer row before any business locks. It orders writers on
@@ -274,7 +296,7 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 	if !reflect.DeepEqual(current.stations, next.stations) {
 		next.catalogRevision++
 	}
-	s.publishConfig(&next)
+	s.publishConfigWithFingerprintControl(current, &next)
 	s.retireEndpoints(current, &next)
 	s.signalWorkbench()
 	return nil

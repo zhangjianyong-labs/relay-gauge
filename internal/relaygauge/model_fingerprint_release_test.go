@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/dubiaspackage"
 	"relaygauge/internal/fingerprint"
 	"relaygauge/internal/fingerprinttest"
@@ -142,7 +143,6 @@ func TestFingerprintReleaseVerificationAllowsCancelMySQL(t *testing.T) {
 	pkg := releaseFixture(t, "held")
 	gate := filepath.Join(t.TempDir(), "verify")
 	pkg.Directory = gate
-	registerFingerprintNodes(t, owner)
 	if err := os.WriteFile(gate, []byte("hold"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -184,15 +184,6 @@ func TestFingerprintLegacyCatalogIgnored(t *testing.T) {
 	var record map[string]any
 	if json.Unmarshal(output.Bytes(), &record) != nil || record["event"] != "fingerprint.catalog_ignored" || strings.Contains(output.String(), "private-fixture") {
 		t.Fatal("legacy catalog requires a stable, sanitized event")
-	}
-}
-
-func registerFingerprintNodes(t *testing.T, entries ...*store) {
-	t.Helper()
-	for _, entry := range entries {
-		if err := entry.registerFingerprintNode(); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -243,59 +234,146 @@ func verifyBuiltinFixture(t *testing.T, entry *store, pkg fingerprintPackage) {
 	}
 }
 
-func TestFingerprintReleaseAllNodesAndRollbackMySQL(t *testing.T) {
+func TestFingerprintReleaseConfigUnavailable(t *testing.T) {
+	s := &store{ctx: t.Context(), fingerprintPackage: testFingerprintPackage()}
+	check := func(want error) {
+		t.Helper()
+		if status, err := s.readFingerprintRelease(t.Context(), nil); err != want || status.Enabled {
+			t.Fatal("admission did not reject unavailable configuration")
+		}
+		if err := s.validateFingerprintRelease(fingerprintTask{Package: s.fingerprintPackage}); err != want {
+			t.Fatal("send or scoring preflight bypassed configuration error")
+		}
+	}
+	check(errStoreUnavailable)
+	s.config.current.Store(&nodeConfig{status: configStatus{Pending: true}, release: fingerprintReleaseControl{enabled: true}})
+	check(errConfigPending)
+}
+
+func TestFingerprintReleaseIndependentNodesMySQL(t *testing.T) {
 	owner, peer, db := testNodePair(t)
 	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
-	// The old cluster membership survives migration; old votes cannot count.
+	// Legacy membership cannot block a new or upgraded node.
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS model_fingerprint_active_nodes (node_id VARCHAR(32) PRIMARY KEY, instance_id CHAR(32) NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO model_fingerprint_active_nodes(node_id,instance_id) VALUES (?,?)`, peer.nodeID, peer.instanceID); err != nil {
 		t.Fatal(err)
 	}
-	registerFingerprintNodes(t, owner)
 	verifyBuiltinFixture(t, owner, first)
-	if got := releaseRequest(t, owner, "", 200); got.Enabled || got.Required != 2 || got.Ready != 1 {
-		t.Fatal("unverified peer counted")
+	if got := releaseRequest(t, owner, "", 200); !got.Enabled || got.Version != first.Version {
+		t.Fatal("waiting for an unverified peer")
 	}
-	registerFingerprintNodes(t, peer)
 	mismatch := releaseFixture(t, "other-content")
 	mismatch.Version = first.Version
-	verifyBuiltinFixture(t, peer, mismatch)
-	if peer.fingerprintAvailable() || owner.fingerprintAvailable() {
+	if peer.verifyFingerprintBuiltin(mismatch) == nil || releaseRequest(t, peer, "", 200).Enabled {
 		t.Fatal("same version with different content accepted")
 	}
-	registerFingerprintNodes(t, peer)
-	verifyBuiltinFixture(t, peer, first)
-	if !peer.fingerprintAvailable() || !owner.fingerprintAvailable() {
-		t.Fatal("unanimous release not enabled")
-	}
-	for _, pkg := range []fingerprintPackage{second, first} {
-		registerFingerprintNodes(t, owner)
-		if peer.fingerprintAvailable() {
-			t.Fatal("unverified replacement allowed new work")
-		}
-		verifyBuiltinFixture(t, owner, pkg)
-		if peer.fingerprintAvailable() || owner.fingerprintAvailable() {
-			t.Fatal("mixed deployment allowed new work")
-		}
-		registerFingerprintNodes(t, peer)
-		verifyBuiltinFixture(t, peer, pkg)
-		if got := releaseRequest(t, owner, "", 200); !got.Enabled || got.Version != pkg.Version || got.Ready != 2 || len(got.Models) != 89 {
-			t.Fatal("restart did not restore consensus")
+	verifyBuiltinFixture(t, peer, second)
+	for entry, pkg := range map[*store]fingerprintPackage{owner: first, peer: second} {
+		if got := releaseRequest(t, entry, "", 200); !got.Enabled || got.Version != pkg.Version || got.Digest != pkg.Digest || len(got.Models) != 89 {
+			t.Fatal("independent catalog unavailable")
 		}
 	}
 	releaseRequest(t, owner, `{"action":"activate","version":"v2"}`, 400)
 	releaseRequest(t, owner, `{"action":"rollback"}`, 400)
-	releaseRequest(t, owner, `{"action":"disable"}`, 200)
-	registerFingerprintNodes(t, owner)
-	verifyBuiltinFixture(t, owner, first)
-	if peer.fingerprintAvailable() {
-		t.Fatal("restart undid emergency stop")
-	}
-	if !releaseRequest(t, peer, `{"action":"resume"}`, 200).Enabled {
-		t.Fatal("resume failed")
-	}
 	peer.close()
-	if got := releaseRequest(t, owner, "", 200); got.Enabled || got.Ready != 1 || got.Required != 2 {
-		t.Fatal("offline node dropped from membership")
+	if !releaseRequest(t, owner, "", 200).Enabled {
+		t.Fatal("offline node blocked a verified catalog")
+	}
+}
+
+func TestFingerprintReleaseScoringMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	target := enrollTestDatabase(t, db, key)
+	meter := new(dbtraffic.Meter)
+	config := preflightTestTarget(t, db)
+	config.meter = meter
+	pool, err := config.openPool(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	var nodes []*store
+	for _, version := range []string{"v1", "v2"} {
+		node, err := startTestStoreOnNode(t, pool, target, key, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(node.close)
+		verifyBuiltinFixture(t, node, releaseFixture(t, version))
+		nodes = append(nodes, node)
+	}
+	fingerprintSQL := func() int64 {
+		var count int64
+		for _, row := range meter.Drain().Rows {
+			if row.Business == "fingerprint" {
+				count += row.SQL
+			}
+		}
+		return count
+	}
+	meter.Drain()
+	releaseRequest(t, nodes[0], "", 200)
+	if count := fingerprintSQL(); count != 0 {
+		t.Errorf("package status: %d fingerprint SQL", count)
+	}
+	upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 3)}
+	serve := upstream.serve(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The admission write proves the test pool is metered. Only measure
+		// the gaps between requests, excluding admission and terminal writes.
+		count := fingerprintSQL()
+		if upstream.calls.Load()%3 == 0 {
+			if count == 0 {
+				t.Error("meter missed fingerprint admission")
+			}
+		} else if count != 0 {
+			t.Errorf("between questions: %d fingerprint SQL", count)
+		}
+		serve(w, r)
+	}))
+	defer server.Close()
+	saved, err := nodes[0].saveStation(StationInput{Name: "sample", BaseURL: server.URL, Groups: []GroupInput{{Name: "one", Model: "gpt-5-mini", APIKey: "fixture-key"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := saved.(stationView)
+	work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "direct")
+	configClient(t, nodes[1])(syncURL, "{}", 200)
+	// Even an explicit revocation on the peer must not alter this node until sync.
+	releaseRequest(t, nodes[1], `{"action":"revoke","version":"v1"}`, 200)
+	for i, node := range nodes {
+		for n, count := range []int{296, 311, 327} {
+			upstream.steps <- fingerprintReply{question: n + 1, count: count, model: "gpt-5-mini"}
+		}
+		h := newHandler(node, false)
+		cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+		body := fmt.Sprintf(`{"work_id":%d,"submission_id":"fe5a5aa6-9047-4b22-9c30-%012d"}`, work, i+1)
+		response := callWeb(h, newWebJSON(fingerprintRunsAPI, body), cookie)
+		var accepted struct{ ID int64 }
+		if response.Code != 202 || json.Unmarshal(response.Body.Bytes(), &accepted) != nil || accepted.ID <= 0 {
+			t.Fatalf("node %d: not accepted, HTTP %d", i, response.Code)
+		}
+		waitFingerprintStatus(t, db, accepted.ID, "success")
+	}
+	configClient(t, nodes[0])(syncURL, "{}", 200)
+	if releaseRequest(t, nodes[0], "", 200).Enabled || upstream.calls.Load() != 6 {
+		t.Fatal("unexpected readiness or upstream count after sync")
+	}
+	h := newHandler(nodes[0], false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	response := callWeb(h, httptest.NewRequest(http.MethodGet, fmt.Sprintf("%s?work_id=%d", fingerprintRunsAPI, work), nil), cookie)
+	var runs []fingerprintRunView
+	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &runs) != nil || len(runs) != 2 {
+		t.Fatal("missing shared history")
+	}
+	for i, want := range []string{"v1", "v2"} {
+		var result fingerprintResult
+		if runs[i].PackageVersion != want || json.Unmarshal(runs[i].Result, &result) != nil || result.PackageVersion != want || len(result.Ranking) != 89 {
+			t.Fatal("history lost the actual scoring release")
+		}
 	}
 }
 
@@ -303,7 +381,6 @@ func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
 	owner, peer, _ := testNodePair(t)
 	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
 	for _, pkg := range []fingerprintPackage{first, second} {
-		registerFingerprintNodes(t, owner, peer)
 		verifyBuiltinFixture(t, owner, pkg)
 		verifyBuiltinFixture(t, peer, pkg)
 	}
@@ -313,7 +390,6 @@ func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
 	}
 	// Each application has a distinct local copy, even with an identical digest.
 	otherCopy := releaseFixture(t, "v2")
-	registerFingerprintNodes(t, owner)
 	verifyBuiltinFixture(t, owner, otherCopy)
 	if err := os.Chmod(second.Directory, 0700); err != nil {
 		t.Fatal(err)
@@ -321,19 +397,16 @@ func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
 	if peer.fingerprintAvailable() {
 		t.Fatal("writable package advertised as ready")
 	}
-	if owner.fingerprintAvailable() {
-		t.Fatal("peer still accepted work after local integrity failure")
+	if !owner.fingerprintAvailable() {
+		t.Fatal("local integrity failure disabled an independent peer")
 	}
-	registerFingerprintNodes(t, peer)
 	verifyBuiltinFixture(t, peer, otherCopy)
 	if !owner.fingerprintAvailable() {
 		t.Fatal("verified restart failed to recover readiness")
 	}
 	for _, version := range []string{"v1", "renamed"} {
 		first.Version = version
-		registerFingerprintNodes(t, owner, peer)
-		verifyBuiltinFixture(t, owner, first)
-		if peer.verifyFingerprintBuiltin(first) == nil || owner.fingerprintAvailable() {
+		if peer.verifyFingerprintBuiltin(first) == nil || !owner.fingerprintAvailable() {
 			t.Fatal("accepted revoked content")
 		}
 	}
@@ -379,13 +452,12 @@ func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
-	for _, event := range []string{"tamper", "revoke", "disable", "switch", "unavailable", "rotate", "missing"} {
+	for _, event := range []string{"disable", "revoke", "tamper", "switch", "unavailable", "rotate", "missing"} {
 		t.Run(event, func(t *testing.T) {
+			t.Setenv("RELAYGAUGE_FINGERPRINT_CONCURRENCY", "1")
 			owner, peer, db := testNodePair(t)
-			singleFingerprintSlot(t, db)
 			first, second := releaseFixture(t, "first"), releaseFixture(t, "second")
 			for _, entry := range []*store{owner, peer} {
-				registerFingerprintNodes(t, entry)
 				verifyBuiltinFixture(t, entry, first)
 			}
 			var calls atomic.Int32
@@ -417,7 +489,7 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 			station := saved.(stationView)
 			groupID := station.Groups[0].ID
 			bindUnavailable := func() {
-				connection, err := owner.saveRelayConnection(relayConnection{Provider: "newapi", PanelURL: upstream.URL, BaseURL: upstream.URL, Name: "fixture", AccountID: "42", Session: []byte(`{}`)})
+				connection, err := owner.saveRelayConnection(relayConnection{StationID: station.ID, Provider: "newapi", PanelURL: upstream.URL, BaseURL: upstream.URL, Name: "fixture", AccountID: "42", Session: []byte(`{}`)})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -436,11 +508,10 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("sampling never started")
 			}
-			if _, err := peer.startFingerprintRun(queued, "fe5a5aa6-9047-4b22-9c30-c340d5710002"); err != nil {
+			if _, err := owner.startFingerprintRun(queued, "fe5a5aa6-9047-4b22-9c30-c340d5710002"); err != nil {
 				t.Fatal(err)
 			}
 			for _, entry := range []*store{owner, peer} {
-				registerFingerprintNodes(t, entry)
 				verifyBuiltinFixture(t, entry, second)
 			}
 			switch event {
@@ -454,6 +525,11 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 				}
 				_, err = db.Exec(`UPDATE station_group_secrets SET ciphertext=? WHERE group_id=?`, sealed, groupID)
 			case "missing":
+				// Missing secrets for active groups invalidate the entire sync.
+				// Simulate a removed group, not a corrupt configuration.
+				if _, err := db.Exec(`UPDATE station_groups SET active=0 WHERE id=?`, groupID); err != nil {
+					t.Fatal(err)
+				}
 				_, err = db.Exec(`DELETE FROM station_group_secrets WHERE group_id=?`, groupID)
 			case "tamper":
 				path := filepath.Join(first.Directory, dubiaspackage.DetectorName)
@@ -469,10 +545,14 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 			case "revoke":
 				releaseRequest(t, peer, `{"action":"revoke","version":"first"}`, 200)
 			case "disable":
-				releaseRequest(t, peer, `{"action":"disable"}`, 200)
+				releaseRequest(t, owner, `{"action":"disable"}`, 200)
+				releaseRequest(t, owner, `{"action":"resume"}`, 200)
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if event == "revoke" || event == "unavailable" || event == "rotate" || event == "missing" {
+				configClient(t, owner)(syncURL, "{}", 200)
 			}
 			close(release)
 			for _, id := range []int64{work, queued} {
@@ -483,7 +563,8 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 						t.Fatal("frozen release missing")
 					}
 					if runs[0].Status == "error" || runs[0].Status == "cancelled" {
-						if event == "disable" && (runs[0].Error == nil || !strings.Contains(*runs[0].Error, "停用")) {
+						reason := map[string]string{"disable": "停用", "revoke": "撤销", "tamper": "复核失败"}[event]
+						if reason != "" && (runs[0].Error == nil || !strings.Contains(*runs[0].Error, reason)) {
 							t.Fatal("stop reason missing")
 						}
 						break
@@ -504,6 +585,9 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 					t.Fatal("invalid target used for a subsequent question")
 				}
 			}
+			if event != "disable" && !releaseRequest(t, owner, "", 200).Enabled {
+				t.Fatal("old release invalidation affected the replacement")
+			}
 			if calls.Load() != want {
 				t.Fatalf("%s: sent %d, want %d", event, calls.Load(), want)
 			}
@@ -511,17 +595,112 @@ func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
 	}
 }
 
-func TestFingerprintReleaseDisableAcrossEntriesMySQL(t *testing.T) {
-	owner, peer, _ := testNodePair(t)
-	owner.fingerprintPackage = testFingerprintPackage()
-	owner.fingerprintRunner = func(context.Context, fingerprintTask) (fingerprintResult, error) {
+func TestFingerprintReleaseStopDuringScoreMySQL(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	owner, peer, work, _ := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
 		return testFingerprintResult(), nil
+	})
+	waitFingerprintRequest(t, started)
+	releaseRequest(t, owner, `{"action":"disable"}`, 200)
+	close(release)
+	run, result := fingerprintHistoryAt(t, peer, work, "error")
+	if !strings.Contains(valueOrEmpty(run.Error), "停用") || len(result.Ranking) != 0 || result.RequestedMatch != "" {
+		t.Fatal("late score bypassed emergency stop")
 	}
-	if !releaseRequest(t, owner, "", 200).Enabled {
-		t.Fatal("fixture runner not available")
+}
+
+func TestFingerprintReleaseDisableAcrossEntriesMySQL(t *testing.T) {
+	owner, peer, db := testNodePair(t)
+	first := releaseFixture(t, "v1")
+	alias := first
+	alias.Version = "alias"
+	verifyBuiltinFixture(t, owner, first)
+	verifyBuiltinFixture(t, peer, alias)
+	prior, err := owner.currentConfig()
+	if err != nil {
+		t.Fatal(err)
 	}
-	releaseRequest(t, peer, `{"action":"disable"}`, 200)
-	if releaseRequest(t, owner, "", 200).Enabled || owner.fingerprintAvailable() {
-		t.Fatal("other entry still advertises a disabled release")
+	if releaseRequest(t, owner, `{"action":"disable"}`, 200).Enabled {
+		t.Fatal("disable did not apply locally")
+	}
+	if !releaseRequest(t, peer, "", 200).Enabled {
+		t.Fatal("remote stop applied before sync")
+	}
+	// An administrator on a stale node must not undo the emergency stop.
+	releaseRequest(t, peer, `{"action":"resume"}`, http.StatusConflict)
+	restart := func() *store {
+		t.Helper()
+		fresh, err := startTestStoreOnNode(t, db, owner.target, bytes.Repeat([]byte{73}, 32), "restarted")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(fresh.close)
+		return fresh
+	}
+	fresh := restart()
+	verifyBuiltinFixture(t, fresh, first)
+	if releaseRequest(t, fresh, "", 200).Enabled {
+		t.Fatal("startup ignored the emergency stop")
+	}
+	fresh.close()
+	syncPeer := configClient(t, peer)
+	syncPeer(syncURL, "{}", 200)
+	if releaseRequest(t, peer, "", 200).Enabled {
+		t.Fatal("sync did not load emergency stop")
+	}
+	if !releaseRequest(t, owner, `{"action":"resume"}`, 200).Enabled || releaseRequest(t, peer, "", 200).Enabled {
+		t.Fatal("resume did not respect local configuration")
+	}
+	syncPeer(syncURL, "{}", 200)
+	if releaseRequest(t, owner, `{"action":"revoke","version":"v1"}`, 200).Enabled || !releaseRequest(t, peer, "", 200).Enabled {
+		t.Fatal("revoke should only apply to the writing node until sync")
+	}
+	syncPeer(syncURL, "{}", 200)
+	if releaseRequest(t, peer, "", 200).Enabled || releaseRequest(t, peer, `{"action":"resume"}`, 200).Enabled {
+		t.Fatal("renamed revoked content became available")
+	}
+	fresh = restart()
+	if fresh.verifyFingerprintBuiltin(alias) == nil || releaseRequest(t, fresh, "", 200).Enabled {
+		t.Fatal("restart accepted a revoked alias")
+	}
+	if !prior.release.enabled || prior.release.revoked[first.Digest] {
+		t.Fatal("mutated a previously published configuration")
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM model_fingerprint_releases WHERE revoked").Scan(&count); err != nil || count != 2 {
+		t.Fatal("digest revocation not persisted")
+	}
+}
+
+func TestFingerprintReleaseVersionEvidenceMySQL(t *testing.T) {
+	one, two, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	})
+	fpToggle(t, one, true)
+	configClient(t, two)(syncURL, "{}", 200)
+	two.queueMu.Lock()
+	two.fingerprintCatalogMu.Lock()
+	two.fingerprintPackage.Version = "replacement"
+	two.fingerprintCatalogMu.Unlock()
+	two.queueMu.Unlock()
+
+	for i, node := range []*store{one, two} {
+		row := fingerprintManualSampler(t, node, node, db, target)(i+1, 1)
+		if row.Avoiding || row.Mismatches != 1 {
+			t.Fatal("mismatches from different releases were combined")
+		}
+	}
+	closed := fingerprintManualSampler(t, two, two, db, target)(3, 1)
+	if !closed.Avoiding || closed.AffectingRunID == 0 {
+		t.Fatal("same-release evidence did not take effect")
+	}
+	verifyBuiltinFixture(t, two, releaseFixture(t, "upgraded"))
+	if row := fpOverview(t, two).Targets[0]; !row.Avoiding || row.AffectingRunID != closed.AffectingRunID {
+		t.Fatal("upgrading the catalog lifted an existing restriction")
 	}
 }

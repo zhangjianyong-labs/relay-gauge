@@ -90,8 +90,8 @@ func (view *fingerprintManagement) costs(ctx context.Context, tx *sql.Tx, now in
 
 // Keep progress for removed groups. Like fingerprintIdentity, a missing
 // station/group binding or secret yields an empty identity, not a missing row.
-func addFingerprintProgress(ctx context.Context, tx *sql.Tx, targets map[detectionTarget]fingerprintManagementTarget, pkg fingerprintPackage, p fingerprintPolicy, now int64) error {
-	active, err := fingerprintCatalogActive(ctx, tx, pkg)
+func (s *store) addFingerprintProgress(ctx context.Context, tx *sql.Tx, targets map[detectionTarget]fingerprintManagementTarget, pkg fingerprintPackage, p fingerprintPolicy, now int64) error {
+	active, err := s.fingerprintCatalogActive(pkg)
 	if err != nil {
 		return err
 	}
@@ -193,7 +193,7 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 			return err
 		}
 		targets := map[detectionTarget]fingerprintManagementTarget{}
-		if err := addFingerprintProgress(ctx, tx, targets, pkg, p, now); err != nil {
+		if err := s.addFingerprintProgress(ctx, tx, targets, pkg, p, now); err != nil {
 			return err
 		}
 		routes, err := s.savedQualityRoutes(ctx, tx)
@@ -446,7 +446,7 @@ func (s *store) manageFingerprint(in fingerprintAction) error {
 		}
 		t := in.detectionTarget
 		pkg := s.fingerprintCatalog()
-		active, err := fingerprintCatalogActive(ctx, tx, pkg)
+		active, err := s.fingerprintCatalogActive(pkg)
 		if err != nil {
 			return err
 		}
