@@ -46,9 +46,9 @@ class BatchCLITests(DeliveryFixture):
         self.assertIn(f'请求：逻辑 {len(self.requests())}（', self.stderr)
         return len(self.requests())
 
-    def apply(self, expected=0, *, timeout=10):
+    def apply(self, expected=0, *options, timeout=10):
         self.run_check(expected, self.prepare_gh(self.data), self.script, self.plan, '--apply', self.approval, '--json',
-                       timeout=timeout)
+                       *options, timeout=timeout)
         self.assertNotIn(self.approval, self.stdout)
         self.report = json.loads(self.stdout)
         self.assertEqual(self.report['result'], 'unverified' if expected else 'passed')
@@ -106,7 +106,8 @@ atexit.register(event, 'end')
               f'apply {apply["logical"]} 次/{finished - previewed:.6f}s'
               f'（含读回 {phases["readback"]["logical"]} 次/{phases["readback"]["total_seconds"]:.6f}s、'
               f'最终复核 {phases["final"]["logical"]} 次/{phases["final"]["total_seconds"]:.6f}s），'
-              f'共 {total} 次，耗时 {finished - start:.6f}s')
+              f'共 {total} 次，耗时 {finished - start:.6f}s，执行 GraphQL {apply["graphql"]} 次/'
+              f'{apply["graphql_objects"]} 对象')
         self.assertLessEqual(total, 100)
         self.check_concurrency(total)
         before = self.report['before_parent']
@@ -120,7 +121,7 @@ atexit.register(event, 'end')
         self.assertGreaterEqual(phases['readback']['graphql'], 30)
         self.assertGreaterEqual(phases['final']['graphql_objects'], 10)
         self.assertEqual(apply['graphql'], log.count('POST graphql'))
-        self.assertEqual(apply['graphql_objects'], 10 * apply['graphql'])
+        self.assertEqual(apply['graphql_objects'], 12 * apply['graphql'])
         order = self.writes()
         closed = [int(line.split()[1]) for line in order if line.startswith('close ')]
         self.assertCountEqual(closed, [320, *children])
@@ -179,6 +180,43 @@ atexit.register(event, 'end')
         self.assertIn('final', stats['phases'])
         self.assertIn('GET ' + JOBS, self.requests())
 
+    def test_unapplied_write_needs_explicit_confirmation_for_this_attempt(self):
+        self.approved()
+        approval = self.approval
+        self.data['writes']['checklist'] = 'not_applied'
+        self.apply(1)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+        def confirmation():
+            self.preview()
+            self.assertEqual(self.approval, approval)
+            self.assertIn('#322 checklist', self.stdout)
+            return self.stdout.split('未生效确认摘要：')[1].splitlines()[0]
+
+        first = confirmation()
+        self.apply(1, '--confirm-not-applied', first)
+        self.assertEqual(self.writes(), ['checklist 322'])  # 第二次仍未生效，不能沿用本次确认。
+        latest = confirmation()
+        self.assertNotEqual(first, latest)
+        self.data['writes']['checklist'] = 'ok'
+        self.apply(1, '--confirm-not-applied', first)
+        self.assertFalse(self.writes())
+        self.approval = '0' * 64
+        self.apply(1, '--confirm-not-applied', latest)
+        self.assertFalse(self.writes())
+        self.approval = approval
+        self.data['graph_changes'] = [{}, {CHILD: {'comments': 0}, CHILD + COMMENTS: [[]]}]
+        self.apply(1, '--confirm-not-applied', latest)
+        self.assertFalse(self.writes())
+        del self.data['graph_changes']
+        self.apply(0, '--confirm-not-applied', latest)
+        self.assertEqual(self.report['resumed'], 1)
+        self.assertEqual(self.writes(), ['checklist 322', 'close 322', 'comment 320', 'checklist 320', 'close 320'])
+        self.assertNotIn(latest, self.stdout)
+
     def test_head_mismatch(self):
         self.approved()
         self.pr['head']['sha'] = 'c' * 40
@@ -194,6 +232,12 @@ atexit.register(event, 'end')
                 self.data[EXACT] = {'sequence': [runs(self.run_info), later]}
                 self.apply(1)
                 self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+
+    def test_pr_scope_loss_after_scan_blocks_first_write(self):
+        self.approved()
+        self.data['graph_changes'] = [{}, {ROOT + '/pulls/325': {'body_html': '<p>Refs #320</p>'}}]
+        self.apply(1)
+        self.assertFalse(self.writes())
 
     def test_remote_drift_stops_writes(self):
         self.approved()
@@ -261,12 +305,31 @@ atexit.register(event, 'end')
         self.apply(1)
         self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
 
+    def test_branch_advance_during_pagination_checks_new_tip(self):
+        self.group((322, 323))
+        self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
+        self.data['graph_changes'] = [{}, {ROOT + '/branches/reg': dict(commit=dict(sha=HEAD))}]
+        compare = f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'
+        self.data[compare] = dict(status='ahead', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
+        self.init()
+        self.assertEqual(self.requests().count('GET ' + compare), 1)
+
+    def test_branch_divergence_before_close_blocks_close(self):
+        self.approved()
+        self.data['graph_changes'] = [{}] * 3 + [{ROOT + '/branches/reg': dict(commit=dict(sha=HEAD))}]
+        self.data[f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'] = dict(
+            status='diverged', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha='c' * 40))
+        self.apply(1)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+
     def test_branch_advance_does_not_replace_valid_original_ci(self):
         self.approved()
-        self.data[ROOT + '/branches/reg'] = dict(name='reg', commit=dict(sha=HEAD))
+        self.data['graph_changes'] = [{}] * 3 + [{ROOT + '/branches/reg': dict(commit=dict(sha=HEAD))}]
         self.data[f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'] = dict(
             status='ahead', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
         self.apply()
+        self.assertLess(self.requests().index(f'GET {ROOT}/compare/{MERGE}...{HEAD}?per_page=1'),
+                        self.requests().index('PATCH close'))
         self.assertEqual(self.writes()[-1], 'close 320')
 
     def test_resume_rejects_reopened_child_or_deleted_confirmed_comment(self):
@@ -346,6 +409,17 @@ atexit.register(event, 'end')
         self.apply()
         self.assertEqual(self.writes()[-1], 'close 320')
 
+    def test_graph_pages_share_two_retries_for_one_group_read(self):
+        self.group((322, 323))
+        self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
+        self.data['graphql'] = {'sequence': ['network', 'network', 'auto', 'network', 'network', 'auto']}
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json',
+                       controlled_time=True)
+        stats = self.check_stats('init')['stats']
+        self.assertEqual((stats['graphql'], stats['graphql_objects'], stats['retries']), (2, 8, 2))
+        self.assertEqual(self.requests().count('POST graphql'), 4)
+        self.assertFalse(self.plan.exists())
+
     def test_graph_pagination_and_incomplete_or_duplicate_pages(self):
         self.group((322, 323))
         self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
@@ -357,7 +431,7 @@ atexit.register(event, 'end')
         self.data[CHILD + COMMENTS] = [[note], [dict(note, id=423)]]
         stats = self.init()
         # 三单同读，子单、评论、阻塞各一页续查。
-        self.assertEqual((stats['graphql'], stats['graphql_objects']), (4, 6))
+        self.assertEqual((stats['graphql'], stats['graphql_objects']), (4, 14))
         self.assertEqual(self.requests().count('POST graphql'), 4)
         self.preview()
         for endpoint in (PARENT + SUB, CHILD + BLOCKERS, CHILD + COMMENTS):

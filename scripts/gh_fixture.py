@@ -110,6 +110,14 @@ def graph_response(request):
     prefix = 'https://api.github.com/repos/'
     sub = '/sub_issues?per_page=100'
 
+    if match := re.search(r'pullRequest\(number:(\d+)\)', query):
+        pr = data['repos/{owner}/{repo}/pulls/' + match[1]]
+        repo['pullRequest'] = dict(number=pr['number'], bodyHTML=pr.get('body_html'))
+
+    if 'ref(qualifiedName:"refs/heads/reg")' in query:
+        branch = data['repos/{owner}/{repo}/branches/reg']
+        repo['ref'] = dict(name=branch['name'], target=dict(oid=branch['commit']['sha']))
+
     def reference(row):
         return dict(number=row['number'], repository=dict(nameWithOwner=row['repository_url'].removeprefix(prefix)))
 
@@ -182,6 +190,14 @@ now = 0
 def advance(seconds):
     global now
     now += seconds
+real_run = subprocess.run
+def timed_run(*args, **kwargs):
+    result = real_run(*args, **kwargs)
+    if result.stdout and result.stdout.rstrip().endswith(b'"request_timeout"'):
+        advance(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(result.args, kwargs["timeout"])
+    return result
+subprocess.run = timed_run
 clock = types.ModuleType("time")
 clock.__dict__.update(vars(time))
 clock.monotonic = lambda: now

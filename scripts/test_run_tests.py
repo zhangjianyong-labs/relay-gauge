@@ -1532,6 +1532,16 @@ class Example(unittest.TestCase):
         self.assertEqual(report["planned_stages"], ["orchestrator", "preflight", "documentation_only"])
         self.assertIn("documentation_only", self.verify(report, commit, "--mode", "affected", "--base", self.base))
 
+    def test_documentation_only_resolves_duplicate_heading_links(self):
+        self.docs_base()
+        (self.repo / "README.md").write_text(
+            "# Here\n# Here\n[second](\n  #here-1\n)\n[also second](#here-1)\n"
+            "`[example](\n missing.md\n)`\n```md\n[example](\n missing.md\n)\n```\n")
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("documentation_only", self.verify(report, commit, "--mode", "affected", "--base", self.base))
+
     def test_documentation_only_cannot_replace_business_evidence(self):
         self.docs_base()
         (self.repo / "scripts/issue_check.py").write_text("pass\n")
@@ -1606,6 +1616,7 @@ class Example(unittest.TestCase):
         for case, data in (("empty", b""), ("binary", b"# Title\x00\n"), ("encoding", b"\xff\n"),
                            ("whitespace", b"# Title  \n"), ("fence", b"~~~text\n"),
                            ("link", b"[private-marker](missing.md)\n"),
+                           ("multiline", b"[broken](\n  missing.md\n)\n"),
                            ("escape", b"[bad](../README.md)\n"),
                            ("html", b'<img src="missing.png">\n'),
                            ("anchor", b"# Here\n[bad](#absent)\n"),

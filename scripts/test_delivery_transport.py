@@ -2,46 +2,16 @@
 
 import json
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gh_fixture import GitHubFixture
-from test_delivery_check import ROOT, REPO, MERGE, HEAD, EXACT, JOBS, NAMES, SINCE_MERGE, runs
+from test_delivery_check import DeliveryBase, ROOT, REPO, HEAD, EXACT, JOBS, SINCE_MERGE, runs
 
 
-class DeliveryFixture(GitHubFixture):
-    def setUp(self):
-        super().setUp()
-        self.pr = dict(number=325, base=dict(repo=dict(full_name=REPO), ref='reg'),
-                       merged_at='2026-01-01T00:00:00Z', head=dict(sha=HEAD), body_html='<p>Refs #320</p>',
-                       state='closed', merged=True, draft=False, merge_commit_sha=MERGE, commits=1)
-        self.run_info = dict(id=81, run_attempt=2, repository=dict(full_name=REPO), event='push',
-                             head_branch='reg', head_sha=MERGE, path='.github/workflows/ci.yml',
-                             status='completed', conclusion='success')
-        self.jobs = [dict(id=i, name=name, head_sha=MERGE, run_id=81, run_attempt=2,
-                          head_branch='reg', status='completed', conclusion='success')
-                     for i, name in enumerate(NAMES, 1)]
-        self.data = {ROOT: {'full_name': REPO}, ROOT + '/pulls/325': self.pr,
-                     ROOT + '/branches/reg': {'name': 'reg', 'commit': {'sha': MERGE}},
-                     EXACT: runs(self.run_info), JOBS: [dict(total_count=4, jobs=self.jobs)]}
-
+class DeliveryFixture(DeliveryBase):
     def prepare_batch(self):
-        scripts = self.root / 'scripts'
-        scripts.mkdir()
-        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
-        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_batch'):
-            shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
-        scanner = scripts / 'check-sensitive.sh'
-        scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
-        scanner.chmod(0o700)
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.plan = Path(folder.name) / 'plan.json'
-        self.script = scripts / 'delivery_batch.py'
+        self.batch_workspace()
         target = ROOT + '/issues/320'
         self.data.update({
             'user': dict(login='reviewer'), SINCE_MERGE: runs(self.run_info),

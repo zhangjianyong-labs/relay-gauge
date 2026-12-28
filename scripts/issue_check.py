@@ -111,15 +111,17 @@ def _decode(body):
         raise VerificationError("GitHub 返回的 JSON 无效或不完整") from None
 
 
-def read_graphql(query, variables, *, objects, timeout=60, page=False):
+def read_graphql(query, variables, *, objects, timeout=60, page=False, backoff=None):
     """只执行显式 query。每页调用一次，objects 为本页请求的业务对象数。"""
     if (not isinstance(query, str) or not re.match(r"\s*query\b", query)
             or re.search(r"\b(?:mutation|subscription)\b", query)
             or not isinstance(variables, dict) or type(objects) is not int or objects < 1):
         raise VerificationError("GraphQL 仅支持只读查询和明确的对象数")
+    if backoff is None:
+        backoff = iter(BACKOFF)
     payload = json.dumps(dict(query=query, variables=variables)).encode()
     raw = _request(["gh", "api", "graphql", "--input", "-"], payload=payload, objects=objects,
-                   deadline=time.monotonic() + min(60, timeout), backoff=iter(BACKOFF), page=page)
+                   deadline=time.monotonic() + min(60, timeout), backoff=backoff, page=page)
     result = _decode(raw)
     if not isinstance(result, dict) or result.get("errors") or not isinstance(result.get("data"), dict):
         stats.stopped.set()

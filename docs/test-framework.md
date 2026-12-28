@@ -83,7 +83,7 @@
 
 `affected` 只对非空且全部在 [普通文档清单](../scripts/runner_docs.py) 中的非可执行普通文件启用 `selection.documentation_only`。清单逐项核对根目录说明、开发规范、`docs/` 中的说明和代理约定、项目知识正文。会话钩子解析的 `AGENTS.md`、知识索引、技能、生成或嵌入输入不按普通说明处理。新增程序消费者时须同步移出清单。未登记文件、混合改动、符号链接及用途不明的路径保留原选测；改名计入旧、新两端。
 
-- [文档验收命令](test-environment.md#纯文档验收)沿用版本检查点、预检和清理。`documentation_only` 阶段检查 `git diff --check`、非空 UTF-8 正文、末尾换行、代码围栏、Markdown 本地链接和清单内的标题锚点（包括其他清单文档指向改动文件的链接）。不访问外部链接。敏感信息检查开发时扫工作区，正式时扫基线至目标的提交范围。
+- [文档验收命令](test-environment.md#纯文档验收)沿用版本检查点、预检和清理。`documentation_only` 阶段检查 `git diff --check`、非空 UTF-8 正文、末尾换行、代码围栏、Markdown 本地链接（含跨行目标）和清单内的标题锚点（重名依次加 `-1`、`-2` 等后缀；包括其他清单文档指向改动文件的链接）。不访问外部链接。敏感信息检查开发时扫工作区，正式时扫基线至目标的提交范围。
 - 正式报告仍属 `affected`，单列 `documentation_only` 凭证记录基线、提交和四项检查。核验从 Git 对象复算选测，要求阶段、凭证及版本一致，不接受附加业务结果。未运行编排器自测或业务测试，不替代其他回归，不改变远端检查。
 
 **#465 耗时复现**：Linux，Python 3.14.4、Git 2.53.0、Gitleaks 8.30.1。将项目文件复制到无远端的隔离临时 Git 仓库，以公开扫描规则建立基线；只在 `README.md` 末尾添加指向 `docs/test-environment.md#当前结论` 的链接并提交。预览后按上面两条验收命令串行执行三轮，每轮用新报告，外层单调时钟计入进程启动和读写。正式运行分别为 2.383、2.231、2.211 秒，连同核验为 2.609、2.446、2.441 秒，均无网络请求。10 秒是本机对照目标，不是超时限制。
@@ -229,7 +229,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 [批量交付](issue-check.md#批量交付)与只读联合检查由 `scripts/test_delivery_check.py` 覆盖；`scripts/test_delivery_transport.py` 模拟分页、网络重试和写后回读。`scripts/test_delivery_batch.py` 覆盖十单请求预算、证据变化和中断恢复。所有专项都只使用模拟上游。
 
-**#468 十单验证** 运行 `python3 -I -B scripts/run_python_suite.py scripts/test_delivery_batch.py`，查看 `test_ten_issues_request_budget` 的输出。隔离 Git 仓库内的模拟 `gh` 实测从生成计划到最终复核共 100 次逻辑请求，无重试。初始化 8 次（0.389 秒）、预览 6 次（0.337 秒）、执行 86 次（3.151 秒），执行包含 30 次回读和 8 次最终复核。墙钟合计 3.877 秒，含命令启动和夹具准备。原实现仅初始化和预览已用 98 次。模拟结果低于 1–3 分钟的对照目标，不能用于推算真实网络耗时。
+**#468 十单验证** 运行 `python3 -I -B scripts/run_python_suite.py scripts/test_delivery_batch.py`，查看 `test_ten_issues_request_budget` 的输出。隔离 Git 仓库内的模拟 `gh` 实测从生成计划到最终复核共 100 次逻辑请求，无重试。初始化 8 次（0.387 秒）、预览 6 次（0.344 秒）、执行 86 次（3.114 秒），执行包含 30 次回读和 8 次最终复核；执行阶段 33 次 GraphQL 共请求 396 个业务对象。墙钟合计 3.845 秒，含命令启动和夹具准备。原实现仅初始化和预览已用 98 次。模拟结果低于 1–3 分钟的对照目标，不能用于推算真实网络耗时。
 
 编排器自测不允许跳过。各入口和 CI 都核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
 

@@ -61,7 +61,8 @@ def eligible(git, paths, base, commit):
 
 
 def markdown(text):
-    headings, links = set(), []
+    headings, links, prose = set(), [], []
+    suffixes = {}
     fence = None
     for line in text.splitlines():
         marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
@@ -71,14 +72,22 @@ def markdown(text):
             continue
         if marker:
             fence = marker[1]
+            prose.append("")
             continue
         if heading := re.match(r"^ {0,3}#{1,6}\s+(.+)", line):
             slug = re.sub(r"[^\w -]", "", heading[1].strip().lower()).replace(" ", "-")
-            headings.add(slug)
-        line = re.sub(r"(`+).*?\1", "", line)
-        headings.update(re.findall(r'<a (?:id|name)="([^"]+)"', line))
-        links.extend(re.findall(r"""<(?:a|img)\s+[^>]*?\b(?:href|src)=["']([^"']+)["']""", line, re.I))
-        for match in re.finditer(r"(?:\]\(\s*|^\s*\[[^]]+\]:\s*)(?:<([^>]+)>|([^\s)]+))", line):
+            anchor = slug
+            while anchor in headings:
+                suffixes[slug] = suffixes.get(slug, 0) + 1
+                anchor = f"{slug}-{suffixes[slug]}"
+            headings.add(anchor)
+        prose.append(line)
+    # 链接目标与行内代码均可跨行，但不能穿过空行或代码围栏。
+    for paragraph in re.split(r"\n[ \t]*\n", "\n".join(prose)):
+        paragraph = re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", "", paragraph, flags=re.S)
+        headings.update(re.findall(r'<a (?:id|name)="([^"]+)"', paragraph))
+        links.extend(re.findall(r"""<(?:a|img)\s+[^>]*?\b(?:href|src)=["']([^"']+)["']""", paragraph, re.I))
+        for match in re.finditer(r"(?:\]\(\s*|^[ \t]*\[[^]\n]+\]:\s*)(?:<([^>]+)>|([^\s)]+))", paragraph, re.M):
             links.append(match[1] or match[2])
     return headings, links, fence
 

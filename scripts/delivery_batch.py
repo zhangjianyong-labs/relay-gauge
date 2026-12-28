@@ -101,9 +101,18 @@ def completed(issue):
 
 
 def refresh(scope):
-    actor, rows = read_group(scope.repository, scope.parent, scope.numbers)
+    actor, body, tips, rows = read_group(scope.repository, scope.parent, scope.numbers, scope.pr)
+    for tip in tips:
+        require(audit.sha(tip), '批量目标分支提交异常')
+        if tip != scope.tip:
+            require(tip == scope.merge or audit.contains_merge(scope.merge, tip, strict=True),
+                    '无法证明目标分支包含合并提交')
+            scope.tip = tip
     scope.actor, scope.rows = actor, rows
     scope.issues = {n: parse_issue(rows[n][0]) for n in scope.numbers}
+    result = audit.AuditResult()
+    scope.declared = audit.check_scope(dict(body_html=body), list(scope.issues.values()), result, quiet=True)
+    require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
     scope.graph = {}
     for n, issue in scope.issues.items():
         raw, _, blockers = rows[n]
@@ -143,17 +152,18 @@ def snapshot(parent, number, previous, plan=None, *, joint=False):
     numbers = [parent, *sorted(n for n in numbers if n != parent)]
     pr, merge = pr_info(number, repo)
     result = audit.AuditResult()
-    run = audit.check_ci(repo, 'reg', merge, pr.get('merged_at'), result, strict=True, include_candidates=joint)
+    tip = audit.branch_tip('reg')
+    run = audit.check_ci(repo, 'reg', merge, pr.get('merged_at'), result, tip=tip, strict=True, include_candidates=joint)
     require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
     commits = audit.pr_commits(pr)
     head = pr['head']['sha']
     require(audit.sha(head) and head in commits, 'PR 源提交与提交列表不符')
-    scope = SimpleNamespace(repository=repo, parent=parent, pr=number, merge=merge, previous=previous,
+    scope = SimpleNamespace(repository=repo, parent=parent, pr=number, merge=merge, tip=tip, previous=previous,
                             history=history_note(previous, repo, merge), numbers=numbers,
                             commits=commits, commits_digest=digest([head, pr['merged_at'], sorted(commits)]),
                             ci=run_version(run, repo, merge))
     refresh(scope)
-    scope.declared = audit.check_scope(pr, list(scope.issues.values()), result)
+    audit.check_scope(pr, list(scope.issues.values()), result)
     require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
     scope.order = order(parent, {n: [d for d in deps if d in scope.graph] for n, deps in scope.graph.items()})
     return scope
@@ -307,7 +317,7 @@ def receipts(scope, done):
     return {str(n): digest_notes(scope.rows[n][1]) for n, step in done if step == 'comment'}
 
 
-def validate_checkpoint(path, token, done, notes):
+def validate_checkpoint(path, token, done, todo, notes):
     # 只作否决条件。完成步骤、评论和验收证据均由本次远端数据独立得出。
     require(not path.is_symlink(), '进度文件异常')
     if not path.exists():
@@ -315,15 +325,30 @@ def validate_checkpoint(path, token, done, notes):
     info = path.stat()
     require(path.is_file() and info.st_uid == os.getuid() and not info.st_mode & 0o077, '进度文件须私有')
     saved = json.loads(path.read_bytes())
-    require(saved['binding'] == digest(token) and saved['expected'] == len(done)
-            and all(notes.get(n) == value for n, value in saved['comments'].items()),
-            '原审批计划、已发评论或远端步骤与进度不符，须人工核对后重新预览')
+    error = '原审批计划、已发评论或远端步骤与进度不符，须人工核对后重新预览'
+    require(saved['binding'] == digest(token)
+            and all(notes.get(n) == value for n, value in saved['comments'].items()), error)
+    if 'confirmed' not in saved:
+        # 旧记录不能区分已确认与待核对，仍只接受原先的精确匹配。
+        require(saved['expected'] == len(done), error)
+        return
+    count, pending = saved['confirmed'], saved['pending']
+    require(type(count) is int and 0 <= count <= len(done), error)
+    require(set(saved['comments']) == {str(n) for n, step in done[:count] if step == 'comment'}, error)
+    if pending is None:
+        require(count == len(done), error)
+        return
+    step = (pending['number'], pending['step'])
+    if len(done) == count + 1 and done[-1] == step:
+        return  # 本次已独立核实待定步骤成功，无需重发。
+    require(len(done) == count and todo and todo[0] == step and pending['acknowledged'] is False, error)
+    return digest(saved)
 
 
-def checkpoint(path, token, expected, notes):
-    # 写前记录下一步；即使进程在收到写响应前退出，也不能把回退当成从未写入。
+def checkpoint(path, token, confirmed, notes, pending=None):
+    # 写前只登记待核对步骤；必须由远端回读确认后才能推进已完成前缀。
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
-        json.dump(dict(binding=digest(token), expected=expected, comments=notes), stream)
+        json.dump(dict(binding=digest(token), confirmed=confirmed, comments=notes, pending=pending), stream)
     os.replace(stream.name, path)
 
 
@@ -341,7 +366,7 @@ def execute(scope, plan, args):
     token = digest([plan, drafts, state.plan_digest])
     path = args.plan.with_name(f'delivery-progress-{digest(args.plan.name)}.json')
     notes = receipts(scope, done)
-    validate_checkpoint(path, token, done, notes)
+    confirmation = validate_checkpoint(path, token, done, todo, notes)
     if args.apply is None:
         print(f'{scope.repository} PR #{scope.pr}，执行账号 {scope.actor}，交付顺序 {scope.order}')
         for n, text in drafts.items():
@@ -350,9 +375,14 @@ def execute(scope, plan, args):
             for index in tickets[str(n)]['verified']:
                 print(f'  {index}: {lines[index - 1]}')
             print(text)
+        if confirmation:
+            number, step = todo[0]
+            print(f'#{number} {step} 结果待核对，仅在人工确认未生效后使用 --confirm-not-applied')
+            print('未生效确认摘要：' + confirmation)
         print('计划摘要：' + token)
         return
     require(args.apply == token, '预览摘要不匹配，请重新预览')
+    require(args.confirm_not_applied == confirmation, '待核对步骤或确认摘要不符，请重新预览并人工核对未生效步骤')
     state.resumed = len(done)
     refresh(scope)
     require(verify(scope, plan, drafts)[0] == done and receipts(scope, done) == notes, '扫描期间工单进度变化')
@@ -372,7 +402,8 @@ def execute(scope, plan, args):
         else:
             payload = dict(body=drafts[number] if step == 'comment' else bodies[number])
         check_plan(args)
-        checkpoint(path, token, len(done) + 1, notes)
+        pending = dict(number=number, step=step, attempt=os.urandom(16).hex(), acknowledged=False)
+        checkpoint(path, token, len(done), notes, pending)
         try:
             acknowledged = write(scope, number, payload, comment=step == 'comment')
         except VerificationError:
@@ -380,6 +411,8 @@ def execute(scope, plan, args):
             checkpoint(path, token, len(done), notes)
             raise
         state.pending = dict(number=number, step=step)
+        if acknowledged:
+            checkpoint(path, token, len(done), notes, dict(pending, acknowledged=True))
         with stats.phase('readback'):
             refresh(scope)
             require(receipts(scope, done) == notes, '已发评论发生变化')
@@ -447,9 +480,12 @@ def main():
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--init', nargs=2, type=int, metavar=('PARENT', 'PR'))
     actions.add_argument('--apply', metavar='PREVIEW_DIGEST')
+    parser.add_argument('--confirm-not-applied', metavar='DIGEST', help='仅限已人工核实待定步骤未生效后随 --apply 指定')
     parser.add_argument('--previous-pr', type=int)
     parser.add_argument('--json', action='store_true', help='仅输出脱敏结果与请求统计')
     args = parser.parse_args()
+    if args.confirm_not_applied is not None and args.apply is None:
+        parser.invalid('--confirm-not-applied 仅用于执行原计划')
     phase = 'init' if args.init else 'preview' if args.apply is None else 'apply'
     stats.reset(phase)
     args.progress = progress()

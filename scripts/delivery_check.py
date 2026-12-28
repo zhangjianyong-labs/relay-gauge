@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery_stats import stats
-from issue_check import VerificationError, check_issues, list_rows, print_report, read_api
+from issue_check import NetworkError, VerificationError, check_issues, list_rows, print_report, read_api
 
 
 ROOT = "repos/{owner}/{repo}"
@@ -79,8 +79,10 @@ class VisibleBody(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in self.excluded:
             self.hidden += 1
-        elif tag in ("br", "p", "li", "div"):
+        elif tag == "br":
             self.parts.append("\n")
+        elif tag in ("p", "li", "div"):
+            self.parts.append("\n\n")
         elif tag == "a":
             if not self.hidden:
                 href = dict(attrs).get("href") or ""
@@ -96,10 +98,13 @@ class VisibleBody(HTMLParser):
         if tag in self.excluded or tag == "a":
             self.hidden = max(0, self.hidden - 1)
         if tag in ("p", "li", "div"):
-            self.parts.append("\n")
+            self.parts.append("\n\n")
 
     def handle_data(self, data):
         if not self.hidden:
+            # GitHub 的 <br> 后还可能有源码换行；不能因此划出新段落。
+            if self.parts and self.parts[-1] == "\n":
+                data = data.lstrip("\r\n")
             self.parts.append(data)
 
 
@@ -107,7 +112,7 @@ def numbers(values):
     return "、".join(f"#{number}" for number in sorted(values)) or "无"
 
 
-def check_scope(pr, issues, result):
+def check_scope(pr, issues, result, *, quiet=False):
     parent = issues[0]
     body = VisibleBody(pr.get("body_html"), parent.repository)
     declared = set()
@@ -123,7 +128,8 @@ def check_scope(pr, issues, result):
                 result.pending.append("PR 声明无法完整识别，请逐项使用 Refs #编号")
                 break
     local = {issue.number for issue in issues if issue.repository == parent.repository}
-    print(f"PR 声明：{numbers(declared)}；未声明：{numbers(local - declared)}")
+    if not quiet:
+        print(f"PR 声明：{numbers(declared)}；未声明：{numbers(local - declared)}")
     if parent.number not in declared:
         result.blockers.append("PR 未声明父工单")
     undeclared = local - declared - {parent.number}
@@ -304,9 +310,10 @@ def exact_run(runs_url, merge, api=read_api):
     return runs[0] if runs else None
 
 
-def check_ci(repository, branch, merge, merged_at, result, *, strict=False, include_candidates=True):
+def check_ci(repository, branch, merge, merged_at, result, *, tip=None, strict=False, include_candidates=True):
     print(f"已合并：{merge}")
-    tip = branch_tip(branch)
+    if tip is None:
+        tip = branch_tip(branch)
     runs_url = workflow(branch)
     run = exact_run(runs_url, merge)
     if run is not None:
@@ -315,7 +322,7 @@ def check_ci(repository, branch, merge, merged_at, result, *, strict=False, incl
     success = outcome(run) == "success"
     if not success:
         require_success("合并提交 CI", run, result)
-        if run is None or run.get("status") in ("queued", "in_progress"):
+        if run is None or run.get("status") != "completed":
             if run is not None:
                 verified_outcome(run, "合并提交 CI")
             result.pending.append(NEXT_STEPS["merged_pending"])
@@ -472,7 +479,11 @@ class CIQuery:
         self.remaining()
 
     def once(self, endpoint, *options, retries=0):
-        result = read_api(endpoint, *options, timeout=self.remaining(), retries=retries)
+        try:
+            result = read_api(endpoint, *options, timeout=self.remaining(), retries=retries)
+        except NetworkError:
+            self.remaining()  # 耗尽等待总时限才是等待超时，单次请求超时仍是网络异常。
+            raise
         self.remaining()
         return result
 
@@ -565,7 +576,7 @@ def inspect_ci(args, report, api):
             if not report.contains_merge:
                 report.reasons.append("目标分支不包含合并提交")
                 return
-        pending = inspect_run(repository, report, api)
+        pending = inspect_run(repository, report, api, baseline=args.base_ci or args.pre_merge)
         if pending and args.ci_only:
             report.decision = "merged_pending"
         # PR 基线可未完成，只有另行核实授权与本机验收时才报告允许合并。
@@ -614,7 +625,7 @@ def read_run(repository, report, api):
     return run, path, transition
 
 
-def inspect_run(repository, report, api):
+def inspect_run(repository, report, api, *, baseline=False):
     current = read_run(repository, report, api)
     if not current:
         report.reasons.append(f"{report.label} 未出现")
@@ -643,7 +654,8 @@ def inspect_run(repository, report, api):
             if failures:
                 report.reasons.extend(failures)
                 return False
-            if report.run.conclusion == "success" and api.deadline is not None:
+            # 同轮首次完成可重读一次任务；已完成后再变化由 conflict 拒绝。
+            if report.run.conclusion == "success" and (baseline or api.deadline is not None):
                 continue
             report.reasons.append(f"复查时 CI 状态或结论变化：{OUTCOMES[outcome(current[0])]}")
             return report.run.status != "completed"
@@ -696,7 +708,9 @@ UNRESOLVED = re.compile(
 
 CHANGE = re.compile(r"(?:改动|变更|修改|实现|修复|新增|摘要|交付内容|改动摘要|变更摘要)\s*[：:]")
 CONDITIONAL = re.compile(r"如果|假如|若|当(?!前|天|日|时)|只要|除非")
-HTTP_STATUS_PAIR = re.compile(r"(?<![a-z0-9_])HTTP[ \t]+[1-5][0-9]{2}\s*/\s*[1-5][0-9]{2}(?![\d/])", re.IGNORECASE)
+HTTP_STATUS_PAIR = re.compile(
+    r"(?<![a-z0-9_])HTTP[ \t]+(?:状态码[ \t]*[：:]?[ \t]*)?[1-5][0-9]{2}\s*/\s*[1-5][0-9]{2}"
+    r"(?![\d/]|\s*(?:项|个|条|组|次|例|用例))", re.IGNORECASE)
 TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
 VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|失败恢复流程验证|affected|full|race|accept|\bCI)"
                       r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?=$|[\s，。；、：！,.;:!（(])", re.IGNORECASE)
@@ -720,9 +734,9 @@ def has_unresolved(text):
         return True
     if CONDITION_AFTER.search(text) or CONDITION_LINE.search(text):
         return True
-    return any(passed != total for line in text.splitlines()
-               if VERIFIED.search(line) or re.search(r"通过|更正|实际|仅|只", line)
-               for passed, total in TEST_COUNTS.findall(HTTP_STATUS_PAIR.sub(" ", line)))
+    return any(passed != total for paragraph in text.split("\n\n")
+               if VERIFIED.search(paragraph) or re.search(r"通过|更正|实际|仅|只", paragraph)
+               for passed, total in TEST_COUNTS.findall(HTTP_STATUS_PAIR.sub(" ", paragraph)))
 
 
 def needs_manual_review(issue, text):

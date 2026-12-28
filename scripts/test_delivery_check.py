@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -91,28 +92,46 @@ class BatchTests(unittest.TestCase):
                 batch.draft(item, dict(data, **change), MERGE, {MERGE}, '')
 
 
-class DeliveryTests(GitHubFixture):
+class DeliveryBase(GitHubFixture):
+    def setUp(self):
+        super().setUp()
+        self.pr = dict(number=325, base=dict(repo=dict(full_name=REPO), ref='reg'),
+                       merged_at='2026-01-01T00:00:00Z', head=dict(sha=HEAD), body_html='<p>Refs #320</p>',
+                       state='closed', merged=True, draft=False, merge_commit_sha=MERGE, commits=1)
+        self.run_info = dict(id=81, run_attempt=2, repository=dict(full_name=REPO), event='push',
+                             head_branch='reg', head_sha=MERGE, path='.github/workflows/ci.yml',
+                             status='completed', conclusion='success')
+        self.jobs = [dict(id=i, name=name, head_sha=MERGE, run_id=81, run_attempt=2,
+                          head_branch='reg', status='completed', conclusion='success')
+                     for i, name in enumerate(NAMES, 1)]
+        self.data = {ROOT: {'full_name': REPO}, ROOT + '/pulls/325': self.pr,
+                     ROOT + '/branches/reg': {'name': 'reg', 'commit': {'sha': MERGE}},
+                     EXACT: runs(self.run_info), JOBS: [dict(total_count=4, jobs=self.jobs)]}
+
+    def batch_workspace(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_batch'):
+            shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
+        scanner = scripts / 'check-sensitive.sh'
+        scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
+        scanner.chmod(0o700)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.plan = Path(folder.name) / 'plan.json'
+        self.script = scripts / 'delivery_batch.py'
+
+
+class DeliveryTests(DeliveryBase):
     def setUp(self):
         super().setUp()
         self.parent = dict(issue(320), sub_issues_summary={"total": 1})
         self.child = issue(322)
-        self.pr = {"number": 325, "base": {"repo": {"full_name": REPO}, "ref": "reg"},
-                   "merged_at": "2026-01-01T00:00:00Z",
-                   "head": {"sha": HEAD}, "body_html": "<p>Refs #320 · Refs #322</p>",
-                   "state": "closed", "merged": True, "draft": False, "merge_commit_sha": MERGE, "commits": 1}
-        self.data = {ROOT + "/issues/320": self.parent,
-                     ROOT + "/issues/320/sub_issues?per_page=100": [[self.child]],
-                     ROOT + "/pulls/325": self.pr}
-        self.run_info = {"id": 81, "run_attempt": 2, "repository": {"full_name": REPO},
-                         "event": "push", "head_branch": "reg", "head_sha": MERGE,
-                         "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
-        self.jobs = [{"id": number, "name": name, "head_sha": MERGE, "run_id": 81, "run_attempt": 2,
-                      "head_branch": "reg", "status": "completed", "conclusion": "success"}
-                     for number, name in enumerate(NAMES, 1)]
-        self.data[EXACT] = [{"total_count": 1, "workflow_runs": [self.run_info]}]
+        self.pr["body_html"] = "<p>Refs #320 · Refs #322</p>"
+        self.data[ROOT + "/issues/320"] = self.parent
+        self.data[ROOT + "/issues/320/sub_issues?per_page=100"] = [[self.child]]
         self.data[SINCE_MERGE] = self.data[EXACT]
-        self.data[JOBS] = [{"total_count": 4, "jobs": self.jobs}]
-        self.data[ROOT + "/branches/reg"] = {"name": "reg", "commit": {"sha": MERGE}}
         self.data[ROOT + "/pulls/325/commits?per_page=100"] = [[{"sha": HEAD}]]
         self.comments = {number: comment(number) for number in (320, 322)}
         for number, record in self.comments.items():
@@ -343,6 +362,19 @@ class DeliveryTests(GitHubFixture):
         self.data[EXACT] = "denied"
         self.assertEqual(self.pre_merge(2, *attest)["decision"], "stop")
 
+    def test_pre_merge_verifies_baseline_that_completes_during_recheck(self):
+        self.open_pr()
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[EXACT] = {"sequence": [active, runs(self.run_info)]}
+        attest = ("--authorized", "--local-verified")
+        report = self.pre_merge(0, *attest)
+        self.assertEqual((report["decision"], report["result"], report["query_count"]), ("merge_allowed", "passed", 1))
+        self.assertEqual(self.requests().count("GET " + JOBS), 2)
+        self.assertEqual(self.requests().count("GET " + EXACT), 3)
+        failed = [*self.jobs[:-1], dict(self.jobs[-1], conclusion="failure")]
+        self.data[JOBS] = {"sequence": [self.data[JOBS], [dict(total_count=4, jobs=failed)]]}
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+
     def test_pre_merge_rechecks_pr_and_remote_tip_after_reading_jobs(self):
         self.open_pr()
         for path, changed in (("/pulls/325", dict(self.pr, head={"sha": "c" * 40})),
@@ -522,6 +554,17 @@ class DeliveryTests(GitHubFixture):
         for state in ("未出现", "queued", "in_progress"):
             self.assertEqual(self.stderr.count(state), 1, self.stderr)
         self.assertEqual(report["result"], "passed")
+
+    def test_ci_only_wait_deadline_expiring_during_request_keeps_last_state(self):
+        self.run_info.update(status="in_progress", conclusion=None)
+        self.data[JOBS] = "request_timeout"
+        for minutes, code, result in (("1", 1, "blocked"), ("2", 2, "unverified")):
+            with self.subTest(minutes=minutes):
+                report = self.ci(code, "--wait", "--timeout-minutes", minutes, "--json")
+                self.assertEqual((report["result"], report["elapsed_seconds"], report["status"]),
+                                 (result, 60, "in_progress"))
+                self.assertEqual(report["retries"], 0)
+                self.assertEqual(self.requests()[-1], "GET " + JOBS)
 
     def test_ci_only_timeout_keeps_latest_attempt_without_resetting_deadline(self):
         active = dict(self.run_info, status="in_progress", conclusion=None)
@@ -731,8 +774,12 @@ class DeliveryTests(GitHubFixture):
 
     def test_joint_check_stops_ci_discovery_when_merged_commit_is_still_pending(self):
         self.data[SINCE_MERGE] = "denied"
-        self.run_info.update(status="queued", conclusion=None)
-        self.assertIn("已合并待验收", self.check(1))
+        for state in ("queued", "in_progress", "requested", "waiting", "pending"):
+            with self.subTest(state=state):
+                self.run_info.update(status=state, conclusion=None)
+                self.assertIn("已合并待验收", self.check(1))
+                self.assertNotIn("GET " + JOBS, self.requests())
+                self.assertNotIn("GET " + SINCE_MERGE, self.requests())
         self.data[EXACT] = runs()
         self.assertIn("已合并待验收", self.check(1))
 
@@ -968,21 +1015,11 @@ class DeliveryTests(GitHubFixture):
             ticket["issue_dependencies_summary"] = {"total_blocked_by": 0}
             self.data[f"{ROOT}/issues/{ticket['number']}"] = ticket
             self.data[f"{ROOT}/issues/{ticket['number']}/dependencies/blocked_by?per_page=100"] = [[]]
-        # Keep the preview CLI isolated from installed gh and Gitleaks binaries.
-        for command in ("bash", "dirname", "git", "python3"):
-            (self.root / command).symlink_to(shutil.which(command))
-        scanner = self.root / "gitleaks"
-        scanner.write_text('#!/bin/sh\ncase "$1" in version) echo 8.30.1;; dir) echo "[]";; *) exit 1;; esac\n')
-        scanner.chmod(0o700)
-        plan = self.root / "plan.json"
+        self.batch_workspace()
+        plan = self.plan
 
         def preview(expected, *args):
-            result = subprocess.run([sys.executable, "-I", "-B", SCRIPT.with_name("delivery_batch.py"), plan, *args],
-                                    cwd=SCRIPT.parents[1], env=self.prepare_gh(self.data),
-                                    capture_output=True, text=True, timeout=10)
-            self.assertFalse((self.root / "unexpected").exists())
-            self.assertEqual(result.returncode, expected, result.stderr)
-            return result.stdout + result.stderr
+            return self.run_check(expected, self.prepare_gh(self.data), self.script, plan, *args)
 
         success = "HTTP 400/422 测试通过。"
         self.set_verification_comments(success)
@@ -993,9 +1030,22 @@ class DeliveryTests(GitHubFixture):
         plan.write_text(json.dumps(data))
         self.assertIn("计划摘要：", preview(0))
 
+        for note, expected in (("HTTP 状态码 400/422 测试通过。", 0), ("HTTP 400/422 项测试通过（共 422 项）。", 1)):
+            with self.subTest(draft=note):
+                self.set_verification_comments(success)
+                data["tickets"]["320"]["verification"] = note
+                plan.write_text(json.dumps(data))
+                preview(expected)
+            with self.subTest(record=note):
+                self.set_verification_comments(note)
+                self.check(expected)
+        data["tickets"]["320"]["verification"] = success
+        plan.write_text(json.dumps(data))
         for note, later in (("测试通过 400/422。", ""), ("HTTP 7/8 测试通过。", ""),
                             ("HTTP 400/422 测试通过，实际仅 7/8 通过。", ""),
                             ("HTTP 400/422 测试通过，回归测试通过 400/422。", ""),
+                            (success + "\n回归结果：7/8。", ""), (success + "<br>回归结果：7/8。", ""),
+                            (success + "<br />\n回归结果：7/8。", ""),
                             (success, "更正：测试失败，问题未解决。")):
             with self.subTest(note=note, later=later):
                 self.set_verification_comments(note, later)
