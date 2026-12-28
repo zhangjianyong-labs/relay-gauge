@@ -137,7 +137,7 @@ func (s *store) configurePrices(binding *string, manual bool) error {
 			return err
 		}
 	}
-	s.signalWorkbench()
+	s.workbench.advance(&s.workbench.prices)
 	s.group.Go(func() {
 		err := s.checkPrices(manual)
 		now := time.Now()
@@ -169,7 +169,7 @@ func (s *store) configurePrices(binding *string, manual bool) error {
 			logPriceError(err)
 		}
 		s.wakePrices()
-		s.signalWorkbench()
+		s.workbench.advance(&s.workbench.prices)
 	})
 	return nil
 }

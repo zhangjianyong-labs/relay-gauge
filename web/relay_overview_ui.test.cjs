@@ -250,6 +250,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
         return readChannels(url, options);
       }
       const data = {
+        "/api/codex/overview/rates": overviewResponse ?? liveOverview,
         "/api/codex/overview/live": overviewResponse ?? liveOverview,
         "/api/codex/overview/trend": { as_of: (overviewResponse ?? liveOverview).as_of, trend: (overviewResponse ?? liveOverview).trend },
         "/api/codex/overview/latency": { as_of: liveOverview.as_of, samples: 0, average_ms: null, minutes: 5, requests: [] },
@@ -282,7 +283,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
       }
       if (url.pathname === "/api/codex/overview/live") {
         const { as_of, rpm, tpm, cache_rate, output_tps, duration } = result;
-        return { as_of, rpm, tpm, cache_rate, output_tps, duration };
+        return { as_of, rpm, tpm, cache_rate, output_tps, duration, request_revision: result.request_revision ?? 0 };
       }
       return result;
     },
@@ -318,6 +319,10 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     timers,
     intervals,
     get now() { return now; },
+    finishRequest() {
+      controller.requestsChanged(1);
+      this.runCountdown();
+    },
     runTimer() {
       const entry = [...timers.entries()].find(([, timer]) => timer.delay === 15000);
       assert.ok(entry, "Expected the 15 second overview refresh timer");
@@ -1053,19 +1058,20 @@ test("overview countdown tracks refreshes, failures, navigation, and background 
   assert.equal(overviewReads(), 1, "the one second countdown does not fetch overview data");
   page.runTimer();
   await settle();
-  assert.equal(overviewReads(), 2, "the overview fetch starts at 15 seconds");
+  assert.equal(overviewReads(), 1);
+  assert.equal(page.requested.at(-1).url.pathname + page.requested.at(-1).url.search, "/api/codex/overview/rates?scope=current");
   assert.match(updated.textContent, /15 秒/);
 
   page.setOverview(new Error("暂时不可用"));
   click(page.overview, "立即刷新");
   assert.equal(updated.textContent, "正在更新…");
   await settle();
-  assert.match(updated.textContent, /自动重试 · 15 秒/);
+  assert.match(updated.textContent, /实时用量 · 15 秒/);
   page.advance(15000);
   page.runTimer();
   await settle();
-  assert.equal(overviewReads(), 4);
-  assert.match(updated.textContent, /自动重试 · 15 秒/);
+  assert.equal(overviewReads(), 2);
+  assert.match(updated.textContent, /实时用量 · 15 秒/);
 
   page.setOverview(liveOverview);
   page.showPage("requests");
@@ -1073,7 +1079,7 @@ test("overview countdown tracks refreshes, failures, navigation, and background 
   assert.deepEqual([...page.timers.values()].map((timer) => timer.delay), []);
   page.showPage("overview");
   await settle();
-  assert.match(updated.textContent, /自动刷新 · 15 秒/);
+  assert.match(updated.textContent, /实时用量 · 15 秒/);
 
   page.background();
   assert.equal(updated.hidden, true);
@@ -1081,7 +1087,7 @@ test("overview countdown tracks refreshes, failures, navigation, and background 
   const beforeForeground = overviewReads();
   page.foreground();
   await settle();
-  assert.equal(overviewReads(), beforeForeground + 1);
+  assert.equal(overviewReads(), beforeForeground);
   assert.match(updated.textContent, /15 秒/);
 });
 
@@ -1132,7 +1138,7 @@ test("overview uses the current scope, disregards stale responses, and refreshes
   const beforeForeground = overviewReads().length;
   page.foreground();
   await settle();
-  assert.equal(overviewReads().length, beforeForeground + 1);
+  assert.equal(overviewReads().length, beforeForeground);
   page.showPage("requests");
   await settle();
   assert.equal(page.requested.at(-1).url.pathname, "/api/codex/requests");
@@ -1318,7 +1324,7 @@ test("cache combination dialogs refresh their page, filters and size, then clamp
   asOf = "2026-12-11T06:26:42.123456Z";
   total = 12;
   page.setOverview({ ...liveOverview, as_of: asOf });
-  page.runTimer();
+  page.finishRequest();
   await settle();
 
   const refreshed = page.cacheReads.at(-1).url;
@@ -1366,7 +1372,7 @@ test("cache request dialogs refresh the current page and filters after the windo
   asOf = "2026-12-11T06:26:42.123456Z";
   total = 12;
   page.setOverview({ ...liveOverview, as_of: asOf });
-  page.runTimer();
+  page.finishRequest();
   await settle();
 
   const refreshed = page.cacheReads.at(-1).url;
@@ -1501,7 +1507,7 @@ test("a minute keeps its chart snapshot when later refreshes roll it out of the 
   click(page.dialog, "查看详情");
 
   page.setOverview(laterOverview);
-  page.runTimer();
+  page.finishRequest();
   await settle();
   assert.equal(metricCard(page.overview, "RPM").children[1].textContent, "3");
   assert.equal(requestDetails(page.dialog)["请求 ID"], recordedRequest.id);
@@ -1892,6 +1898,24 @@ test("history and period scopes are independent from the local stream", async ()
   assert.equal(page.requested.at(-1).url.searchParams.get("scope"), "current");
 });
 
+test("first workbench snapshot catches completions during initial history without replaying old events", async () => {
+  for (const revision of [7, 8]) {
+    const page = fixture();
+    let resolve;
+    page.setOverview(() => new Promise(done => { resolve = done; }));
+    page.showPage("overview");
+    page.controller.requestsChanged(revision);
+    resolve({ ...liveOverview, request_revision: 7 });
+    await settle();
+    page.setOverview({ ...liveOverview, request_revision: revision });
+    page.runCountdown();
+    await settle();
+    page.controller.requestsChanged(revision);
+    page.runCountdown();
+    assert.equal(page.reads, revision === 7 ? 2 : 4);
+  }
+});
+
 test("visible overview reads each summary once per round and loads analyses only on demand", async () => {
   const page = fixture();
   const round = ["/api/codex/overview/live?scope=current&minutes=5", "/api/codex/overview/period?scope=all&period=today&granularity=auto"];
@@ -1904,8 +1928,16 @@ test("visible overview reads each summary once per round and loads analyses only
   assert.match(text(metricCard(page.overview, "缓存命中率")), /30%/);
   assert.match(text(metricCard(page.overview, "平均输出速度")), /20.*有效 3 笔/);
   assert.match(text(metricCard(page.overview, "平均完整耗时")), /7.3 秒.*有效 2 笔/);
-  page.runTimer();
+  page.controller.requestsChanged(0);
+  page.runCountdown();
+  assert.deepEqual(paths(), round);
+  page.controller.requestsChanged(1);
+  page.controller.requestsChanged(2);
+  page.runCountdown();
   await settle();
+  assert.deepEqual(paths(), [...round, ...round]);
+  page.controller.requestsChanged(2);
+  page.runCountdown();
   assert.deepEqual(paths(), [...round, ...round]);
   assert.equal(page.cacheReads.length, 0);
   click(page.overview, "立即刷新");
@@ -1930,12 +1962,13 @@ test("visible overview reads each summary once per round and loads analyses only
   assert.equal(page.timers.size, 0);
   page.foreground();
   await settle();
-  assert.equal(page.cacheReads.length, 2);
+  assert.equal(page.cacheReads.length, 1);
   click(page.dialog, "关闭");
   page.runTimer();
   await settle();
-  assert.equal(page.cacheReads.length, 2);
-  assert.deepEqual(paths().slice(count), [...round, ...round]);
+  assert.equal(page.cacheReads.length, 1);
+  const rates = "/api/codex/overview/rates?scope=current";
+  assert.deepEqual(paths().slice(count), [rates, rates]);
 });
 
 test("period pages keep the selected bucket snapshot across polling and reload the dashboard on conflict", async () => {
@@ -1952,7 +1985,7 @@ test("period pages keep the selected bucket snapshot across polling and reload t
   assert.equal(page.requested.at(-1).url.searchParams.get("snapshot"), "original");
   assert.match(text(page.dialog), /gpt-5/);
   page.setPeriod(stats("newer"));
-  page.runTimer();
+  page.finishRequest();
   await settle();
   page.setPeriodRequests(Object.assign(new Error("历史数据已变化"), { status: 409, code: "history_changed" }));
   click(page.dialog, "下一页");

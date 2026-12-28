@@ -23,7 +23,7 @@ function browser() {
   const notices = [];
   const alarms = new Map();
   const items = [{ id: 1, event: "first", result: "success", round: 1 }];
-  const system = { granted: false, focused: false, items, notices, tabs };
+  const system = { granted: false, focused: false, items, notices, tabs, subscribers: [] };
   function start() {
     const chrome = {
       runtime: {
@@ -68,6 +68,7 @@ function browser() {
         assert.equal(options.credentials, "include");
         const target = new URL(url);
         assert.equal(target.origin + target.pathname, workspace + "api/notifications/browser");
+        if (target.searchParams.has("after")) system.subscribers.push(target.searchParams.get("subscriber"));
         const cursor = items.at(-1).id;
         const after = Number(target.searchParams.get("after") ?? cursor);
         return Response.json({ cursor, more: false, items: items.filter(item => item.id > after) });
@@ -197,4 +198,20 @@ test("fingerprint notifications use safe labels and the common workspace link", 
   assert.doesNotMatch(JSON.stringify(client.notices), /private-label|鹈鹕|评审|生成失败/);
   await client.click(client.notices[2].id);
   assert.equal(client.tabs.at(-1).url, workspace + "#notification=4");
+});
+
+test("minute checks use a stable independent binding across worker restarts", async () => {
+  const clients = [browser(), browser()];
+  for (const client of clients) {
+    client.granted = true;
+    await client.request("authorize");
+    await client.request("grant");
+    await client.tick();
+    client.restart();
+    await client.tick();
+    assert.equal(client.subscribers.length, 2);
+    assert.match(client.subscribers[0], /^[0-9a-f-]{36}$/);
+    assert.equal(client.subscribers[0], client.subscribers[1]);
+  }
+  assert.notEqual(clients[0].subscribers[0], clients[1].subscribers[0]);
 });

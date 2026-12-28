@@ -33,9 +33,10 @@
       await chrome.notifications.getPermissionLevel() === "granted";
   }
 
-  async function read(workspace, cursor) {
+  async function read(workspace, cursor, binding) {
     const endpoint = new URL("api/notifications/browser", workspace);
     if (cursor !== undefined) endpoint.searchParams.set("after", cursor);
+    if (binding) endpoint.searchParams.set("subscriber", binding);
     const response = await fetch(endpoint.href, {
       credentials: "include", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000),
     });
@@ -120,7 +121,7 @@
     if (!state || !await allowed()) return;
     let page;
     do {
-      page = await read(state.workspace, state.cursor);
+      page = await read(state.workspace, state.cursor, state.binding);
       if (page.cursor === state.cursor) return;
       state.cursor = page.cursor;
       await chrome.storage.local.set({ [channel]: state });

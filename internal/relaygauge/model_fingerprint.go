@@ -458,7 +458,7 @@ func (s *store) releaseFingerprints(ids []int64) {
 		delete(s.fingerprintPending, id)
 	}
 	s.queueMu.Unlock()
-	s.signalWorkbench()
+	s.workbench.advance(&s.workbench.fingerprintResults)
 	s.wakeScheduler()
 }
 

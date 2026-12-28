@@ -121,11 +121,11 @@
 
 ### 站内通知（2026-12-25，评审中心已实现）
 
-每次鹈鹕测试成功、失败或超时后在任务结束事务中按任务编号去重，只通知最终结果。手动重试是新任务。铃铛区分待评审、异常和全部历史；标为已读不等于已评审。正常评审入口沿用同组历史顺序，从通知打开时则跨组合连续评审，其他设备同步移除已评审作品。历史通知、已读异常和被新作品替代的旧作品仍可查。[站内通知操作说明](../../../docs/relay-stations.md#站内通知)
+每次鹈鹕测试成功、失败或超时后在任务结束事务中按任务编号去重，只通知最终结果。手动重试是新任务。铃铛区分待评审、异常和全部历史；标为已读不等于已评审。正常评审入口沿用同组历史顺序，从通知打开时则跨组合连续评审，同节点其他页面收到事件后移除已评审作品，其他节点重新进入或打开铃铛时更新。历史通知、已读异常和被新作品替代的旧作品仍可查。[站内通知操作说明](../../../docs/relay-stations.md#站内通知)
 
 [评审通知](batch-generation.md#评审通知)共用 `workspace_notifications` 事件。工作台通过 `GET /api/notifications?view=pending|exceptions|all` 分页，`after` 升序、`before` 倒序；`/#notification=<通知编号>` 登录后用 `GET /api/notifications?id=<通知编号>` 定位历史。链接不携带判定操作或登录信息。
 
-- 自动任务认领事务中，`setPelicanNotificationTrigger` 固化可订阅原因（`first`、`expired`、`count`、`recovery`）。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮各渠道最多一次。执行中追加的原因保留在任务详情，不改变通知分类。沿用终态通知，不在尝试级写入。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。
+- 自动任务认领事务中，`setPelicanNotificationTrigger` 固化可订阅原因（`first`、`expired`、`count`、`recovery`）。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮飞书最多一次，桌面按授权订阅者各最多一次。执行中追加的原因保留在任务详情，不改变通知分类。沿用终态通知，不在尝试级写入。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。
 - `codex_quality_pauses` 仅合并暂停通知，不控制选路。指纹正式异常与手动恢复在判定或恢复事务登记通知，提交后才推送。
 - 飞书由来源节点在 `notificationCommitted` 收到新编号后按该编号复核，详见[评审通知](batch-generation.md#评审通知)。桌面端用 `s.notificationFeed(0, after, "all")` 增量读 `Items` 和 `More`，`ID` 是通知游标，`Event` 为订阅事件，`Round` 为轮次，`Result` 为当时结果（含 `fail` 人工不过关），`Link` 为工作台相对链接。作品提醒须检查 `Pending`，不能以 `Read` 代替。`s.notificationSubscription("browser" 或 "feishu")` 取得渠道配置，用 `Accepts(event)` 检查是否启用并订阅。`GET /api/notifications/subscriptions` 回显两渠道，POST 同路径按 `channel`、`enabled`、`events` 单独保存。
 

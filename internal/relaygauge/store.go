@@ -83,8 +83,9 @@ type groupView struct {
 }
 
 type runView struct {
-	Endpoint    endpointHistory `json:"-"`
-	ProxyNodeID string          `json:"-"`
+	CancelRequested bool            `json:"cancel_requested,omitempty"`
+	Endpoint        endpointHistory `json:"-"`
+	ProxyNodeID     string          `json:"-"`
 
 	ID                int64   `json:"id"`
 	StationID         int64   `json:"station_id"`
@@ -349,6 +350,10 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 			s.close()
 			return err
 		}
+	}
+	if _, err := s.notificationSummary(); err != nil {
+		s.close()
+		return err
 	}
 	if err := s.syncConfig(ctx); err != nil {
 		s.close()
@@ -909,6 +914,10 @@ func (s *store) initialize(ctx context.Context) error {
 		) ENGINE=InnoDB`,
 		reviewReminderSettingsSchema,
 		`INSERT IGNORE INTO review_reminder_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS desktop_notification_cursors (
+			subscriber CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+			through_id BIGINT NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS desktop_notification_claims (
 			notification_id BIGINT NOT NULL PRIMARY KEY
 		) ENGINE=InnoDB`,

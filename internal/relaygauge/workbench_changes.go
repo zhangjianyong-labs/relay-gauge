@@ -20,10 +20,13 @@ const (
 )
 
 type workbenchMonitor struct {
-	mu       sync.Mutex
-	changes  chan struct{}
-	revision uint64
-	reads    map[string]*workbenchFlight
+	mu                                                   sync.Mutex
+	changes                                              chan struct{}
+	revision                                             uint64
+	reads                                                map[string]*workbenchFlight
+	bell                                                 notificationSummary
+	desktop                                              map[string]int64
+	works, reviews, prices, requests, fingerprintResults uint64
 }
 
 func (s *store) workbenchWrite(parent context.Context, change string, action func(context.Context, *sql.Tx) error) error {
@@ -38,7 +41,7 @@ func (s *store) workbenchWrite(parent context.Context, change string, action fun
 		return err
 	})
 	if err == nil {
-		s.signalWorkbench()
+		s.workbench.advance(&s.workbench.works)
 	}
 	return err
 }
@@ -57,9 +60,19 @@ func (s *store) editStations(parent context.Context, action func(context.Context
 }
 
 func (s *store) signalWorkbench() {
-	m := &s.workbench
+	s.workbench.advance(nil)
+}
+
+func (m *workbenchMonitor) advance(topic *uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if topic != nil {
+		(*topic)++
+	}
+	m.signalLocked()
+}
+
+func (m *workbenchMonitor) signalLocked() {
 	m.revision++
 	if m.changes != nil {
 		close(m.changes)
@@ -88,9 +101,15 @@ func (h *benchmarkHandler) workbenchEvents(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("X-Accel-Buffering", "no")
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+	var sent uint64
 	name := "ready"
 	for h.active(sessionToken(r)) {
 		ch, revision := s.workbench.watch()
+		// A tick and a publication may be ready together.
+		if name == "heartbeat" && revision != sent {
+			name = "change"
+		}
+		sent = revision
 		if err := writeActiveRequestEvent(w, flusher, name, revision); err != nil {
 			return
 		}
@@ -114,20 +133,13 @@ func (s *store) workbenchRead(r *http.Request, read workbenchQuery) (any, error)
 	if u.Path == "/api/workbench/config" {
 		return s.configView()
 	}
-	scope := bulkRead
 	if u.Path == "/api/workbench/changes" {
-		scope = smallRead
+		return s.workChanges()
 	}
-	return s.shareWorkbenchRead(r, func(ctx context.Context, revision uint64) (any, error) {
-		data, err := pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
-			return s.workbenchSession(ctx, conn, u, revision, read)
+	return s.shareWorkbenchRead(r, func(ctx context.Context, _ uint64) (any, error) {
+		return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (any, error) {
+			return s.workbenchSession(ctx, conn, u, read)
 		})
-		if err == nil && u.Path == "/api/workbench/changes" {
-			for key, v := range s.localDetections() {
-				data.(map[string]any)[key] = v
-			}
-		}
-		return data, err
 	})
 }
 
@@ -227,18 +239,9 @@ type workbenchSettings struct {
 	isolation  string
 }
 
-func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, revision uint64, read workbenchQuery) (any, error) {
+func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, read workbenchQuery) (any, error) {
 	var single func(workbenchReader) (any, error)
 	switch u.Path {
-	case "/api/workbench/changes":
-		single = func(db workbenchReader) (any, error) {
-			c := s.config.current.Load()
-			if c == nil {
-				return nil, errStoreUnavailable
-			}
-			return workChanges(ctx, db, revision, c.catalogRevision)
-		}
-
 	case "/api/workbench/summary":
 		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
 	case "/api/workbench/filter":
@@ -309,14 +312,24 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 	return nil
 }
 
-// Queue snapshots are local, collected after returning the read connection.
-func workChanges(ctx context.Context, db workbenchReader, revision uint64, config int64) (any, error) {
-	var works, reviews int64
-	var notifications notificationSummary
-	err := db.QueryRowContext(ctx, `SELECT works,reviews,latest,unread,judged
- FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged)
+// Read the marker first: if a producer races this snapshot its newer
+// revision will still trigger a follow-up. Never hold mu across queueMu.
+func (s *store) workChanges() (any, error) {
+	m := &s.workbench
+	m.mu.Lock()
+	data := map[string]any{
+		"revision": m.revision, "works": m.works, "reviews": m.reviews,
+		"prices": m.prices, "fingerprint_results": m.fingerprintResults,
+		"notifications": m.bell, "requests": m.requests,
+	}
+	m.mu.Unlock()
+	c, err := s.currentConfig()
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"config": config, "works": works, "reviews": reviews, "revision": revision, "notifications": notifications}, nil
+	data["config"] = c.catalogRevision
+	for key, v := range s.localDetections() {
+		data[key] = v
+	}
+	return data, nil
 }

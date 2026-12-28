@@ -20,7 +20,6 @@
   const fingerprintResult = byId("preview-fingerprint-result");
   const savingReviews = new Set();
   let fingerprintRequest;
-  let fingerprintTimer;
   let currentReview;
 
   function setMessage(label = "", error = false) {
@@ -360,7 +359,6 @@
     fingerprintRequest?.abort();
     fingerprintRequest = new AbortController();
     const { signal } = fingerprintRequest;
-    window.clearTimeout(fingerprintTimer);
     try {
       const query = "?work_id=" + encodeURIComponent(workID);
       const [history, status] = await Promise.all([
@@ -376,12 +374,32 @@
       const selected = review.history.find(item => item.id === review.selected) || latest;
       if (!review.busy && !review.submission) setFingerprintMessage(!review.route ? "当前采样路线不可用，仍可查看历史。" : review.enabled ? "" : "特征库未就绪或旁证已停用，仍可查看历史。");
       renderFingerprint(selected);
-      if ((latest?.status === "queued" || latest?.status === "running") && document.visibilityState !== "hidden") {
-        fingerprintTimer = window.setTimeout(loadFingerprintRuns, 2000);
-      }
+      progress(workbenchSnapshot?.fingerprints ?? [], false);
     } catch (error) {
       if (currentReview === review && !signal.aborted) setFingerprintMessage(error.message, true);
+    } finally {
+      if (fingerprintRequest?.signal === signal && !signal.aborted) fingerprintRequest = undefined;
     }
+  }
+
+  // The local queue has no persisted sampling route or evidence. Overlay
+  // only live fields and never regress a terminal result to running.
+  function withFingerprintProgress(run, live) {
+    if (!live || !activeRunStatuses.has(run.status)) return run;
+    return { ...run, status: live.status, started_at: live.started_at ?? run.started_at,
+      cancel_requested: run.cancel_requested || live.cancel_requested, result: live.result ?? run.result };
+  }
+
+  function progress(runs, finished) {
+    const review = currentReview;
+    if (!review) return;
+    const latest = review.history?.at(-1);
+    const live = runs.find(run => run.work_id === review.run.id);
+    if (!live && finished && (fingerprintRequest || activeRunStatuses.has(latest?.status))) return void loadFingerprintRuns();
+    if (!live || !review.history) return;
+    if (latest?.id === live.id) review.history[review.history.length - 1] = withFingerprintProgress(latest, live);
+    else if (!latest || live.id > latest.id) review.history.push(live);
+    renderFingerprint(review.history.find(run => run.id === review.selected) || review.history.at(-1));
   }
 
   async function submitFingerprint(cancel) {
@@ -422,6 +440,8 @@
     } catch (error) {
       if (!signal.aborted) throw error;
       return;
+    } finally {
+      if (review.controller?.signal === signal && !signal.aborted) review.controller = undefined;
     }
     if (currentReview !== review || signal.aborted) return;
     review.navigation = data;
@@ -460,7 +480,6 @@
   }
 
   function stopPreviewReads() {
-    window.clearTimeout(fingerprintTimer);
     fingerprintRequest?.abort();
     currentReview?.controller?.abort();
   }
@@ -468,8 +487,8 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") stopPreviewReads();
     else if (currentReview) {
-      refreshReview();
-      void loadFingerprintRuns();
+      if (currentReview.controller?.signal.aborted || !currentReview.navigation) refreshReview();
+      if (fingerprintRequest?.signal.aborted || !currentReview.history) void loadFingerprintRuns();
     }
   });
 
@@ -479,7 +498,6 @@
     currentReview = reviewPanel.hidden ? null : { run, nextReview };
     fingerprintHistory.replaceChildren();
     fingerprintPanel.hidden = !currentReview;
-    window.clearTimeout(fingerprintTimer);
     fingerprintDetails.open = false;
     byId("preview-fingerprint-catalog").open = false;
     setFingerprintMessage();
@@ -576,7 +594,7 @@
   fingerprintCancel.addEventListener("click", () => void submitFingerprint(true));
   byId("detection-prompt").addEventListener("click", () => byId("prompt-dialog").showModal());
   detectionView = {
-    render: renderReview,
+    progress, withFingerprintProgress, render: renderReview,
     submissionID, fingerprintResultData, fingerprintElapsed, fingerprintCost, renderFingerprintResult,
     fingerprintSources, fingerprintSourceLabel, fingerprintVerdict, fingerprintPlan, calibratedRanking, formatFingerprintProbability, fingerprintProbabilityReason, renderFingerprintEvidence,
     showReview,
