@@ -117,7 +117,6 @@ func (s *store) addFingerprintProgress(ctx context.Context, tx *sql.Tx, targets 
 			return err
 		}
 		row.expire(p, now)
-		row.pending(p, now)
 		if active {
 			row.reconcileVersion(identity)
 		}
@@ -222,9 +221,6 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 			row.TargetUsed = counts[t]
 			row.Version = "" // The internal configuration identity must not leave the store.
 			row.Supported = pkg.supports(t.Model)
-			if row.WaitingMS > 0 && q.Ordinary >= p.ordinaryLimit() {
-				row.Reason = "普通额度已用完，剩余额度预留给复核和恢复"
-			}
 			view.Targets = append(view.Targets, row)
 		}
 		slices.SortFunc(view.Targets, func(a, b fingerprintManagementTarget) int {
@@ -232,6 +228,10 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 		})
 		return nil
 	})
+	for i := range view.Targets {
+		row := &view.Targets[i]
+		s.localFingerprintProgress(row.detectionTarget, &row.fingerprintProgress)
+	}
 	return view, err
 }
 
@@ -382,8 +382,6 @@ func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
 			row.expire(next, now)
 			if !next.Enabled {
 				row.WaitingMS = 0
-			} else {
-				row.pending(next, now)
 			}
 			if before.Avoiding && before.PlanEnd == "" && p.Enabled != next.Enabled {
 				reason := "disabled"

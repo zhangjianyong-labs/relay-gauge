@@ -215,7 +215,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     node_name: "node-a", node_id_short: "01234567", proxy_url: "",
     detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 },
     auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
-    auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
+    auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3,
     auto_pelican_pending_limit: true, auto_pelican_recovery_enabled: true,
   };
   const workspaceSaves = [];
@@ -585,7 +585,7 @@ test("combined checks share a base threshold and cap cooldown at the current val
 
 test("combined checks save and restore each review switch independently", async () => {
   const page = await generationPage();
-  const slowdown = page.node("auto-pelican-pass-slowdown");
+  assert.doesNotMatch(indexSource, /auto-pelican-pass-slowdown|连续过关降频/);
   const limit = page.node("auto-pelican-pending-limit");
   const recovery = page.node("auto-pelican-recovery-enabled");
   const open = async () => {
@@ -599,28 +599,20 @@ test("combined checks save and restore each review switch independently", async 
   };
   await open();
   assert.match(indexSource, /<div id="auto-pelican-review-fields">/);
-  assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, true);
   assert.equal(recovery.checked, true);
-  slowdown.checked = false;
-  const first = await save();
-  assert.equal(first.auto_pelican_pass_slowdown, false);
-  assert.equal(first.auto_pelican_pending_limit, undefined);
-  assert.equal(first.auto_pelican_enabled, undefined);
   limit.checked = false;
-  const second = await save();
-  assert.equal(second.auto_pelican_pending_limit, false);
-  assert.equal(second.auto_pelican_pass_slowdown, undefined);
+  const first = await save();
+  assert.equal(first.auto_pelican_pending_limit, false);
+  assert.equal(first.auto_pelican_pass_slowdown, undefined);
   recovery.checked = false;
-  const third = await save();
-  assert.equal(third.auto_pelican_recovery_enabled, false);
-  assert.equal(third.auto_pelican_pending_limit, undefined);
+  const second = await save();
+  assert.equal(second.auto_pelican_recovery_enabled, false);
+  assert.equal(second.auto_pelican_pending_limit, undefined);
   page.node("detection-timeout-close").click();
-  page.workspaceSettings.auto_pelican_pass_slowdown = true;
   page.workspaceSettings.auto_pelican_pending_limit = false;
   page.workspaceSettings.auto_pelican_recovery_enabled = false;
   await open();
-  assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, false);
   assert.equal(recovery.checked, false);
 });
@@ -3848,7 +3840,7 @@ function fpOverview() {
     avoiding: true, paused: false, successes: 25, plan_limit: 4, plan_used: 2, target_used: 3, next_ms: 1735693200000 };
   return {
     policy: { revision: 3, enabled: true, all_clients: false, validity_minutes: 120, success_threshold: 200,
-      cooldown_minutes: 15, review_minutes: 5, daily_limit: 30, target_limit: 12, reserve_percent: 20, concurrency: 2,
+      cooldown_minutes: 15, review_minutes: 5, concurrency: 2,
       confidence_percent: 90, mismatch_threshold: 2, recovery_threshold: 2, window_hours: 24 },
     used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1, quality_policy: "strict", paused_models: [],
     targets: [target, { ...target, group_id: secondary.id, model: secondary.model, avoiding: false, affecting_run_id: 0,
@@ -3905,7 +3897,7 @@ test("自动检测：保存鹈鹕开关不提交指纹和时限草稿，撤销�
     auto_pelican_enabled: true, proxy_url: "", total_timeout_ms: 600000, idle_timeout_ms: 120000,
     expected_auto_pelican: {
       auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
-      auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
+      auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3,
       auto_pelican_pending_limit: true, auto_pelican_recovery_enabled: true,
     },
   } }]);
@@ -4071,7 +4063,7 @@ test("自动检测：鹈鹕保存结果不确定时不能拿旧状态继续编�
 
 test("自动检测：无效开关或缺少判定参数不能当成关闭或可保存配置", async () => {
   const view = fpOverview();
-  delete view.policy.daily_limit;
+  delete view.policy.success_threshold;
   const { node, fp, workspaceSettings } = await fpManagementPage(view);
   workspaceSettings.auto_pelican_enabled = 0;
   fp("settings").click();
@@ -4204,7 +4196,7 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   change(fp("rounds"), "3");
   fp("auto").click();
   await settle();
-  assert.match(fp("metrics").textContent, /8\/30.*剩余22 轮.*6\/24.*待测1.*疑似降智1.*避让中1/);
+  assert.match(fp("metrics").textContent, /今日自动轮数8.*普通轮数6.*待测1.*疑似降智1.*避让中1/);
   assert.match(fp("expense").textContent, /23 次.*0\.01234000 USD.*未知费用 1/);
   assert.doesNotMatch(fp("expense").textContent, /重置|账单/);
   assert.match(fp("routing").textContent, /严格模式.*避让不参与选路/);
@@ -4221,8 +4213,9 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   };
   change(fp("enabled"), true);
   change(fp("clients"), "all");
+  assert.doesNotMatch(fp("fields").textContent, /每日全局|每日单组合|预留/);
   for (const [field, invalid, valid] of [["cooldown-minutes", "121", "15"], ["confidence-percent", "79", "95"],
-    ["recovery-threshold", "1.5", "3"], ["reserve-percent", "", "25"], ["concurrency", "5", "4"]]) {
+    ["recovery-threshold", "1.5", "3"], ["concurrency", "5", "4"]]) {
     edit(field, invalid);
     assert.equal(fp("save").disabled, true);
     edit(field, valid);
@@ -4230,7 +4223,7 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   }
   fp("save").click();
   assert.match(fp("approval-detail").textContent, /1 个避让组合.*主分组.*gpt-5-nano.*避让依据 #12/);
-  assert.match(fp("approval-detail").textContent, /全部符合条件.*暂停转发.*gpt-5-nano.*清零.*90 次额外请求.*普通最多 22 轮/);
+  assert.match(fp("approval-detail").textContent, /全部符合条件.*暂停转发.*gpt-5-nano.*清零.*每轮最多 3 次额外请求/);
   change(fp("ack"), true);
   fp("dismiss").click();
   assert.match(fp("saved").textContent, /已关闭.*未保存/);
@@ -4243,7 +4236,7 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   await settle();
   assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, paused_models: view.paused_models,
     quality_policy: "strict", affected_targets: [{ station_id: 7, group_id: 9, model: primary.model, affecting_run_id: 12 }], policy: { ...view.policy, enabled: true, all_clients: true,
-    confidence_percent: 95, recovery_threshold: 3, reserve_percent: 25, concurrency: 4 } } }]);
+    confidence_percent: 95, recovery_threshold: 3, concurrency: 4 } } }]);
   assert.match(fp("saved").textContent, /已开启/);
   assert.doesNotMatch(fp("saved").textContent, /未保存/);
   assert.equal(node("auto-pelican-enabled").checked, true);
@@ -4278,7 +4271,7 @@ test("指纹恢复：筛选、暂停、继续、重启费用与人工解除均�
   assert.equal(fp("targets").children.length, 0);
   fp("clear-filters").click();
   for (const [label, action, warning] of [[/暂停计划/, "pause", /不解除避让/], [/继续计划/, "resume", /6 次额外请求/],
-    [/重新启动计划/, "restart", /30 分钟.*4 轮、12 次额外请求.*不重置每日额度/], [/人工解除/, "release", /可能重新参与中转.*不改写为匹配/]]) {
+    [/重新启动计划/, "restart", /30 分钟.*4 轮、12 次额外请求/], [/人工解除/, "release", /可能重新参与中转.*不改写为匹配/]]) {
     const count = writes.length;
     click("detail", label);
     assert.match(fp("approval-detail").textContent, /主分组.*gpt-5-nano.*#18 匹配.*#12/);

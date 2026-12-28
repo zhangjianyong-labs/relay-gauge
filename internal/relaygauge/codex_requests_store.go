@@ -130,65 +130,17 @@ func (s *store) fingerprintTransaction(timeout time.Duration, action func(contex
 // Selection is not an acknowledgement of forwarding. Only terminal success
 // confirmed by this writer is eligible for counting or quote observations.
 func (s *store) observeCodexSelection(record responses.RequestRecord) {
-	target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
-	if target.StationID <= 0 || target.GroupID <= 0 || !isGPTModel(target.Model) {
-		return
-	}
-	s.observeCodexFingerprint(record, target, true)
-	if record.CodexCLI {
-		if err := s.pelicanChannelSelected(target); err != nil {
-			record.WarnStorageFailure("codex.pelican_submit_failed", "pelican_channel_selected", err)
-		}
-	}
+	s.observeAutomaticDetection(record, true)
 }
 
 func (s *store) observeCodexSuccess(record responses.RequestRecord) {
-	target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
 	if record.CodexCLI {
+		target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
 		s.observeReviewActivity(target, record.FinishedAt)
-		var due bool
-		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			var err error
-			due, err = countAutoPelicanRequest(ctx, tx, target)
-			return err
-		})
-		if err != nil {
-			record.WarnStorageFailure("codex.pelican_submit_failed", "pelican_request_succeeded", err)
-		} else if due {
-			s.wakeScheduler()
-		}
 	}
-	s.observeCodexFingerprint(record, target, false)
+	s.observeAutomaticDetection(record, false)
 	if record.QuoteEvidence != nil {
 		s.observeQuote(record)
-	}
-}
-
-func (s *store) observeCodexFingerprint(record responses.RequestRecord, target detectionTarget, selected bool) {
-	if target.StationID <= 0 || target.GroupID <= 0 || !isGPTModel(target.Model) || !s.fingerprintCatalog().supports(target.Model) {
-		return
-	}
-	var snapshotMS int64
-	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return conn.QueryRowContext(ctx, "SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)").Scan(&snapshotMS)
-	}); err != nil {
-		record.WarnStorageFailure("codex.fingerprint_submit_failed", "fingerprint_snapshot_time", err)
-		return
-	}
-	var due bool
-	err := s.fingerprintTransaction(100*time.Millisecond, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		due, err = s.observeFingerprintRequest(ctx, tx, target, record.ID, snapshotMS, record.CodexCLI, selected, !selected)
-		return err
-	})
-	if err != nil {
-		phase := "fingerprint_request_succeeded"
-		if selected {
-			phase = "fingerprint_channel_selected"
-		}
-		record.WarnStorageFailure("codex.fingerprint_submit_failed", phase, err)
-	} else if due {
-		s.wakeScheduler()
 	}
 }
 

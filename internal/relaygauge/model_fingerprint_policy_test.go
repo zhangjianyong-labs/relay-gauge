@@ -1,82 +1,14 @@
 package relaygauge
 
 import (
-	"slices"
 	"testing"
 	"time"
 )
 
 func TestFingerprintPolicyUsage(t *testing.T) {
 	p := defaultFingerprintPolicy()
-	var s fingerprintProgress
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
-	m := time.Minute.Milliseconds()
-	s.observe(p, now, true)
-	if p.Enabled || p.AllClients || p.validate() != nil || s != (fingerprintProgress{}) {
-		t.Fatal("automatic checks must be opt-in")
-	}
-	p.Enabled = true
-	if len(s.pending(p, now)) != 0 {
-		t.Fatal("enabling scanned history")
-	}
-	s.observe(p, now, false)
-	if !slices.Equal(s.pending(p, now), []string{fpFirst}) {
-		t.Fatal("first selection")
-	}
-	s.scored(now, 0)
-	for range 200 {
-		s.observe(p, now, true)
-	}
-	if len(s.pending(p, now+15*m)) != 0 {
-		t.Fatal("cooldown expiry created idle work")
-	}
-	s.observe(p, now+15*m, false)
-	if !slices.Equal(s.pending(p, now+15*m), []string{fpCount}) {
-		t.Fatal("did not retain count during cooldown")
-	}
-	if len(s.pending(p, now+46*m)) != 0 || s.Successes != 200 {
-		t.Fatal("idle removal changed progress")
-	}
-	s.observe(p, now+120*m, false)
-	if !slices.Equal(s.pending(p, now+120*m), []string{fpExpired, fpCount}) {
-		t.Fatal("missing merged triggers")
-	}
-	s.observe(p, now+120*m, true)
-	s.scored(now+120*m, 200)
-	if s.Successes != 1 || s.WaitingMS != 0 {
-		t.Fatal("lost concurrent increment")
-	}
-	now += 121 * m
-	for _, delay := range []int64{5, 15, 30, 60, 60} {
-		s.failed(now)
-		if s.BackoffMS != now+delay*m || s.Successes != 1 || s.LastValidMS == 0 {
-			t.Fatal("wrong technical backoff")
-		}
-		now = s.BackoffMS
-		s.observe(p, now-1, false)
-		if len(s.pending(p, now)) != 0 {
-			t.Fatal("backoff must wait for another request")
-		}
-	}
-	s.scored(now, 1)
-	if s.Failures != 0 || s.BackoffMS != 0 {
-		t.Fatal("successful check did not clear backoff")
-	}
-}
-
-func TestFingerprintPolicyQuota(t *testing.T) {
-	p := defaultFingerprintPolicy()
-	q := fingerprintQuota{Used: 24, Ordinary: 24}
-	if p.allowance(q, fpFirst) != "reserved" || p.allowance(q, fpReview) != "" || p.allowance(q, fpRecovery) != "" {
-		t.Fatal("reserved capacity unavailable")
-	}
-	q.Target = 12
-	if p.allowance(q, fpRecovery) != "target_limit" {
-		t.Fatal("per-target limit ignored")
-	}
-	q.Used = 30
-	if p.allowance(q, fpReview) != "daily_limit" {
-		t.Fatal("global limit ignored")
+	if p.Enabled || p.AllClients || p.ValidityMinutes != 120 || p.CooldownMinutes != 15 || p.SuccessThreshold != 200 || p.validate() != nil {
+		t.Fatal("automatic defaults changed")
 	}
 	boundary := time.Date(2026, 1, 1, 16, 0, 0, 0, time.UTC).UnixMilli()
 	if fingerprintDay(boundary) != fingerprintDay(boundary-1)+1 || fingerprintDay(boundary) != fingerprintDay(boundary+8*time.Hour.Milliseconds()) {
@@ -149,7 +81,7 @@ func TestFingerprintRecoveryBoundaries(t *testing.T) {
 	if s.Mismatches != 1 || s.due() != 0 {
 		t.Fatal("review failure retried")
 	}
-	s.scored(3, 0)
+
 	s.apply(p, 3, 3, "manual", "mismatch")
 	s.apply(p, 4, 4, "manual", "match")
 	s.reconcileVersion("new")

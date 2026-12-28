@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"slices"
 	"strconv"
 )
 
@@ -16,20 +15,7 @@ func isNotificationTrigger(trigger string) bool {
 	return false
 }
 
-func setPelicanNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64) error {
-	var data []byte
-	err := tx.QueryRowContext(ctx, `SELECT reasons FROM pelican_demand_details WHERE run_id=?`, runID).Scan(&data)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var reasons []string
-	if err := json.Unmarshal(data, &reasons); err != nil {
-		return err
-	}
-	reasons = slices.DeleteFunc(reasons, func(reason string) bool { return !isNotificationTrigger(reason) })
+func savePelicanTriggers(ctx context.Context, tx *sql.Tx, runID int64, reasons []string) error {
 	if len(reasons) == 0 {
 		return nil
 	}

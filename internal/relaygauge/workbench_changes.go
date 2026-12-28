@@ -3,7 +3,6 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -319,20 +318,11 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 // Queue snapshots are local, collected after returning the read connection.
 func workChanges(ctx context.Context, db workbenchReader, revision uint64, config int64) (any, error) {
 	var works, reviews int64
-	var demands []byte
 	var notifications notificationSummary
-	err := db.QueryRowContext(ctx, `SELECT works,reviews,latest,unread,judged,
- (SELECT JSON_ARRAYAGG(JSON_OBJECT('station_id',a.station_id,'group_id',a.group_id,'model',a.model,'reasons',d.reasons))
- FROM auto_pelican_targets a LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.run_id IS NULL) AS demands
- FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged, &demands)
+	err := db.QueryRowContext(ctx, `SELECT works,reviews,latest,unread,judged
+ FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged)
 	if err != nil {
 		return nil, err
 	}
-	var pending []pelicanDemand
-	if demands != nil {
-		if err = json.Unmarshal(demands, &pending); err != nil {
-			return nil, err
-		}
-	}
-	return map[string]any{"config": config, "works": works, "reviews": reviews, "pelican_demands": pending, "revision": revision, "notifications": notifications}, nil
+	return map[string]any{"config": config, "works": works, "reviews": reviews, "revision": revision, "notifications": notifications}, nil
 }

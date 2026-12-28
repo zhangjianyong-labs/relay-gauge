@@ -219,8 +219,8 @@
           <p class="field-note" id="fp-expense"></p>
           <p class="field-note" id="fp-routing"></p>
           <details class="field-note">
-            <summary>额度与判定规则</summary>
-            <p>每日额度按上海时间重置，手动检测不占自动额度。估算不是账单或金额上限。</p>
+            <summary>费用与判定规则</summary>
+            <p>今日轮数按北京时间统计，自动检测无每日轮数上限。估算不是账单或金额上限。</p>
             <p id="fp-thresholds"></p>
           </details>
         </section>
@@ -689,10 +689,10 @@
         <fieldset id="fp-editor" hidden>
           <label class="auto-pelican-toggle"><input type="checkbox" id="fp-enabled">开启自动指纹检测</label>
           <details id="fp-advanced">
-            <summary>触发、额度与判定规则</summary>
+            <summary>触发、费用与判定规则</summary>
             <div class="fp-stack fp-settings-body">
               <label>业务范围<select id="fp-clients"><option value="codex">仅 Codex CLI</option><option value="all">全部符合条件的中转业务</option></select></label>
-              <p class="field-note">只检测已收录、校准有效的路由组合。首次使用或过期后再用时触发，按成功次数触发受冷却限制。复核与恢复无流量也可运行。</p>
+              <p class="field-note">只检测已收录、校准有效的路由组合。首次使用或过期后再用时触发，按成功次数触发受冷却限制。各节点独立累计，重启后次数清零。疑似异常可在无流量时复核。</p>
               <div id="fp-fields" class="fp-stack"></div>
               <p class="field-note">三题完整才判定。按首位候选未舍入的库内概率比较阈值。低于阈值或技术失败不改变连续计数。证据窗口从首条有效证据起算。</p>
             </div>
@@ -735,12 +735,11 @@
                 <small class="field-note" id="auto-pelican-validity-note">有效期 5–1440 分钟，冷却 1 分钟至有效期，从最近生成成功时起算。Codex CLI 首次使用或过期后再用即检测。冷却内达标，冷却后下次使用再测。</small>
                 <div id="auto-pelican-review-fields">
                   <div class="settings-timeout-fields">
-                    <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
                     <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
                     <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
                   </div>
                   <small class="field-note">不过关后可自动复测，最多 3 个任务，含各自重试。生成后等你评审，重开不补额度。</small>
-                  <small class="field-note">降频：连过 3–5 次阈值翻倍，6 次起为 4 倍，不过关重置。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>
+                  <small class="field-note">各节点独立累计，重启后次数清零。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>
                 </div>
                 <small class="field-note">关闭后停止累计、排队和重试，当前尝试可完成。重开保留进度。</small>
               </div>
