@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner_evidence as evidence
 import runner_node
 import check_db_traffic
-from check_mysql_faults import verify_ci_self_tests
+from check_mysql_faults import require_ci_cases
 from test_manifest import CI_ROLES, ci_plan, race_scope, traffic_scope
 from runner_evidence import require
 
@@ -98,8 +98,8 @@ def expected_artifacts(ctx, needs):
 
 
 def verify_shard(ctx, role, report):
-    expected = dict(**ctx, **ci_plan(role))
     try:
+        expected = dict(**ctx, **ci_plan(role, executor=report["ci"]))
         evidence.verify(report, None, ci=expected)
     except evidence.Rejected as error:
         raise evidence.Rejected(f"{role}: {error}") from None
@@ -127,7 +127,7 @@ def verify_round(ctx, needs, root):
     source = actual["delivery"]
     cases = sorted(source["orchestrator_passed"])
     if "traffic" in actual:
-        verify_ci_self_tests(source, cases, check_db_traffic.required_tests(actual["traffic"]["traffic"]))
+        require_ci_cases(cases, check_db_traffic.required_ci_tests(actual["traffic"]["traffic"]))
     lines = []
     for role, report in actual.items():
         lines.append(f"{role} 实跑（制品 {artifacts[role]}，报告 {report['run_id']}）："
@@ -166,6 +166,9 @@ def main():
         require(job != "mysql" or os.environ.get("CI_MATRIX_SUITE") == action, "矩阵行不符")
         report = json.loads(Path(args[0]).read_bytes(), object_pairs_hook=evidence.unique_fields)
         verify_shard(context(job), action, report)
+        if action in ("quick", "full"):
+            import ci_go
+            ci_go.verify_local_build(report["ci"], os.environ)
         if action == "traffic":
             print("\n".join(check_db_traffic.markdown(report["traffic"])))
         print(f"{action} 实跑已核验，引用待同轮汇总")

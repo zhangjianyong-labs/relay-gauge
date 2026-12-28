@@ -90,8 +90,15 @@ IMPORT = re.compile(r"""const (?:test|\{\s*test\s*\})\s*=\s*require\((["'])node:
 DECLARATION = re.compile(r"""( *)(await t\.)?test\(\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*,\s*(.+)""")
 BLOCK = re.compile(r"(?:async\s*)?(\(\)|\(t\)|t)\s*=>\s*\{")
 # 除字符串、注释和正则匹配外，不允许别名、动态注册、跳过或同行追加注册。
-STRINGS = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*)""")
-REGISTRATION = re.compile(r"(?<![.\w$])test\b(?!-)|\bt\s*(?:\?\.)?(?:\.\s*test\b|\[)|\.test\s*\(\s*[^()]*,")
+# 只豁免正则字面量上的 .test；变量的方法调用不能按参数形状推断为正则。
+TOKENS = re.compile(
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//.*|/(?:\\.|[^/\\])+/[dgimsuvy]*\.test\b)"""
+    r"""|(?P<registration>(?<![\w$])test\b(?!-)|\bt\s*(?:\?\.)?\[|[\w$)\].]\s*\[\s*["']test["']\s*\])"""
+)
+
+
+def has_registration(line):
+    return any(token["registration"] for token in TOKENS.finditer(line))
 
 
 def declarations(file, source):
@@ -107,14 +114,14 @@ def declarations(file, source):
             continue
         match = DECLARATION.fullmatch(line)
         if not match:
-            if "node:test" in line or REGISTRATION.search(STRINGS.sub("", line)):
+            if "node:test" in line or has_registration(line):
                 raise RuntimeError(f"{location} 无法枚举注册声明，请使用显式名称")
             continue
         name, body = match[3] or match[4], match[5]
         block = BLOCK.fullmatch(body)
         if (match[1] != "  " * len(stack) or bool(match[2]) != bool(stack)
                 or stack and not stack[-1][1] or name.strip() != name
-                or not block and (not body.endswith(");") or REGISTRATION.search(STRINGS.sub("", body)))):
+                or not block and (not body.endswith(");") or has_registration(body))):
             raise RuntimeError(f"{location} 无法确定 Node 名称、回调或父项")
         path = tuple(entry[0] for entry in stack) + (name,)
         if path in paths:

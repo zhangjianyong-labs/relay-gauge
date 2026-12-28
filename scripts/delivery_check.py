@@ -427,10 +427,20 @@ def exact_run(runs_url, merge, api=read_api):
     return runs[0] if runs else None
 
 
-def check_ci(repository, branch, merge, merged_at, result, *, tip=None, strict=False, include_candidates=True):
+def checked_group_tip(merge, tips, previous=None):
+    """图查询分页可能跨越分支推进；每个新顶端都须包含原合并提交。"""
+    if not tips or not all(sha(tip) for tip in tips):
+        raise VerificationError("批量目标分支提交异常")
+    for tip in tips:
+        if tip != previous and tip != merge and not contains_merge(merge, tip, strict=True):
+            raise VerificationError("无法证明目标分支包含合并提交")
+        previous = tip
+    return tips[-1]
+
+
+def check_ci(repository, branch, merge, merged_at, result, *, tips=None, strict=False, include_candidates=True):
     print(f"已合并：{merge}")
-    if tip is None:
-        tip = branch_tip(branch)
+    tip = branch_tip(branch) if tips is None else checked_group_tip(merge, tips)
     runs_url = workflow(branch)
     run = exact_run(runs_url, merge)
     if run is not None:
@@ -449,7 +459,8 @@ def check_ci(repository, branch, merge, merged_at, result, *, tip=None, strict=F
             require_success(name, job, result)
     if not isinstance(merged_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", merged_at):
         raise VerificationError("缺少有效合并时间")
-    relations = {tip: tip == merge or contains_merge(merge, tip, strict=strict)}
+    relations = (dict.fromkeys(tips, True) if tips is not None else
+                 {tip: tip == merge or contains_merge(merge, tip, strict=strict)})
     if not relations[tip]:
         result.blockers.append("无法证明目标分支包含合并提交")
     if not include_candidates:

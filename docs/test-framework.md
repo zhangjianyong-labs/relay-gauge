@@ -280,7 +280,7 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 ### 跳过项契约
 
-现有 Go 测试通过环境变量决定是否跳过，框架对少数可选测试维护带类别的清单。性能基准、外部服务、真实 CLI 和历史版本等跳过项分开报告。数据库集成用例不得因缺配置而算作成功。[真实 CLI](codex-cli.md#开发复验)通过 `RELAYGAUGE_TEST_CODEX` 指定本机程序运行 `full`；[在线价格](test-environment.md#外部访问边界)只能单独运行指定的 Go 用例。
+现有 Go 测试通过环境变量决定是否跳过，框架对少数可选测试维护带类别的清单。性能基准、外部服务、真实 CLI 和历史版本等跳过项分开报告。数据库集成用例不得因缺配置而算作成功。自测按各类代表用例的启用条件独立核对清单和跳过报告中的类别、原因与状态。仅比较清单与其派生集合会漏掉合法类别间的错分，例如把在线价格归为历史版本。[真实 CLI](codex-cli.md#开发复验)通过 `RELAYGAUGE_TEST_CODEX` 指定本机程序运行 `full`；[在线价格](test-environment.md#外部访问边界)只能单独运行指定的 Go 用例。
 
 ### 持续集成
 
@@ -305,13 +305,13 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 同轮仅 `Quick checks` 实跑 Node 单元测试。`MySQL / full` 仍预检 Node，但只在 `ci.pending.node_tests` 记录来源 `quick` 及按文件列出的完整路径，不记 Node 实跑阶段或结果。各端用 Python 和 Git 独立读取当前提交，汇总逐项核对引用和 Quick 实跑。缺文件、漏子项、同数错项、重复路径、跳过、TODO、取消或未完成均阻断，不能由模拟部署或浏览器验收抵扣。
 
-**Node 注册约定**：在 `web/`、`browser-extension/` 顶层的 `*.test.cjs` 中用 `const { test } = require("node:test");` 或默认导入。顶层 `test("名称", …);` 从行首开始，名称用无转义的单引号或双引号字面量。块式箭头回调的开头和注册同行，独立一行以同缩进的 `});` 收尾；子项用父回调参数 `t`，每层缩进两格，写成 `await t.test("名称", …);`。数据驱动场景逐行显式注册、复用测试体，例如 `await t.test("changed account", check(data));`。不使用别名、动态拼名或循环注册。无法枚举时按报错的文件和行号修正，不单独维护用例清单。
+**Node 注册约定**：在 `web/`、`browser-extension/` 顶层的 `*.test.cjs` 中用 `const { test } = require("node:test");` 或默认导入。顶层 `test("名称", …);` 从行首开始，名称用无转义的单引号或双引号字面量。块式箭头回调的开头和注册同行，独立一行以同缩进的 `});` 收尾；子项用父回调参数 `t`，每层缩进两格，写成 `await t.test("名称", …);`。数据驱动场景逐行显式注册、复用测试体，例如 `await t.test("changed account", check(data));`。不使用别名、动态拼名或循环注册。辅助函数里的 `ctx.test(…)` 即使数据为空也会被拒绝。正则字面量可用 `.test()`，正则变量请用 `.exec()` 判断匹配，避免与测试注册混淆。无法枚举时按报错的文件和行号修正，不单独维护用例清单。
 
 **普通 Go 归属** 仅 CI 的 Quick 与 MySQL / full 采用 [Go 等价清单](../scripts/ci_go.py)。Quick 仍跑原范围，两边都用 `-count=1`。仅在以下两项完整顶层用例仍符合审查条件时，MySQL / full 对 `relaygauge/internal/gptmodel` 单独下发锚定全名的 `-skip`，在 `ci.pending.go_cases` 逐项引用 Quick。其他包不加此过滤器。
 
 - `TestIsText` 对固定正反例逐一核对分类，可发现误收与漏收。`TestFilterTextPreservesInput` 核对固定列表筛选结果和输入副本，可发现改名、乱序、筛选错误与原地修改。两项均无子测试、外部夹具、并发或条件分支，只用标准库，不读数据库、时钟或环境。Quick/Full 的并行度 8/4、计时开关和 MySQL 会话差异不改变其路径和断言。`TestSelect`、`TestPreferAstra` 等仍由双方执行。
-- 用 Git 树绑定整个包（含测试入口和夹具），另绑定 `go.mod`、`go.sum`、Go 1.25.7、平台、构建参数与运行方式。变更后须人工复审；计划形成前不能证明仍等价则 Full 实跑，不按运行结果临时转交。计划形成后，工具链不符、缓存命中、父子路径开始或终态不全、重复、跳过、失败、额外子项和来源冲突均阻断。Quick 的条件跳过不能代替 Full 的数据库、迁移、故障或专项验证。
-- 各自和汇总均从干净签出用同版 Go 离线 `go list -find -trimpath` 枚举原范围编译包，逐包对照 `go_packages`，不从测试名反推。无测试文件的包也必须有编译后的 `skip` 记录；有测试文件的包即使全部转交仍须编译并得到 `pass`。汇总核对 `go_commands` 和 Quick 的完整实跑子树，列出来源与等价理由。
+- 用 Git 树绑定整个包（含测试入口和夹具），另绑定 `go.mod`、`go.sum`、Go 1.25.7、平台、构建参数与运行方式。变更后须人工复审。Quick 与 Full 独立制定计划，互不等待。源码仍符合清单但执行机无法确认构建条件时，该机记录 `ci.go_review.build = null` 并完整实跑。汇总按当前提交复算范围，分别核对执行机的构建声明和命令，接受完整通过的保守回退。Full 已转交而 Quick 未证明等价时，汇总阻断放行。计划形成后，工具链不符、缓存命中、父子路径开始或终态不全、重复、跳过、失败、额外子项和来源冲突均阻断。Quick 的条件跳过不能代替 Full 的数据库、迁移、故障或专项验证。
+- 各自和汇总均从干净签出用同版 Go 离线 `go list -find -trimpath` 枚举原范围编译包，逐包对照 `go_packages`，不从测试名反推。无测试文件的包也必须有编译后的 `skip` 记录；有测试文件的包即使全部转交仍须编译并得到 `pass`。汇总核对 `go_commands`、Quick 及回退时 Full 的完整实跑子树，列出来源与等价理由。
 
 `MySQL / full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`MySQL / full` 完成常规回归后用 `python3 -I -B scripts/ci_evidence.py full <报告文件>` 复核真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 
@@ -325,9 +325,11 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 [批量交付](issue-check.md#批量交付)与只读联合检查由 `scripts/test_delivery_check.py` 覆盖；`scripts/test_delivery_transport.py` 模拟分页、网络重试和写后回读。`scripts/test_delivery_batch.py` 覆盖十单请求预算、证据变化和中断恢复。所有专项都只使用模拟上游。
 
-**#468 十单验证** 运行 `python3 -I -B scripts/run_python_suite.py scripts/test_delivery_batch.py`，查看 `test_ten_issues_request_budget` 的输出。隔离 Git 仓库内的模拟 `gh` 实测从生成计划到最终复核共 100 次逻辑请求，无重试。初始化 8 次（0.387 秒）、预览 6 次（0.344 秒）、执行 86 次（3.114 秒），执行包含 30 次回读和 8 次最终复核；执行阶段 33 次 GraphQL 共请求 396 个业务对象。墙钟合计 3.845 秒，含命令启动和夹具准备。原实现仅初始化和预览已用 98 次。模拟结果低于 1–3 分钟的对照目标，不能用于推算真实网络耗时。
+**#468 十单验证** 运行 `python3 -I -B scripts/run_python_suite.py scripts/test_delivery_batch.py`，查看两项 `test_ten_issues_request_budget*` 的输出。批量交付复用 GraphQL 各页的分支顶端后，本地能读取工作流时初始化、预览和执行分别用 7、5、84 次逻辑请求，共 96 次。缺少本地对象、按提交查询 Contents 时分别用 8、6、86 次，共 100 次。两种情况均含 30 次写后回读，最终复核分别用 7 和 8 次。
 
-编排器自测不允许跳过。运行自测时按选中清单核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
+原 #468 隔离 Git 仓库内的模拟 `gh` 实测从生成计划到最终复核共 100 次逻辑请求，无重试。初始化 8 次（0.387 秒）、预览 6 次（0.344 秒）、执行 86 次（3.114 秒），执行包含 30 次回读和 8 次最终复核；执行阶段 33 次 GraphQL 共请求 396 个业务对象。墙钟合计 3.845 秒，含命令启动和夹具准备。原实现仅初始化和预览已用 98 次。模拟结果低于 1–3 分钟的对照目标，不能用于推算真实网络耗时。
+
+编排器自测不允许跳过。运行自测时按选中清单核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。CI 按模块、类和方法全名核对 `scripts/check_mysql_faults.py` 的 `REQUIRED_CI_SELF_TESTS`，流量专项另按协议核对 `scripts/check_db_traffic.py` 的关键项。其他类的同名方法不能替代缺项。本机和历史报告继续按短名核对 `REQUIRED_SELF_TESTS`。重命名时同步维护关键清单和对应行为覆盖。
 
 `browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
@@ -340,6 +342,8 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 - [确定同一轮 CI 中哪些验证结果可以跨任务使用](https://github.com/zhangjianyong66/relay-gauge/issues/505#issuecomment-8144991873)规定，Security 扫描并判定范围后，各入口继续并行。仅 Python delivery 完整执行一次编排器自测，按全名记录 `orchestrator_started` 和 `orchestrator_passed`。其他任务独立验证自身环境和执行结果，未核实的引用标为待核验。
 - [确定 Quick 与 Full 必须分别提供哪些测试反馈](https://github.com/zhangjianyong66/relay-gauge/issues/504#issuecomment-8144509720)规定，Quick 执行全部 Node、原范围普通 Go 和模拟部署。MySQL / full 可引用 Node 和已证明等价的普通 Go 通过结果，独立执行其余回归。环境有差异或无法证明等价的用例保留原覆盖。
 - 放行前，`Full suite with isolated MySQL` 汇总检查纳入 Quick 结果，按当前提交的应测清单逐项核验 Python delivery、Quick 的实际结果和各入口的引用。仅认可同仓库、同工作流、同提交、同一运行、同一轮次的有效证据。缺项、失败、冲突或无法核实均不得放行。四项必需检查和本机独立入口的覆盖不变。
+
+本轮只移除[跳过项契约](#跳过项契约)中无法发现错分的同源比较及无其他使用方的派生常量，保留整条自测。操作前后核对同一卡片可发现误替换，不同状态和故障路径的相似断言各自覆盖不同前置条件，竞态检测还能发现普通回归无法报告的数据竞争。这些检查均保留，未合并或删除整条用例。
 
 全量回归约 3 分钟来自[早期并行度验收](#2026-12-24-issue-282-并行度优化验收)，[模型指纹验收](model-fingerprint-acceptance.md#最终基线回归结果限时校验专项前)的一轮 `full` 约 12 分钟。不同工作区和条件下的历史耗时不能直接用来计算改造收益。可用报告中的每用例耗时及数据库准备、清理计时识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
 

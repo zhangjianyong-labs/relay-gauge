@@ -70,7 +70,7 @@
 ./scripts/test.sh verify-report --report "$OUT/affected.json" --commit "$TARGET" --mode affected --base "$BASE"
 ```
 
-CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](test-framework.md#持续集成)。CI 对普通 Go 逐包核对编译结果，MySQL / full 引用同轮 Quick 的逐项 Node 结果和已审查等价的普通 Go 通过结果。本机独立运行无需指定角色，不转交用例，仍按原范围执行自测；本机 `quick` 和 `full` 各自执行全部 Node 单元测试，开发态 `quick` 仍允许 Go 结果缓存。分片不能用于 `verify-report`、`--historical` 或 `--reuse-report`。
+CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](test-framework.md#持续集成)。CI 对普通 Go 逐包核对编译结果，MySQL / full 引用同轮 Quick 的逐项 Node 结果和已审查等价的普通 Go 通过结果。Full 在计划阶段无法证明等价时完整实跑。若已转交而 Quick 未能证明构建条件，汇总拒绝放行。本机独立运行无需指定角色，不转交用例，仍按原范围执行自测；本机 `quick` 和 `full` 各自执行全部 Node 单元测试，开发态 `quick` 仍允许 Go 结果缓存。分片不能用于 `verify-report`、`--historical` 或 `--reuse-report`。
 
 本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。需要数据库凭证时加 `--require-mysql`。局部 MySQL 专项不含全仓故障注入。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。PR 合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查；[直接推送 reg](issue-check.md#直接推送-reg) 由钩子检查实际提交范围，无需基线 CI 报告。
 

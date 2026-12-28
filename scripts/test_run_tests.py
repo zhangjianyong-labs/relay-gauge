@@ -31,6 +31,15 @@ import test_mysql_lifecycle as faults
 from test_mysql_repeat import RepeatScenarios, synthetic_storage
 
 
+# 预期来自各用例的启用条件，不能由 OPTIONAL_TESTS 或报告反推。
+SKIP_EXAMPLES = {
+    "TestFetchOfficialPricesLive": "external_service",
+    "TestAstraCLI": "external_cli",
+    "TestStreamingUpgradeAndRollbackMySQL": "historical_binary",
+    "TestGroupRankingsScaleMySQL": "benchmark",
+}
+
+
 class TrafficTests(unittest.TestCase):
     def test_formal_freeze_rejects_dirty_inputs_but_smoke_marks_them(self):
         with patch('subprocess.check_output', side_effect=['1' * 40, ' M internal/example.go']):
@@ -158,7 +167,7 @@ class TrafficTests(unittest.TestCase):
         report = self.sample_report(False, no_billing='B')
         traffic = report['traffic']
         check_db_traffic.verify_report(report)
-        for contracts in (None, dict(A='p0'), dict(A='no-billing', B='p0'), dict(A='p0', B='unknown')):
+        for contracts in (None, [], dict(A='p0'), dict(A='no-billing', B='p0'), dict(A='p0', B='unknown')):
             with self.subTest(contracts=contracts), patch.dict(traffic, contracts=contracts), self.assertRaises(ValueError):
                 check_db_traffic.verify_report(report)
         for key in ('builds', 'fixtures', 'commits'):
@@ -197,6 +206,22 @@ class TrafficTests(unittest.TestCase):
         traffic['contracts'] = dict.fromkeys('AB', 'p0')
         with self.assertRaises(ValueError):
             check_db_traffic.verify_report(report)
+
+    def test_ci_traffic_requires_the_declaring_class_for_each_protocol(self):
+        from check_mysql_faults import require_ci_cases
+        names = set(test_manifest.self_test_cases())
+        for protocol, case in (
+                (2, "test_run_tests.TrafficTests.test_report_requires_consistent_stages_and_self_tests"),
+                (3, "test_run_tests.TrafficTests.test_report_binds_billing_contract_to_each_build"),
+                (4, "test_run_tests.TrafficTests.test_traffic_modes_are_exclusive_at_collection_and_verification"),
+                (4, "test_db_traffic_views.TrafficViewTests.test_page_window_must_use_the_shared_fixture")):
+            with self.subTest(protocol=protocol, case=case):
+                traffic = dict(parameters=dict(protocol=protocol), contracts=dict(A="workbench", B="workbench"))
+                required = check_db_traffic.required_ci_tests(traffic)
+                alias = "test_run_tests.OtherTests." + case.rsplit(".", 1)[1]
+                require_ci_cases(names | {alias}, required)
+                with self.assertRaisesRegex(RuntimeError, case):
+                    require_ci_cases((names - {case}) | {alias}, required)
 
     def test_report_requires_consistent_stages_and_self_tests(self):
         report = self.sample_report()
@@ -1362,6 +1387,21 @@ runpy.run_path(sys.argv[0], init_globals=dict(First=First, Second=Second), run_n
         plan = test_manifest.ci_plan("accept")
         self.assertTrue(set(expected) <= set(plan["pending"]["orchestrator_tests"]["cases"]))
 
+    def test_ci_required_method_belongs_to_its_module_and_class(self):
+        from check_mysql_faults import verify_ci_self_tests
+        required = "test_run_tests.MySQLLifecycleTests.test_error_flood_does_not_create_disk_log"
+        names = test_manifest.self_test_cases()
+        for other in ("test_run_tests.OtherTests", "other.MySQLLifecycleTests"):
+            alias = other + ".test_error_flood_does_not_create_disk_log"
+            for replaced in (False, True):
+                with self.subTest(other=other, replaced=replaced):
+                    cases = [*names, alias]
+                    if replaced:
+                        cases.remove(required)
+                    report = dict(orchestrator_started=cases, orchestrator_passed=cases)
+                    with self.assertRaisesRegex(RuntimeError, required) if replaced else nullcontext():
+                        verify_ci_self_tests(report, cases)
+
     def test_framework_rejects_unexpected_skips(self):
         script = '''
 import runpy, sys, unittest
@@ -1488,18 +1528,24 @@ class Example(unittest.TestCase):
 
     def ci_tests(self):
         self.gitleaks("8.30.1")
-        methods = REQUIRED_SELF_TESTS | check_db_traffic.REQUIRED_TRAFFIC_TESTS | check_db_traffic.CONTRACT_TESTS | {
-            "test_weighted_report_binds_workbench_trajectory_only_to_new_fixture",
-            "test_workbench_trajectory_preserves_viewing_and_both_scope_guards"}
+        from check_mysql_faults import REQUIRED_CI_SELF_TESTS
+        traffic = dict(parameters=dict(protocol=3), contracts=dict(A="workbench", B="workbench"))
+        cases = sorted(REQUIRED_CI_SELF_TESTS | check_db_traffic.required_ci_tests(traffic))
         (self.repo / "scripts/test_run_tests.py").write_text("""
 import json, unittest
 class Base:
     def test_inherited(self): pass
-class First(Base, unittest.TestCase): pass
+class First(Base, unittest.TestCase):
+    def test_report_binds_billing_contract_to_each_build(self): pass
 class Second(Base, unittest.TestCase): pass
-""" + "".join(f"setattr(First, {name!r}, lambda self: None)\n" for name in sorted(methods)) + """
+""" + f"names = {cases!r}\n" + """
+for name in names:
+    module, owner, method = name.split(".")
+    if owner not in globals():
+        globals()[owner] = type(owner, (unittest.TestCase,), {"__module__": module})
+    setattr(globals()[owner], method, lambda self: None)
 if __name__ == "__main__":
-    names = ["test_run_tests.First." + name for name in unittest.TestLoader().getTestCaseNames(First)]
+    names.extend("test_run_tests.First." + name for name in unittest.TestLoader().getTestCaseNames(First))
     names.append("test_run_tests.Second.test_inherited")
     print(json.dumps(dict(started=names, passed=names)))
 """)
@@ -1683,6 +1729,16 @@ elif __name__ == "__main__":"""))
             run(window["arm"], test_manifest.TRAFFIC_WINDOW)["window"] = db_traffic.evidence(window, 1)
         traffic["verdict"] = db_traffic.evaluate(traffic)
 
+    def write_artifacts(self, reports, artifacts):
+        root = self.tools / "evidence"
+        for role, index in artifacts.items():
+            folder = root / str(index)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        return root
+
+    QUICK_ARTIFACTS = dict(delivery=11, quick=12, accept=13, full=14)
+
     def test_ci_exempt_round_needs_fresh_evidence_after_rerun(self):
         needs, reports = self.ci_reports(exempt=True)
         root = self.tools / "evidence"
@@ -1695,11 +1751,9 @@ elif __name__ == "__main__":"""))
                         if key.endswith("stamp"):
                             needs[job]["outputs"][key] = value.replace(":81:2:", ":81:3:")
                 self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
-            for index, role in enumerate(("delivery", "quick", "accept", "full"), 11):
+            for role in self.QUICK_ARTIFACTS:
                 reports[role]["ci"]["attempt"] = attempt
-                folder = root / str(index)
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+            self.write_artifacts(reports, self.QUICK_ARTIFACTS)
             result = self.ci_gate("round", root, needs=needs)
             self.assertEqual(result.returncode, 0, result.stdout)
             for role in ("race", "traffic"):
@@ -1707,11 +1761,7 @@ elif __name__ == "__main__":"""))
             self.assertIn(needs["security"]["outputs"]["base"], result.stdout)
 
     def ci_quick_round(self, needs, reports):
-        root = self.tools / "evidence"
-        for index, role in enumerate(("delivery", "quick", "accept", "full"), 11):
-            folder = root / str(index)
-            folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
         return self.ci_gate("round", root, needs=needs)
 
     def test_ci_round_full_needs_direct_quick_node_results(self):
@@ -1754,12 +1804,10 @@ elif __name__ == "__main__":"""))
 
     def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
         needs, reports = self.ci_reports()
-        root = self.tools / "artifacts"
+        artifacts = dict(self.QUICK_ARTIFACTS, race=15, traffic=16)
+
         def verify(ok, reason=""):
-            for index, role in enumerate(("delivery", "quick", "accept", "full", "race", "traffic"), 11):
-                folder = root / str(index)
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+            root = self.write_artifacts(reports, artifacts)
             result = self.ci_gate("round", root, needs=needs)
             self.assertEqual(result.returncode == 0, ok, result.stdout)
             self.assertIn(reason, result.stdout)
@@ -1781,7 +1829,9 @@ elif __name__ == "__main__":"""))
         with patch.dict(reports["quick"]["ci"]["pending"]["orchestrator_tests"], source="full"):
             verify(False, "quick")
         ref = reports["accept"]["ci"]["pending"]["orchestrator_tests"]
-        with patch.dict(ref, cases=ref["cases"][:-1] + ref["cases"][:1]):
+        wrong = ref["cases"].copy()
+        wrong[wrong.index("test_run_tests.Second.test_inherited")] = "test_run_tests.First.test_inherited"
+        with patch.dict(ref, cases=wrong):
             verify(False, "Second.test_inherited")
         for role, change in (("delivery", dict(orchestrator_count=0)), ("full", dict(race_started=["extra"])),
                              ("full", dict(mysql_fault_evidence=[])), ("accept", dict(accept="fail")),
@@ -1896,7 +1946,9 @@ ok 1 - first
         file = self.repo / "web/fixture.test.cjs"
         known = file.read_text()
         for extra in ('test(name, check);', 'test("first", check);', 'await t.test("orphan", check);',
-                      't["test"](name, check);', 'const alias = test;', 'test.skip("skip", check);', r'test("a\\nb", check);',
+                      't["test"](name, check);', 'ctx["test"](String(row), check);',
+                      'ctx?.test(String(row), check);', 'value/g.test(String(row), check);',
+                      'const alias = test;', 'test.skip("skip", check);', r'test("a\\nb", check);',
                       'test("parent", async context => {\n  await context.test(name, check);\n});'):
             with self.subTest(extra=extra):
                 file.write_text(known + extra)
@@ -1904,6 +1956,25 @@ ok 1 - first
                 result, _ = self.reported("quick", "--ci-role", "quick")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("web/fixture.test.cjs:4", result.stdout)
+
+    def test_ci_node_empty_rows_cannot_hide_context_registration(self):
+        result, _ = self.node_quick("""const rows = [];
+async function register(ctx) {
+  for (const row of rows) await ctx.test(String(row), () => {});
+}
+test("parent", register);
+""", """echo 'TAP version 13
+# Subtest: parent
+ok 1 - parent
+1..1
+# tests 1
+# pass 1
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0'""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("web/fixture.test.cjs:4", result.stdout)
 
     def test_ci_node_rejects_incomplete_or_inconsistent_tap(self):
         self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
@@ -2036,6 +2107,57 @@ test('parent', async t => {
             reject("cmd/example")
         with patch.dict(full["ci"]["pending"]["go_cases"], source="race"):
             reject("full")
+
+    def test_ci_go_round_uses_executor_build_and_requires_complete_fallback(self):
+        needs, reports = self.ci_reports(exempt=True, go=True)
+        tool = self.tools / "go"
+        original = tool.read_text()
+        tool.write_text(original.replace('CGO_ENABLED="1"', 'CGO_ENABLED="0"'))
+
+        def verify(ok, reason):
+            result = self.ci_quick_round(needs, reports)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            self.assertIn(reason, result.stdout)
+
+        # 汇总机不能用自身的构建条件否定两端已证明的计划。
+        verify(True, "full → quick：relaygauge/internal/gptmodel/TestIsText/alias")
+        self.ci_environment("quick", reports["quick"]["commit"])
+        # 在执行机上核验本地分片时，仍须复核其声称的等价条件。
+        path = self.tools / "report.json"
+        path.write_text(json.dumps(reports["quick"]))
+        result = self.ci_gate("quick", path)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("构建条件", result.stdout)
+        result, unknown = self.reported("quick", "--ci-role", "quick")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.ci_environment("full", unknown["commit"])
+        with patch.dict(reports, quick=unknown):
+            verify(False, "必须直接引用 quick")
+        with patch.dict(reports["quick"]["ci"]["go_review"]["build"], CGO_ENABLED="0"):
+            verify(False, "实跑计划")
+
+        full = reports["full"]
+        transfer = deepcopy(full["go_commands"])
+        self.ci_go_full(full)
+        tool.write_text(original)
+        self.assertNotIn("go_cases", full["ci"]["pending"])
+        verify(True, "full 实跑")
+        with patch.dict(reports, quick=unknown):
+            verify(True, "full 实跑")
+        parent = "relaygauge/internal/gptmodel/TestIsText"
+        child = parent + "/alias"
+        for name in (parent, child):
+            with patch.dict(full["tests"]):
+                del full["tests"][name]
+                verify(False, parent)
+        with patch.dict(full, go_commands=transfer):
+            verify(False, "参数")
+        with patch.dict(full, go_subtests_started=[]):
+            verify(False, parent)
+        with patch.dict(full["tests"][child], status="skip"):
+            verify(False, child)
+        with patch.dict(full, go_cached=["relaygauge/internal/gptmodel"]):
+            verify(False, "缓存")
 
     def test_ci_go_review_drift_restores_full_subtree(self):
         self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="run", Test="TestIsText"),
@@ -3058,13 +3180,20 @@ printf"""))
 
     def test_quick_rejects_unexpected_skips_and_impossible_passes(self):
         parser, live = "TestParseOfficialPrices", "TestFetchOfficialPricesLive"
-        self.go_fixture([dict(Action="run", Test=parser), dict(Action="pass", Test=parser),
-                         dict(Action="run", Test=live), dict(Action="skip", Test=live), dict(Action="pass")])
+        events = [dict(Action=action, Test=name) for name in SKIP_EXAMPLES for action in ("run", "skip")]
+        self.go_fixture([dict(Action="run", Test=parser), dict(Action="pass", Test=parser), *events, dict(Action="pass")])
         self.commit()
         result, report = self.reported("quick", "--formal")
         self.assertEqual(result.returncode, 0)
         self.verify(report, "HEAD")
         tests = report["tests"]
+        for name, category in SKIP_EXAMPLES.items():
+            item = tests[run_tests.evidence.GO_PREFIX + name]
+            with self.subTest(name=name):
+                self.assertEqual((item["status"], item["skip_category"], item["reason"]), ("skip", category, category))
+        with patch.dict(tests[run_tests.evidence.GO_PREFIX + live],
+                        reason="historical_binary", skip_category="historical_binary"):
+            self.verify(report, "HEAD", code=1)
         tests[run_tests.evidence.GO_PREFIX + live] = dict(status="pass", seconds=0)
         self.verify(report, "HEAD", code=1)
         tests[run_tests.evidence.GO_PREFIX + parser] = dict(status="skip", seconds=0, reason="quick_mysql",
@@ -4380,9 +4509,11 @@ class AffectedSelectionTests(unittest.TestCase):
                          ["relaygauge/internal/relaygauge/TestUnexpectedSkip"])
 
     def test_optional_skips_have_a_report_category(self):
-        expected = {"benchmark", "external_service", "external_cli", "historical_binary"}
         self.assertTrue(test_manifest.OPTIONAL_TESTS)
-        self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= expected)
+        self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= set(SKIP_EXAMPLES.values()))
+        for name, category in SKIP_EXAMPLES.items():
+            with self.subTest(name=name):
+                self.assertEqual(test_manifest.OPTIONAL_TESTS.get(name), category)
 
     def test_framework_paths_select_only_targeted_self_tests(self):
         for path in test_manifest.FULL_RUNNER_PATHS:

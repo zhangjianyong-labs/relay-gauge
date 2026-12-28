@@ -688,8 +688,7 @@ def run_go(args, env, selection, report):
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
     if "ci" in report and args.mode in ("quick", "full"):
         import ci_go
-        if "go_review" in report["ci"] and not ci_go.reviewed_build(env):
-            raise RuntimeError("普通 Go 构建条件在计划确定后发生变化")
+        ci_go.verify_local_build(report["ci"], env)
         commands = ci_go.commands(report["ci"])
         execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
         return

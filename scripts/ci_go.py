@@ -56,14 +56,18 @@ def reviewed_build(env):
         return False
 
 
-def assign(plan):
+def verify_local_build(ci, env):
+    if ci.get("go_review", {}).get("build") is not None and not reviewed_build(env):
+        raise RuntimeError("普通 Go 构建条件在计划确定后发生变化")
+
+
+def assign(plan, executor=None):
     packages = plan["go_packages"] = compile_scope(go_packages(plan["mode"], None))
     if packages.get(PACKAGE) != "pass":
         return
     objects = git("ls-tree", "HEAD", "--", *REVIEW_INPUTS)
     inputs = {path: header.split()[-1] for header, path in (line.split("\t", 1) for line in objects.splitlines())}
-    if (inputs != REVIEW_INPUTS or git("ls-files", "--others", "--", "internal/gptmodel")
-            or not reviewed_build(os.environ)):
+    if inputs != REVIEW_INPUTS or git("ls-files", "--others", "--", "internal/gptmodel"):
         return
     # 两项均不并发、不读时钟、环境或数据库，不受并行度、Full 计时和 MySQL 会话影响。
     for role, parallel in (("quick", 8), ("full", 4)):
@@ -71,8 +75,11 @@ def assign(plan):
                 or go_command(role, parallel, fresh=True) != [
                     "go", "test", "-json", "-trimpath", "-timeout=40m", f"-parallel={parallel}", "-count=1"]):
             return
-    plan["go_review"] = dict(inputs=inputs, build=BUILD)
-    if plan["role"] == "full":
+    # 汇总只接受两种预定计划：执行机满足固定构建条件，或不转交、完整实跑。
+    # 构建值和引用清单均由当前提交给出，整份计划随后逐字段比对。
+    eligible = reviewed_build(os.environ) if executor is None else executor["go_review"]["build"] is not None
+    plan["go_review"] = dict(inputs=inputs, build=BUILD if eligible else None)
+    if eligible and plan["role"] == "full":
         plan["pending"]["go_cases"] = dict(source="quick", cases=CASES)
 
 
@@ -93,19 +100,20 @@ def verify_execution(report, ci, expected):
     for package, status in ci["go_packages"].items():
         require(report["go_packages"].get(package) == status, f"Go 编译包缺失或结果不符：{package}")
     require(report["go_packages"] == ci["go_packages"], "Go 编译范围包含额外包")
+    ref = ci["pending"].get("go_cases")
     if "go_review" in ci:
-        require("go" + report["preflight"]["go"]["version"] == BUILD["GOVERSION"], "Go 等价依据与工具链不符")
+        if ci["go_review"]["build"] is not None:
+            require("go" + report["preflight"]["go"]["version"] == BUILD["GOVERSION"], "Go 等价依据与工具链不符")
         require(CASES.keys() <= expected, "Go 等价清单与当前提交不符")
         require(isinstance(report.get("go_subtests_started"), list), "缺少 Go 子树开始记录")
         for root, case in CASES.items():
-            verify_tree(report, root, case, ci["role"] == "quick")
-    ref = ci["pending"].get("go_cases")
+            verify_tree(report, root, case, not ref)
     return expected - ref["cases"].keys() if ref else expected
 
 
-def verify_tree(report, root, case, source):
+def verify_tree(report, root, case, executed):
     prefix = root + "/"
-    expected = {root, *(prefix + child for child in case["children"])} if source else set()
+    expected = {root, *(prefix + child for child in case["children"])} if executed else set()
     starts = [name for name in report["go_started"] if name == root]
     starts += [name for name in report["go_subtests_started"] if name.startswith(prefix)]
     require(sorted(starts) == sorted(expected), f"Go 子树开始记录缺失、重复或冲突：{root}")
@@ -116,7 +124,7 @@ def verify_tree(report, root, case, source):
 
 
 def references(role, ref, quick):
-    require(role == "full" and ref["source"] == "quick" and "go_review" in quick["ci"],
+    require(role == "full" and ref["source"] == "quick" and quick["ci"].get("go_review", {}).get("build") == BUILD,
             "普通 Go 必须直接引用 quick 的等价实跑结果")
     for root, case in ref["cases"].items():
         verify_tree(quick, root, case, True)

@@ -189,6 +189,7 @@ FRAMEWORK_CASES = {
     "ci_go": ("DeliverySelectionTests.test_ci_go_requires_every_compiled_package",
               "DeliverySelectionTests.test_ci_go_transfers_only_complete_reviewed_roots",
               "DeliverySelectionTests.test_ci_go_rejects_incomplete_or_conflicting_evidence",
+              "DeliverySelectionTests.test_ci_go_round_uses_executor_build_and_requires_complete_fallback",
               "DeliverySelectionTests.test_ci_go_review_drift_restores_full_subtree",
               "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools"),
     "ci_evidence": ("DeliverySelectionTests.test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt",
@@ -196,9 +197,11 @@ FRAMEWORK_CASES = {
                     "DeliverySelectionTests.test_ci_scope_is_frozen_and_exemption_requires_same_round_steps",
                     "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools",
                     "DeliverySelectionTests.test_ci_delivery_checks_each_start_and_pass_not_just_required_subset",
+                    "ExecutionPolicyTests.test_ci_required_method_belongs_to_its_module_and_class",
                     "ExecutionPolicyTests.test_ci_self_test_results_distinguish_imported_and_inherited_tests"),
     "runner_node": ("DeliverySelectionTests.test_ci_node_reports_complete_paths_for_shared_test_bodies",
                     "DeliverySelectionTests.test_ci_node_checks_current_names_without_running_declarations",
+                    "DeliverySelectionTests.test_ci_node_empty_rows_cannot_hide_context_registration",
                     "DeliverySelectionTests.test_ci_node_registration_must_be_unambiguous",
                     "DeliverySelectionTests.test_ci_node_rejects_incomplete_or_inconsistent_tap",
                     "DeliverySelectionTests.test_ci_node_early_exit_preserves_only_safe_diagnostics",
@@ -226,13 +229,18 @@ FRAMEWORK_CASES = {
     "run_python_suite": ("DeliverySelectionTests.test_affected_and_ci_reject_skipped_cases",
                          "DeliverySelectionTests.test_affected_and_ci_reject_clean_exit_during_suite_loading"),
     "mysql_repeat": ("DeliverySelectionTests.test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",),
-    "mysql_lifecycle": ("MySQLLifecycleTests.test_guard_interruption_reaps_server",
+    "mysql_lifecycle": ("ExecutionPolicyTests.test_ci_required_method_belongs_to_its_module_and_class",
+                        "MySQLLifecycleTests.test_guard_interruption_reaps_server",
                         "MySQLLifecycleTests.test_unconfirmed_exit_preserves_directory"),
-    "db_traffic": ("TrafficTests.test_report_requires_consistent_stages_and_self_tests",
+    "db_traffic": ("TrafficTests.test_ci_traffic_requires_the_declaring_class_for_each_protocol",
+                   "TrafficTests.test_report_binds_billing_contract_to_each_build",
+                   "TrafficTests.test_report_requires_consistent_stages_and_self_tests",
                    "TrafficViewTests.test_page_window_must_use_the_shared_fixture"),
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
-    "test_manifest": ("AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
+    "test_manifest": ("AffectedSelectionTests.test_optional_skips_have_a_report_category",
+                      "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
+                      "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
     "run_tests": ("AffectedSelectionTests.test_affected_race_covers_background_and_mysql_lock_behavior",
                   "AffectedSelectionTests.test_embedded_catalog_selects_responses_with_or_without_generator",
@@ -357,7 +365,7 @@ CI_ROLES = {
 }
 
 
-def ci_plan(role):
+def ci_plan(role, *, executor=None):
     job, mode, parallel = CI_ROLES[role]
     pending = {}
     if role != "delivery":
@@ -373,7 +381,7 @@ def ci_plan(role):
                 suite=role if job == "mysql" else None, pending=pending)
     if role in ("quick", "full"):
         import ci_go
-        ci_go.assign(plan)
+        ci_go.assign(plan, executor)
     return plan
 
 

@@ -3164,7 +3164,7 @@ async function fingerprintPage({ groups = [primary, secondary], work = [], recor
     input.dispatchEvent(new Event(input.type === "search" ? "input" : "change"));
   };
   const click = (parent, pattern) => {
-    const action = fp(parent).querySelectorAll("button").find(node => pattern.test(node.textContent));
+    const action = fp(parent).querySelectorAll("button").find(node => pattern.exec(node.textContent));
     assert.ok(action, `${pattern} in ${parent}`);
     action.click();
   };

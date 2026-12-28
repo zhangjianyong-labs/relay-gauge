@@ -682,7 +682,7 @@ def verify(report, select, *, historical=False, ci=None):
     else:
         require(report["format_version"] == FORMAT_VERSION, "版本不符，v1 报告仅支持 --historical 历史核验")
     require(report["formal"] is (ci is None) and report["preflight_only"] is False and report["mode"] in MODES,
-            "验收类型不符")
+            "验收类型不符" if ci else "不是正式验收")
     require(report["status"] == "pass" and report["evidence"]["valid"] is (ci is None)
             and report["evidence"]["reasons"] == (["pending_round"] if ci else []), "验收失败或证据无效")
     span(report, "seconds")

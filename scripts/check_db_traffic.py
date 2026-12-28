@@ -35,7 +35,6 @@ VIEW_TESTS = {
     'test_views_build_uses_candidate_source_without_rewriting_baseline',
     'test_page_window_must_use_the_shared_fixture', 'test_page_thresholds_cannot_offset_each_other',
     'test_views_never_enter_the_weighted_schedule', 'test_page_work_is_independent_of_billing_and_progress_contracts',
-    'test_traffic_modes_are_exclusive_at_collection_and_verification',
     'test_views_require_complete_timed_business_and_separate_verification',
     'test_view_report_with_node_contracts_uses_only_page_trajectories',
 }
@@ -131,13 +130,20 @@ def required_tests(traffic):
     tests = REQUIRED_TRAFFIC_TESTS
     protocol = traffic['parameters']['protocol']
     if protocol in (3, 4):
+        if not isinstance(traffic.get('contracts'), dict):
+            raise ValueError('缺少构建工作量契约')
         tests = tests | CONTRACT_TESTS
     if protocol == 4:
-        tests = tests | VIEW_TESTS
+        tests = tests | VIEW_TESTS | {'test_traffic_modes_are_exclusive_at_collection_and_verification'}
     elif protocol == 3 and 'workbench' in traffic['contracts'].values():
         tests = tests | {'test_weighted_report_binds_workbench_trajectory_only_to_new_fixture',
                          'test_workbench_trajectory_preserves_viewing_and_both_scope_guards'}
     return tests
+
+
+def required_ci_tests(traffic):
+    return {('test_db_traffic_views.TrafficViewTests.' if method in VIEW_TESTS else 'test_run_tests.TrafficTests.')
+            + method for method in required_tests(traffic)}
 
 
 def verify_replay_stages(report):
