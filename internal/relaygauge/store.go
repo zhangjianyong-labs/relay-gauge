@@ -193,6 +193,7 @@ type store struct {
 	reminderWake             chan struct{}
 	feishuWake               chan struct{}
 	rankingWake              chan struct{}
+	daily                    dailyRuntime
 	proxyWake                chan struct{}
 	pendingTasks             map[int64]runTask
 	fingerprintCleanup       func()
@@ -241,7 +242,7 @@ func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, er
 		}
 		return nil, errors.New("无法连接 MySQL，请核对 socket、数据库名和授权账户。")
 	}
-	s := &store{conn: conn, db: db, cipher: aead, leaseLost: make(chan struct{})}
+	s := &store{conn: conn, db: db, rankingSummary: true, cipher: aead, leaseLost: make(chan struct{})}
 	if err := conn.Raw(func(raw any) error {
 		if c, ok := raw.(*guardedConn); ok {
 			s.guard = c.guard
@@ -380,6 +381,19 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 }
 
 func (s *store) initialize(ctx context.Context) error {
+	// Old ranking triggers keep queueing even without a worker. The application
+	// can see source columns but does not have (or need) TRIGGER privileges.
+	var marked bool
+	if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns
+ WHERE table_schema=DATABASE() AND column_name='ranking_changed' AND table_name IN
+ ('codex_relay_requests','codex_relay_request_stations','codex_relay_request_details',
+ 'codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates'))`).Scan(&marked); err != nil {
+		return err
+	}
+	if marked {
+		return errors.New("请先停写、备份并按部署文档退役旧排名触发器和标记列。")
+	}
+
 	if err := s.initCodexQuality(ctx); err != nil {
 		return err
 	}

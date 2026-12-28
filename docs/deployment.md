@@ -354,7 +354,7 @@ CREATE INDEX codex_relay_requests_finished ON codex_relay_requests (status, fini
 2. 新库由应用建表。已有旧库由迁移账户一次执行[请求扩列](../deploy/codex-requests-upgrade.sql)，不向应用授予 ALTER。未扩列会拒绝启动。保留全部旧关联表，复核上述数据后再开放新写入。
 3. 尚无新写入时可恢复原备份和原程序。已有新写入时再次停写、排空并隔离所有进程，备份含增量的全库。未完成请求须先由对应新版节点启动收尾，不能交给旧程序。用严格 SQL 模式、单会话按顺序执行[请求反向转换](../deploy/codex-requests-rollback.sql)，遇错立即回滚，禁止忽略错误继续。脚本还原旧关联行并清空主行归属标记，不删除扩展列；再次升级无需重复扩列。复核新旧明细、归属、统计和其他模块的回退条件后方可启动安全旧版。无法无损转换则保持停写，不能只退二进制或用原备份覆盖新增事实。
 
-生成调度收到任务变更时立即唤醒，空闲重试每 2 秒一次，自动测试每 5 秒检查一次到期设置，跨实例任务回收每 5 秒一次。排名汇总空闲每 30 秒检查一次，有积压时每批最多 500 笔，批次间隔 100 毫秒。官方价格由各节点按本地计划定时核查，等待时不查库。价格和缓存估算只在启动、首次收录、确认调价或手动补算时处理历史，每批最多 200 笔，满批间隔 250 毫秒。
+生成调度收到任务变更时立即唤醒，空闲重试每 2 秒一次，自动测试每 5 秒检查一次到期设置，跨实例任务回收每 5 秒一次。排名改为[本节点每日汇总](#分组排名可选迁移)，不再轮询或维护逐请求队列。官方价格由各节点按本地计划定时核查，等待时不查库。价格和缓存估算只在启动、首次收录、确认调价或手动补算时处理历史，每批最多 200 笔，满批间隔 250 毫秒。
 
 中转请求仅在启动时收尾。开放受理和调度前，按请求 ID 顺序分批处理本节点仍为 `active`（旧行 `running`）且无结束时间的记录，每批最多 500 笔，写入时复核归属和状态并[标记服务中断](codex-cli.md#查看渠道统计)。不依据请求锁或进度推断，不重发上游。失败或超时则启动失败；排查后再次启动只处理剩余活动记录。运行期间不再按分钟扫描，终态未能保存的请求留待本节点下次启动处理。
 
@@ -398,27 +398,22 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
 
 ## 分组排名可选迁移
 
-服务使用 MySQL 驱动在 utf8mb4 下插值绑定参数，减少网络往返，管理命令的主连接保留预处理。排名默认使用最多四条连接的独立压缩池，启动时核对数据库身份。后台汇总空闲时每 30 秒检查一次，有积压时按每批 500 笔、批次间隔 100 毫秒逐步处理。缺少辅助表时仍可查询明细。设置 `RELAYGAUGE_RANKING_LEGACY=1` 并重启应用可停用服务主连接参数插值、排名压缩池、汇总读取和汇总后台任务。应用不会自行安装或删除迁移对象。单独回退插值、池参数、压缩、汇总读取或后台的开关和失效处理见[服务连接策略](db-connections.md)。[隔离对照](db-traffic-pools.md)未证明净收益前保留原默认值。
+日统计表随服务初始化创建，不再安装小时汇总、逐请求队列、触发器或自动标记列。可选的是是否使用汇总读取和自动调度。连接池、插值、压缩及独立开关见[服务连接策略](db-connections.md)。仅有旧排名安装的库需要离线退役。
 
-1. 共享库迁移前核对授权、实例 UUID、库名、数据库身份、空间、已有对象和可恢复备份。先在独立临时 MySQL 演练安装及回滚，分别运行 `RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing` 和 `RELAYGAUGE_TEST_INTERPOLATE=1 RELAYGAUGE_RANKING_WRITES=1 scripts/test.sh billing`，每种写入 P95 增幅均须 ≤10%。详见[性能报告](group-ranking-performance.md)。
-2. **安装和移除列都要安排所有写入节点空闲的窗口**，排空请求、后台写入和长事务。即时 DDL 仍会获取元数据锁、隐式提交，跨表事务可遇 MySQL 1412。新版请求记录在语句失败回滚后最多重试三次，旧节点无此保护。设置会话 lock_wait_timeout 和 innodb_lock_wait_timeout 为 3 秒。由持久迁移管理员在已初始化的目标库执行 [ranking-install.sql](../deploy/ranking-install.sql)，保持应用账号权限。先确认支持不可见列和 INSTANT 增删列、修改默认值，实测为 MySQL 8.4。失败时停止，逐项核对已建对象后处理，勿直接重跑。
-3. 既有 v1 排名安装按空闲窗口执行 [ranking-upgrade-v2.sql](../deploy/ranking-upgrade-v2.sql)，它停用服务并递增价格 epoch，触发 v2 全量重建；v1 窗口行格式不能提供 80% 缓存基准。首次安装 `ranking-install.sql` 已直接写入版本 2。核对四张辅助表、六列 ranking_changed 及 12 个触发器（六个删除和六个价格变更）。列无二级索引。旧行初值 NULL，新写入自动标记。触发器定义者失效或辅助表不可写可能导致业务事务失败。脚本最后打开 enabled，serving 初始关闭。此时启动本地新版，每批最多回填 500 笔或处理 500 个事件。后台断点续跑，完成时核对事实数和小时统计。既有安装在全节点切换后，另选停写窗口备份、核对触发器归属，再执行 `DROP TRIGGER IF EXISTS ranking_codex_relay_billing_delete;`。保留旧账单列，不再读取其标记。已有 v2 汇总内的旧账单字段会被忽略，无需为此重建。
+### 备份与升级
 
-   ```sql
-   SELECT version,enabled,ready,serving,last_id,price_epoch,built_epoch FROM group_ranking_meta;
-   SELECT COUNT(*) FROM group_ranking_dirty;
-   SELECT TRIGGER_NAME FROM information_schema.TRIGGERS
-     WHERE TRIGGER_SCHEMA=DATABASE() AND LEFT(TRIGGER_NAME,8)='ranking_';
-   SELECT TABLE_NAME, COLUMN_DEFAULT, EXTRA FROM information_schema.COLUMNS
-     WHERE TABLE_SCHEMA=DATABASE() AND COLUMN_NAME='ranking_changed';
-   ```
+1. 先在独立临时 MySQL 演练。核对授权、实例和数据库身份、空间及对象归属。排空请求、后台和长事务，停止并隔离**所有**旧节点，禁止混跑或并发 DDL。做可恢复的一致备份（含请求及归属、历史费用、价格版本、旧排名表、表定义及触发器），核对行数、校验值并试恢复，留存明细排名对照。升级已有日统计时也一起备份状态、数据和时间配置。
+2. 管理员核对旧版 `group_ranking_meta`、`ranking_` 前缀触发器、六张来源表的 `ranking_changed` 列及索引。若做过独立索引实验，先用原版本脚本撤销实验索引。确认完整旧安装和 INSTANT 删列支持后执行 [ranking-retire.sql](../deploy/ranking-retire.sql)。该脚本停用旧汇总、删除旧排名删除及价格触发器、移除六个标记列，保留旧辅助表供核查，不再读取。旧账单列不参与排名。部分安装按实际对象逐项核实，不要盲跑。DDL 隐式提交且需要元数据锁；会话锁等待超时设为 3 秒，遇错即停并核查已生效步骤。
+3. 用有权限的管理员确认旧排名触发器和六个来源标记列均已清除。应用不需 TRIGGER 权限，启动会拒绝仍带旧来源标记的库，但不能代替管理员检查残留触发器。可提前执行 [ranking-install.sql](../deploy/ranking-install.sql) 创建三张表。新库无需退役。核对结构后先用 `RELAYGAUGE_DB_SUMMARY_READ=0`、`RELAYGAUGE_DB_SUMMARY_WORKER=1` 启动新版各节点，仅开放明细读取。
+4. 本节点启动补齐缺失和失效历史日。检查下列状态和任务错误；无请求日也有完成标记和空数据行。用管理命令参数 `-check-rankings` 在同一只读快照中独立对照 7 天、30 天、全部历史、热门模型过关路由，确认四项 equal 为 true，再开启汇总读取并重启，核对历史下钻、正常写入和性能。空路由不等于覆盖了有样本场景。
 
-4. ready 后用 `go run ./cmd/relaygauge -config-dir "$HOME/.config/relaygauge" -check-rankings` 在同一只读快照对照 7 天、30 天、全部历史和热门模型过关路由。四项 equal 均为 true 才执行下列切换，核对影响一行，再复测首次打开、刷新、路由、自然写入及错误日志。
+```sql
+SELECT start_day, COUNT(*) AS pending FROM codex_daily_state
+ WHERE NOT complete OR revision <> published_revision GROUP BY start_day;
+```
 
-   ```sql
-   UPDATE group_ranking_meta SET serving=1
-     WHERE id=1 AND enabled=1 AND ready=1 AND price_epoch=built_epoch AND version=2;
-   ```
+### 手动重算与回退
 
-5. 异常时先将 id=1 的 serving 和 enabled 设为 0，切回明细并暂停后台。变更采集仍生效。请求 ID 必须稳定。手改主键、TRUNCATE、级联删除或触发器缺失可能漏记，修复后执行 `UPDATE group_ranking_meta SET serving=0,price_epoch=price_epoch+1,enabled=1 WHERE id=1`。确保有启动时读到 enabled=1 的新节点，重建完成后重复对照。新版工作器[分批清空旧汇总](ranking-marker-compatibility.md#价格变化后的分批重置)，再重新生成事实和小时数据。清空时价格代次仍不匹配，回填完成前按明细读取。
-6. 完整撤销时先停用汇总并让新版节点以明细模式重启，确认无后台任务、无写入，核对对象归属。若临时库做过[独立 marker 索引实验](ranking-marker-compatibility.md#可选索引安装和独立回退)，先单独撤销索引。之后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)。脚本按完整安装编写，先禁用汇总，再删除触发器、六个不可见列和辅助表。部分安装只撤销已建对象。复核原始请求、明细排名和业务写入。仅回退应用会留下标记和变更队列。
+- 登录后 GET `/api/daily-stats` 查看本节点每日时间，POST `/api/daily-stats/schedule`，JSON 如 `{"time":"00:30"}`（北京时间，默认 00:30）。到时处理昨天和待补日期，跳过未变化的完整日。时间变更仅重排本节点定时器。
+- POST `/api/daily-stats/rebuild`，JSON 如 `{"from":"2026-01-01","to":"2026-01-03"}`。只允许本节点已经结束的北京时间日期，两端含，最多 366 天，按日同步提交。大范围请拆批。失败或期间明细变化时，当日未完成，读取改用明细；已提交日期不回滚，可按日重试。手工改历史明细或计价依据、从不完整备份恢复后，不得沿用旧完成状态。
+- 异常时先在所有节点设置 `RELAYGAUGE_DB_SUMMARY_READ=0` 和 `RELAYGAUGE_DB_SUMMARY_WORKER=0`，重启切回明细并停止自动汇总，禁止手动重算。需要全量失效时，停写、排空、备份并核对目标后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)，保留明细、配置及旧统计数据备查。确认无完成状态、明细排名和业务写入正常后再按上述步骤重建和核对。不得直接复用旧队列、恢复旧版混跑或用旧备份覆盖新增明细；版本回退遵守[仅估算约束](billing-upgrade.md)。

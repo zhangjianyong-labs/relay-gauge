@@ -119,14 +119,6 @@ func rankingWriteNodes(t *testing.T, db *sql.DB, main, ranking *dbtraffic.Meter)
 	return open("node-a"), open("node-b")
 }
 
-func rankingWorkerCovered(summary, gate bool, active, drain int64) bool {
-	if !summary {
-		return active+drain == 0
-	}
-	// In a tiny smoke run all commits can fit inside one coalescing window.
-	return active > 0 || !gate && drain > 0
-}
-
 func probeRankingWrite(t *testing.T, a *store, db *sql.DB, upstream responses.Upstream) {
 	t.Helper()
 	// Before the workers start, check each committed step from another session.
@@ -140,16 +132,9 @@ func probeRankingWrite(t *testing.T, a *store, db *sql.DB, upstream responses.Up
 		if err != nil || !free || finished != terminal || routed != terminal {
 			t.Fatalf("step %d: unlocked=%t finished=%t routed=%t: %v", r.WriteStep(), free, finished, routed, err)
 		}
-		if a.rankingSummary {
-			var queued int
-			err = db.QueryRow("SELECT COUNT(*) FROM group_ranking_dirty WHERE request_id=?", r.ID).Scan(&queued)
-			want := 0
-			if terminal {
-				want = 1
-			}
-			if err != nil || queued != want {
-				t.Fatalf("step %d queued=%d want=%d: %v", r.WriteStep(), queued, want, err)
-			}
+		var days int
+		if err := db.QueryRow("SELECT COUNT(*) FROM codex_daily_state").Scan(&days); err != nil || days != 0 {
+			t.Fatalf("ordinary request touched day state: %d %v", days, err)
 		}
 	})
 	if err != nil {
@@ -167,24 +152,14 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 	nodes := []*store{a, b}
 	upstream := rankingWriteTarget(t, a, db)
 	summary := mode != rankingPlain
-	mode.install(t, db)
-	if summary {
-		drainRanking(t, db) // Only initialize the empty schema; never assist the measured worker.
-		if _, err := db.Exec("UPDATE group_ranking_meta SET serving=1 WHERE id=1"); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for _, s := range nodes {
 		s.rankingSummary = summary
 	}
 	probeRankingWrite(t, a, db, upstream)
 	if summary {
-		// Start the second worker on an empty queue, as in a rolling upgrade.
 		a.startRankingWorker()
-		waitRankingWrites(t, db, 1)
 		b.startRankingWorker()
-		// Let the peer finish its initial marker scan on the empty queue.
-		time.Sleep(250 * time.Millisecond)
+		waitDailyReady(t, db, 2)
 	}
 	if failures := main.Drain().Total.Failed + ranking.Drain().Total.Failed; failures != 0 {
 		t.Fatalf("startup SQL failures: %d", failures)
@@ -193,18 +168,10 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 		t.Helper()
 		writes := time.Since(start)
 		active := ranking.Drain().Total
-		if summary {
-			waitRankingWrites(t, db, want)
-		}
-		drain := ranking.Drain().Total
 		app := main.Drain().Total
-		t.Logf("%s writes=%s main_sql=%d main_bytes=%d worker_sql=%d worker_bytes=%d worker_affected=%d drain_sql=%d drain_bytes=%d drain_affected=%d", stage, writes,
-			app.SQL, app.Sent+app.Received, active.SQL, active.Sent+active.Received, active.Affected, drain.SQL, drain.Sent+drain.Received, drain.Affected)
-		if !rankingWorkerCovered(summary, load.gate, active.Affected, drain.Affected) {
-			t.Fatalf("%s unexpected worker coverage: affected during writes=%d during drain=%d", stage, active.Affected, drain.Affected)
-		}
-		if app.SQL == 0 || (active.SQL+drain.SQL > 0) != summary || app.Failed+active.Failed+drain.Failed != 0 {
-			t.Fatalf("%s missing or unexpected traffic or SQL errors: main=%d worker=%d", stage, app.Failed, active.Failed+drain.Failed)
+		t.Logf("%s writes=%s requests=%d main_sql=%d main_bytes=%d worker_sql=%d", stage, writes, want, app.SQL, app.Sent+app.Received, active.SQL)
+		if app.SQL == 0 || active.SQL != 0 || app.Failed != 0 {
+			t.Fatalf("%s unexpected traffic: worker SQL=%d main failures=%d", stage, active.SQL, app.Failed)
 		}
 	}
 	times := map[string][]time.Duration{}
@@ -276,40 +243,12 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 	if summary {
 		fast, err := queryGroupRankings(t.Context(), a.rankingDB, time.Time{}, "", false, true)
 		if err != nil || !sameRankings(detail, fast) {
-			t.Fatalf("summary differs from detail after drain: %v", err)
+			t.Fatalf("summary differs from detail after writes: %v", err)
 		}
 	}
 	return times
 }
 
-func waitRankingWrites(t *testing.T, db *sql.DB, want int) {
-	t.Helper()
-	start := time.Now()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	var queued, facts int
-	var pending bool
-	for i := 0; ; i++ {
-		err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM group_ranking_dirty), (SELECT COUNT(*) FROM group_ranking_facts), EXISTS(SELECT 1 FROM (`+rankingPendingSQL+`) p)`).Scan(&queued, &facts, &pending)
-		if err != nil {
-			t.Fatalf("ranking drain: queued=%d facts=%d/%d pending=%t: %v", queued, facts, want, pending, err)
-		}
-		if i == 0 {
-			t.Logf("before drain: queued=%d facts=%d/%d pending=%t", queued, facts, want, pending)
-		}
-		if !pending && queued == 0 && facts == want {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Logf("drain=%s facts=%d", time.Since(start), facts)
-	// Include follow-up empty checks after the 100ms wake coalescing delay
-	// in drain traffic, not in time to publication or the next writer's P95.
-	time.Sleep(250 * time.Millisecond)
-}
-
-// Seed one interrupted local request and one missing-price terminal per batch. Only
-// time the startup recovery batch and the offline price batch.
 func rankingMaintenanceWrites(t *testing.T, s *store, db *sql.DB, group int64, i int) (time.Duration, time.Duration) {
 	t.Helper()
 	lost, fill := fmt.Sprintf("lost-%06d", i), fmt.Sprintf("fill-%06d", i)

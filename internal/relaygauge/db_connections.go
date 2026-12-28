@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-
-	"relaygauge/internal/dbtraffic"
 )
 
 // Only service processes use these candidates. Administrative commands keep
@@ -99,6 +97,7 @@ func (config *mysqlSettings) openRuntimePool(p connectionPolicy, key []byte) (*s
 
 func (s *store) configureRanking(ctx context.Context, config mysqlSettings, p connectionPolicy) error {
 	if p.legacy {
+		s.rankingSummary = false
 		return nil
 	}
 	if s.target != config.Target || s.target.validate() != nil || s.guard != config.guard {
@@ -114,19 +113,8 @@ func (s *store) configureRanking(ctx context.Context, config mysqlSettings, p co
 		slog.Warn("ranking.pool_unavailable", "event", "ranking.pool_unavailable")
 		pool = s.db
 		s.poolFallback = true
-		ctx = dbtraffic.PoolFallback.Context(ctx)
 	}
-	if p.SummaryRead || p.SummaryWorker {
-		// No optional schema on older installations. Do not mistake a failed
-		// verification or a lost session for an absent migration.
-		err = pool.QueryRowContext(ctx, "SELECT enabled FROM group_ranking_meta WHERE id=1 AND version=2").Scan(&s.rankingSummary)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingTable(err) {
-			if pool != s.db {
-				pool.Close()
-			}
-			return err
-		}
-	}
+	s.rankingSummary = p.SummaryRead || p.SummaryWorker
 	s.rankingDB = pool
 	s.summaryReadDisabled = !p.SummaryRead
 	s.summaryWorkerDisabled = !p.SummaryWorker
@@ -142,13 +130,7 @@ func (s *store) startRankingWorker() {
 	if !s.rankingSummary || s.summaryWorkerDisabled {
 		return
 	}
-	if s.poolFallback {
-		// Give only this worker a labelled context. Keep the node's wake
-		// channel and cancellation; never copy its mutexes or wait group.
-		worker := &store{ctx: dbtraffic.PoolFallback.Context(s.ctx), rankingDB: s.rankingDB, rankingWake: s.rankingWake}
-		s.group.Go(func() { worker.runRanking(30 * time.Second) })
-		return
+	if s.nodeID != "" {
+		s.group.Go(s.scheduleRanking)
 	}
-	s.group.Add(1)
-	go s.scheduleRanking()
 }

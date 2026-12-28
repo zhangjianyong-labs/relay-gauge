@@ -27,15 +27,16 @@ func verifyRankings(ctx context.Context, db *sql.DB) error {
 		model  string
 		passed bool
 	}{
-		{"7d", now.AddDate(0, 0, -7), "", false}, {"30d", now.AddDate(0, 0, -30), "", false}, {"all", time.Time{}, "", false}, {"route", time.Time{}, model, true},
+		{"7d", beijingDay(now).AddDate(0, 0, -6), "", false}, {"30d", beijingDay(now).AddDate(0, 0, -29), "", false}, {"all", time.Time{}, "", false}, {"route", time.Time{}, model, true},
 	} {
+		filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: scope.since, model: scope.model, passedOnly: scope.passed}}
 		start := time.Now()
-		old, err := readRankingTx(ctx, tx, scope.since, scope.model, scope.passed, false, false)
+		old, err := readRankingTx(ctx, tx, filter, false)
 		if err != nil {
 			return err
 		}
 		mid := time.Now()
-		fresh, err := readRankingTx(ctx, tx, scope.since, scope.model, scope.passed, true, true)
+		fresh, err := readRankingTx(ctx, tx, filter, true)
 		if err != nil {
 			return err
 		}

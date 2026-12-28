@@ -229,7 +229,11 @@ func TestConnectionFallbackMySQL(t *testing.T) {
 	}
 	defer s.close()
 	saveCodexFixtureGroup(t, s, "fallback", "gpt-5")
-	rankingMigration(t, db, "install")
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("RENAME TABLE codex_daily_stats TO offline_stats"); err != nil {
+		t.Fatal(err)
+	}
 	p.SummaryWorker = false
 	config.Socket = t.TempDir() + "/missing"
 	if err := s.configureRanking(t.Context(), config, p); err != nil {
@@ -521,13 +525,13 @@ func TestConnectionSummaryWorkerMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	s, err := startTestStore(t, pool, config.Target, key)
+	s, err := startTestStoreOnNode(t, pool, config.Target, key, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.close()
 	saveCodexFixtureGroup(t, s, "worker", "gpt-5")
-	rankingMigration(t, db, "install")
+
 	config.Socket = t.TempDir() + "/missing"
 	if err := s.configureRanking(t.Context(), config, p); err != nil {
 		t.Fatal(err)
@@ -543,18 +547,7 @@ func TestConnectionSummaryWorkerMySQL(t *testing.T) {
 		}
 	}
 	s.startRankingWorker()
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-		var ready bool
-		if err := db.QueryRow("SELECT ready FROM group_ranking_meta WHERE id=1").Scan(&ready); err != nil {
-			t.Fatal(err)
-		}
-		if ready {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("read switch also disabled worker")
-		}
-	}
+	waitDailyReady(t, db, 1)
 	for _, row := range config.meter.Drain().Rows {
 		if row.Business == "pool_fallback" && row.Pool == "main" && row.Kind == "write" && row.SQL > 0 {
 			return

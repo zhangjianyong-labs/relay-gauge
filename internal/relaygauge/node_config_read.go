@@ -42,6 +42,12 @@ func (s *store) readConfig(ctx context.Context, tx *sql.Tx, c *nodeConfig, scope
 			return err
 		}
 	}
+	if scope == configAll {
+		var err error
+		if c.dailyTime, err = s.readDailyTime(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if scope&configSettings != 0 {
 		if err := s.readRuntimeSettings(ctx, tx, c); err != nil {
 			return err

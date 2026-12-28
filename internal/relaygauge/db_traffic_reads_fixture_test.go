@@ -112,8 +112,6 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
  FROM nums JOIN station_groups g ON g.id=?+MOD(n-1,10)`, b.works, b.first)
 	exec(`INSERT INTO run_groups(run_id,group_id,group_name) SELECT id,?+MOD(id-1,10),station_name FROM runs`, b.first)
 	exec(`INSERT INTO run_detection(run_id,judgment) SELECT id,'pass' FROM runs`)
-	rankingMigration(t, db, "install")
-	exec(`UPDATE group_ranking_meta SET serving=1`)
 	b.config.meter = new(dbtraffic.Meter)
 	b.main, err = b.config.openRuntimePool(policy, key)
 	if err != nil {
@@ -125,11 +123,16 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.ranking.Close() })
-	drainRanking(t, b.ranking)
+	for _, node := range []string{"node-a", "node-b"} {
+		build := &store{db: db, rankingDB: b.ranking, target: target, nodeID: node, ctx: t.Context()}
+		if err := build.catchUpDays(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Do not let the million-row backfill age out the recent minute buckets.
 	b.anchor = time.Now().UTC().Truncate(time.Second)
 	insertBatch(0, 100, b.anchor)
-	drainRanking(t, b.ranking)
+
 	b.observer = newTrafficObserver(t)
 	return b
 }

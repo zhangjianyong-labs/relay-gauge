@@ -678,15 +678,17 @@ func TestGroupRankingsMySQL(t *testing.T) {
 		}
 	})
 	if os.Getenv("RELAYGAUGE_TEST_PARALLEL_DB") == "1" {
-		rankingMigration(t, db, "install")
-		if _, err := db.Exec("UPDATE group_ranking_meta SET serving=1"); err != nil {
-			t.Fatal(err)
+		revisions := func() int64 {
+			var v int64
+			if err := db.QueryRow("SELECT COALESCE(SUM(revision),0) FROM codex_daily_state").Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			return v
 		}
-		drainRanking(t, db)
+		before := revisions()
 		exec("UPDATE codex_relay_billing SET amount='99' WHERE request_id='paid'")
-		var pendingBills int
-		if err := db.QueryRow("SELECT COUNT(*) FROM (" + rankingPendingSQL + ") p").Scan(&pendingBills); err != nil || pendingBills != 0 {
-			t.Fatalf("historical bill triggered ranking work: %d, %v", pendingBills, err)
+		if revisions() != before {
+			t.Fatal("historical bill triggered ranking work")
 		}
 		for _, model := range []string{"", gpt, cached, legacy} {
 			for _, since := range []time.Time{now.AddDate(0, 0, -7), now.AddDate(0, 0, -30), {}} {

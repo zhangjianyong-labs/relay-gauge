@@ -52,6 +52,7 @@ type nodeConfig struct {
 	subscriptions          map[int64]proxySubscriptionView
 	priceProxy             priceProxyView
 	priceSchedule          priceSchedule
+	dailyTime              string
 	digest, clientSecret   []byte
 	groupID                int64
 	channels               map[string][]int64
@@ -201,6 +202,7 @@ func (s *store) syncConfig(parent context.Context) error {
 	}
 	s.publishConfigWithFingerprintControl(previous, next)
 	s.wakePrices()
+	signalBackground(s.rankingWake)
 	if previous != nil {
 		s.retireEndpoints(previous, next)
 		signalBackground(s.proxyWake)

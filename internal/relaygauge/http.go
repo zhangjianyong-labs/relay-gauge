@@ -303,6 +303,8 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
 		h.getCodexChannels(w, r)
+	case "/api/daily-stats":
+		h.dailyStats(w, r, nil)
 	case "/api/official-prices", "/api/official-prices/history":
 		h.getPrices(w, r)
 	case "/api/group-rankings":
@@ -672,6 +674,8 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			result, err = h.relay.finishBrowserSync(input)
 		}
 		writeStoreResult(w, http.StatusOK, result, err)
+	case "/api/daily-stats/schedule", "/api/daily-stats/rebuild":
+		h.dailyStats(w, r, data)
 	case "/api/official-prices/backfill", "/api/official-prices/schedule", "/api/official-prices/proxy", "/api/official-prices/sync", "/api/official-prices/confirm", "/api/official-prices/reject":
 		h.priceAction(w, path, data)
 	case "/api/relay/access/verify", "/api/relay/access/save", "/api/relay/access/remove", "/api/relay/access/sync":

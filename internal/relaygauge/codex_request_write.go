@@ -107,9 +107,6 @@ func (s *store) recordCodexRequest(r responses.RequestRecord) error {
 		return fmt.Errorf("phase=write_terminal_snapshot: %w", err)
 	}
 	if first {
-		if s.rankingSummary {
-			signalBackground(s.rankingWake)
-		}
 		if r.Status == "success" && !r.FinishedAt.IsZero() {
 			if standaloneSelection {
 				s.observeCodexSelection(r)
@@ -127,6 +124,8 @@ var errRequestNotActive = errors.New("中转请求不在本节点活动状态")
 // Lock order: retry group (if any), request, ranking invalidation; roll back
 // the entire transaction, including the sequence, on any predicate miss.
 func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
+	historical, done := s.daily.register(r.StartedAt)
+	defer done()
 	token := rand.Text()
 	for attempt := 0; ; attempt++ {
 		var committing bool
@@ -135,8 +134,10 @@ func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
 				if err := s.updateCodexRequest(ctx, tx, r, token); err != nil {
 					return err
 				}
-				if err := s.queueRanking(ctx, tx, r.ID); err != nil {
-					return err
+				if historical {
+					if err := s.invalidatePriceDays(ctx, tx, []priceDay{{s.nodeID, dayName(r.StartedAt)}}); err != nil {
+						return err
+					}
 				}
 				committing = true
 				return nil

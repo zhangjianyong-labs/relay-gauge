@@ -143,6 +143,10 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 		t.Fatalf("failed save committed %d retry groups: %v", attempts, err)
 	}
 	ddl("DROP TRIGGER reject_finish")
+	// Move just the failed terminal to a previously completed historical day.
+	old := beijingDay(time.Now()).Add(-48 * time.Hour)
+	exec("UPDATE codex_relay_requests SET started_at=? WHERE node_id=? AND status='active'", old, a.nodeID)
+	exec("INSERT INTO codex_daily_state(node_id,start_day,complete) VALUES(?,?,TRUE)", a.nodeID, dayName(old))
 	a.close()
 
 	local := func(s *store) codexRequestListResult {
@@ -152,12 +156,16 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 		return page
 	}
 	restarted := start(dir)
+	var invalid bool
+	if err := db.QueryRow("SELECT NOT complete AND revision=1 FROM codex_daily_state WHERE node_id=? AND start_day=?", a.nodeID, dayName(old)).Scan(&invalid); err != nil || !invalid {
+		t.Fatal("recovery did not invalidate the start day", err)
+	}
 	restarted.node = "renamed"
 	page := local(restarted)
 	if page.Total != 2 || len(page.Requests) != 2 || calls != 1 {
 		t.Fatalf("restart history=%d calls=%d", page.Total, calls)
 	}
-	lost, completed := page.Requests[0], page.Requests[1]
+	lost, completed := page.Requests[1], page.Requests[0]
 	if lost.Status != "interrupted" || lost.FinishedAt != nil || lost.DurationMS != nil ||
 		lost.TotalTokens != nil || lost.Estimate != nil || lost.Billing.Status == "in_progress" {
 		t.Fatal("interruption lost or unknown terminal details fabricated")

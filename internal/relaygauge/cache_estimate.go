@@ -53,17 +53,6 @@ func (batch estimateBatch) save(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func (s *store) saveRankingBackfill(ctx context.Context, tx *sql.Tx, batch estimateBatch, ids ...any) error {
-	if err := batch.save(ctx, tx); err != nil || !s.rankingSummary {
-		return err
-	}
-
-	for i := 0; i < len(batch); i += 2 {
-		ids = append(ids, batch[i])
-	}
-	return s.queueRanking(ctx, tx, ids...)
-}
-
 // Only activated versions can supply historical cache prices. The current
 // version may also carry metadata added to a seed after initial installation.
 func estimatePrices(ctx context.Context, tx *sql.Tx, models ...string) (map[[2]string]priceRate, error) {
@@ -177,7 +166,7 @@ func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, er
 			return 0, err
 		}
 	}
-	if err = s.saveRankingBackfill(ctx, tx, batch); err != nil {
+	if err = batch.save(ctx, tx); err != nil {
 		return 0, err
 	}
 	return processed, s.invalidatePriceDays(ctx, tx, days)

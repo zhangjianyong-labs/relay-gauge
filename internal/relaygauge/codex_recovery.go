@@ -32,20 +32,23 @@ func (s *store) recoverCodexRequests(ctx context.Context) error {
 }
 
 func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT r.id,r.node_id IS NULL FROM codex_relay_requests r WHERE `+localRunning+`
+	rows, err := conn.QueryContext(ctx, `SELECT r.id,r.node_id IS NULL,DATE_FORMAT(r.started_at+INTERVAL 8 HOUR,'%Y-%m-%d') FROM codex_relay_requests r WHERE `+localRunning+`
  ORDER BY r.id LIMIT ?`, s.nodeID, recoveryBatchSize)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
 	var ids, legacy []any
+	var days []priceDay
 	for rows.Next() {
 		var id string
 		var old bool
-		if err := rows.Scan(&id, &old); err != nil {
+		var day string
+		if err := rows.Scan(&id, &old, &day); err != nil {
 			return 0, err
 		}
 		ids = append(ids, id)
+		days = append(days, priceDay{s.nodeID, day})
 		if old {
 			legacy = append(legacy, id)
 		}
@@ -80,12 +83,12 @@ func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, e
 			return 0, err
 		}
 	}
-	if err = s.queueRanking(ctx, tx, ids...); err != nil {
+	if err = s.invalidatePriceDays(ctx, tx, days); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	signalBackground(s.rankingWake)
+
 	return n, nil
 }

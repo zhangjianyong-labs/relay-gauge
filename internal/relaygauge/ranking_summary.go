@@ -1,24 +1,12 @@
 package relaygauge
 
 import (
-	"context"
 	"crypto/sha256"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"math/big"
-	"time"
 )
 
 var errRankingPending = errors.New("ranking summary unavailable")
-
-// A null station denotes legacy requests whose group determines ownership.
-// Filtering active groups and pass judgments at read time keeps the facts independent of configuration.
-type rankingKey struct {
-	Group, Station int64
-	HasStation     bool
-	Model          string
-}
 
 type rankStats struct {
 	// Version this field with channelRowSQL; missing versions use live rows.
@@ -29,38 +17,8 @@ type rankStats struct {
 	Pricing                                                                   rankingPricing
 }
 
-type rankFact struct {
-	Key   rankingKey
-	Start time.Time
-	Stats rankStats
-}
-
-type rankingHour map[string]*rankStats
-
-func (h rankingHour) add(f *rankFact, sign int64) error {
-	raw, err := json.Marshal(f.Key)
-	if err != nil {
-		return err
-	}
-	k := string(raw)
-	if h[k] == nil {
-		h[k] = new(rankStats)
-	}
-	a := h[k]
-	a.merge(&f.Stats, sign)
-	if a.Total < 0 {
-		return errRankingPending
-	}
-	if a.Total == 0 {
-		delete(h, k)
-	}
-	return nil
-}
-
 func (a *rankStats) merge(b *rankStats, sign int64) {
-	// BIT_XOR is its own inverse: removing a fact and adding its replacement
-	// works for an hourly batch and the read-side overlay alike. Old v2
-	// documents lack the stamp; never publish a partial digest for them.
+	// Merge disjoint populations with the same digest used by drill-down.
 	if a.Total == 0 {
 		a.Stamp = make([]byte, sha256.Size)
 	}
@@ -115,137 +73,4 @@ func (a *rankStats) apply(g *groupRanking) error {
 	}
 	a.Pricing.apply(g)
 	return nil
-}
-
-// Both the worker and read-side overlay derive contributions from the same snapshot.
-const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id,
- IF(r.node_id IS NULL,COALESCE(rs.station_id,d.station_id),r.station_id) AS station_id, COALESCE(r.model,'') AS model, COALESCE(r.status,'') AS status,
- ` + codexRequestDuration + ` AS duration_us, ` + codexRequestFirstByte + ` AS first_byte_us,
- IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),IF(r.node_id IS NULL,u.input_status,r.input_status),IF(r.node_id IS NULL,u.cached_status,r.cached_status),
- IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount),IF(r.node_id IS NULL,fees.currency,r.currency),
- COALESCE(IF(r.node_id IS NULL,fees.price_version,r.price_version),'') AS price_version, COALESCE(IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million),'') AS input_price,
- COALESCE(IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million),'') AS output_price, COALESCE(IF(r.node_id IS NULL,fees.long_context,r.long_context),0) AS long_ctx,
- COALESCE(IF(r.node_id IS NULL,fees.long_context_threshold,r.long_context_threshold),0) AS threshold, COALESCE(IF(r.node_id IS NULL,fees.long_context_input_multiplier,r.long_context_input_multiplier),'') AS input_mult,
- COALESCE(IF(r.node_id IS NULL,fees.long_context_output_multiplier,r.long_context_output_multiplier),'') AS output_mult, IF(r.node_id IS NULL,ce.basis,r.basis),
- ` + channelRowSQL + ` AS stamp
- FROM (`
-const rankingChangesJoins = `) q
- LEFT JOIN group_ranking_facts f ON f.request_id=q.request_id
- LEFT JOIN codex_relay_requests r ON r.id=q.request_id
- LEFT JOIN codex_relay_request_stations rs ON rs.request_id=q.request_id
- LEFT JOIN codex_relay_request_details d ON d.request_id=q.request_id
- LEFT JOIN codex_relay_request_usage u ON u.request_id=q.request_id
- LEFT JOIN codex_relay_request_costs fees ON fees.request_id=q.request_id
- LEFT JOIN codex_cache_estimates ce ON ce.request_id=q.request_id`
-
-type rankChange struct {
-	id        string
-	old, next *rankFact
-}
-
-type rankingSource struct {
-	status, version                          string
-	input, output, cached, duration, first   sql.NullInt64
-	inputStatus, cacheStatus, standard, unit sql.NullString
-	snap                                     codexRequestCostSnapshot
-	basis                                    []byte
-}
-
-func (r *rankingSource) stats(a *rankStats, rate priceRate) {
-	a.Total = 1
-	if r.status == "success" {
-		a.Success = 1
-		if r.duration.Valid {
-			a.Duration = r.duration.Int64
-			a.Durations = 1
-		}
-		cacheValid := r.cacheStatus.String == "valid" || (!r.cacheStatus.Valid && r.cached.Valid && r.cached.Int64 >= 0)
-		cacheMissing := r.cacheStatus.String == "missing" || (!r.cacheStatus.Valid && !r.cached.Valid)
-		if r.input.Int64 > 0 && (!r.inputStatus.Valid || r.inputStatus.String == "valid") && (cacheValid || cacheMissing) {
-			a.Input = r.input.Int64
-			a.Samples = 1
-			if cacheValid {
-				a.Hits = r.cached.Int64
-			}
-		}
-	} else if r.status == "error" {
-		a.Failed = 1
-	}
-	if r.first.Valid {
-		a.First = r.first.Int64
-		a.Firsts = 1
-	}
-	if r.output.Valid && r.output.Int64 >= 0 && r.duration.Int64 > 0 {
-		a.Output = r.output.Int64
-		a.Elapsed = r.duration.Int64
-	}
-
-	in, out := nullableInt64Pointer(r.input), nullableInt64Pointer(r.output)
-	if a.Success == 0 || r.unit.String != "USD" || r.inputStatus.Valid && r.inputStatus.String != "valid" || r.cacheStatus.Valid && r.cacheStatus.String != "valid" {
-		return
-	}
-	r.snap.Currency, r.snap.CachedTokens = "USD", nullableInt64Pointer(r.cached)
-	a.Pricing.record(r.snap, in, out, nullableStringPointer(r.standard), r.basis, rate)
-}
-
-func rankingChanges(ctx context.Context, tx *sql.Tx, ids string, args ...any) ([]rankChange, error) {
-	rows, err := tx.QueryContext(ctx, rankingChangesSQL+ids+rankingChangesJoins, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var changes []rankChange
-	var sources []*rankingSource
-	needPrices := false
-	for rows.Next() {
-		var c rankChange
-		var raw []byte
-		var start sql.NullTime
-		var group, station sql.NullInt64
-		f, r := new(rankFact), new(rankingSource)
-		s := &r.snap
-		if err := rows.Scan(&c.id, &raw, &start, &group, &station, &f.Key.Model, &r.status, &r.duration, &r.first,
-			&r.input, &r.output, &r.cached, &r.inputStatus, &r.cacheStatus, &r.standard, &r.unit,
-			&r.version, &s.InputPricePerMillion, &s.OutputPricePerMillion, &s.LongContext, &s.LongContextThreshold,
-			&s.LongContextInputMultiplier, &s.LongContextOutputMultiplier, &r.basis, &f.Stats.Stamp); err != nil {
-			return nil, err
-		}
-		if raw != nil {
-			c.old = new(rankFact)
-			if err := json.Unmarshal(raw, c.old); err != nil {
-				return nil, err
-			}
-		}
-		if start.Valid && group.Valid {
-			f.Start, f.Key.Group = start.Time, group.Int64
-			f.Key.Station, f.Key.HasStation = station.Int64, station.Valid
-			c.next = f
-			s.Model = f.Key.Model
-			if r.input.Int64 > 0 && r.status == "success" {
-				var b estimateBasis
-				if json.Unmarshal(r.basis, &b) != nil || b.Version != 2 || b.CachedPrice == "" || (s.LongContext && b.LongCachedPrice == "") {
-					needPrices = true
-				}
-			}
-		}
-		changes = append(changes, c)
-		sources = append(sources, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	var rates map[[2]string]priceRate
-	if needPrices {
-		rates, err = estimatePrices(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for i, c := range changes {
-		if c.next != nil {
-			r := sources[i]
-			r.stats(&c.next.Stats, rates[[2]string{priceModel(r.snap.Model), r.version}])
-		}
-	}
-	return changes, nil
 }

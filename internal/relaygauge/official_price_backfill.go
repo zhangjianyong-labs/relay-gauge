@@ -56,7 +56,7 @@ const backfillEligibility = `r.status NOT IN ('active','running') AND r.finished
 // read. Otherwise a full page can look short and stop the sweep prematurely.
 func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	// Discover without locks: a locking scan can hold even already-priced
-	// details while waiting for the request row held by the ranking worker.
+	// details while waiting for the request row held by a concurrent writer.
 	// LIMIT materializes the candidates. Lock request first, then recheck
 	// eligibility and use only the current values from the locking read.
 	rows, err := tx.QueryContext(ctx, `SELECT /*+ NO_BNL() NO_BKA() */ STRAIGHT_JOIN
@@ -115,7 +115,8 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	}
 	days := make([]priceDay, 0, len(candidates))
 	var batch estimateBatch
-	var existing, missing, records, inline, ids []any
+	var existing, missing, records, inline []any
+	var inlineCount int
 	for _, item := range candidates {
 		days = append(days, item.day)
 		price := prices[item.model]
@@ -144,7 +145,7 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 			}
 			inline = append(inline, row...)
 			inline = append(inline, string(raw))
-			ids = append(ids, item.id)
+			inlineCount++
 		} else {
 			if err := batch.add(item.id, result); err != nil {
 				return 0, err
@@ -159,7 +160,7 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 	}
 	// At READ COMMITTED a missing cost has no row lock. Never upsert it:
 	// a concurrent insert must abort the batch, including its provenance and
-	// ranking events. The next explicit pass rediscovers eligibility.
+	// daily invalidation. The next explicit pass rediscovers eligibility.
 	const insert = `INSERT INTO codex_relay_request_costs
    (request_id,currency,price_version,input_price_per_million,output_price_per_million,long_context,long_context_threshold,
     long_context_input_multiplier,long_context_output_multiplier,standard_amount,estimate_amount,estimate_reason,estimate_recorded)
@@ -185,11 +186,11 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 		return 0, err
 	}
 	// The locking read already owns these request rows. Keep the inline
-	// prices, calculation basis, provenance and ranking marker atomic.
-	if len(ids) > 0 {
+	// prices, calculation basis, provenance and daily invalidation atomic.
+	if inlineCount > 0 {
 		const row = `SELECT CAST(? AS CHAR CHARACTER SET ascii) COLLATE ascii_bin id, ? version, ? input_price, ? output_price,
             ? long_ctx, ? threshold_tokens, ? input_factor, ? output_factor, ? standard, ? estimate, ? reason, ? basis UNION ALL `
-		rows := strings.TrimSuffix(strings.Repeat(row, len(ids)), " UNION ALL ")
+		rows := strings.TrimSuffix(strings.Repeat(row, inlineCount), " UNION ALL ")
 		result, err := tx.ExecContext(ctx, `UPDATE codex_relay_requests r JOIN (`+rows+`) fill ON fill.id=r.id
             SET r.currency='USD',r.price_version=fill.version,r.input_price_per_million=fill.input_price,
             r.output_price_per_million=fill.output_price,r.long_context=fill.long_ctx,r.long_context_threshold=NULLIF(fill.threshold_tokens,0),
@@ -199,15 +200,15 @@ func (s *store) backfillPrices(ctx context.Context, tx *sql.Tx) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if n, err := result.RowsAffected(); err != nil || n != int64(len(ids)) {
-			return 0, fmt.Errorf("price backfill affected %d of %d rows: %v", n, len(ids), err)
+		if n, err := result.RowsAffected(); err != nil || n != int64(inlineCount) {
+			return 0, fmt.Errorf("price backfill affected %d of %d rows: %v", n, inlineCount, err)
 		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO official_price_backfills(request_id,model,version,kind,at,observed_at,input_price,output_price) VALUES `+strings.TrimSuffix(strings.Repeat("(?,?,?,?,UTC_TIMESTAMP(6),?,?,?),", len(candidates)), ","), records...)
 	if err != nil {
 		return 0, err
 	}
-	if err = s.saveRankingBackfill(ctx, tx, batch, ids...); err != nil {
+	if err = batch.save(ctx, tx); err != nil {
 		return 0, err
 	}
 	return processed, s.invalidatePriceDays(ctx, tx, days)
@@ -238,6 +239,6 @@ func (s *store) invalidatePriceDays(ctx context.Context, tx *sql.Tx, days []pric
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO codex_daily_state(node_id,start_day,revision) VALUES `+
 		strings.TrimSuffix(strings.Repeat("(?,?,1),", len(days)), ",")+
-		` ON DUPLICATE KEY UPDATE revision=revision+1`, args...)
+		` ON DUPLICATE KEY UPDATE revision=revision+1,complete=FALSE`, args...)
 	return err
 }

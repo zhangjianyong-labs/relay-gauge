@@ -16,7 +16,7 @@ func (s *store) initPrices(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS official_model_prices(model VARCHAR(191) PRIMARY KEY,data LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 		`CREATE TABLE IF NOT EXISTS official_model_price_history(id BIGINT PRIMARY KEY AUTO_INCREMENT, model VARCHAR(191),data LONGTEXT NOT NULL, KEY(model,id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 		`CREATE TABLE IF NOT EXISTS official_price_sync_runs(id BIGINT PRIMARY KEY AUTO_INCREMENT, started DATETIME(6), finished DATETIME(6),message TEXT, node VARCHAR(64), next_at DATETIME(6), last_success DATETIME(6),lease_until DATETIME(6),owner VARCHAR(64),attempt INT DEFAULT 0,fill BOOLEAN DEFAULT FALSE,manual BOOLEAN DEFAULT FALSE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-		priceBackfillDDL, priceProxyDDL, estimateDDL, dailyStateDDL,
+		priceBackfillDDL, priceProxyDDL, estimateDDL, dailyStateDDL, dailyScheduleDDL, dailyStatsDDL,
 		`CREATE TABLE IF NOT EXISTS official_price_schedules (
           node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
           enabled BOOLEAN NOT NULL, check_time CHAR(5) NOT NULL

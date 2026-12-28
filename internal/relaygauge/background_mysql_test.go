@@ -3,6 +3,7 @@ package relaygauge
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"net/http"
@@ -161,70 +162,44 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 }
 
 func TestBackgroundRankingMySQL(t *testing.T) {
-	s, db := openRelayTestStore(t)
-	rankingMigration(t, db, "install")
-	drainRanking(t, db)
-	s.rankingDB, s.rankingSummary = db, true
-	r := responses.RequestRecord{ID: "rank-stages", Model: "gpt-5", Protocol: "responses", Status: "running", StartedAt: time.Now().UTC()}
-	for _, stage := range []string{"accept", "route", "terminal"} {
-		want := 0
-		switch stage {
-		case "route":
-			r.GroupID, r.GroupName = 1, "fixture"
-		case "terminal":
-			r.Status, r.FinishedAt = "disconnected", time.Now().UTC()
-			want = 1
-		}
-		if err := s.recordCodexRequest(r); err != nil {
+	s, other, db := testNodePair(t)
+	s.rankingDB = db
+	day := beijingDay(time.Now()).Add(-72 * time.Hour)
+	for _, node := range []*store{s, other} {
+		if err := node.recordCodexRequest(responses.RequestRecord{ID: node.nodeID, Model: "gpt-5", Protocol: "responses", StartedAt: day, Status: "success", FinishedAt: day.Add(time.Second)}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec("DELETE FROM codex_daily_state"); err != nil {
+		t.Fatal(err)
+	}
+	s.startRankingWorker()
+	waitDailyReady(t, db, 2)
+	now := time.Now().UTC()
+	if err := s.recordCodexRequest(responses.RequestRecord{ID: "today", StartedAt: now, Status: "error", FinishedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	var valid bool
+	if err := db.QueryRow("SELECT COUNT(*)=2 AND MIN(node_id)=? AND MAX(node_id)=? AND MIN(start_day)=? AND MAX(start_day)=? FROM codex_daily_state", s.nodeID, s.nodeID, dayName(day), dayName(day.Add(48*time.Hour))).Scan(&valid); err != nil || !valid {
+		t.Fatal("expected only own missing day and empty yesterday", err)
+	}
+	if err := db.QueryRow("SELECT SUM(requests)=1 FROM codex_daily_stats").Scan(&valid); err != nil || !valid {
+		t.Fatal("expected historical day", err)
+	}
+}
+
+func waitDailyReady(t *testing.T, db *sql.DB, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
 		var n int
-		if err := db.QueryRow("SELECT COUNT(*) FROM group_ranking_dirty").Scan(&n); err != nil || n != want {
-			t.Fatalf("%s: %d ranking events, want %d: %v", stage, n, want, err)
+		if err := db.QueryRow("SELECT COUNT(*) FROM codex_daily_state WHERE complete AND published_revision=revision").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == want {
+			return
 		}
 	}
-	s.group.Go(func() { s.runRanking(1500 * time.Millisecond) })
-	time.Sleep(400 * time.Millisecond)
-	start := time.Now().UTC()
-	if err := s.recordCodexRequest(responses.RequestRecord{ID: "rank-wake", GroupID: 1, GroupName: "fixture", Model: "gpt-5", Protocol: "responses", Status: "success", StartedAt: start, FinishedAt: start.Add(time.Millisecond)}); err != nil {
-		t.Fatal(err)
-	}
-	// Foreground rankings also overlay pending rows, so check the durable
-	// publication boundary rather than accepting a correct fallback read.
-	wait := func(id string, timeout time.Duration) {
-		t.Helper()
-		for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
-			var published bool
-			if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM group_ranking_facts WHERE request_id=?) AND NOT EXISTS(SELECT 1 FROM (`+rankingPendingSQL+`) p)`, id).Scan(&published); err != nil {
-				t.Fatal(err)
-			}
-			if published {
-				return
-			}
-		}
-		t.Fatalf("ranking not published: %s", id)
-	}
-	wait("rank-wake", time.Second)
-	// An older peer can commit a marker without any queue event or wake
-	// after startup. Frequent local activity must not postpone discovery.
-	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,status) VALUES ('rank-peer','gpt-5',1,'fixture',UTC_TIMESTAMP(6),'error')`); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				signalBackground(s.rankingWake)
-			}
-		}
-	}()
-	wait("rank-peer", 2500*time.Millisecond)
+	t.Fatal("missing completed node-days")
 }
 
 func TestBackgroundRecoveryMySQL(t *testing.T) {

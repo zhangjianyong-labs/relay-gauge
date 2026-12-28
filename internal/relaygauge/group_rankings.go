@@ -87,9 +87,9 @@ func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Reque
 	}
 	switch query.Get("period") {
 	case "", "7d":
-		since = now.AddDate(0, 0, -7)
+		since = beijingDay(now).AddDate(0, 0, -6)
 	case "30d":
-		since = now.AddDate(0, 0, -30)
+		since = beijingDay(now).AddDate(0, 0, -29)
 	case "all":
 	default:
 		writeError(w, http.StatusBadRequest, "请选择有效的排名时段。")
@@ -117,6 +117,15 @@ func (h *benchmarkHandler) getGroupRankings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly, excludeFailed: excludeFailed, inferStationFromGroup: true, page: page}}
+	switch query.Get("node") {
+	case "", "all":
+	case "current":
+		filter.node = h.workspace.nodeID
+		filter.currentNode = true
+	default:
+		writeError(w, 400, "请选择全部节点或当前节点。")
+		return
+	}
 	if page != nil {
 		filter.to = now
 		if err := filter.selectGroups(query); err != nil {
@@ -173,18 +182,14 @@ func queryRankings(parent context.Context, db interface {
 		return groupRankings{}, err
 	}
 	defer tx.Rollback()
-	result, err := readRankingTxFiltered(ctx, tx, filter, fast, false)
+	result, err := readRankingTx(ctx, tx, filter, fast)
 	if err != nil {
 		return result, err
 	}
 	return result, tx.Commit()
 }
 
-func readRankingTx(ctx context.Context, tx *sql.Tx, since time.Time, model string, passedOnly, fast, shadow bool) (groupRankings, error) {
-	return readRankingTxFiltered(ctx, tx, rankingFilter{codexChannelFilter: codexChannelFilter{from: since, model: model, passedOnly: passedOnly}}, fast, shadow)
-}
-
-func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, filter rankingFilter, fast, shadow bool) (groupRankings, error) {
+func readRankingTx(ctx context.Context, tx *sql.Tx, filter rankingFilter, fast bool) (groupRankings, error) {
 	since, model, passedOnly, excludeFailed := filter.from, filter.model, filter.passedOnly, filter.excludeFailed
 	result := groupRankings{Groups: []groupRanking{}, Models: []string{}}
 	if !since.IsZero() {
@@ -201,6 +206,10 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, filter rankingFilter
 	var judgedTargets []detectionTarget
 	catalog := groups
 	scope, args := groupRankingHistoryScope(since, model)
+	if filter.currentNode {
+		scope += " AND " + codexNodeScopeSQL
+		args = append(args, filter.node)
+	}
 	if filter.page != nil {
 		scope += " AND " + codexTerminalSQL + " AND r.started_at<?"
 		args = append(args, filter.to)
@@ -234,7 +243,7 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, filter rankingFilter
 		args = append(args, data)
 	}
 	if fast {
-		if err := loadRankingSummaryFiltered(ctx, tx, groups, catalog, models, since, filter.to, model, judgedTargets, passedOnly, excludeFailed, shadow); err != nil {
+		if err := loadDailyRankings(ctx, tx, groups, catalog, models, filter, judgedTargets); err != nil {
 			return result, err
 		}
 	} else {
@@ -246,7 +255,7 @@ func readRankingTxFiltered(ctx context.Context, tx *sql.Tx, filter rankingFilter
 				return result, err
 			}
 		}
-		if err := rankingModels(ctx, tx, models); err != nil {
+		if err := rankingModels(ctx, tx, models, filter.node); err != nil {
 			return result, err
 		}
 	}
@@ -417,27 +426,55 @@ func loadGroupRankingMetrics(ctx context.Context, tx *sql.Tx, groups []groupRank
 }
 
 func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRanking, scope string, args []any) error {
-	prices, err := estimatePrices(ctx, tx)
+	costs := map[int64]*rankingPricing{}
+	for _, g := range groups {
+		if g.DeclaredMultiplier != nil {
+			costs[g.GroupID] = new(rankingPricing)
+		}
+	}
+	err := readPricing(ctx, tx, groupRankingCostsSQL, scope, args, nil, func(k dailyKey) *rankingPricing { return costs[k.Group] })
+	if err != nil {
+		return err
+	}
+	for i := range groups {
+		if p := costs[groups[i].GroupID]; p != nil {
+			p.apply(&groups[i])
+		}
+	}
+	return nil
+}
+
+func readPricing(ctx context.Context, tx *sql.Tx, joins, scope string, args []any, models []string, lookup func(dailyKey) *rankingPricing) error {
+	var dimensions, keys string
+	if models != nil {
+		dimensions = "DATE_FORMAT(" + dailyDate + ",'%Y-%m-%d') start_day," + dailyOwner + " owner_id," + codexChannelStationID + " station,BINARY " + dailyProtocol + " protocol_key,"
+		keys = "start_day,owner_id,station,protocol_key,"
+	}
+	// A very large custom catalog can exceed the prepared parameter limit.
+	if len(models) > 4096 {
+		models = nil
+	}
+	prices, err := estimatePrices(ctx, tx, models...)
 	if err != nil {
 		return err
 	}
 	// Group only identical pricing inputs. Validate the single-request amount
 	// before applying multiplicity; never price a batch as one long prompt.
 	query := `WITH prices AS (
- SELECT r.group_id, BINARY IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) AS standard_cost, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
+ SELECT ` + dimensions + ` r.group_id, BINARY IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) AS standard_cost, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
  BINARY r.model AS model_key, BINARY COALESCE(IF(r.node_id IS NULL,fees.price_version,r.price_version),'') AS version_key,
  IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) AS input_price_per_million, IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) AS output_price_per_million, IF(r.node_id IS NULL,fees.long_context,r.long_context) AS long_context,
  COALESCE(IF(r.node_id IS NULL,fees.long_context_threshold,r.long_context_threshold),0) AS threshold_tokens,
  COALESCE(IF(r.node_id IS NULL,fees.long_context_input_multiplier,r.long_context_input_multiplier),'') AS long_input, COALESCE(IF(r.node_id IS NULL,fees.long_context_output_multiplier,r.long_context_output_multiplier),'') AS long_output,
  IF(JSON_VALID(IF(r.node_id IS NULL,cache.basis,r.basis)), BINARY JSON_OBJECT('version',JSON_EXTRACT(IF(r.node_id IS NULL,cache.basis,r.basis),'$.version'),
  'cached_price',JSON_EXTRACT(IF(r.node_id IS NULL,cache.basis,r.basis),'$.cached_price'),'long_cached_price',JSON_EXTRACT(IF(r.node_id IS NULL,cache.basis,r.basis),'$.long_cached_price')),NULL) AS cache_prices ` +
-		groupRankingCostsSQL + scope + ` AND r.status='success' AND IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) IS NOT NULL AND BINARY IF(r.node_id IS NULL,fees.currency,r.currency)='USD'
+		joins + scope + ` AND r.group_id IS NOT NULL AND r.status='success' AND IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) IS NOT NULL AND BINARY IF(r.node_id IS NULL,fees.currency,r.currency)='USD'
  AND IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) IS NOT NULL AND IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) IS NOT NULL
  AND IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) IS NOT NULL AND IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) IS NOT NULL AND IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) IS NOT NULL
  AND COALESCE(IF(r.node_id IS NULL,u.input_status,r.input_status),'valid')='valid' AND COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status),'valid')='valid')
- SELECT group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
+ SELECT ` + keys + ` group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
- FROM prices GROUP BY group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
+ FROM prices GROUP BY ` + keys + ` group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices`
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -445,35 +482,28 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 	}
 	defer rows.Close()
 
-	indexes := make(map[int64]int, len(groups))
-	costs := make([]rankingPricing, len(groups))
-	for index, group := range groups {
-		indexes[group.GroupID] = index
-	}
 	for rows.Next() {
-		var groupID, input, output, cached, count int64
+		var key dailyKey
+		var input, output, cached, count int64
 		var standard, version string
 		var basis []byte
 		snap := codexRequestCostSnapshot{Currency: "USD", CachedTokens: &cached}
-		if err := rows.Scan(&groupID, &standard, &input, &output, &cached, &snap.Model, &version,
+		var dest []any
+		if dimensions != "" {
+			dest = []any{&key.Day, &key.Node, &key.Station, &key.Protocol}
+		}
+		if err := rows.Scan(append(dest, &key.Group, &standard, &input, &output, &cached, &snap.Model, &version,
 			&snap.InputPricePerMillion, &snap.OutputPricePerMillion, &snap.LongContext, &snap.LongContextThreshold,
-			&snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis, &count); err != nil {
+			&snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis, &count)...); err != nil {
 			return err
 		}
-		index, exists := indexes[groupID]
-		if !exists || groups[index].DeclaredMultiplier == nil {
-			continue
+		key.Model, key.Currency = snap.Model, "USD"
+		if cost := lookup(key); cost != nil {
+			rate := prices[[2]string{priceModel(snap.Model), version}]
+			cost.recordN(snap, &input, &output, &standard, basis, rate, count)
 		}
-		rate := prices[[2]string{priceModel(snap.Model), version}]
-		costs[index].recordN(snap, &input, &output, &standard, basis, rate, count)
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for index := range groups {
-		costs[index].apply(&groups[index])
-	}
-	return nil
+	return rows.Err()
 }
 
 func rankingRatio(amount, standard *big.Rat) *float64 {
