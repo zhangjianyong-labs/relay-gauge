@@ -21,7 +21,7 @@
 | `cli-smoke` | [真实 CLI 窄测](codex-cli.md#开发复验)，核对离线开关、模拟请求和后代回收 | 不启动 MySQL 或浏览器；要求显式指定已审核的客户端 | 非重型，仅诊断；不替代 `full` 的完整 CLI 用例 |
 | `quick` | 编排器安全/选测自测、全部 Node 用例、全部 Go 包的快速测试；用于尽早发现语法、单元逻辑和常规回归 | 不启动 MySQL；不启动浏览器；Go 测试允许缓存，未配置的 DB/外部条件用例会跳过 | Node 与普通 Go 测试和 `full` 重叠，但不覆盖真实 MySQL 集成，不可代替 `full`；不属于推荐日常主入口，适合需要快速全局反馈时补跑 |
 | `affected` | 按改动合并静态检查、Node、Go、定向竞态、浏览器场景、模拟部署、脚本语法、Python 专项和编排器自测。[普通文档](#普通文档范围)单独检查 | 按需启动临时 MySQL、Chromium，不继承 `full` 专用变量，不访问真实站点或模型 | 本机默认入口，先用 `--dry-run` 确认选测理由和缺口，不自动扩大到全仓 |
-| `delivery` | 编排器自测和全部 Python 交付保障专项 | 不需要 MySQL 或浏览器；[工具要求与报告](test-environment.md#python-交付保障专项) | CI 的 `Security checks` 使用；`quick`、`full`、`accept` 不重复跑这些专项 |
+| `delivery` | 编排器自测和全部 Python 交付保障专项 | 不需要 MySQL 或浏览器；[工具要求与报告](test-environment.md#python-交付保障专项) | CI 的 `Python delivery` 使用；`quick`、`full`、`accept` 不重复跑这些专项 |
 | `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于 CI、全量故障复现或明确要求的验证 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界；此重复是必要的覆盖扩展。它不替代独立的浏览器验收 |
 | `disk` | 与 `full` 相同的全量 Node/Go 回归，验证磁盘临时 MySQL 上的持久化语义并可作介质对照 | 独占私有磁盘临时 MySQL；不含浏览器；条件跳过与 `full` 相同 | 测试集合与 `full` 重复，变化的是存储介质。只在需验证落盘或做可比介质测量时运行，不作为每次合并前的额外必跑项 |
 | `race` | `internal/relaygauge` 整包 Go 测试启用 Race Detector，另挂载[页面回放](db-traffic.md#页面专项)夹具的回归用例 | 独占临时 MySQL（优先 tmpfs，必要时回退私有磁盘）；不启动浏览器；页面采样入口按基准跳过 | 与 `full` 中的 relaygauge 用例重叠，但 Race Detector 提供不同信号；不能替代其他 Go 包、Node、浏览器或完整 `full` |
@@ -48,7 +48,7 @@
 
 - **日常本机** 默认 `./scripts/test.sh affected`。先用 `--dry-run` 预览，范围异常先查原因。只需调试一个浏览器行为时，用 `./scripts/test.sh accept --scenario review` 等单场景命令。
 - **扩大验证** `quick` 用于全局排查，`full` 用于全量故障复现或明确要求的验证。按需选择 `disk` 验证落盘、`race` 排查并发、完整 `accept` 排查跨场景问题。说明重型任务的原因和预期覆盖，不重复已委派的任务。
-- **CI**：推送到 `reg` 后，安全检查通过即并行运行 `quick`、`full` 和 `browser_accept`。`quick` 与 `full` 的 Node/普通 Go 用例重叠，但保留为较早给出快速结果的独立 job；`full` 保证全 Node/Go 与隔离 MySQL，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
+- **CI**：推送到 `reg` 后，扫描通过后并行运行交付自测、快速检查、全量回归、数据库流量检查、竞态专项和浏览器验收。`quick` 与 `full` 的 Node/普通 Go 用例重叠，但保留为较早给出快速结果的独立 job；`full` 保证全 Node/Go 与隔离 MySQL，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
 
 临时 MySQL 优先使用 tmpfs，不可用时自动选择本轮私有磁盘临时目录；`disk` 强制私有磁盘。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
 
@@ -241,19 +241,23 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 - **合并后验收**：Codex 默认[跟踪实际合并提交的 CI](issue-check.md#独立验收合并后-ci)，通过后继续验收和关单。原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。关单还须工单验收和联合检查通过，不以发布或部署为前提。
 - **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
-`Security checks` 限时 30 分钟，`Full suite with isolated MySQL` 限时 75 分钟。安全任务准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
+`Security checks` 先判定累计变更范围并扫描敏感信息。通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行执行。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例，每项限时 75 分钟。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。各入口仍独立生成并核对所需证据。全量与竞态报告分别上传到 `relaygauge-full-<运行编号>`、`relaygauge-race-<运行编号>`。
 
-随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。独立的 [PR 合入提醒](agents/issue-tracker.md#从规格到交付)只提示可手动重新部署验收，不表示已经部署或 CI 成功。
+`Full suite with isolated MySQL` 汇总扫描、交付自测和 MySQL 矩阵结果。逐项核对交付自测、全量及真实故障检查、流量执行结果和竞态核验结果。缺少任一分项凭证，或依赖失败、取消或跳过时不放行。快速检查和浏览器验收保留独立的必需状态。并行执行降低墙钟时间，实际耗时取决于可用执行机和最慢任务。
+
+`Python delivery` 限时 30 分钟。该任务准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
+
+`Security checks` 检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。独立的 [PR 合入提醒](agents/issue-tracker.md#从规格到交付)只提示可手动重新部署验收，不表示已经部署或 CI 成功。
 
 `Quick checks` 在 `./scripts/test.sh quick` 之外单独运行一次 `bash deploy/test-deploy-local.sh`，使用临时目录和模拟命令。其他 CI 任务及编排器自测不重复跑该脚本。本机 `affected` 对所有 `deploy/` 改动合并选测一次，排名或 SQL 改动仍追加原有 `billing` 专项。
 
-`full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
+`MySQL / full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`MySQL / full` 完成常规回归后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 
-`Security checks` 用 `python3 -I scripts/test_manifest.py --race-scope` 检查自 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`full` 任务还运行 `race --parallel 4 --formal`，核验同一提交的正式报告及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
+`Security checks` 用 `python3 -I scripts/test_manifest.py --race-scope` 检查自 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`MySQL / race` 运行 `race --parallel 4 --formal`，核验同一提交的正式报告及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
 
 CI 失败先核对任务、日志与用例，定向复现和验证修复。无法定位或怀疑测试相互影响时再扩大范围，保留原失败和修复结果。
 
-`Security checks` 调用 `python3 -I scripts/test_manifest.py --traffic-scope`，从 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`full` job 另跑[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
+`Security checks` 调用 `python3 -I scripts/test_manifest.py --traffic-scope`，从 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`MySQL / traffic` 运行[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
 
 `--baseline HEAD` 分别从同一提交的归档和检出目录构建，覆盖双构建路径。`check_db_traffic.py --smoke` 要求从头完成 10 个有效窗口，缺少执行、计量、业务或清理证据即失败。仅将核验通过的 Markdown 摘要写入任务汇总，不跑正式长窗或本机混合专项，不按降幅设门槛。
 

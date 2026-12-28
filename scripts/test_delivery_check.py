@@ -468,6 +468,64 @@ class DeliveryTests(DeliveryBase):
             self.jobs[2]["steps"] = steps
             self.assertEqual(self.ci(0, "--json")["result"], "passed")
 
+    def test_parallel_ci_requires_same_attempt_and_real_suite_steps(self):
+        def step(name, conclusion="success"):
+            return dict(name=name, status="completed", conclusion=conclusion)
+
+        race_steps = self.jobs[2].pop("steps")
+        self.jobs[2]["steps"] = [step("Require parallel suites")]
+        extra = [
+            dict(self.jobs[0], id=5, name="Python delivery", steps=[step("Verify and run all Python delivery suites")]),
+            dict(self.jobs[0], id=6, name="MySQL / full", steps=[step("Run full suite"), step("Require real MySQL fault coverage")]),
+            dict(self.jobs[0], id=7, name="MySQL / traffic", steps=[step("Check paired database traffic smoke report (true)")]),
+            dict(self.jobs[0], id=8, name="MySQL / race", steps=race_steps),
+        ]
+
+        def check(code, rows):
+            jobs = self.jobs + rows
+            self.data[JOBS] = [dict(total_count=len(jobs), jobs=jobs)]
+            return self.ci(code, "--json")
+
+        self.assertEqual(len(check(0, extra)["jobs"]), 8)
+        for i, job in enumerate(extra):
+            with self.subTest(job=job["name"]):
+                check(2, extra[:i] + extra[i+1:])
+                check(2, extra + [dict(job, id=9)])
+                check(2, extra[:i] + [dict(job, steps=[])] + extra[i+1:])
+                check(1, extra[:i] + [dict(job, conclusion="failure")] + extra[i+1:])
+        check(2, extra[:-1] + [dict(extra[-1], run_attempt=1)])
+        race, verify = race_steps
+        extra[-1]["steps"] = [dict(race, conclusion="skipped"), verify]
+        check(2, extra)
+        extra[-1]["steps"][1] = step("Verify race (exempt)")
+        extra[2]["steps"] = [step("Check paired database traffic smoke report (true)", "skipped")]
+        check(2, extra)
+        extra[2]["steps"] = [step("Check paired database traffic smoke report (false)", "skipped")]
+        self.assertEqual(check(0, extra)["decision"], "ci_accepted")
+        self.check(0)
+
+    def test_parallel_ci_aggregates_failures_and_skips(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        self.assertIn("suite: [full, traffic, race]", workflow)
+        self.assertIn("fail-fast: false", workflow)
+        self.assertIn("needs: [security, delivery, mysql]", workflow)
+        gate = workflow.split("- name: Require parallel suites", 1)[1].split("run: |", 1)[1].split("\n\n", 1)[0]
+        good = dict(SECURITY_RESULT="success", DELIVERY_RESULT="success", MYSQL_RESULT="success",
+                    DELIVERY_TESTS="success", FULL_TESTS="success", RACE_VERIFIED="success",
+                    TRAFFIC_TESTS="success")
+        self.assertIn("if: env.RUN_SUITE == 'true'\n        run: |\n          sudo apt-get", workflow)
+        for key in good:
+            for result in ("success", "skipped", "failure", "cancelled", ""):
+                with self.subTest(key=key, result=result):
+                    run = subprocess.run(["bash", "-e", "-c", textwrap.dedent(gate)],
+                                         env={**good, "TRAFFIC_SCOPE": "true", key: result}, capture_output=True)
+                    self.assertEqual(run.returncode == 0, result == "success")
+
+        for result in ("skipped", "success", ""):
+            run = subprocess.run(["bash", "-e", "-c", textwrap.dedent(gate)],
+                                 env={**good, "TRAFFIC_SCOPE": "false", "TRAFFIC_TESTS": result}, capture_output=True)
+            self.assertEqual(run.returncode == 0, result == "skipped")
+
     def test_prior_ci_workflow_requires_its_original_successful_steps(self):
         self.jobs[2]["steps"] = [dict(name="Run full suite", status="completed", conclusion="success")]
         self.open_pr()

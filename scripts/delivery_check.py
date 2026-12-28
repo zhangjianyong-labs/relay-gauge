@@ -22,6 +22,7 @@ from issue_check import NetworkError, VerificationError, check_issues, list_rows
 ROOT = "repos/{owner}/{repo}"
 REQUIRED = ("Security checks", "Quick checks", "Full suite with isolated MySQL",
             "Browser acceptance with isolated MySQL")
+PARALLEL = ("Python delivery", "MySQL / full", "MySQL / traffic", "MySQL / race")
 
 
 NEXT_STEPS = {
@@ -253,12 +254,39 @@ def require_success(label, item, result):
         result.blockers.append(message)
 
 
-def verify_race_steps(security, full):
-    """只采信本轮 full 的步骤，不能用整项绿色掩盖未运行的竞态专项。"""
-    steps = full.get("steps")
+def job_steps(job):
+    steps = job.get("steps")
     if not isinstance(steps, list) or not all(isinstance(step, dict) and isinstance(step.get("name"), str)
                                               for step in steps):
-        raise VerificationError("竞态步骤数据缺失或无效")
+        raise VerificationError(f"{job['name']} 步骤数据缺失或无效")
+    return steps
+
+
+def verify_parallel_steps(required):
+    for name, expected in (
+            ("Full suite with isolated MySQL", ("Require parallel suites",)),
+            ("Python delivery", ("Verify and run all Python delivery suites",)),
+            ("MySQL / full", ("Run full suite", "Require real MySQL fault coverage"))):
+        job = required[name]
+        if outcome(job) == "success":
+            steps = job_steps(job)
+            for label in expected:
+                if [outcome(s) for s in steps if s["name"] == label] != ["success"]:
+                    raise VerificationError(f"{name} 必需步骤缺失、重复或未通过：{label}")
+    traffic = required["MySQL / traffic"]
+    if outcome(traffic) == "success":
+        prefix = "Check paired database traffic smoke report ("
+        checks = [(s["name"], outcome(s)) for s in job_steps(traffic) if s["name"].startswith(prefix)]
+        if checks not in ([(prefix + "true)", "success")], [(prefix + "false)", "skipped")]):
+            raise VerificationError("数据库流量检查缺失、重复或结果与风险范围不符")
+    race = required["MySQL / race"]
+    if outcome(race) == "success":
+        verify_race_steps(None, race)
+
+
+def verify_race_steps(security, job):
+    """核对竞态专项实际执行与核验步骤，只有串行旧版允许按原工作流识别。"""
+    steps = job_steps(job)
     runs = [step for step in steps if step["name"] == "Run full race suite"]
     checks = [step for step in steps if step["name"].startswith("Verify race (")]
     if not runs and not checks:
@@ -291,13 +319,16 @@ def required_jobs(run, path, api=read_api, *, strict=False):
                 or not positive(job.get("run_attempt")) or job["run_attempt"] != run["run_attempt"]):
             raise VerificationError("CI 任务来源、提交或轮次不符")
     required = {}
-    for name in REQUIRED:
+    parallel = any(job.get("name") in PARALLEL for job in jobs)
+    for name in REQUIRED + (PARALLEL if parallel else ()):
         matches = [job for job in jobs if job.get("name") == name]
         if len(matches) > 1:
             raise VerificationError(f"{name} 重复")
         required[name] = matches[0] if matches else None
     full = required["Full suite with isolated MySQL"]
-    if outcome(full) == "success":
+    if parallel:
+        verify_parallel_steps(required)
+    elif outcome(full) == "success":
         verify_race_steps(required["Security checks"], full)
     return required
 
