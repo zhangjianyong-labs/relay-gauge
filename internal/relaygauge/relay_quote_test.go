@@ -373,6 +373,13 @@ func TestQuoteWorkspaceNodesMySQL(t *testing.T) {
 		if start.Task == nil {
 			t.Fatal("未领取核价")
 		}
+		wantReason := "periodic"
+		if manual {
+			wantReason = "manual"
+		}
+		if start.Task.Reason != wantReason {
+			t.Fatalf("领取原因 %q，期望 %q", start.Task.Reason, wantReason)
+		}
 		post(second, "browser/claim", req, &duplicate)
 		if duplicate.Task != nil {
 			t.Fatal("多标签重复领取核价")
