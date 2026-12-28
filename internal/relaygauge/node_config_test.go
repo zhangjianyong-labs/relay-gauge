@@ -255,3 +255,68 @@ func testConfigRoute(t *testing.T) {
 	call(syncURL, "{}", 200)
 	call("/api/codex/routes", `{"model":"gpt-5.5","group_id":1}`, 200)
 }
+
+func TestNodeConfigConcurrentFieldsMySQL(t *testing.T) {
+	a, b, _ := testNodePair(t)
+	station := sharedStationInput(1)
+	station.Groups[0].Model = "gpt-5"
+	station.Groups[0].Models = []string{"gpt-5", "gpt-5-mini", "gpt-5-nano"}
+	if _, err := a.saveStation(station); err != nil {
+		t.Fatal(err)
+	}
+	left, right := configClient(t, a), configClient(t, b)
+	right(syncURL, "{}", 200)
+	const model = "/api/group-model"
+	const mini = `{"station_id":1,"group_id":1,"model":"gpt-5-mini"}`
+	const nano = `{"station_id":1,"group_id":1,"model":"gpt-5-nano"}`
+	race := func(path, first string) (int, int) {
+		start := make(chan struct{})
+		post := func(s *store, url, body string) <-chan int {
+			h := newHandler(s, false)
+			admin := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+			done := make(chan int, 1)
+			go func() {
+				<-start
+				done <- callWeb(h, newWebJSON(url, body), admin).Code
+			}()
+			return done
+		}
+		x, y := post(a, model, first), post(b, path, nano)
+		close(start)
+		return <-x, <-y
+	}
+	if x, y := race("/api/detection/default-model", mini); x != 200 || y != 200 {
+		t.Fatalf("independent fields: %d/%d", x, y)
+	}
+	l, r := left(configURL, "", 200).Stations[0].Groups[0], right(configURL, "", 200).Stations[0].Groups[0]
+	if l.Model != "gpt-5-mini" || l.DefaultGenerationModel != "" || r.Model != "gpt-5" || r.DefaultGenerationModel != "gpt-5-nano" {
+		t.Fatal("independent saves must publish only the local change")
+	}
+	checkBoth := func(want string) {
+		t.Helper()
+		for _, node := range []*store{a, b} {
+			client := configClient(t, node)
+			client(syncURL, "{}", 200)
+			g := client(configURL, "", 200).Stations[0].Groups[0]
+			if g.Model != want || g.DefaultGenerationModel != "gpt-5-nano" {
+				t.Fatal("sync lost a committed field")
+			}
+		}
+	}
+	checkBoth("gpt-5-mini")
+	x, y := race(model, `{"station_id":1,"group_id":1,"model":"gpt-5"}`)
+	want := "gpt-5"
+	if x == 409 && y == 200 {
+		want = "gpt-5-nano"
+	} else if x != 200 || y != 409 {
+		t.Fatalf("same field: %d/%d", x, y)
+	}
+	loser := b
+	if x == 409 {
+		loser = a
+	}
+	if configClient(t, loser)(configURL, "", 200).Stations[0].Groups[0].Model != "gpt-5-mini" {
+		t.Fatal("conflict must leave local configuration unchanged")
+	}
+	checkBoth(want)
+}
