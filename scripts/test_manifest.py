@@ -104,11 +104,30 @@ OPTIONAL_TESTS = {
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
 
+BROWSER_SCENARIOS = ("workspace", "review", "desktop", "route", "fingerprint", "quality-override", "service-nodes")
+
+
+def single_browser(scenario):
+    return {"browser_scenarios": [scenario], "python_tests": []}
+
+
+def browser_scenarios(selection):
+    names = (selection or {}).get("browser_scenarios", BROWSER_SCENARIOS)
+    ordered = tuple(name for name in BROWSER_SCENARIOS if name in names)
+    if not ordered or len(ordered) != len(names):
+        raise ValueError("浏览器选测为空、重复或存在未知场景")
+    return ordered
+
+
 HEAVY_MODES = frozenset({"full", "disk", "race", "accept", "db-traffic"})
 
 
 def heavy_run(mode, selection):
-    return mode in HEAVY_MODES or mode == "affected" and (selection["full"] or selection["accept"])
+    if mode == "affected" and selection["full"]:
+        return True
+    if mode == "accept" or mode == "affected" and selection["accept"]:
+        return browser_scenarios(selection) == BROWSER_SCENARIOS
+    return mode in HEAVY_MODES
 
 
 FULL_RUNNER_PATHS = frozenset({

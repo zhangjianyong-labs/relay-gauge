@@ -501,6 +501,15 @@ def child_ids():
         self.assertEqual(self.report(conditions)["preflight"]["go"]["status"], "fail")
         self.assertFalse((conditions.events / "entered").exists())
 
+    def test_browser_scenario_can_start_while_heavy_slot_is_held(self):
+        owner = self.hold(self.trees[0], "full")
+        tree = self.trees[1]
+        self.assertEqual(self.run_once(tree, "accept")["coordination"]["status"], "busy")
+        report = self.run_once(tree, "accept", "--scenario", "route")
+        self.assertEqual(report["coordination"]["status"], "not_required")
+        self.assertIn("chromium", report["preflight"])
+        self.assertIsNone(owner.poll())
+
     def test_actual_heavy_selection_and_repository_boundary(self):
         owner = self.hold(self.trees[0], "full")
         tree = self.trees[1]

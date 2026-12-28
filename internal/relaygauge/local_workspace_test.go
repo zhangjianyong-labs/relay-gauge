@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,13 +25,29 @@ import (
 // The ordinary database suite exercises fixture creation and cleanup without
 // requiring a browser. Only the runner requests browser or interactive mode.
 func TestLocalWorkspaceMySQL(t *testing.T) {
+	mode := os.Getenv("RELAYGAUGE_TEST_SESSION")
+	scenarios := strings.Split(os.Getenv("RELAYGAUGE_TEST_BROWSER_SCENARIOS"), ",")
+	selected := func(name string) bool {
+		return mode == "accept" && slices.Contains(scenarios, name)
+	}
+	if mode != "accept" || selected("workspace") || selected("review") || selected("desktop") || selected("route") || selected("fingerprint") {
+		checkLocalWorkspace(t, mode, selected)
+	}
+	if selected("quality-override") {
+		t.Run("QualityOverride", checkQualityOverrideBrowser)
+	}
+	if selected("service-nodes") {
+		t.Run("ServiceNodes", checkServiceNodeBrowser)
+	}
+}
+
+func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) {
 	db := newTestDatabase(t)
 	key := make([]byte, 32)
 	rand.Read(key)
 	cfg := preflightTestTarget(t, db)
 	cfg.Target = enrollTestDatabase(t, db, key)
 	dir := t.TempDir()
-	mode := os.Getenv("RELAYGAUGE_TEST_SESSION")
 	var proxy []string
 	if mode != "" {
 		upstream, err := url.Parse(os.Getenv("RELAYGAUGE_TEST_UPSTREAM"))
@@ -90,32 +107,36 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 			t.Fatalf("%s: %v", script, err)
 		}
 	}
-	if mode == "accept" {
+	if selected("workspace") {
 		const seed = "seed-codex-overview-fixture.py"
 		run(seed, "seed")
 		run("accept-browser.py", fmt.Sprintf("stations=%d", baseline[0]))
-		run("accept-review.py")
-		run("accept-desktop.py")
 		run(seed, "clean")
 		var remaining int
 		if err := db.QueryRow("SELECT COUNT(*) FROM codex_relay_requests").Scan(&remaining); err != nil || remaining != 0 {
 			t.Fatal("首页夹具未清理")
 		}
 	}
-	fixture := filepath.Join(dir, "route.json")
-	createLocalRouteFixture(t, db, nodeID, key, fixture)
-	if mode == "accept" {
-		run("accept-route.py", fixture)
+	if selected("review") {
+		run("accept-review.py")
 	}
-	cleanupLocalRouteFixture(t, db, nodeID, fixture)
+	if selected("desktop") {
+		run("accept-desktop.py")
+	}
+	if mode != "accept" || selected("route") {
+		fixture := filepath.Join(dir, "route.json")
+		createLocalRouteFixture(t, db, nodeID, key, fixture)
+		if selected("route") {
+			run("accept-route.py", fixture)
+		}
+		cleanupLocalRouteFixture(t, db, nodeID, fixture)
+	}
 	if workspaceCounts(t, db) != baseline {
 		t.Fatal("工作台验收后站点、分组、连接数量与基线不符")
 	}
-	if mode == "accept" {
+	if selected("fingerprint") {
 		checkLocalModelCatalog(t, db, key, client, bench.baseURL)
 		checkLocalFingerprintBatch(t, db, key, cfg.Target, run)
-		t.Run("QualityOverride", checkQualityOverrideBrowser)
-		t.Run("ServiceNodes", checkServiceNodeBrowser)
 	}
 }
 

@@ -2021,7 +2021,10 @@ printf'''))
         versions = dict(version="142.0.0.0", playwright_version="1.66.1")
         report["preflight"]["chromium"] = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01,
                                                cleanup="pass", channel="chromium", **versions)
-        scenarios = [dict(scenario=name, **versions) for name in ("workspace", "route")]
+        names = ("workspace", "review", "desktop", "route", "fingerprint", "quality-override", "service-nodes")
+        scenarios = [dict(scenario=name, **versions) for name in names]
+        for child in ("QualityOverride", "ServiceNodes"):
+            report["tests"][run_tests.evidence.GO_PREFIX + "TestLocalWorkspaceMySQL/" + child] = dict(status="pass", seconds=1)
         report.update(accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
         return scenarios
 
@@ -2052,7 +2055,30 @@ printf'''))
         for change in (dict(accept="not_run"), dict(browser=dict(report["browser"], scenarios=scenarios[:1])),
                        dict(browser=dict(report["browser"], selected=False))):
             self.verify(dict(report, **change), "HEAD", code=1)
+        for invalid in (scenarios[:-1], [*scenarios, scenarios[-1]], list(reversed(scenarios))):
+            self.verify(dict(report, browser=dict(report["browser"], scenarios=invalid)), "HEAD", code=1)
+        child = run_tests.evidence.GO_PREFIX + "TestLocalWorkspaceMySQL/ServiceNodes"
+        tests = report["tests"].copy()
+        del tests[child]
+        self.verify(dict(report, tests=tests), "HEAD", code=1)
+        for status in ("skip", "fail"):
+            tests[child] = dict(status=status, seconds=0)
+            self.verify(dict(report, tests=tests), "HEAD", code=1)
         scenarios[1]["version"] = "120.0.0.0"
+        self.verify(report, "HEAD", code=1)
+        report.update(selection=dict(browser_scenarios=["workspace"], python_tests=[]),
+                      coordination=dict(status="not_required", parallel_verification=False))
+        report["browser"]["scenarios"] = scenarios[:1]
+        del report["orchestrator_passed"]
+        report["planned_stages"].remove("orchestrator_tests")
+        for key, field in (("stages", "name"), ("checkpoints", "point")):
+            report[key] = [item for item in report[key] if item[field] != "orchestrator_tests"]
+        for child in ("QualityOverride", "ServiceNodes"):
+            del report["tests"][run_tests.evidence.GO_PREFIX + "TestLocalWorkspaceMySQL/" + child]
+        self.assertIn("workspace", self.verify(report, "HEAD", "--mode", "accept", "--scenario", "workspace"))
+        for flags in (("--mode", "accept"), ("--require-browser",), ("--scenario", "route")):
+            self.verify(report, "HEAD", *flags, code=1)
+        report["browser"]["scenarios"] = []
         self.verify(report, "HEAD", code=1)
 
     def test_traffic_cannot_claim_calibration_and_windows_by_stage_alone(self):
@@ -2581,6 +2607,28 @@ class sync_playwright:
         return SimpleNamespace(url="about:blank", close=lambda: None)
     def close(self): Path(".git/closed").touch()
 ''')
+
+    def test_accept_one_browser_scenario(self):
+        self.browser_fixture()
+        self.commit()
+        result, report = self.reported("accept", "--scenario", "route", "--preflight")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["selection"]["browser_scenarios"], ["route"])
+        self.assertEqual(report["preflight"]["chromium"]["status"], "pass")
+        for mode, scenario in (("accept", "unknown"), ("quick", "route"), ("affected", "route")):
+            self.assertEqual(self.command(mode, "--scenario", scenario, "--preflight").returncode, 2)
+
+    def test_browser_low_memory_delays_only_browser_tasks(self):
+        self.browser_fixture()
+        with (self.repo / "scripts/runner_preflight.py").open("a") as stream:
+            stream.write("\ndef available_memory(): return 1\n")
+        result, report = self.reported("accept", "--scenario", "review")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("内存", report["preflight"]["chromium"]["reason"])
+        self.assertEqual(report["cleanup"], "not_started")
+        self.assertFalse((self.repo / ".git/opened").exists())
+        result, report = self.reported("quick", "--preflight")
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_browser_launch_fails_before_business_tests_or_mysql(self):
         self.browser_fixture()

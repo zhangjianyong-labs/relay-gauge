@@ -28,9 +28,9 @@ import runner_evidence as evidence
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
-from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
+from test_manifest import (BROWSER_SCENARIOS, FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           classify_go_path, go_packages, verify_python_suites)
+                           browser_scenarios, classify_go_path, go_packages, single_browser, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -751,8 +751,9 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None, com
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
-                if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") == "accept":
-                    browser = re.fullmatch(r"browser_passed (workspace|route) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
+                if (env.get("RELAYGAUGE_TEST_SESSION") == "accept" and package == TRAFFIC_GO_PACKAGE
+                        and test.partition("/")[0] == WORKSPACE):
+                    browser = re.fullmatch(r"browser_passed ([a-z-]+) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
                     if browser:
                         report["browser"]["scenarios"].append(dict(scenario=browser[1], version=browser[2],
                                                                   playwright_version=browser[3]))
@@ -846,6 +847,10 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None, com
         report["browser"]["status"] = report["accept"]
         if report["accept"] != "pass":
             raise RuntimeError("本地工作台验收未执行或失败")
+        if not evidence.browser_passed(report, selection):
+            report["accept"] = report["browser"]["status"] = "fail"
+            raise RuntimeError("浏览器实际执行不完整或版本不一致")
+        print("浏览器场景通过：" + "、".join(browser_scenarios(selection)))
     if status or not tests:
         raise RuntimeError(f"Go 测试未通过或没有执行用例 ({status})")
     requires_database = args.mode not in ("quick",) and not (args.mode == "affected" and selection and not selection["needs_mysql"])
@@ -906,6 +911,7 @@ def parse_args(argv=None):
     parser = evidence.SafeParser(prog="./scripts/test.sh", allow_abbrev=False,
                                      epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help 或 cli-smoke --help")
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
+    parser.add_argument("--scenario", choices=BROWSER_SCENARIOS, help="accept 仅运行指定浏览器场景")
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
     traffic_mode = parser.add_mutually_exclusive_group()
@@ -927,6 +933,8 @@ def parse_args(argv=None):
     action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     action.add_argument("--preflight", action="store_true", help="只预检本轮依赖（full 指定 CLI 时含离线窄测），不启动数据库")
     args = parser.parse_args(argv)
+    if args.scenario and args.mode != "accept":
+        parser.error("--scenario 只适用于 accept")
     if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 86400:
         parser.error("--wait-seconds 应为 1 至 86400 秒")
     if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
@@ -972,6 +980,8 @@ def selected_files(paths, source=None, base=None):
 
 def select_tests(args, report):
     selection = None
+    if args.mode == "accept" and args.scenario:
+        selection = single_browser(args.scenario)
     if args.mode in ("affected", "delivery"):
         verify_python_suites()
     if args.mode == "delivery":
@@ -1127,8 +1137,9 @@ def execute(args, selection, env, report):
         with measured_stage(report, "documentation_only"), child_scope(report):
             report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
-    with measured_stage(report, "orchestrator_tests"), child_scope(report):
-        report["orchestrator_passed"] = run_framework_tests()
+    if args.mode != "accept" or selection is None:
+        with measured_stage(report, "orchestrator_tests"), child_scope(report):
+            report["orchestrator_passed"] = run_framework_tests()
     if args.mode in ("affected", "delivery"):
         if selection.get("deploy_local"):
             with measured_stage(report, "deploy_local"), child_scope(report):
@@ -1195,7 +1206,9 @@ def execute(args, selection, env, report):
     if plan["go"]:
         db_mode = args.mode if plan["needs_mysql"] else "quick"
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
-        fault_tests = db_mode in ("full", "disk") or bool(selection and selection["full"])
+        if plan["accept"]:
+            env["RELAYGAUGE_TEST_BROWSER_SCENARIOS"] = ",".join(browser_scenarios(selection))
+        fault_tests = db_mode in ("full", "disk") or bool(selection and selection.get("full"))
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)

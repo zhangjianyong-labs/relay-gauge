@@ -16,8 +16,9 @@ import db_traffic
 import runner_docs
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
-from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
-                           TRAFFIC_PACKAGE, TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_VIEWS, TRAFFIC_WINDOW, go_packages, heavy_run)
+from test_manifest import (BROWSER_SCENARIOS, DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
+                           TRAFFIC_PACKAGE, TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
+                           browser_scenarios, go_packages, heavy_run, single_browser)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -159,7 +160,10 @@ def stages(mode, selection, preflight_only=False):
         return names
     if mode == "affected" and selection.get("documentation_only"):
         return [*names, "documentation_only"]
-    names.append("go_build" if mode == "mysql-repeat" else "orchestrator_tests")
+    if mode == "mysql-repeat":
+        names.append("go_build")
+    elif mode != "accept" or selection is None:
+        names.append("orchestrator_tests")
     if selection:
         if selection.get("deploy_local"):
             names.append("deploy_local")
@@ -207,10 +211,13 @@ def verify_stages(report, selection, source):
         }, "文档验收不能附带其他测试结果")
         return
     require("documentation_only" not in report, "非文档选测不接受文档凭证")
-    try:
-        verify_self_tests(report["orchestrator_passed"])
-    except RuntimeError:
-        raise Rejected("必要自测未通过") from None
+    if "orchestrator_tests" in names:
+        try:
+            verify_self_tests(report["orchestrator_passed"])
+        except RuntimeError:
+            raise Rejected("必要自测未通过") from None
+    else:
+        require("orchestrator_passed" not in report, "未选中编排器自测却声称通过")
     counts = report["python_counts"]
     suites = selection["python_tests"] if selection else []
     require(sorted(counts) == suites and all(type(value) is int and value > 0 for value in counts.values()),
@@ -438,7 +445,26 @@ def verify_traffic(report):
         verify_database_phases(entry)
 
 
-def verify_execution(report, selection, source):
+def browser_passed(report, selection, *, historical=False):
+    names = ("workspace", "route") if historical else browser_scenarios(selection)
+    probe = report["preflight"]["chromium"]
+    expected = [dict(scenario=name, version=probe["version"], playwright_version=probe["playwright_version"])
+                for name in names]
+    if report["browser"]["scenarios"] != expected:
+        return False
+    if historical:
+        return True
+    for name, child in (("quality-override", "QualityOverride"), ("service-nodes", "ServiceNodes")):
+        result = report["tests"].get(GO_PREFIX + WORKSPACE + "/" + child)
+        if name in names:
+            if not result or result["status"] != "pass":
+                return False
+        elif result is not None:
+            return False
+    return True
+
+
+def verify_execution(report, selection, source, *, historical=False):
     mode = report["mode"]
     scope = runner_preflight.scope(mode, selection)
     if mode == "db-traffic":
@@ -467,9 +493,8 @@ def verify_execution(report, selection, source):
         pin = re.search(r"^playwright==(\d+\.\d+\.\d+)$", source.read("requirements.txt"), re.MULTILINE)
         require(pin and pin[1] == probe["playwright_version"] and probe["channel"] == "chromium"
                 and probe["cleanup"] == "pass" and re.fullmatch(r"\d+(?:\.\d+){3}", probe["version"]), "浏览器预检不符")
-        scenarios = [dict(scenario=name, version=probe["version"], playwright_version=pin[1]) for name in ("workspace", "route")]
         require(report["accept"] == browser["status"] == report["tests"][GO_PREFIX + WORKSPACE]["status"] == "pass"
-                and browser["scenarios"] == scenarios, "浏览器实际执行不完整或版本不一致")
+                and browser_passed(report, selection, historical=historical), "浏览器实际执行不完整或版本不一致")
     else:
         require(browser["status"] == "not_selected" and browser["scenarios"] == [] and "accept" not in report,
                 "未选择浏览器却声称已执行")
@@ -499,6 +524,10 @@ def verify(report, select):
     selection = None
     if report["mode"] == "affected":
         selection = select(source.changes(base), source, base)
+    elif report["mode"] == "accept" and report["selection"] is not None:
+        names = report["selection"]["browser_scenarios"]
+        require(isinstance(names, list) and len(names) == 1 and names[0] in BROWSER_SCENARIOS, "单场景选测不符")
+        selection = single_browser(names[0])
     elif report["mode"] == "delivery":
         selection = dict(python_tests=sorted(PYTHON_SUITES))
     require(json.dumps(report["selection"], sort_keys=True) == json.dumps(selection, sort_keys=True), "选测与提交差异不符")
@@ -555,7 +584,8 @@ def review(argv, select):
     parser.add_argument("--mode", choices=MODES)
     parser.add_argument("--parallel", choices=[1, 2, 4, 8], type=int)
     parser.add_argument("--shuffle", action=argparse.BooleanOptionalAction)
-    parser.add_argument("--require-browser", action="store_true")
+    parser.add_argument("--scenario", choices=BROWSER_SCENARIOS, help="核验指定单场景")
+    parser.add_argument("--require-browser", action="store_true", help="要求完整浏览器验收")
     parser.add_argument("--require-mysql", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -576,7 +606,11 @@ def review(argv, select):
                     expected = resolve(expected)
                 require(report[field] == expected, f"指定条件不符：{field}")
         scope = runner_preflight.scope(report["mode"], report["selection"])
-        require(not args.require_browser or scope["accept"], "未覆盖浏览器")
+        covered = browser_scenarios(report["selection"]) if scope["accept"] else ()
+        if args.scenario:
+            require(covered == (args.scenario,), "未运行指定单场景")
+        if args.require_browser or (args.mode == "accept" and not args.scenario):
+            require(covered == BROWSER_SCENARIOS, "未覆盖完整浏览器验收")
         require(not args.require_mysql or scope["needs_mysql"], "未覆盖 MySQL")
     except Rejected as error:
         print(error, file=sys.stderr)
@@ -589,6 +623,8 @@ def review(argv, select):
     if "documentation_only" in report:
         print(f"正式文档证据核验通过：affected documentation_only {target}；未执行业务回归")
         return 0
+    if covered:
+        print("浏览器场景：" + "、".join(covered))
     faults = "已核验" if "mysql_fault_tests" in report["planned_stages"] else "未选中"
     print(f"正式证据核验通过：{report['mode']} {target}；MySQL 故障凭证：{faults}")
     return 0
