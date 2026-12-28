@@ -363,6 +363,10 @@ func TestEndpointMigrationLocalDrainMySQL(t *testing.T) {
 	call(activate, 200)
 }
 
+const legacyFingerprintInsert = `INSERT INTO model_fingerprint_runs(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,
+source_egress_json,sampling_egress_json,parameters_json,question_set_sha256,package_version,price_json,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,status)
+VALUES('task',1,1,'m','manual','old-process','','{}','{}','{}','','','{}',0,0,0,'queued')`
+
 func TestEndpointLegacyActivityMySQL(t *testing.T) {
 	s, peer, db := testNodePair(t)
 	exec := func(query string, args ...any) {
@@ -375,9 +379,7 @@ func TestEndpointLegacyActivityMySQL(t *testing.T) {
 	call(`{"action":"prepare"}`, 200)
 	exec(`INSERT INTO codex_relay_requests (id,model,group_name,started_at,status) VALUES ('old','m','g',NOW(),'running')`)
 	exec(`INSERT INTO runs(station_id,station_name,base_url,model,created_at,status) VALUES(1,'s','','m','','running')`)
-	exec(`INSERT INTO model_fingerprint_runs(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,
-source_egress_json,sampling_egress_json,parameters_json,question_set_sha256,package_version,price_json,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,status)
-VALUES('task',1,1,'m','manual','old-process','','{}','{}','{}','','','{}',0,0,0,'queued')`)
+	exec(legacyFingerprintInsert)
 	exec(`UPDATE relay_sync_batch SET state='{"Status":"running"}' WHERE id=1`)
 	call(`{"action":"activate","old_stopped":true,"old_fenced":true,"writes_blocked":true}`, 400)
 	activate := confirmedMigration("activate")
@@ -412,8 +414,60 @@ VALUES('task',1,1,'m','manual','old-process','','{}','{}','{}','','','{}',0,0,0,
 	exec(`INSERT INTO codex_relay_requests (id,model,group_name,started_at,status,node_id,protocol,node) VALUES ('new','m','g',NOW(),'active',?,'responses','peer')`, peer.nodeID)
 	call(confirmedMigration("check_rollback"), 400)
 	exec("UPDATE codex_relay_requests SET status='success',finished_at=NOW() WHERE id='new'")
+	call(confirmedMigration("check_rollback"), 400)
+	check(4)
+	if err := applyRequestRollback(t, db); err == nil {
+		t.Fatal("rollback handed marked activities to an incompatible reader")
+	}
+	check(4)
+	if len(preflightTestRows(t, db, "SELECT id FROM independent_node_cutover WHERE id=1")) != 1 ||
+		len(preflightTestRows(t, db, "SELECT id FROM codex_relay_requests WHERE id='new' AND node_id IS NOT NULL")) != 1 ||
+		len(preflightTestRows(t, db, "SELECT request_id FROM codex_relay_request_nodes")) != 0 {
+		t.Fatal("failed rollback changed cutover or request ownership")
+	}
+}
+
+func TestEndpointRollbackActivityMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	peer.close()
+	activateTestEndpoints(t, s)
+	call := migrationClient(t, s)
+	call(confirmedMigration("freeze"), 200)
+	exec := historyListWriter(t, db)
+	for _, tc := range []struct{ name, insert, reset string }{
+		{"unmarked", "INSERT INTO codex_relay_requests (id,model,group_name,started_at,status) VALUES ('old','m','g',NOW(),'running')", "DELETE FROM codex_relay_requests"},
+		{"pelican", "INSERT INTO runs(station_id,station_name,base_url,model,created_at,status) VALUES(1,'s','','m','','running')", "DELETE FROM runs"},
+		{"fingerprint", legacyFingerprintInsert, "DELETE FROM model_fingerprint_runs"},
+		{"progress", "INSERT INTO relay_browser_progress VALUES(1,0,1,'{}')", "DELETE FROM relay_browser_progress"},
+		{"sync", `UPDATE relay_sync_batch SET state='{"Status":"paused"}'`, "UPDATE relay_sync_batch SET state=''"},
+		{"unknown", `UPDATE relay_sync_batch SET state='{"status":"completed"}'`, "UPDATE relay_sync_batch SET state=''"},
+		{"invalid", "UPDATE relay_sync_batch SET state='invalid'", "UPDATE relay_sync_batch SET state=''"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := historyListWriter(t, db)
+			exec(tc.insert)
+			defer exec(tc.reset)
+			migrationClient(t, s)(confirmedMigration("check_rollback"), 400)
+			if applyRequestRollback(t, db) == nil {
+				t.Fatal("reverse SQL accepted legacy activity")
+			}
+		})
+	}
+	// The legacy encoder persisted Status, not the HTTP response's status.
+	const completed = `{"ID":"old","Status":"completed","StationResultsSaved":true,"Total":1,"Processed":1,"Active":[],"Pending":[]}`
+	checkpoint, err := json.Marshal(relayBatchCheckpoint{ID: "new", Total: 2, Processed: 1, Remaining: []int64{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec("UPDATE relay_sync_batch SET state=? WHERE id=1", completed)
+	exec("INSERT INTO relay_node_sync_batch VALUES ('node-b',?)", checkpoint)
+	exec("INSERT INTO relay_node_sync_progress VALUES ('node-b',1,0,1,'{}')")
 	call(confirmedMigration("check_rollback"), 200)
-	check(4)
+	s.close()
 	rollbackRequestSnapshots(t, db)
-	check(4)
+	var old, paused string
+	if err := db.QueryRow(`SELECT old.state,b.state FROM relay_sync_batch old CROSS JOIN relay_node_sync_batch b
+ WHERE old.id=1 AND b.node_id='node-b'`).Scan(&old, &paused); err != nil || old != completed || paused != string(checkpoint) {
+		t.Fatal("rollback changed completed or paused sync", err)
+	}
 }

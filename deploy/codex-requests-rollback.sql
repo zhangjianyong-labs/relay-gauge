@@ -1,18 +1,22 @@
 -- 停写、排空、隔离所有进程并备份后，在单一会话逐句执行，遇错立即 ROLLBACK。
--- 仅反向转换请求快照，不删除扩展列。禁止客户端忽略错误继续。
+-- 反向转换请求快照并失效日统计，不删除扩展列。禁止客户端忽略错误继续。
 START TRANSACTION;
 
--- 用第二个分支拒绝未排空的活动请求：主键冲突使整条语句失败，不依赖 NULL 转换规则。
+-- 旧程序不识别遗留标记，会收尾请求、改写检测或续派共享批次。
+-- 不满足条件时标量子查询返回两行，整句报错，不写入任何记录。
+SELECT (SELECT n FROM (SELECT 1 n UNION ALL SELECT 2) rollback_guard
+ WHERE NOT EXISTS (SELECT 1 FROM independent_node_cutover WHERE id=1)
+    OR EXISTS (SELECT 1 FROM codex_relay_requests WHERE status IN ('active','running'))
+    OR EXISTS (SELECT 1 FROM runs WHERE status='running')
+    OR EXISTS (SELECT 1 FROM model_fingerprint_runs WHERE status IN ('queued','running'))
+    OR EXISTS (SELECT 1 FROM relay_browser_progress WHERE pending)
+    OR NOT EXISTS (SELECT 1 FROM relay_sync_batch WHERE id=1 AND
+       IF(OCTET_LENGTH(state)=0, TRUE,
+          BINARY JSON_UNQUOTE(JSON_EXTRACT(CONVERT(state USING utf8mb4),'$.Status'))='completed'))
+) AS incompatible_legacy_activity;
+
 INSERT INTO codex_relay_request_nodes (request_id,node_id)
- SELECT id,node_id FROM codex_relay_requests WHERE node_id IS NOT NULL
- UNION ALL
- SELECT r.id,COALESCE(r.node_id,'') FROM codex_relay_requests r
- CROSS JOIN (SELECT 1 UNION ALL SELECT 2) duplicate_guard
- LEFT JOIN independent_legacy_activity a ON a.kind='request' AND a.record_id=r.id
- LEFT JOIN codex_relay_request_nodes n ON n.request_id=r.id
- WHERE r.status='active' OR (r.status='running' AND
-   (r.node_id IS NOT NULL OR r.finished_at IS NOT NULL OR a.record_id IS NULL OR
-    n.request_id IS NOT NULL));
+ SELECT id,node_id FROM codex_relay_requests WHERE node_id IS NOT NULL;
 
 INSERT INTO codex_relay_request_details
  (request_id,protocol,node,station_id,station_name,first_byte_at,input_tokens,output_tokens,total_tokens,cached_tokens,cost_amount,cost_unit)
@@ -54,6 +58,10 @@ INSERT INTO codex_cache_estimates (request_id,basis,calculated_at)
  SELECT id,basis,calculated_at FROM codex_relay_requests WHERE node_id IS NOT NULL AND basis IS NOT NULL;
 
 UPDATE codex_relay_requests SET node_id=NULL WHERE node_id IS NOT NULL;
+-- 旧版补价不维护节点日版本，所有节点（包括离线节点）在再升级时先回落明细。
+UPDATE codex_daily_state SET complete=FALSE,revision=revision+1;
 -- 允许旧版写入前撤销切换标记。下次升级须重新核对停写、隔离与排空。
+INSERT INTO independent_cutover_epoch (id,epoch) VALUES (1,LOWER(HEX(RANDOM_BYTES(16))))
+ ON DUPLICATE KEY UPDATE epoch=LOWER(HEX(RANDOM_BYTES(16)));
 DELETE FROM independent_node_cutover WHERE id=1;
 COMMIT;

@@ -239,7 +239,7 @@ func (s *store) checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bo
 			return validationError("存在已放弃或重新添加的端点，旧版无法保留删除记录。")
 		}
 	}
-	if err := endpointJobsDrained(ctx, tx, false); err != nil {
+	if err := endpointJobsDrained(ctx, tx, requireLegacySafe); err != nil {
 		return err
 	}
 	return checkLegacyEgress(ctx, tx, active)
@@ -325,7 +325,7 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 		}
 		activate := in.Action == "activate"
 		if activate {
-			if err := endpointJobsDrained(ctx, tx, true); err != nil {
+			if err := endpointJobsDrained(ctx, tx, markHistory); err != nil {
 				return err
 			}
 		}
@@ -409,7 +409,7 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 				return err
 			}
 			if in.cutover != nil {
-				if err := s.confirmCutover(in.cutover); err != nil {
+				if err := s.confirmCutover(ctx, tx, in.cutover); err != nil {
 					return err
 				}
 			}

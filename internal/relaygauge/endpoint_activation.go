@@ -44,10 +44,20 @@ func (s *relayService) localSyncBusy() bool {
 	return job.Status == "running" || len(job.active) > 0
 }
 
+type drainMode int
+
+const (
+	inspectActivity drainMode = iota
+	markHistory
+	requireLegacySafe
+)
+
+const unsafeLegacyActivity = validationError("旧版可能改写或重派遗留活动，不能原地回退。请保留停写并按部署文档恢复兼容版本。")
+
 // Only after explicit isolation and drain confirmation. Lock current records
 // rather than trusting a configuration transaction's earlier snapshot. Session
 // IDs are not stable node identities. Never change or adopt the original rows.
-func endpointJobsDrained(ctx context.Context, tx *sql.Tx, mark bool) error {
+func endpointJobsDrained(ctx context.Context, tx *sql.Tx, mode drainMode) error {
 	if err := lockGenerationScheduler(ctx, tx); err != nil {
 		return err
 	}
@@ -59,7 +69,15 @@ func endpointJobsDrained(ctx context.Context, tx *sql.Tx, mark bool) error {
 	if len(state) != 0 && json.Unmarshal(state, &batch) != nil {
 		return migrationBusy
 	}
-	if mark && (batch.Status == "running" || batch.Status == "paused") {
+	if mode == requireLegacySafe && len(state) != 0 {
+		// Go also matches JSON keys case-insensitively. Require the legacy
+		// storage key, like the offline conversion, not a UI status field.
+		var saved map[string]json.RawMessage
+		if batch.Status != "completed" || json.Unmarshal(state, &saved) != nil || saved["Status"] == nil {
+			return unsafeLegacyActivity
+		}
+	}
+	if mode == markHistory && (batch.Status == "running" || batch.Status == "paused") {
 		if err := markLegacyActivity(ctx, tx, "sync", []string{"1"}); err != nil {
 			return err
 		}
@@ -72,7 +90,9 @@ func endpointJobsDrained(ctx context.Context, tx *sql.Tx, mark bool) error {
 		{"fingerprint", `SELECT id,finished_at IS NULL AND IF(JSON_VALID(sampling_egress_json),JSON_TYPE(sampling_egress_json)='OBJECT' AND
  COALESCE(JSON_UNQUOTE(JSON_EXTRACT(sampling_egress_json,'$.instance_id')),'')='',FALSE)
  FROM model_fingerprint_runs WHERE status IN ('queued','running') ORDER BY id FOR UPDATE`},
-		{"request", `SELECT r.id,r.status='running' AND r.node_id IS NULL AND n.request_id IS NULL AND r.finished_at IS NULL
+		// NULL distinguishes contradictory ownership from ordinary live work.
+		{"request", `SELECT r.id,IF(r.node_id<>n.node_id,NULL,
+ r.status='running' AND r.node_id IS NULL AND n.request_id IS NULL AND r.finished_at IS NULL)
  FROM codex_relay_requests r LEFT JOIN codex_relay_request_nodes n ON n.request_id=r.id
  WHERE r.status IN ('running','active') ORDER BY r.id FOR UPDATE`},
 	} {
@@ -80,7 +100,10 @@ func endpointJobsDrained(ctx context.Context, tx *sql.Tx, mark bool) error {
 		if err != nil {
 			return err
 		}
-		if mark {
+		if mode == requireLegacySafe && len(ids) > 0 {
+			return unsafeLegacyActivity
+		}
+		if mode == markHistory {
 			for batch := range slices.Chunk(ids, recoveryBatchSize) {
 				if err := markLegacyActivity(ctx, tx, source.kind, batch); err != nil {
 					return err
@@ -100,11 +123,14 @@ func legacyActivity(ctx context.Context, tx *sql.Tx, query string) ([]string, er
 	var ids []string
 	for rows.Next() {
 		var id string
-		var legacy bool
+		var legacy sql.NullBool
 		if err := rows.Scan(&id, &legacy); err != nil {
 			return nil, err
 		}
-		if !legacy {
+		if !legacy.Valid {
+			return nil, validationError("请求归属冲突，请保持停写并核对备份及恢复批次。")
+		}
+		if !legacy.Bool {
 			return nil, migrationBusy
 		}
 		ids = append(ids, id)
@@ -310,7 +336,7 @@ func (s *store) changeEndpointFreeze(ctx context.Context, freeze bool) (endpoint
 			return endpointChanged
 		}
 		if freeze {
-			return endpointJobsDrained(ctx, tx, false)
+			return endpointJobsDrained(ctx, tx, inspectActivity)
 		}
 		return nil
 	})
