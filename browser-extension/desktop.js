@@ -33,10 +33,11 @@
       await chrome.notifications.getPermissionLevel() === "granted";
   }
 
-  async function read(workspace, cursor, binding) {
+  async function read({ workspace, cursor, binding, legacyThrough }) {
     const endpoint = new URL("api/notifications/browser", workspace);
     if (cursor !== undefined) endpoint.searchParams.set("after", cursor);
-    if (binding) endpoint.searchParams.set("subscriber", binding);
+    if (binding && legacyThrough !== undefined) endpoint.searchParams.set("subscriber", binding);
+    if (legacyThrough > cursor) endpoint.searchParams.set("legacy_through", legacyThrough);
     const response = await fetch(endpoint.href, {
       credentials: "include", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000),
     });
@@ -46,10 +47,12 @@
 
   async function grant(workspace) {
     if (!await allowed()) return { ok: false };
-    const { cursor } = await read(workspace);
+    const { cursor, independent } = await read({ workspace });
     const previous = await current();
     const binding = previous?.workspace === workspace ? previous.binding : crypto.randomUUID();
-    await chrome.storage.local.set({ [channel]: { workspace, cursor, binding } });
+    const state = { workspace, cursor, binding };
+    if (independent) state.legacyThrough = 0;
+    await chrome.storage.local.set({ [channel]: state });
     await chrome.alarms.create(channel, { periodInMinutes: 1 });
     listenForClicks();
     return { ok: true };
@@ -116,12 +119,28 @@
     }
   }
 
-  async function poll() {
+  async function preparePoll() {
     const state = await current();
     if (!state || !await allowed()) return;
+    if (state.legacyThrough === undefined) {
+      // Pre-1.15 grants have a binding but shared claims. Freeze the shared
+      // interval before delivery so a lost response cannot extend it.
+      const { cursor, independent } = await read({ workspace: state.workspace });
+      if (independent) {
+        state.legacyThrough = cursor;
+        await chrome.storage.local.set({ [channel]: state });
+      }
+      if (cursor <= state.cursor) return;
+    }
+    return state;
+  }
+
+  async function poll() {
+    const state = await preparePoll();
+    if (!state) return;
     let page;
     do {
-      page = await read(state.workspace, state.cursor, state.binding);
+      page = await read(state);
       if (page.cursor === state.cursor) return;
       state.cursor = page.cursor;
       await chrome.storage.local.set({ [channel]: state });
@@ -149,7 +168,10 @@
 
   listenForClicks();
   chrome.runtime.onStartup.addListener(restore);
-  chrome.runtime.onInstalled.addListener(restore);
+  chrome.runtime.onInstalled.addListener(() => serialize(async () => {
+    await restore();
+    await preparePoll();
+  }).catch(() => {}));
   chrome.permissions.onRemoved.addListener(({ permissions }) => {
     if (permissions?.includes("notifications")) return serialize(revoke);
   });

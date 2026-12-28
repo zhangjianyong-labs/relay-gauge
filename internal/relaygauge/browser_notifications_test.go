@@ -26,7 +26,7 @@ func TestBrowserNotificationsSharedClaimMySQL(t *testing.T) {
 		pages := make(chan desktopPage, 2)
 		for _, entry := range []*store{first, second} {
 			go func() {
-				page, err := entry.desktopDelivery(0, subscriber)
+				page, err := entry.desktopDelivery(0, subscriber, 0)
 				if err != nil {
 					t.Error(err)
 				}
@@ -227,12 +227,14 @@ func TestWorkbenchNotificationTrafficMySQL(t *testing.T) {
 		}
 	}
 	idle("0", notificationSummary{})
+	idle("0&legacy_through=1", notificationSummary{}) // Another node supplied the upgrade boundary.
 	id := robotWork(t, s, 1, "first", "success")
 	get(desktop+"0", &page)
 	if len(page.Items) != 1 || cfg.meter.Drain().Total.SQL == 0 {
 		t.Fatal("expected a real delivery")
 	}
 	idle("0", notificationSummary{Latest: 1, Unread: 1}) // A retry after a lost response is not another delivery.
+	idle("0&legacy_through=1", notificationSummary{Latest: 1, Unread: 1})
 	idle("1", notificationSummary{Latest: 1, Unread: 1})
 	if err := s.saveDetectionJudgment(id, "pass"); err != nil {
 		t.Fatal(err)
@@ -244,4 +246,53 @@ func TestWorkbenchNotificationTrafficMySQL(t *testing.T) {
 		t.Fatal(resp.Code)
 	}
 	idle("2", notificationSummary{Latest: 2, Judged: 1})
+}
+
+func TestDesktopUpgradeMySQL(t *testing.T) {
+	first, second, _ := testNodePair(t)
+	if err := first.saveNotificationSubscription("browser", notificationSubscription{true, []string{"first"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a, b := newHandler(first, false), newHandler(second, false)
+	poll := func(h *benchmarkHandler, query string, cursor int64, ids ...int64) {
+		t.Helper()
+		session := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+		req := httptest.NewRequest(http.MethodGet, "/api/notifications/browser"+query, nil)
+		resp := callWeb(h, req, session)
+		var page desktopPage
+		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &page) != nil || page.Cursor != cursor || len(page.Items) != len(ids) {
+			t.Fatalf("HTTP %d, cursor=%d items=%d; want cursor=%d items=%d", resp.Code, page.Cursor, len(page.Items), cursor, len(ids))
+		}
+		if query == "" && !page.Independent {
+			t.Fatal("desktop bootstrap must advertise per-binding delivery")
+		}
+		for i, id := range ids {
+			if page.Items[i].ID != id {
+				t.Fatalf("item %d: got %d, want %d", i, page.Items[i].ID, id)
+			}
+		}
+	}
+	robotWork(t, first, 1, "first", "success")
+	poll(a, "?after=0", 1, 1) // Shared claim committed; the extension never received the response.
+	poll(b, "", 1)            // Upgrade captures the shared boundary, not the other node's cached watermark.
+	const upgraded = "&subscriber=00000000-0000-4000-8000-000000000001"
+	poll(b, "?after=0"+upgraded+"&legacy_through=1", 1)
+	poll(a, "?after=0"+upgraded, 1) // The reconciled cursor must survive a retry on another node.
+	poll(b, "?after=0&subscriber=00000000-0000-4000-8000-000000000002", 1, 1)
+
+	// Normal upgrade: the next page straddles the boundary. Only the
+	// backlog is still shared, even if an old client polls first.
+	robotWork(t, first, 2, "first", "success")
+	poll(a, "", 2)
+	robotWork(t, first, 3, "first", "success")
+	poll(a, "?after=2", 3, 3)
+	const transition = "?after=1&subscriber=00000000-0000-4000-8000-000000000003&legacy_through=2"
+	poll(a, transition, 3, 2, 3)
+	poll(a, "?after=1", 3)
+	poll(b, "", 3)
+	poll(b, transition, 3)
+	poll(a, "?after=1"+upgraded, 3, 2, 3)
 }
