@@ -493,7 +493,7 @@ func relayGroupError(err error) (message, code string) {
 	case errors.Is(err, relayNeedsPanel):
 		return relayNeedsPanel.Error(), "relay_panel_login"
 	case errors.Is(err, relayprotocol.ErrCreateUnknown):
-		return "上次创建测试 Key 的结果待确认，请稍后刷新分组。", ""
+		return "上次创建专用 Key 的结果待核实，已暂停创建，请稍后刷新分组。", ""
 	case errors.Is(err, relayprotocol.ErrRejected):
 		return "中转站拒绝了请求，请检查分组和测试 Key 权限。", ""
 	case errors.Is(err, relayprotocol.ErrModelKeyRejected):
@@ -566,35 +566,30 @@ func (s *relayService) ensureRelayKey(ctx context.Context, protocol relayprotoco
 		keys, err := protocol.Keys(ctx, session, input.RemoteID)
 		return relayMatchingKeys(keys, input.RemoteID), err
 	}
-	matching, err := list()
-	if err != nil {
-		return relayprotocol.Key{}, "", err
-	}
+	// A directory snapshot taken before another node's POST must never
+	// clear the operation that node just completed.
 	operation, err := s.db.loadRelayKeyOperation(input.ConnectionID, input.RemoteID)
 	if err != nil {
 		return relayprotocol.Key{}, "", err
 	}
-	if selectedID == "" && previousID == "" && operation.Status == "unknown" {
+	matching, err := list()
+	if err != nil {
+		return relayprotocol.Key{}, "", err
+	}
+	if operation.Status == "unknown" {
 		recovered, err := uniqueRelayOperationKey(matching, operation)
-		if err != nil {
-			return relayprotocol.Key{}, "", err
+		if err != nil || recovered.ID == "" || !recovered.Usable || selectedID != "" && selectedID != recovered.ID {
+			return relayprotocol.Key{}, "", relayprotocol.ErrCreateUnknown
 		}
-		previousID = recovered.ID
+		selectedID = recovered.ID
 	}
 	key, err := chooseRelayKey(matching, selectedID, previousID)
 	if err != nil {
 		return relayprotocol.Key{}, "", err
 	}
 	if key.ID == "" {
-		if operation.awaitingDiscovery() {
-			return relayprotocol.Key{}, "", relayprotocol.ErrCreateUnknown
-		}
 		if operation.ID != "" {
-			// A complete list confirms that no dedicated Key exists. Older
-			// operations only attempted creation under the fixed name.
-			if err := s.db.clearRelayKeyOperation(ctx, input.ConnectionID, operation.ID); err != nil {
-				return relayprotocol.Key{}, "", err
-			}
+			return relayprotocol.Key{}, "", relayprotocol.ErrCreateUnknown
 		}
 		var entropy [12]byte
 		if _, err := rand.Read(entropy[:]); err != nil {
@@ -612,12 +607,20 @@ func (s *relayService) ensureRelayKey(ctx context.Context, protocol relayprotoco
 		if err := ctx.Err(); err != nil {
 			return relayprotocol.Key{}, "", err
 		}
-		key, err = protocol.Create(ctx, session, input.RemoteID, operation.dedicatedName(), operation.ID)
-		if err != nil && !errors.Is(err, relayprotocol.ErrCreateUnknown) {
-			if clearErr := s.db.clearRelayKeyOperation(ctx, input.ConnectionID, operation.ID); clearErr != nil {
-				return relayprotocol.Key{}, "", clearErr
-			}
+		if _, err := s.db.currentConfig(); err != nil {
 			return relayprotocol.Key{}, "", err
+		}
+		key, err = protocol.Create(ctx, session, input.RemoteID, operation.dedicatedName(), operation.ID)
+		if err != nil {
+			if errors.Is(err, relayprotocol.ErrRejected) || errors.Is(err, relayprotocol.ErrUnauthorized) {
+				if e := s.db.clearRelayKeyOperation(ctx, input.ConnectionID, operation.ID); e != nil {
+					return relayprotocol.Key{}, "", relayprotocol.ErrCreateUnknown
+				}
+				return relayprotocol.Key{}, "", err
+			}
+			// Timeout, lost response, ambiguous HTTP status or cancelled request:
+			// keep the reservation and only reconcile by unique operation name.
+			key = relayprotocol.Key{}
 		}
 		if key.ID != "" {
 			if key.GroupID != input.RemoteID || !operation.matches(key) {
@@ -639,7 +642,7 @@ func (s *relayService) ensureRelayKey(ctx context.Context, protocol relayprotoco
 	}
 	if operation.awaitingDiscovery() && operation.matches(key) {
 		if err := s.db.completeRelayKeyOperation(ctx, input.ConnectionID, operation.ID, key.ID, key.Secret); err != nil {
-			return relayprotocol.Key{}, "", err
+			return relayprotocol.Key{}, "", relayprotocol.ErrCreateUnknown
 		}
 		operation.RemoteKeyID, operation.APIKey = key.ID, key.Secret
 	}
@@ -653,9 +656,9 @@ func (s *relayService) ensureRelayKey(ctx context.Context, protocol relayprotoco
 	if secret == "" || !validAPIKey(secret) {
 		return relayprotocol.Key{}, "", validationError("中转站未返回可用的测试 Key。")
 	}
-	if operation.Status == "unknown" && operation.matches(key) {
+	if operation.Status == "unknown" && operation.matches(key) && operation.APIKey == "" {
 		if err := s.db.completeRelayKeyOperation(ctx, input.ConnectionID, operation.ID, key.ID, secret); err != nil {
-			return relayprotocol.Key{}, "", err
+			return relayprotocol.Key{}, "", relayprotocol.ErrCreateUnknown
 		}
 	}
 	return key, secret, nil

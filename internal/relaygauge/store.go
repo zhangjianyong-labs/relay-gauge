@@ -147,6 +147,7 @@ type runTask struct {
 }
 
 type store struct {
+	syncProgress      sync.Map // connection ID -> immutable browserProgressView
 	config            configPublisher
 	endpointTasks     endpointTaskSet
 	workbench         workbenchMonitor

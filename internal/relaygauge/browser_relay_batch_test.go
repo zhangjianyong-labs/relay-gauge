@@ -104,6 +104,7 @@ func TestNexoTokenBrowserSyncMySQL(t *testing.T) {
 				service.syncJob = &relaySyncJob{ID: input.BatchJobID, Status: "running", browser: map[int64]*relaySyncBrowserWork{
 					input.ConnectionID: {task: relaySyncBrowserTask{ConnectionID: input.ConnectionID}, owner: "page", deadline: time.Now().Add(time.Minute)},
 				}}
+				leaseTestBatch(t, service)
 			}
 			setCatalog := func(groups []browserRelayGroup, blocked []browserRelayBlockedGroup) {
 				input.CatalogComplete, input.Groups, input.BlockedGroups = &complete, groups, blocked
@@ -330,6 +331,7 @@ func TestBrowserRelayBatchSnapshotMySQL(t *testing.T) {
 	service.syncJob = &relaySyncJob{ID: "batch-fixture", Status: "running", browser: map[int64]*relaySyncBrowserWork{
 		connection.ID: {task: relaySyncBrowserTask{ConnectionID: connection.ID}, owner: "page", deadline: time.Now().Add(time.Minute)},
 	}}
+	leaseTestBatch(t, service)
 	models := &relayScenario{t: t, models: map[string][]string{
 		"base-rotated-fixture": {"gpt-4.1", "gpt-6.2-astra"},
 		"removed-fixture":      {"gpt-5", "gpt-6.2-astra"},

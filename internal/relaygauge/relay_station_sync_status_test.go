@@ -22,7 +22,7 @@ func TestStationSyncSuccessRequiresCompleteResults(t *testing.T) {
 
 func TestStationSyncSnapshotsUseEachCompletionTime(t *testing.T) {
 	now := time.Now().UTC()
-	job := &relaySyncJob{shared: true, clock: now, Status: "running", Total: 2, active: []relaySyncStation{
+	job := &relaySyncJob{clock: now, Status: "running", Total: 2, active: []relaySyncStation{
 		{StationID: 10, ConnectionID: 1}, {StationID: 20, ConnectionID: 2},
 	}}
 	service := &relayService{}
@@ -51,6 +51,9 @@ func TestStationSyncManualSnapshotAcrossNodesMySQL(t *testing.T) {
 		}
 		if _, err := service.browserStation(req, "session"); err == nil {
 			t.Fatal("accepted an expired lease")
+		}
+		if err := reader.refreshHistory(); err != nil {
+			t.Fatal(err)
 		}
 		state, err := reader.relaySyncStatus("")
 		if err != nil {

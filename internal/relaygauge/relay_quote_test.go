@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
@@ -54,13 +53,7 @@ func TestQuoteCheckTransportsAndPausedSyncMySQL(t *testing.T) {
 	c := seedQuoteConnection(t, store, db)
 	setJob := func(status string) {
 		t.Helper()
-		state, err := json.Marshal(storedRelaySyncJob{ID: "batch", Status: status, Active: []relaySyncStation{{ConnectionID: c.ID}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec("UPDATE relay_sync_batch SET state=? WHERE id=1", state); err != nil {
-			t.Fatal(err)
-		}
+		s.syncJob = &relaySyncJob{ID: "batch", Status: status, active: []relaySyncStation{{ConnectionID: c.ID}}}
 	}
 	req := quoteRequest{ConnectionID: c.ID}
 	check := func(personal bool) quoteOutcome {

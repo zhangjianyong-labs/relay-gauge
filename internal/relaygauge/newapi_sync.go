@@ -28,7 +28,7 @@ type accessRun struct {
 	stage     string
 }
 
-func (s *relayService) runAccessSync(job string, c relayConnection) {
+func (s *relayService) runAccessSync(j *relaySyncJob, c relayConnection) {
 	r := &accessRun{relayService: s, conn: c, stage: "个人资料 · 查看"}
 	err := r.execute()
 	if s.db.ctx.Err() != nil {
@@ -48,38 +48,30 @@ func (s *relayService) runAccessSync(job string, c relayConnection) {
 		result.ConnectionID = c.ID
 		result.StationName = c.Name
 	}
-	err = s.changeSharedRelaySync(func(ctx context.Context, tx *sql.Tx, j *relaySyncJob) error {
-		if j.ID != job || j.serverOwners[c.ID] != s.db.instanceID {
-			return nil
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for i, a := range j.active {
+		if a.ConnectionID == c.ID {
+			j.active[i].StationID = r.conn.StationID
 		}
-		for i, a := range j.active {
-			if a.ConnectionID == c.ID {
-				j.active[i].StationID = r.conn.StationID
-			}
-		}
-		if r.until > 0 {
-			delete(j.servers, c.ID)
-			delete(j.serverOwners, c.ID)
-			j.active = slices.DeleteFunc(j.active, func(a relaySyncStation) bool { return a.ConnectionID == c.ID })
-			r.conn.ResumeAt = r.until
-			j.pending = append(j.pending, r.conn)
-			s.startQueuedRelaySync(j)
-		} else {
-			s.finishRelaySyncStation(j, c.ID, r.results)
-		}
-		return nil
-	})
-	if err != nil {
-		s.finishSharedRelaySyncStation(job, c.ID, []relaySyncResult{{Kind: "station", Status: "failed", Message: "保存同步结果失败。"}})
+	}
+	j.accessChanged = true
+	if r.until == 0 {
+		s.finishRelaySyncStation(j, c.ID, r.results)
 		return
 	}
-	if r.until > 0 {
-		time.AfterFunc(time.Until(time.UnixMilli(r.until))+time.Millisecond*100, func() {
-			if s.db.ctx.Err() == nil {
-				_ = s.changeSharedRelaySync(func(context.Context, *sql.Tx, *relaySyncJob) error { return nil })
-			}
-		})
-	}
+
+	j.active = slices.DeleteFunc(j.active, func(a relaySyncStation) bool { return a.ConnectionID == c.ID })
+	r.conn.ResumeAt = r.until
+	j.pending = append(j.pending, r.conn)
+	s.startQueuedRelaySync(j)
+	time.AfterFunc(time.Until(time.UnixMilli(r.until)), func() {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		if s.db.ctx.Err() == nil {
+			s.startQueuedRelaySync(j)
+		}
+	})
 }
 
 func (r *accessRun) execute() error {
@@ -98,6 +90,9 @@ func (r *accessRun) execute() error {
 	}
 	if current.Revision != r.conn.Revision || current.Provider != r.conn.Provider || !supportsAccess(current.Provider) {
 		return relayConnectionChanged
+	}
+	if err := r.checkSyncConnection(current); err != nil {
+		return err
 	}
 	active, err := r.db.discoveryActive(ctx)
 	if err != nil {
@@ -260,7 +255,7 @@ func (r *accessRun) sync(ctx context.Context) error {
 		}
 		// Do not start a pending key operation before its quota slot. A paced
 		// continuation would mistake an unsent creation for an uncertain one.
-		if site == nexoTokenBrowserSite && !r.input.reuseOnly && !slices.ContainsFunc(r.keys[id], func(k relayprotocol.Key) bool { return k.Usable }) {
+		if !r.input.reuseOnly && !slices.ContainsFunc(r.keys[id], func(k relayprotocol.Key) bool { return k.Usable }) {
 			create = append(create, browserRelayCreate{GroupID: id})
 			continue
 		}
@@ -291,7 +286,7 @@ func (r *accessRun) sync(ctx context.Context) error {
 			}
 		}
 		if p.KeyID == "" {
-			if p.RecoveryOnly && !p.RetryMissing || r.progress.CreateIssued[id] {
+			if p.RecoveryOnly {
 				if err := r.failure(ctx, g, relayprotocol.ErrCreateUnknown); err != nil {
 					return err
 				}
@@ -321,7 +316,7 @@ func (r *accessRun) sync(ctx context.Context) error {
 				}
 				continue
 			}
-			if plan == nil || plan.RecoveryOnly || plan.KeyID != "" || r.progress.CreateIssued[g.ID] {
+			if plan == nil || plan.RecoveryOnly || plan.KeyID != "" {
 				if err := r.failure(ctx, g, relayprotocol.ErrCreateUnknown); err != nil {
 					return err
 				}
@@ -447,16 +442,12 @@ func (r *accessRun) revealNexoKey(ctx context.Context, k relayprotocol.Key) erro
 
 func (r *accessRun) createKey(ctx context.Context, p browserRelayCreate) error {
 	r.stage = "API 密钥 · 编辑"
-	if r.progress.CreateIssued == nil {
-		r.progress.CreateIssued = map[string]bool{}
-	}
-	r.progress.CreateIssued[p.GroupID] = true
-	if err := r.db.saveBrowserProgress(ctx, r.conn.ID, r.progress, 0); err != nil {
+	if _, err := r.db.currentConfig(); err != nil {
 		return err
 	}
 	created, err := r.api.Create(ctx, r.session, p.GroupID, p.Name, "")
 	limited, _ := relayRateLimit(err)
-	if r.conn.Provider == nexoTokenBrowserSite.provider && (limited || errors.Is(err, relayprotocol.ErrRejected) || errors.Is(err, relayprotocol.ErrUnauthorized)) {
+	if limited || errors.Is(err, relayprotocol.ErrRejected) || errors.Is(err, relayprotocol.ErrUnauthorized) {
 		// A definitive rejection did not create a key. A later permission change may unblock it.
 		op, e := r.db.loadRelayKeyOperation(r.conn.ID, r.groups[p.GroupID].bindingID(r.conn))
 		if e != nil {
@@ -467,12 +458,10 @@ func (r *accessRun) createKey(ctx context.Context, p browserRelayCreate) error {
 				return e
 			}
 		}
-		delete(r.progress.CreateIssued, p.GroupID)
+
 		if errors.Is(err, relayprotocol.ErrRejected) {
 			return validationError("官网拒绝创建专用 Key，请检查令牌权限或官网安全验证。已保留原配置。")
 		}
-	}
-	if limited || err != nil && !errors.Is(err, relayprotocol.ErrCreateUnknown) {
 		return err
 	}
 	if err = r.readKeys(ctx); err != nil {
@@ -499,7 +488,8 @@ func (r *accessRun) createKey(ctx context.Context, p browserRelayCreate) error {
 
 func (r *accessRun) markGroup(ctx context.Context, g browserRelayGroup, stage string) error {
 	r.progress.GroupName, r.progress.Stage = g.Name, stage
-	return r.db.saveBrowserProgress(ctx, r.conn.ID, r.progress, 0)
+	r.db.showProgress(r.conn.ID, r.progress)
+	return ctx.Err()
 }
 func (r *accessRun) saveGroup(ctx context.Context, g browserRelayGroup, key *browserRelayPreparedKey) error {
 	request := r.input

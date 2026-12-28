@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +62,10 @@ type relayService struct {
 	mu               sync.Mutex
 	challenges       map[string]relayChallenge
 	syncJob          *relaySyncJob
+	syncInitErr      error
+	syncLimit        int
+	stationLocks     sync.Map
+	history          relaySyncHistory
 }
 
 type relayConnectionLock struct {
@@ -93,10 +99,18 @@ func (s *relayService) lockConnection(id int64) func() {
 }
 
 func newRelayService(db *store) *relayService {
-	return &relayService{
-		db: db, challenges: make(map[string]relayChallenge),
+	limit, err := strconv.Atoi(os.Getenv("RELAYGAUGE_SYNC_CONCURRENCY"))
+	if err != nil || limit < 1 || limit > 32 {
+		limit = relaySyncConcurrency
+	}
+	s := &relayService{
+		syncLimit: limit, db: db, challenges: make(map[string]relayChallenge),
 		oauth: newRelayOAuth(),
 	}
+	if db != nil && db.ctx != nil && db.config.current.Load() != nil {
+		s.syncInitErr = db.transaction(s.restoreSync)
+	}
+	return s
 }
 
 func (s *relayService) protocolFor(platform, gateway string, stationID int64) (relayprotocol.Protocol, error) {
@@ -112,7 +126,22 @@ func (s *relayService) protocolFor(platform, gateway string, stationID int64) (r
 
 // Panel management is direct. Group catalogs resolve their own route.
 func (s *relayService) relayTransport(int64) (http.RoundTripper, error) {
-	return safeRelayTransport, nil
+	if _, err := s.db.currentConfig(); err != nil {
+		return nil, err
+	}
+	return relayPanelTransport{s.db, safeRelayTransport}, nil
+}
+
+type relayPanelTransport struct {
+	db   *store
+	next http.RoundTripper
+}
+
+func (t relayPanelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if _, err := t.db.currentConfig(); err != nil {
+		return nil, err
+	}
+	return t.next.RoundTrip(r)
 }
 
 func (s *relayService) protocol(conn relayConnection) (relayprotocol.Protocol, error) {

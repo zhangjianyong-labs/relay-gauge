@@ -105,9 +105,6 @@ func (job *relaySyncJob) startBrowserWork(work *relaySyncBrowserWork, duration t
 	work.deadline = job.UpdatedAt.Add(duration)
 	work.expired = false
 	work.lease++
-	if job.shared {
-		return
-	}
 	lease := work.lease
 	work.timer = time.AfterFunc(duration, func() {
 		job.mu.Lock()
@@ -160,7 +157,7 @@ func (job *relaySyncJob) abandonBrowserOwner(owner string) {
 }
 
 func (job *relaySyncJob) resumeBrowserWork(input relaySyncStart) {
-	job.only, job.interrupted = 0, false
+	job.only = 0
 	job.Status = "running"
 	job.browserParallel, job.browserOwner = input.BrowserParallel, input.Owner
 	var requeued []relayConnection
@@ -226,7 +223,10 @@ func (s *relayService) claimBrowserSync(input relaySyncBrowserClaim) (map[string
 				work.cooldown = nil
 			}
 			cooldown = work.cooldown
-			if job.shared {
+			if s.db != nil {
+				if err := s.checkSyncConnection(work.connection); err != nil {
+					return err
+				}
 				key := batchBrowserStationKey(job.ID, input.Owner, work.task.ConnectionID)
 				ready, err := s.renewBrowserStation(key, "", work.owner != "")
 				if err != nil {
@@ -334,7 +334,7 @@ func (s *relayService) finishBrowserSync(input relaySyncBrowserFinish) (map[stri
 		if err != nil {
 			return err
 		}
-		if job.shared {
+		if s.db != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_, release, err = s.useBrowserStation(ctx, key, "")
@@ -355,7 +355,7 @@ func (s *relayService) finishBrowserSync(input relaySyncBrowserFinish) (map[stri
 		result = job.viewLocked()
 		return nil
 	})
-	if err == nil && s.useSharedRelaySync() {
+	if err == nil && s.db != nil {
 		s.releaseBrowserStation(key, "")
 	}
 	return result, err

@@ -396,6 +396,12 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
 			return
 		}
+		if r.URL.Query().Get("history") == "1" {
+			if err := h.relay.refreshHistory(); err != nil {
+				writeStoreResult(w, http.StatusOK, nil, err)
+				return
+			}
+		}
 		result, err := h.relay.relaySyncStatus(r.URL.Query().Get("job_id"))
 		writeStoreResult(w, http.StatusOK, result, err)
 	default:

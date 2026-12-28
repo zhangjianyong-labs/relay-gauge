@@ -420,7 +420,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		}
 		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 			var state syncState
-			if err := json.Unmarshal(benches[1].call(t, http.MethodGet, "/api/relay/sync/status?job_id="+job.ID, nil, http.StatusOK), &state); err != nil {
+			if err := json.Unmarshal(benches[0].call(t, http.MethodGet, "/api/relay/sync/status?job_id="+job.ID, nil, http.StatusOK), &state); err != nil {
 				t.Fatal(err)
 			}
 			if state.Status == "completed" {

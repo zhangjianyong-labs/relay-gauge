@@ -122,7 +122,6 @@ type browserRelayCreate struct {
 	Name         string `json:"name"`
 	APIKey       string `json:"api_key,omitempty"`
 	KeyID        string `json:"key_id,omitempty"`
-	RetryMissing bool   `json:"retry_missing,omitempty"`
 	RecoveryOnly bool   `json:"recovery_only,omitempty"`
 }
 
@@ -542,13 +541,13 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 	}
 	var release func()
 	switch {
-	case batch && s.useSharedRelaySync():
+	case batch:
 		ctx, release, err = s.useBrowserStation(ctx, batchBrowserStationKey(input.BatchJobID, input.BatchOwner, connection.ID), "")
 	case input.StationOwner != "":
 		key := browserStationKey{owner: input.StationOwner, connectionID: connection.ID}
 		ctx, release, err = s.useBrowserStation(ctx, key, input.workspaceSession)
 	default:
-		var lock *storeNamedLock
+		var lock *localStationLock
 		lock, err = s.lockRelayStation(ctx, connection.ID, true)
 		if err == nil {
 			var cancel context.CancelFunc
@@ -653,9 +652,7 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 			if action == "sync" {
 				progress.Stage = "同步模型"
 			}
-			if err := s.db.saveBrowserProgress(ctx, connection.ID, progress, 0); err != nil {
-				return nil, err
-			}
+			s.db.showProgress(connection.ID, progress)
 		}
 		result, plan, err := s.browserRelayGroup(ctx, connection, protocol, group, keys[group.ID], defaultModel, input)
 		if err != nil {
@@ -687,23 +684,10 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 			}
 		}
 		if plan != nil {
-			// Record permission before dispatch. A lost browser response or a
-			// resumed run must never grant a second POST for the same group.
-			trackCreation := supportsMissingKeyRetry(connection.Provider) && input.Mode == "work" ||
-				connection.Provider == browserSub2APIProvider && input.Mode != ""
-			if trackCreation && plan.KeyID == "" {
-				id := group.bindingID(connection)
-				if progress.CreateIssued[id] {
-					plan.RecoveryOnly, plan.RetryMissing = true, false
-				} else if !plan.RecoveryOnly || plan.RetryMissing {
-					if progress.CreateIssued == nil {
-						progress.CreateIssued = make(map[string]bool)
-					}
-					progress.CreateIssued[id] = true
-					if err := s.db.saveBrowserProgress(ctx, connection.ID, progress, 0); err != nil {
-						return nil, err
-					}
-				}
+			// The shared operation, not a per-run retry counter, is the
+			// authority to grant at most one create plan.
+			if _, err := s.db.currentConfig(); err != nil {
+				return nil, err
 			}
 			response.Create = append(response.Create, *plan)
 		}
@@ -847,14 +831,6 @@ func (s *relayService) browserRelayGroup(ctx context.Context, connection relayCo
 			return result, nil, err
 		}
 		if plan != nil {
-			if supportsMissingKeyRetry(connection.Provider) && plan.KeyID == "" && operation.awaitingDiscovery() && request.Mode == "work" {
-				plan.RetryMissing = !slices.ContainsFunc(keys, func(k relayprotocol.Key) bool {
-					return k.Usable || operation.matches(k)
-				})
-			}
-			if plan.KeyID == "" && operation.awaitingDiscovery() && (batch || request.StationOwner != "") {
-				plan.RecoveryOnly = true
-			}
 			result.Code = "create_required"
 			return result, plan, nil
 		}
@@ -862,7 +838,7 @@ func (s *relayService) browserRelayGroup(ctx context.Context, connection relayCo
 			result.Code, result.Error = "key_required", "请重新读取分组并准备专用 Key。"
 			return result, nil, nil
 		}
-	} else if !revealable {
+	} else if !revealable && operation.Status != "unknown" {
 		key, secret, err = s.savedBrowserRelayKey(connection, binding, keys)
 		if err != nil {
 			return result, nil, err
@@ -885,7 +861,7 @@ func (s *relayService) browserRelayGroup(ctx context.Context, connection relayCo
 	}
 	if operation.Status == "unknown" && operation.matches(key) && (revealable || operation.APIKey != "") {
 		if err := s.db.completeRelayKeyOperation(ctx, connection.ID, operation.ID, key.ID, secret); err != nil {
-			return result, nil, err
+			return result, nil, relayprotocol.ErrCreateUnknown
 		}
 	}
 	result.Stage = "查询模型"
@@ -1049,7 +1025,7 @@ func (s *relayService) shuaiBrowserRelayKey(ctx context.Context, connection rela
 		return relayprotocol.Key{}, "", nil, nil
 	}
 	if pending {
-		return relayprotocol.Key{}, "", pendingBrowserRelayKeyPlan(connection, group, operation, keys), nil
+		return relayprotocol.Key{}, "", pendingBrowserRelayKeyPlan(group, operation), nil
 	}
 	plan, err := s.prepareBrowserRelayKey(ctx, connection, group.bindingID(connection), operation)
 	if plan != nil {
@@ -1058,15 +1034,8 @@ func (s *relayService) shuaiBrowserRelayKey(ctx context.Context, connection rela
 	return relayprotocol.Key{}, "", plan, err
 }
 
-func supportsMissingKeyRetry(provider string) bool {
-	return provider == browserNewAPIProvider || provider == shuaiRelayProvider
-}
-
-// Sub2API rechecks the complete group list before POST and uses the operation
-// name as its idempotency key, including when retrying a missing key.
-func pendingBrowserRelayKeyPlan(connection relayConnection, group browserRelayGroup, operation relayKeyOperation, matches []relayprotocol.Key) *browserRelayCreate {
-	retryMissing := connection.Provider == browserSub2APIProvider && operation.awaitingDiscovery() && len(matches) == 0
-	return &browserRelayCreate{GroupID: group.ID, Name: operation.dedicatedName(), RecoveryOnly: !retryMissing}
+func pendingBrowserRelayKeyPlan(group browserRelayGroup, operation relayKeyOperation) *browserRelayCreate {
+	return &browserRelayCreate{GroupID: group.ID, Name: operation.dedicatedName(), RecoveryOnly: true}
 }
 
 func (s *relayService) nekoBrowserRelayKey(ctx context.Context, connection relayConnection, group browserRelayGroup, keys []relayprotocol.Key,
@@ -1084,7 +1053,7 @@ func (s *relayService) nekoBrowserRelayKey(ctx context.Context, connection relay
 				key, secret = matches[0], operation.APIKey
 			}
 		case operation.Status == "unknown" || operation.APIKey != "":
-			result.Code, result.Error = "key_pending", "上次创建测试 Key 的结果待确认，请刷新官网 Key 列表。"
+			result.Code, result.Error = "key_pending", "上次创建专用 Key 的结果待核实，请刷新官网 Key 列表。"
 			return key, "", nil, nil
 		}
 	}
@@ -1111,7 +1080,7 @@ func (s *relayService) nekoBrowserRelayKey(ctx context.Context, connection relay
 		}
 		plan, err := s.prepareBrowserRelayKey(ctx, connection, operationGroupID, operation)
 		if plan == nil {
-			result.Code, result.Error = "key_pending", "上次创建测试 Key 的结果待确认，请刷新官网 Key 列表。"
+			result.Code, result.Error = "key_pending", "上次创建专用 Key 的结果待核实，请刷新官网 Key 列表。"
 		} else {
 			result.Code = "create_required"
 			plan.GroupID = group.ID
@@ -1123,12 +1092,10 @@ func (s *relayService) nekoBrowserRelayKey(ctx context.Context, connection relay
 
 func (s *relayService) prepareBrowserRelayKey(ctx context.Context, connection relayConnection, groupID string, operation relayKeyOperation) (*browserRelayCreate, error) {
 	if operation.ID != "" {
-		if operation.Status == "unknown" {
-			return nil, nil
-		}
-		if err := s.db.clearRelayKeyOperation(ctx, connection.ID, operation.ID); err != nil {
-			return nil, err
-		}
+		return nil, relayprotocol.ErrCreateUnknown
+	}
+	if _, err := s.db.currentConfig(); err != nil {
+		return nil, err
 	}
 	var entropy [44]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
@@ -1144,8 +1111,11 @@ func (s *relayService) prepareBrowserRelayKey(ctx context.Context, connection re
 		secret = ""
 	}
 	operation, started, err := s.db.beginRelayKeyOperationWithConnectionMode(ctx, connection.ID, connection.Revision, groupID, id, secret, true)
-	if err != nil || !started {
+	if err != nil {
 		return nil, err
+	}
+	if !started {
+		return nil, relayprotocol.ErrCreateUnknown
 	}
 	return &browserRelayCreate{GroupID: groupID, Name: operation.dedicatedName(), APIKey: operation.APIKey}, nil
 }

@@ -1,8 +1,6 @@
 package relaygauge
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -44,7 +42,7 @@ func waitNexo(t *testing.T, s *relayService) (accessView, []relaySyncResult) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		state, err := s.sharedRelaySyncStatus("")
+		state, err := s.relaySyncStatus("")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +97,7 @@ func TestNexoTokenImportMySQL(t *testing.T) {
 		}
 		return 0, ""
 	})
-	db, sqlDB := openRelayTestStore(t)
+	db, _, sqlDB := testNodePair(t)
 	s := newRelayService(db)
 	ctx := t.Context()
 	in := accessRequest{Provider: "nexotoken", Token: "nexo_pat_fixture"}
@@ -111,33 +109,27 @@ func TestNexoTokenImportMySQL(t *testing.T) {
 		t.Fatalf("first sync %+v %+v", view, results)
 	}
 	var saved string
-	if err := sqlDB.QueryRow("SELECT CONCAT(ciphertext,state) FROM relay_nexotoken_access CROSS JOIN relay_sync_batch").Scan(&saved); err != nil || strings.Contains(saved, in.Token) {
+	if err := sqlDB.QueryRow("SELECT CONCAT(ciphertext,state) FROM relay_nexotoken_access CROSS JOIN relay_node_sync_batch").Scan(&saved); err != nil || strings.Contains(saved, in.Token) {
 		t.Fatal("missing encrypted credential", err)
 	}
-	if err := s.changeSharedRelaySync(func(_ context.Context, _ *sql.Tx, j *relaySyncJob) error {
+	s.syncJob.update(func(j *relaySyncJob) {
 		j.Status = "paused"
 		j.RetryStationID = 999
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	in.ConnectionID = view.ID
 	in.ReuseOnly = true
 	result, err := s.accessAction(ctx, "save", in)
 	if err != nil || result.(map[string]any)["sync_deferred"] != true {
 		t.Fatal("save while paused", result, err)
 	}
-	state, err := s.sharedRelaySyncStatus("")
+	state, err := s.relaySyncStatus("")
 	if err != nil || state["status"] != "paused" || state["retry_station_id"] != int64(999) || !state["nexotoken_access"].([]accessView)[0].ReuseOnly {
 		t.Fatal("paused batch changed", err)
 	}
-	if err := s.changeSharedRelaySync(func(_ context.Context, _ *sql.Tx, j *relaySyncJob) error {
+	s.syncJob.update(func(j *relaySyncJob) {
 		j.Status = "completed"
 		j.RetryStationID = 0
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})
 	in.ReuseOnly = false
 	before := lists.Load()
 	quote, err := s.startQuote(ctx, quoteRequest{ConnectionID: view.ID, StationID: view.StationID}, "workspace", true)
@@ -213,7 +205,7 @@ func TestNexoTokenRestrictedSyncMySQL(t *testing.T) {
 		t.Fatal(view, results)
 	}
 	denied.Store(true)
-	if _, err := s.startSharedRelaySync(relaySyncStart{Owner: "workspace"}); err != nil {
+	if _, err := s.startRelaySync(relaySyncStart{Owner: "workspace"}); err != nil {
 		t.Fatal(err)
 	}
 	view, results = waitNexo(t, s)
@@ -297,8 +289,8 @@ func TestNexoTokenCreationRetryMySQL(t *testing.T) {
 		err = r.createKey(ctx, *p)
 		limited, _ := relayRateLimit(err)
 		op, e := db.loadRelayKeyOperation(c.ID, g.bindingID(c))
-		if e != nil || err == nil || limited != (status == 429) || op.awaitingDiscovery() != (status == 503) || r.progress.CreateIssued[g.ID] != (status == 503) {
-			t.Fatal(status, err, e, op.Status, r.progress.CreateIssued)
+		if e != nil || err == nil || limited != (status == 429) || op.awaitingDiscovery() != (status == 503) {
+			t.Fatal(status, err, e, op.Status)
 		}
 	}
 }

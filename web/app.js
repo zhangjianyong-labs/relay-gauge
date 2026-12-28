@@ -408,7 +408,7 @@ async function runRelayBrowserSync(state, pageOwner, startSignal) {
   const stations = new Map();
   try {
     while (!signal.aborted && relaySyncState?.job_id === run.job_id && relaySyncState.status === "running") {
-      if (stations.size >= (parallel ? 3 : 1)) {
+      if (stations.size >= (parallel ? (state.concurrency || 3) : 1)) {
         await Promise.race(stations.values());
         continue;
       }
@@ -440,8 +440,7 @@ async function runRelayBrowserSync(state, pageOwner, startSignal) {
 }
 
 function scheduleRelaySyncRead(state) {
-  const page = typeof workspaceDataPage === "undefined" ? "stations" : workspaceDataPage;
-  const delay = relaySyncHasActiveWork(state) || Object.values(state?.browser_stations || {}).some(item => item.running) ? 1200 : page === "stations" ? 30000 : 0;
+  const delay = relaySyncHasActiveWork(state) || Object.values(state?.browser_stations || {}).some(item => item.running) ? 1200 : 0;
   window.clearTimeout(relaySyncTimer);
   if (!delay || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
   relaySyncTimer = window.setTimeout(() => void readRelaySync(), delay);
@@ -465,17 +464,17 @@ function setWorkspaceDataPage(page) {
     if (document.visibilityState !== "hidden") void loadState();
   }
   if (page === "stations" || relaySyncHasActiveWork(relaySyncState)) {
-    if (document.visibilityState !== "hidden") void readRelaySync();
+    if (document.visibilityState !== "hidden") void readRelaySync(page === "stations");
   } else {
     window.clearTimeout(relaySyncTimer);
   }
 }
 
-async function readRelaySync() {
+async function readRelaySync(history = false) {
   const readNumber = ++relaySyncReadNumber;
   window.clearTimeout(relaySyncTimer);
   try {
-    const state = await request("/api/relay/sync/status");
+    const state = await request(history === true ? "/api/relay/sync/status?history=1" : "/api/relay/sync/status");
     if (readNumber !== relaySyncReadNumber) return;
     const refresh = applyRelaySyncState(state);
     scheduleRelaySyncRead(state);

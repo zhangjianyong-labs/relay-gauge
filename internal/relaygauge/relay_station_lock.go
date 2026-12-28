@@ -3,12 +3,53 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"strconv"
 	"time"
 )
 
-func (s *relayService) lockRelayStation(ctx context.Context, id int64, wait bool) (*storeNamedLock, error) {
-	return s.db.namedLock(ctx, "relay-station", strconv.FormatInt(id, 10), wait)
+// Only endpoint migration still uses the transaction-bound MySQL named lock.
+// Sync slots (including manual imports and browser work) belong to this service.
+type localStationLock struct {
+	service *relayService
+	id      int64
+	done    chan struct{}
+}
+
+func (s *relayService) lockRelayStation(ctx context.Context, id int64, wait bool) (*localStationLock, error) {
+	lock := &localStationLock{s, id, make(chan struct{})}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, err := s.db.currentConfig(); err != nil {
+			return nil, err
+		}
+		other, busy := s.stationLocks.LoadOrStore(id, lock)
+		if !busy {
+			return lock, nil
+		}
+		if !wait {
+			return nil, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.db.ctx.Done():
+			return nil, errStoreUnavailable
+		case <-other.(*localStationLock).done:
+		}
+	}
+}
+
+func (l *localStationLock) release() {
+	if l.service.stationLocks.CompareAndDelete(l.id, l) {
+		close(l.done)
+	}
+}
+
+func (l *localStationLock) stationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(l.service.db.ctx, cancel)
+	return ctx, func() { stop(); cancel() }
 }
 
 type relayStationLockContextKey struct{}
@@ -47,7 +88,7 @@ func batchBrowserStationKey(jobID, owner string, connectionID int64) browserStat
 }
 
 type browserStationLease struct {
-	lock    *storeNamedLock
+	lock    *localStationLock
 	session string
 	timer   *time.Timer
 	version uint64
@@ -84,9 +125,7 @@ func (s *relayService) renewBrowserStation(key browserStationKey, session string
 		if lease.session != session || lease.ending || !time.Now().Before(lease.expires) {
 			return false, nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := lease.lock.checkOwner(ctx); err != nil {
+		if _, err := s.db.currentConfig(); err != nil {
 			s.endBrowserStationLocked(key, lease)
 			return false, err
 		}
@@ -147,7 +186,7 @@ func (s *relayService) useBrowserStation(ctx context.Context, key browserStation
 			s.endBrowserStationLocked(key, lease)
 		}
 	}
-	if err := lease.lock.checkOwner(ctx); err != nil {
+	if _, err := s.db.currentConfig(); err != nil {
 		release()
 		return ctx, nil, err
 	}
@@ -168,9 +207,16 @@ func (s *relayService) browserStation(input browserStationRequest, session strin
 	key := browserStationKey{owner: input.Owner, connectionID: input.ConnectionID}
 	switch input.Action {
 	case "start":
-		connection, err := s.db.loadRelayConnection(input.ConnectionID)
+		config, err := s.db.currentConfig()
 		if err != nil {
 			return nil, err
+		}
+		var connection relayConnection
+		for _, c := range config.connections {
+			if c.ID == input.ConnectionID {
+				connection = c
+				break
+			}
 		}
 		if _, ok := relaySyncBrowserTaskForConnection(connection); !ok {
 			return nil, validationError("请从已保存的浏览器站点发起同步。")
@@ -207,7 +253,7 @@ func (s *relayService) finishManualStation(key browserStationKey, session string
 		return err
 	}
 	defer release()
-	return s.db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var micros int64
 		connection, err := scanRelayConnection(tx.QueryRowContext(ctx, `SELECT `+relayConnectionFields+`,
    CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS SIGNED) FROM relay_connections WHERE id=?`, key.connectionID), &micros)
@@ -221,4 +267,8 @@ func (s *relayService) finishManualStation(key browserStationKey, session string
 		normalizeBrowserResults(task, results)
 		return saveStationSyncStatus(ctx, tx, connection.StationID, relayStationSyncStatus{Source: "manual", UpdatedAt: time.UnixMicro(micros).UTC(), Results: results})
 	})
+	if err != nil {
+		return err
+	}
+	return s.refreshHistory()
 }

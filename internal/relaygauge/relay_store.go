@@ -131,6 +131,14 @@ func (s *store) createRelayTables(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS relay_browser_quota (
 			origin_hash BINARY(32) PRIMARY KEY, state LONGBLOB NOT NULL
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS relay_node_sync_batch (
+			node_id VARBINARY(128) PRIMARY KEY, state LONGBLOB NOT NULL
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS relay_node_sync_progress (
+			node_id VARBINARY(128) NOT NULL, connection_id BIGINT NOT NULL,
+			expires_ms BIGINT NOT NULL, pending BOOLEAN NOT NULL, state LONGBLOB NOT NULL,
+			PRIMARY KEY(node_id, connection_id)
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS relay_browser_progress (
 			connection_id BIGINT PRIMARY KEY, expires_ms BIGINT NOT NULL, pending BOOLEAN NOT NULL, state LONGBLOB NOT NULL
 		) ENGINE=InnoDB`,
@@ -1182,7 +1190,7 @@ func (s *store) completeRelayKeyOperation(parent context.Context, connectionID i
 func (s *store) clearRelayKeyOperation(parent context.Context, connectionID int64, operationID string) error {
 	return s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE relay_key_operations SET active_group_hash = NULL, status = 'cleared', key_ciphertext = NULL
-			WHERE connection_id = ? AND operation_id = ?`, connectionID, operationID)
+			WHERE connection_id = ? AND operation_id = ? AND status='unknown' AND remote_key_id=''`, connectionID, operationID)
 		return err
 	})
 }

@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"slices"
 	"time"
 
 	"relaygauge/internal/relayprotocol"
@@ -69,22 +68,13 @@ func (s *relayService) startQuote(ctx context.Context, in quoteRequest, session 
 	}
 	defer release()
 	var conn relayConnection
-	// Serialize the capacity check across workspaces, then commit before any network call.
+	if s.relaySyncBusy(in.ConnectionID) {
+		return out, nil
+	}
 	err = s.db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var state []byte
 		var now int64
-		if err := tx.QueryRowContext(ctx, "SELECT state,"+quoteClock+" FROM relay_sync_batch WHERE id=1 FOR UPDATE").Scan(&state, &now); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT "+quoteClock).Scan(&now); err != nil {
 			return err
-		}
-		job, err := loadSharedRelaySync(state, time.UnixMilli(now))
-		if err != nil {
-			return err
-		}
-		// A paused browser sync still has expired work in active. It does not
-		// own the site, so only a live full sync has priority over quote checks.
-		if job.Status == "running" && (slices.ContainsFunc(job.active, func(a relaySyncStation) bool { return a.ConnectionID == in.ConnectionID }) ||
-			slices.ContainsFunc(job.pending, func(p relayConnection) bool { return p.ID == in.ConnectionID })) {
-			return nil
 		}
 		var count int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM relay_quote_checks WHERE lease_ms>?", now).Scan(&count); err != nil {
