@@ -712,48 +712,57 @@ func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) 
 }
 
 func (s *store) notifyRelayUnavailable(model string, candidates []responsesRouteGroup) error {
-	var pausedRunID int64
+	var manual qualityClosure
 	var alert responsesRouteGroup
-	var err error
 	for _, candidate := range candidates {
 		if candidate.Status != "available" {
 			continue
 		}
 		for _, v := range candidate.Closures {
 			if v.Reason == "manual" {
-				pausedRunID = max(pausedRunID, v.RunID)
-			} else if alert.FingerprintRunID == 0 {
+				if v.Revision > manual.Revision {
+					manual = v
+				}
+			} else if v.RunID > alert.FingerprintRunID {
 				alert = candidate
 			}
 		}
 	}
 	// Suppress repeated rejected requests locally; the database still
 	// deduplicates evidence shared by several nodes.
-	key := routeAlert{manual: pausedRunID, fingerprint: alert.FingerprintRunID}
+	key := routeAlertKey{manualRevision: manual.Revision, fingerprintRun: alert.FingerprintRunID}
 	h := &s.health
 	h.mu.Lock()
-	if previous, ok := h.alerts[model]; ok && previous == key {
+	if h.alerts == nil {
+		h.alerts = make(map[string]*routeAlert)
+	}
+	current := h.alerts[model]
+	if current == nil || current.key != key {
+		current = &routeAlert{key: key}
+		h.alerts[model] = current
+	} else if current.pendingID == 0 {
 		h.mu.Unlock()
 		return nil
 	}
-	if h.alerts == nil {
-		h.alerts = make(map[string]routeAlert)
-	}
-	h.alerts[model] = key
+	pending := current.pendingID
+	current.pendingID = 0 // Only this caller may verify or write the episode.
 	h.mu.Unlock()
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+
+	pending, err := s.writeRouteAlert(pending, func(ctx context.Context, tx *sql.Tx) error {
 		switch {
 		case alert.FingerprintRunID > 0:
 			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, "paused", alert.FingerprintRunID)
-		case pausedRunID != 0:
-			return notifyQualityPaused(ctx, tx, pausedRunID)
+		case manual.Revision != 0:
+			return notifyManualPause(ctx, tx, manual)
 		default:
 			return notifyTechnicalOutage(ctx, tx, model)
 		}
 	})
 	if err != nil {
 		h.mu.Lock()
-		if h.alerts[model] == key {
+		if pending != 0 {
+			current.pendingID = pending
+		} else if h.alerts[model] == current {
 			delete(h.alerts, model)
 		}
 		h.mu.Unlock()

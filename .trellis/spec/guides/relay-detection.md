@@ -126,7 +126,7 @@
 [评审通知](batch-generation.md#评审通知)共用 `workspace_notifications` 事件。工作台通过 `GET /api/notifications?view=pending|exceptions|all` 分页，`after` 升序、`before` 倒序；`/#notification=<通知编号>` 登录后用 `GET /api/notifications?id=<通知编号>` 定位历史。链接不携带判定操作或登录信息。
 
 - 自动任务认领事务中，`setPelicanNotificationTrigger` 固化可订阅原因（`first`、`expired`、`count`、`recovery`）。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮飞书最多一次，桌面按授权订阅者各最多一次。执行中追加的原因保留在任务详情，不改变通知分类。沿用终态通知，不在尝试级写入。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。
-- `codex_quality_pauses` 仅合并暂停通知，不控制选路。指纹正式异常与手动恢复在判定或恢复事务登记通知，提交后才推送。
+- `codex_quality_pauses` 仅合并暂停通知，不控制选路。人工暂停按模型跨节点合并，恢复后同一作品以新修订再次关闭可重新提醒。新通知的持久化类型为 `quality_paused:<关闭修订>`，来源仍是作品编号；历史查询与推送统一按 `quality_paused` 处理。指纹正式异常与手动恢复在判定或恢复事务登记通知，提交后才推送。
 - 飞书由来源节点在 `notificationCommitted` 收到新编号后按该编号复核，详见[评审通知](batch-generation.md#评审通知)。桌面端用 `s.notificationFeed(0, after, "all")` 增量读 `Items` 和 `More`，`ID` 是通知游标，`Event` 为订阅事件，`Round` 为轮次，`Result` 为当时结果（含 `fail` 人工不过关），`Link` 为工作台相对链接。作品提醒须检查 `Pending`，不能以 `Read` 代替。`s.notificationSubscription("browser" 或 "feishu")` 取得渠道配置，用 `Accepts(event)` 检查是否启用并订阅。`GET /api/notifications/subscriptions` 回显两渠道，POST 同路径按 `channel`、`enabled`、`events` 单独保存。
 
 ### 发起检测

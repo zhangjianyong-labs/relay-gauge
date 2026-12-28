@@ -3,6 +3,7 @@ package relaygauge
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -153,5 +154,100 @@ func resetCodexRouteHealth(t *testing.T, s *store, model string, groupIDs ...int
 	defer s.health.mu.Unlock()
 	for _, group := range groupIDs {
 		delete(s.health.channels, channelKey{model, group})
+	}
+}
+
+func TestCodexRouteAlertReorderMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	s, meter := meteredRequestStore(t, db)
+	a := saveCodexFixtureGroup(t, s, "first", qualityModel)
+	b := saveCodexFixtureGroup(t, s, "second", qualityModel)
+	if err := s.saveCodexModelChannels(qualityModel, []int64{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := s.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := startTestStoreOnNode(t, db, s.target, bytes.Repeat([]byte{73}, 32), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.close()
+	for _, node := range []*store{s, peer} {
+		for _, group := range []int64{a, b} {
+			freezeCodexRouteForTest(t, node, qualityModel, group)
+		}
+	}
+	reject := func(node *store) {
+		t.Helper()
+		up, err := node.responsesUpstream(key, qualityModel)
+		if err != responses.ErrUnavailable || up.NotifyUnavailable == nil {
+			t.Fatalf("expected terminal outage: %v", err)
+		}
+		if err := up.NotifyUnavailable(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject(s)
+	if err := s.saveCodexModelChannels(qualityModel, []int64{b, a}); err != nil {
+		t.Fatal(err)
+	}
+	meter.Drain()
+	reject(s)
+	if n := meter.Drain().Total.SQL; n != 0 {
+		t.Fatalf("reorder during the same outage issued %d SQL statements", n)
+	}
+	reject(peer)
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reject(peer)
+	page, err := s.notificationFeed(0, 0, "exceptions")
+	if err != nil || len(page.Items) != 2 || page.Items[0].Event != "route_unavailable" || page.Items[1].Event != "route_unavailable" {
+		t.Fatalf("expected one technical outage per node after reorder and sync: %d, %v", len(page.Items), err)
+	}
+}
+
+func TestCodexRouteAlertRecoveryMySQL(t *testing.T) {
+	s, _ := openRelayTestStore(t)
+	group := saveCodexFixtureGroup(t, s, "first", qualityModel)
+	if err := s.saveCodexModelRoute(qualityModel, group); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := s.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(s, false)
+	status, calls := 500, 0
+	h.responses.SetTransportOverride(relayTestTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(bytes.NewBufferString(`{"error":{"message":"fixture"}}`)), Request: r}, nil
+	}))
+	post := func() int {
+		req := newWebJSON("/v1/chat/completions", `{"model":"gpt-5.5","messages":[{"role":"user","content":"fixture"}]}`)
+		req.Header.Set("Authorization", "Bearer "+key)
+		return callWeb(h, req, nil).Code
+	}
+	for episode := 1; episode <= 2; episode++ {
+		status = 500
+		for range 3 {
+			post()
+		}
+		if post() != 503 || post() != 503 || calls != episode*4-1 {
+			t.Fatal("expected local rejection after three upstream failures")
+		}
+		page, err := s.notificationFeed(0, 0, "exceptions")
+		if err != nil || len(page.Items) != episode {
+			t.Fatalf("expected one technical alert per freeze: episode %d, got %d, %v", episode, len(page.Items), err)
+		}
+		resetCodexRouteHealth(t, s, qualityModel, group)
+		status = 400
+		post()
+		if calls != episode*4 {
+			t.Fatal("unfrozen request did not reach upstream")
+		}
 	}
 }

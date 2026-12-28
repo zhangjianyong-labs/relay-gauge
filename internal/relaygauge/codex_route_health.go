@@ -14,12 +14,17 @@ type channelKey struct {
 	groupID int64
 }
 
+type routeAlertKey struct {
+	manualRevision, fingerprintRun int64
+}
+
 type routeAlert struct {
-	manual, fingerprint int64
+	key       routeAlertKey
+	pendingID int64 // Only set when a lost COMMIT receipt could not be reconciled.
 }
 
 type codexHealth struct {
-	alerts   map[string]routeAlert
+	alerts   map[string]*routeAlert
 	mu       sync.Mutex
 	channels map[channelKey]*channelHealth
 }
@@ -43,7 +48,7 @@ func (s *store) publishRouteConfig(previous, next *nodeConfig) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for model := range h.alerts {
-		if !slices.Equal(previous.channels[model], next.channels[model]) {
+		if len(next.channels[model]) == 0 {
 			delete(h.alerts, model)
 		}
 	}
@@ -87,9 +92,13 @@ func (s *store) codexRouteHealthObserver(c *nodeConfig, model string, groupID in
 		state = new(channelHealth)
 		h.channels[key] = state
 	}
+	// A request that reached the upstream attempt (even a 4xx) proves
+	// availability. A final veto or a late result from before the outage does not.
+	alert := h.alerts[model]
 	return func(result responses.HealthResult) {
 		h.mu.Lock()
-		if h.channels[key] == state && result.Outcome == "success" && !state.until.After(time.Now()) {
+		if alert != nil && h.alerts[model] == alert && h.channels[key] == state &&
+			(result.Outcome == "success" || result.Kind != "") {
 			delete(h.alerts, model)
 		}
 		frozen := h.channels[key] == state && state.observe(time.Now(), result)

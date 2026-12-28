@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 )
 
 func isNotificationTrigger(trigger string) bool {
@@ -39,6 +41,51 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 	return err
 }
 
+// Each outage transaction creates at most one event. Its allocated ID
+// identifies the exact insert even when another node reports the same work.
+// Do not issue a second insert until a locking read proves rollback.
+func (s *store) writeRouteAlert(pending int64, write func(context.Context, *sql.Tx) error) (int64, error) {
+	if pending != 0 {
+		// A later request can reconcile history, not replay a past delivery.
+		if err := s.checkRouteAlert(pending); err != sql.ErrNoRows {
+			return pending, err
+		}
+	}
+	var created int64
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := write(ctx, tx); err != nil {
+			return err
+		}
+		if ids := ctx.Value(notificationBatchKey{}).(*notificationBatch).ids; len(ids) == 1 {
+			created = ids[0]
+		}
+		return nil
+	})
+	if err == nil || created == 0 {
+		return 0, err
+	}
+	switch check := s.checkRouteAlert(created); check {
+	case nil:
+		s.notificationCommitted(created)
+		return 0, nil
+	case sql.ErrNoRows:
+		return 0, err
+	default:
+		return created, errors.Join(err, check)
+	}
+}
+
+func (s *store) checkRouteAlert(id int64) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var found int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_notifications WHERE id=? FOR SHARE`, id).Scan(&found); err != nil {
+			return err
+		}
+		// An explicit read may already have counted this notification.
+		return refreshBell(ctx, tx, false)
+	})
+}
+
 // A node-local technical outage has no detection run. Use an independent
 // event ID and the existing frozen-target payload, without inventing evidence.
 func notifyTechnicalOutage(ctx context.Context, tx *sql.Tx, model string) error {
@@ -57,19 +104,23 @@ func notifyTechnicalOutage(ctx context.Context, tx *sql.Tx, model string) error 
 	return err
 }
 
-func notifyQualityPaused(ctx context.Context, tx *sql.Tx, runID int64) error {
+func notifyManualPause(ctx context.Context, tx *sql.Tx, closure qualityClosure) error {
+	// A peer may still reject using a restored revision. Serialize this claim
+	// with restoration (closure before pause), never reclaim its old slot.
 	claim, err := tx.ExecContext(ctx, `INSERT INTO codex_quality_pauses(model,source_id)
-		SELECT model,id FROM runs WHERE id=? ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
+		SELECT model,run_id FROM quality_closures WHERE revision=? AND active=1 FOR SHARE
+		ON DUPLICATE KEY UPDATE source_id=source_id`, closure.Revision)
 	if err != nil {
 		return err
 	}
 	if created, err := claim.RowsAffected(); err != nil || created == 0 {
 		return err
 	}
-	// The caller supplies the blocking revision's work. Its current judgment
-	// may have changed since it closed this channel.
+	// The unique key is (kind, source_id). Keep source_id as the work for
+	// feed and delivery joins; the same work can close again after a restore.
+	kind := "quality_paused:" + strconv.FormatInt(closure.Revision, 10)
 	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
-		VALUES ('quality_paused',?,'fail') ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
+		VALUES (?,?,'fail') ON DUPLICATE KEY UPDATE source_id=source_id`, kind, closure.RunID)
 	return recordNotification(ctx, result, err)
 }
 
@@ -105,6 +156,9 @@ func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
 
 func (item *notification) classify(automatic bool, trigger string) {
 	item.Link = "/#notification=" + strconv.FormatInt(item.ID, 10)
+	if strings.HasPrefix(item.Kind, "quality_paused:") {
+		item.Kind = "quality_paused"
+	}
 	if item.Kind == "route_unavailable" {
 		item.Event = item.Kind
 		item.Run.ID = 0
