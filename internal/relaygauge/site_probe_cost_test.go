@@ -2,12 +2,14 @@ package relaygauge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -223,6 +225,11 @@ func meteredJointNode(t *testing.T, owner *store) (*store, *dbtraffic.Meter) {
 // Observe only the metered node's connection; a separate connection records
 // actual row updates, including accidental rewrites of the same selection.
 func TestJointChoiceCostMySQL(t *testing.T) {
+	t.Run("endpoint", func(t *testing.T) { testJointChoiceCost(t, false) })
+	t.Run("exit", func(t *testing.T) { testJointChoiceCost(t, true) })
+}
+
+func testJointChoiceCost(t *testing.T, switchExit bool) {
 	owner, _, id := jointFixture(t)
 	var first, other stationEndpoint
 	if err := owner.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
@@ -231,6 +238,9 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 			return err
 		}
 		first, other = list[0], list[0]
+		if switchExit {
+			return nil
+		}
 		other.ID, other.Default, other.BaseURL = 0, false, "https://other.fixture.example/v1"
 		return owner.saveStationEndpoint(ctx, tx, &other)
 	}); err != nil {
@@ -240,14 +250,27 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, meter := meteredJointNode(t, owner)
+	var proxyID string
+	if switchExit {
+		proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected live proxy request") }))
+		defer proxy.Close()
+		v, err := s.createProxyEndpoint(proxyEndpointInput{Name: "controlled", URL: proxy.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyID = v.Nodes[0].ID
+	}
+	const primary, alternate, unavailable = 0, 1, -1
 	var headers, catalogs [2]atomic.Int64
 	var preferred atomic.Int64
-	preferred.Store(first.ID)
-	s.probes.transport = func(*proxysub.Node) http.RoundTripper {
+	s.probes.transport = func(node *proxysub.Node) http.RoundTripper {
 		return relayTestTransport(func(req *http.Request) (*http.Response, error) {
-			i, target := 0, first.ID
-			if req.URL.Host == "other.fixture.example" {
-				i, target = 1, other.ID
+			i := int64(primary)
+			if req.URL.Host == "other.fixture.example" || node != nil {
+				i = alternate
+			}
+			if switchExit && (req.URL.Host != "joint.fixture.example" || node != nil && node.ID != proxyID) {
+				t.Error("unexpected probe target")
 			}
 			body := ""
 			if req.Header.Get("Authorization") == "" {
@@ -255,7 +278,7 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 			} else {
 				catalogs[i].Add(1)
 				body = `{"data":[{"id":"gpt-5"}]}`
-				if target == preferred.Load() {
+				if i == preferred.Load() {
 					body = `{"data":[{"id":"gpt-5.5"}]}`
 				}
 			}
@@ -268,8 +291,10 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 	admin := rankingTestAdmin(t, owner.db)
 	defer admin.Close()
 	for _, q := range []string{
-		"CREATE TABLE probe_writes(node_id CHAR(32),blocked BOOLEAN,endpoint BIGINT)",
-		"CREATE TRIGGER audit_choice AFTER UPDATE ON station_egress_settings FOR EACH ROW INSERT INTO probe_writes VALUES(NEW.node_id,NEW.blocked,JSON_EXTRACT(CONVERT(NEW.snapshot USING utf8mb4),'$.endpoint_id'))",
+		"CREATE TABLE probe_writes(node_id CHAR(32),from_direct BOOLEAN,proxy_id CHAR(64),prior_endpoint BIGINT,endpoint BIGINT)",
+		`CREATE TRIGGER audit_choice AFTER UPDATE ON station_egress_settings FOR EACH ROW
+		 INSERT INTO probe_writes VALUES(NEW.node_id,OLD.current_proxy_node_id IS NULL AND NOT OLD.blocked,IF(NEW.blocked,NULL,NEW.current_proxy_node_id),
+		 JSON_EXTRACT(CONVERT(OLD.snapshot USING utf8mb4),'$.endpoint_id'),JSON_EXTRACT(CONVERT(NEW.snapshot USING utf8mb4),'$.endpoint_id'))`,
 	} {
 		if _, err := admin.Exec(q); err != nil {
 			t.Fatal(err)
@@ -279,11 +304,19 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 	s.group.Add(1)
 	go s.scheduleProbes()
 	t.Cleanup(s.group.Wait)
-	round := func(want int64, changes int, stable bool, wantCatalogs int64) {
+	round := func(target int64, changes int, stable bool, wantCatalogs int64) {
 		t.Helper()
+		want, proxy := first.ID, ""
+		switch target {
+		case alternate:
+			want, proxy = other.ID, proxyID
+		case unavailable:
+			want = 0
+		}
+		var n, bad int
 		for deadline := time.Now().Add(4 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 			// A regular round can briefly show waiting before its emergency
-			// comparison starts. Count both endpoints before reading status.
+			// comparison starts. Count both routes before reading status.
 			sampled := catalogs[0].Load() >= wantCatalogs && catalogs[1].Load() >= wantCatalogs
 			view, err := s.egressView()
 			if err != nil {
@@ -294,14 +327,13 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 				e.Blocked == (want == 0) && (want == 0 || e.EndpointID == want) {
 				// Completion observation is in the same accounting window.
 				if snap, err := s.siteEgressNode(t.Context(), nil, id); err == nil {
-					if want == 0 || snap.endpointID != want {
-						t.Fatal("stale selected endpoint")
+					if want == 0 || snap.endpointID != want || snap.id != proxy || e.Current != cmp.Or(proxy, "direct") {
+						t.Fatal("stale selected endpoint or exit")
 					}
 					s.observeTrip(trafficKey{station: id, version: snap.version}, snap, &routeTrip{}, true, time.Millisecond)
 				} else if want != 0 || !errors.Is(err, relaytransport.ErrNoRoute) {
 					t.Fatal(err)
 				}
-				var n, bad int
 				if err := admin.QueryRow("SELECT COUNT(*),COALESCE(SUM(node_id<>?),0) FROM probe_writes", s.nodeID).Scan(&n, &bad); err != nil {
 					t.Fatal(err)
 				}
@@ -323,30 +355,38 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 			}
 		}
 		got := meter.Drain().Total
+		t.Logf("cumulative writes=%d SQL=%d sent=%d received=%d", n, got.SQL, got.Sent, got.Received)
+		if !stable && got.SQL == 0 {
+			t.Fatal("meter missed the selection update")
+		}
 		if got.Failed != 0 || stable && (got.SQL != 0 || got.Sent != 0 || got.Received != 0) {
 			t.Fatalf("endpoint=%d stable=%t SQL=%d failed=%d sent=%d received=%d", want, stable, got.SQL, got.Failed, got.Sent, got.Received)
 		}
 	}
-	round(first.ID, 0, true, 3)
-	for _, tc := range []struct {
-		endpoint int64
-		changes  int
-		stable   bool
-		catalogs int64 // per endpoint, including emergency comparisons
-	}{
-		{first.ID, 0, true, 3},
-		{other.ID, 1, false, 6},
-		{other.ID, 1, true, 3},
-		{0, 2, false, 3}, // both endpoints still in the one-minute retry cooldown
-		{0, 2, true, 3},
-		{first.ID, 3, false, 6},
-	} {
-		preferred.Store(tc.endpoint)
+	round(primary, 0, true, 3)
+	repeat := func(target int64, changes int, stable bool, catalogs int64) {
+		t.Helper()
+		preferred.Store(target)
 		armProbe(s, id, time.Now().Add(100*time.Millisecond))
-		round(tc.endpoint, tc.changes, tc.stable, tc.catalogs)
+		round(target, changes, stable, catalogs)
+	}
+	repeat(primary, 0, true, 3)
+	repeat(alternate, 1, false, 6)
+	repeat(alternate, 1, true, 3)
+	if switchExit {
+		var matches int
+		if err := admin.QueryRow(`SELECT COUNT(*) FROM probe_writes
+			WHERE from_direct AND proxy_id=? AND prior_endpoint=? AND endpoint=?`, proxyID, first.ID, first.ID).Scan(&matches); err != nil || matches != 1 {
+			t.Fatalf("expected one direct-to-proxy update on the same endpoint, got %d: %v", matches, err)
+		}
+	} else {
+		repeat(unavailable, 2, false, 3) // both endpoints still in the one-minute retry cooldown
+		repeat(unavailable, 2, true, 3)
+		repeat(primary, 3, false, 6)
 	}
 	var endpoint int64
-	if err := admin.QueryRow("SELECT JSON_EXTRACT(CONVERT(snapshot USING utf8mb4),'$.endpoint_id') FROM station_egress_settings WHERE node_id=? AND station_id=?", owner.nodeID, id).Scan(&endpoint); err != nil || endpoint != first.ID {
+	if err := admin.QueryRow(`SELECT JSON_EXTRACT(CONVERT(snapshot USING utf8mb4),'$.endpoint_id') FROM station_egress_settings
+		WHERE node_id=? AND station_id=? AND current_proxy_node_id IS NULL AND NOT blocked`, owner.nodeID, id).Scan(&endpoint); err != nil || endpoint != first.ID {
 		t.Fatal("peer selection changed")
 	}
 }
