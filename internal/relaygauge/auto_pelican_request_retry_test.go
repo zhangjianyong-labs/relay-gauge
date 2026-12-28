@@ -51,22 +51,30 @@ func TestAutoPelicanRequestRetriesRespectSlotsAndDisableMySQL(t *testing.T) {
 		stations[i] = fixture.station(t, model)
 		fixture.route(t, stations[i], model)
 	}
-	for i, model := range models {
+	for i, model := range models[:workerCount] {
 		fixture.record(t, stations[i], model)
 	}
-	calls := fixture.waitRetries(t, 4)
-	for deadline := time.Now().Add(3 * time.Second); len(entry.localDetections()["runs"].([]runView)) != len(models); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("fifth model did not queue")
-		}
+	calls := fixture.waitRetries(t, workerCount)
+
+	// Retries hold every slot. The next model has demand but no admitted run.
+	last := stations[workerCount]
+	target := detectionTarget{last.ID, last.Groups[0].ID, models[workerCount]}
+	fixture.record(t, last, target.Model)
+	local := entry.localDetections()
+	pending := local["pelican_demands"].([]pelicanDemand)
+	if len(local["runs"].([]runView)) != workerCount || len(pending) != 1 || pending[0].detectionTarget != target {
+		t.Fatal("a full retry queue must leave the last model waiting without creating a run")
 	}
 	want := make(map[string]string)
-	for _, model := range models {
+	for _, model := range models[:workerCount] {
 		want[model] = "error"
 	}
 	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":false`)
 	close(fixture.release)
 	waitRequestRetryResults(t, entry, want)
+	if len(entry.localDetections()["pelican_demands"].([]pelicanDemand)) != 0 {
+		t.Fatal("disabling automatic detection must discard outstanding demand")
+	}
 	fixture.checkCalls(t, calls)
 }
 
