@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -239,6 +240,51 @@ func (f testRoundTripper) RoundTrip(request *http.Request) (*http.Response, erro
 	return f(request)
 }
 
+func TestDetectionRequestsUseCodexExecHeaders(t *testing.T) {
+	ids := make(chan string, 2)
+	uuid7 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Client-Request-Id")
+		select {
+		case ids <- id:
+		default:
+			t.Error("unexpected additional detection request")
+		}
+		if r.UserAgent() != "codex_exec/0.180.0" || r.Header.Get("Originator") != "codex_exec" {
+			t.Error("expected Codex exec user agent and originator")
+		}
+		if !uuid7.MatchString(id) || r.Header.Get("Session-Id") != id || r.Header.Get("Thread-Id") != id ||
+			r.Header.Get("X-Codex-Window-Id") != id+":0" {
+			t.Error("expected consistent, independently generated Codex identifiers")
+		}
+		if r.Header.Get("X-Codex-Exclude") != "tools,usage.attribution" ||
+			r.Header.Get("X-Codex-Exclude-Stream-Fields") != "delta.sequence_number,reasoning.added.encrypted_content" {
+			t.Error("unexpected Responses exclusion headers")
+		}
+		if r.Header.Get("X-Codex-Turn-Metadata") != "" || r.Header.Get("X-Codex-Beta-Features") != "" {
+			t.Error("detection request should not declare CLI context or experimental features")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+	}))
+	defer upstream.Close()
+
+	transport := upstream.Client().Transport
+	if _, err := Stream(t.Context(), upstream.URL, "gpt-5", "fixture", "pelican", transport, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StreamWithOptions(t.Context(), upstream.URL, "gpt-5", "fixture", "fingerprint", transport,
+		RequestOptions{ReasoningEffort: "low", MaxOutputTokens: 4096, DisableTools: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 {
+		t.Fatal("expected both detection requests to reach the upstream")
+	}
+	if <-ids == <-ids {
+		t.Error("detection requests reused a session")
+	}
+}
+
 func TestStreamWithOptionsUsesFingerprintRequestShape(t *testing.T) {
 	const prompt = "frozen challenge"
 	transport := testRoundTripper(func(request *http.Request) (*http.Response, error) {
@@ -327,9 +373,6 @@ func TestStreamRequestAndProgress(t *testing.T) {
 			if _, exists := payload[field]; exists {
 				t.Errorf("pelican request unexpectedly contains Codex context field %q", field)
 			}
-		}
-		if req.Header.Get("Originator") != "relaygauge_pelican" || req.Header.Get("X-Client-Request-Id") == "" {
-			t.Errorf("request lost its independent pelican identity: %v", req.Header)
 		}
 		body := "\xef\xbb\xbf: keepalive\n\n" +
 			"data: {\"type\":\"response.created\"}\n\n" + whitespace +
