@@ -31,6 +31,15 @@ import test_mysql_lifecycle as faults
 from test_mysql_repeat import RepeatScenarios, synthetic_storage
 
 
+# 预期来自各用例的启用条件，不能由 OPTIONAL_TESTS 或报告反推。
+SKIP_EXAMPLES = {
+    "TestFetchOfficialPricesLive": "external_service",
+    "TestAstraCLI": "external_cli",
+    "TestStreamingUpgradeAndRollbackMySQL": "historical_binary",
+    "TestGroupRankingsScaleMySQL": "benchmark",
+}
+
+
 class TrafficTests(unittest.TestCase):
     def test_formal_freeze_rejects_dirty_inputs_but_smoke_marks_them(self):
         with patch('subprocess.check_output', side_effect=['1' * 40, ' M internal/example.go']):
@@ -158,7 +167,7 @@ class TrafficTests(unittest.TestCase):
         report = self.sample_report(False, no_billing='B')
         traffic = report['traffic']
         check_db_traffic.verify_report(report)
-        for contracts in (None, dict(A='p0'), dict(A='no-billing', B='p0'), dict(A='p0', B='unknown')):
+        for contracts in (None, [], dict(A='p0'), dict(A='no-billing', B='p0'), dict(A='p0', B='unknown')):
             with self.subTest(contracts=contracts), patch.dict(traffic, contracts=contracts), self.assertRaises(ValueError):
                 check_db_traffic.verify_report(report)
         for key in ('builds', 'fixtures', 'commits'):
@@ -197,6 +206,22 @@ class TrafficTests(unittest.TestCase):
         traffic['contracts'] = dict.fromkeys('AB', 'p0')
         with self.assertRaises(ValueError):
             check_db_traffic.verify_report(report)
+
+    def test_ci_traffic_requires_the_declaring_class_for_each_protocol(self):
+        from check_mysql_faults import require_ci_cases
+        names = set(test_manifest.self_test_cases())
+        for protocol, case in (
+                (2, "test_run_tests.TrafficTests.test_report_requires_consistent_stages_and_self_tests"),
+                (3, "test_run_tests.TrafficTests.test_report_binds_billing_contract_to_each_build"),
+                (4, "test_run_tests.TrafficTests.test_traffic_modes_are_exclusive_at_collection_and_verification"),
+                (4, "test_db_traffic_views.TrafficViewTests.test_page_window_must_use_the_shared_fixture")):
+            with self.subTest(protocol=protocol, case=case):
+                traffic = dict(parameters=dict(protocol=protocol), contracts=dict(A="workbench", B="workbench"))
+                required = check_db_traffic.required_ci_tests(traffic)
+                alias = "test_run_tests.OtherTests." + case.rsplit(".", 1)[1]
+                require_ci_cases(names | {alias}, required)
+                with self.assertRaisesRegex(RuntimeError, case):
+                    require_ci_cases((names - {case}) | {alias}, required)
 
     def test_report_requires_consistent_stages_and_self_tests(self):
         report = self.sample_report()
@@ -1337,6 +1362,46 @@ Path(sys.argv[2]).touch()
                 self.assertRaisesRegex(RuntimeError, "自测"):
             run_tests.run_framework_tests()
 
+    def test_ci_self_test_results_distinguish_imported_and_inherited_tests(self):
+        expected = ["test_run_tests.ArgumentTests.test_default_and_explicit_parallelism",
+                    "test_runner_coordination.CoordinationTests.test_wait_deadline_includes_lock_registration",
+                    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_preflight_limits_scope_and_arguments"]
+        script = """
+import runpy, sys, unittest
+class First(unittest.TestCase):
+    def test_same(self): pass
+class Second(First): pass
+sys.argv = ["test_run_tests.py", "--ci-results", "First", "Second"]
+runpy.run_path(sys.argv[0], init_globals=dict(First=First, Second=Second), run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=Path(__file__).parent,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = ["test_run_tests.First.test_same", "test_run_tests.Second.test_same"]
+        self.assertEqual(json.loads(result.stdout), dict(started=names, passed=names))
+        failed = subprocess.run([sys.executable, "-B", "-c", script.replace("test_same(self): pass",
+                                "test_same(self): self.skipTest('fixture')")], cwd=Path(__file__).parent,
+                                text=True, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(json.loads(failed.stdout), dict(started=names, passed=[]))
+        plan = test_manifest.ci_plan("accept")
+        self.assertTrue(set(expected) <= set(plan["pending"]["orchestrator_tests"]["cases"]))
+
+    def test_ci_required_method_belongs_to_its_module_and_class(self):
+        from check_mysql_faults import verify_ci_self_tests
+        required = "test_run_tests.MySQLLifecycleTests.test_error_flood_does_not_create_disk_log"
+        names = test_manifest.self_test_cases()
+        for other in ("test_run_tests.OtherTests", "other.MySQLLifecycleTests"):
+            alias = other + ".test_error_flood_does_not_create_disk_log"
+            for replaced in (False, True):
+                with self.subTest(other=other, replaced=replaced):
+                    cases = [*names, alias]
+                    if replaced:
+                        cases.remove(required)
+                    report = dict(orchestrator_started=cases, orchestrator_passed=cases)
+                    with self.assertRaisesRegex(RuntimeError, required) if replaced else nullcontext():
+                        verify_ci_self_tests(report, cases)
+
     def test_framework_rejects_unexpected_skips(self):
         script = '''
 import runpy, sys, unittest
@@ -1375,13 +1440,13 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.env["PATH"] = str(self.tools)
         scripts = self.repo / "scripts"
         scripts.mkdir()
-        for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
-                     "db_traffic_pools.py", "test_db_traffic_pools.py",
+        for name in ("test.sh", "run_tests.py", "ci_go.py", "ci_evidence.py", "test_manifest.py", "check_mysql_faults.py",
+                     "exec_test_mysql.py", "db_traffic_pools.py", "test_db_traffic_pools.py",
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
                      "runner_frontend.py", "runner_preflight.py", "runner_evidence.py", "runner_legacy.py",
-                     "runner_docs.py", "mysql_repeat.py", "test_mysql_repeat.py",
+                     "runner_docs.py", "runner_node.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         synthetic_storage(scripts)
@@ -1406,6 +1471,803 @@ class Example(unittest.TestCase):
     def command(self, *args):
         return subprocess.run(["./scripts/test.sh", *args], cwd=self.repo, env=self.env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+
+    def ci_environment(self, job, commit):
+        self.env.update(GITHUB_ACTIONS="true", GITHUB_JOB=job, GITHUB_EVENT_NAME="push",
+                        GITHUB_REF="refs/heads/reg", GITHUB_REPOSITORY="example/project",
+                        GITHUB_WORKFLOW_REF="example/project/.github/workflows/ci.yml@refs/heads/reg",
+                        GITHUB_SHA=commit, GITHUB_RUN_ID="81", GITHUB_RUN_ATTEMPT="2")
+
+    def ci_gate(self, *args, needs=None):
+        return subprocess.run([sys.executable, "-I", "-B", "scripts/ci_evidence.py", *args],
+                              cwd=self.repo, env=dict(self.env, CI_NEEDS=json.dumps(needs)), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+
+    def test_ci_scope_is_frozen_and_exemption_requires_same_round_steps(self):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        (self.repo / "README.md").write_text("fixture")
+        commit = self.commit()
+        self.ci_environment("security", commit)
+        result = self.ci_gate("scope")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual((scope["base"], scope["traffic"], scope["race"]), (base, "false", "exempt"))
+        self.git("update-ref", "refs/remotes/origin/main", commit)
+        self.ci_environment("full", commit)
+        needs = self.ci_needs(scope)
+        self.assertEqual(self.ci_gate("require", needs=needs).returncode, 0)
+        for job, field, value in (("security", "stamp", "old"), ("security", "base", commit),
+                                  ("mysql", "traffic_stamp", "old"), ("mysql", "race_stamp", "old"),
+                                  ("mysql", "explain", "failure"), ("mysql", "verify", ""),
+                                  ("mysql", "race", "success"), ("mysql", "traffic", "success"),
+                                  ("quick", "deploy", "skipped"), ("browser_accept", "tests", ""),
+                                  ("mysql", "full_artifact", "11")):
+            with self.subTest(field=field), patch.dict(needs[job]["outputs"], {field: value}):
+                self.assertNotEqual(self.ci_gate("require", needs=needs).returncode, 0)
+        for state in ("cancelled", "failure", "skipped"):
+            with patch.dict(needs["delivery"], result=state):
+                result = self.ci_gate("require", needs=needs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("delivery", result.stdout)
+                self.assertIn(state, result.stdout)
+
+    def ci_needs(self, scope):
+        def job(**outputs):
+            return dict(result="success", outputs=outputs)
+
+        stamp = scope["stamp"].removesuffix(":security")
+        return dict(security=job(**scope, scope="success", scan="success"),
+                    delivery=job(tests="success", artifact="11"),
+                    quick=job(tests="success", deploy="success", artifact="12"),
+                    browser_accept=job(tests="success", artifact="13"),
+                    mysql=job(full="success", faults="success", full_artifact="14",
+                              full_stamp=stamp + ":mysql:full", race_stamp=stamp + ":mysql:race",
+                              traffic_stamp=stamp + ":mysql:traffic", race="skipped", verify="success",
+                              traffic="skipped", explain="success"))
+
+    def ci_tests(self):
+        self.gitleaks("8.30.1")
+        from check_mysql_faults import REQUIRED_CI_SELF_TESTS
+        traffic = dict(parameters=dict(protocol=3), contracts=dict(A="workbench", B="workbench"))
+        cases = sorted(REQUIRED_CI_SELF_TESTS | check_db_traffic.required_ci_tests(traffic))
+        (self.repo / "scripts/test_run_tests.py").write_text("""
+import json, unittest
+class Base:
+    def test_inherited(self): pass
+class First(Base, unittest.TestCase):
+    def test_report_binds_billing_contract_to_each_build(self): pass
+class Second(Base, unittest.TestCase): pass
+""" + f"names = {cases!r}\n" + """
+for name in names:
+    module, owner, method = name.split(".")
+    if owner not in globals():
+        globals()[owner] = type(owner, (unittest.TestCase,), {"__module__": module})
+    setattr(globals()[owner], method, lambda self: None)
+if __name__ == "__main__":
+    names.extend("test_run_tests.First." + name for name in unittest.TestLoader().getTestCaseNames(First))
+    names.append("test_run_tests.Second.test_inherited")
+    print(json.dumps(dict(started=names, passed=names)))
+""")
+
+    def ci_go_source(self):
+        # 合成签出的审查数据只在临时仓库生效，不依赖真实项目将来的包内容或模块版本。
+        (self.repo / "go.mod").write_text("module relaygauge\n\ngo 1.25.7\n")
+        (self.repo / "go.sum").touch()
+        model = self.repo / "internal/gptmodel"
+        model.mkdir(parents=True)
+        (model / "model_test.go").write_text(
+            'package gptmodel\nimport "testing"\nfunc TestIsText(t *testing.T) { t.Run("alias", func(t *testing.T) {}) }\n'
+            'func TestFilterTextPreservesInput(t *testing.T) {}\n')
+        (self.repo / "cmd/example").mkdir(parents=True)
+        (self.repo / "cmd/example/main.go").write_text("package main\nfunc main() {}\n")
+        self.commit()
+        inputs = {path: self.git("rev-parse", "HEAD:" + path) for path in ("internal/gptmodel", "go.mod", "go.sum")}
+        with (self.repo / "scripts/ci_go.py").open("a") as module:
+            module.write(f"\nREVIEW_INPUTS = {inputs!r}\n")
+            module.write('CASES[PACKAGE + "/TestIsText"]["children"] = ["alias"]\n')
+
+    def ci_go_tools(self):
+        self.tool("mysql", "echo 0")
+        (self.tools / "go").write_text(f"#!{sys.executable}\n" + """
+import json, os, re, sys
+args = sys.argv[1:]
+if args == ["version"]:
+    print("go version go1.25.7 linux/amd64")
+elif args[0] == "list":
+    assert args[-1] == "./..."
+    print("relaygauge/internal/relaygauge pass")
+    print("relaygauge/internal/gptmodel pass")
+    print("relaygauge/cmd/example skip")
+elif args[0] == "env":
+    print(json.dumps(dict(GOVERSION="go1.25.7", GOOS="linux", GOARCH="amd64", GOAMD64="v1",
+                          GOFLAGS="", CGO_ENABLED="1", GOEXPERIMENT="", GOFIPS140="off", GOWORK="")))
+else:
+    quick = os.getenv("RELAYGAUGE_TEST_TIMINGS") != "1"
+    for package, names in (("internal/gptmodel", ["TestIsText", "TestFilterTextPreservesInput"]),
+                           ("internal/relaygauge", ["TestFirst", "TestLocalWorkspaceMySQL", "TestIsText"]),
+                           ("cmd/example", [])):
+        if "./..." not in args and "relaygauge/" + package not in args:
+            continue
+        def event(action, **data):
+            print(json.dumps(dict(Action=action, Package="relaygauge/" + package, **data)))
+        for name in names:
+            if "-skip" in args and re.search(args[args.index("-skip") + 1], name):
+                continue
+            event("run", Test=name)
+            if package == "internal/gptmodel" and name == "TestIsText":
+                event("run", Test=name + "/alias")
+                event("pass", Test=name + "/alias")
+            if name.endswith("MySQL") and quick:
+                event("output", Test=name, Output="run ./scripts/test.sh full for a disposable MySQL instance")
+                event("skip", Test=name)
+            else:
+                if name.endswith("MySQL"):
+                    for phase in ("create_database", "drop_database", "drop_user"):
+                        event("output", Test=name, Output="test_phase " + phase + " 10000")
+                event("pass", Test=name)
+        event("pass" if names else "skip")
+""")
+
+    def ci_go_full(self, report):
+        # 只运行合成 Go 阶段，数据库和工具全部为本地替身。
+        script = """
+import json, os, sys
+from types import SimpleNamespace
+sys.path.insert(0, "scripts")
+import run_tests, test_manifest
+report = dict(ci=test_manifest.ci_plan("full"))
+env = run_tests.test_environment(os.environ, "full")
+env.update(PELICAN_TEST_MYSQL_USER="fixture", PELICAN_TEST_MYSQL_PASSWORD="", PELICAN_TEST_MYSQL_SOCKET="")
+run_tests.run_go(SimpleNamespace(mode="full", parallel=4, shuffle=False), env, None, report)
+print(json.dumps(report))
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", script], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actual = json.loads(result.stdout.splitlines()[-1])
+        report["ci"].update(actual.pop("ci"))
+        report.update(actual)
+
+    def ci_reports(self, *, exempt=False, go=False):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.ci_tests()
+        entry = self.repo / "scripts/test_run_tests.py"
+        entry.write_text(entry.read_text().replace('if __name__ == "__main__":', """
+import sys
+if __name__ == "__main__" and "--ci-results" not in sys.argv:
+    from check_mysql_faults import REQUIRED_SELF_TESTS
+    print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
+elif __name__ == "__main__":"""))
+        full = self.mysql_report(docs_only=exempt, go=go)
+        commit = full["commit"]
+        self.ci_environment("security", commit)
+        result = self.ci_gate("scope")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual((scope["traffic"], scope["race"]), ("false", "exempt") if exempt else ("true", "required"))
+        needs = self.ci_needs(scope)
+        if not exempt:
+            needs["mysql"]["outputs"].update(traffic="success", race="success", explain="skipped",
+                                             race_artifact="15", traffic_artifact="16")
+        reports = {}
+        for role in ("quick", "delivery"):
+            self.ci_environment(role, commit)
+            result, reports[role] = self.reported(role, "--ci-role", role)
+            self.assertEqual(result.returncode, 0, result.stdout)
+        self.ci_environment("full", commit)
+        full.update(formal=False, evidence=dict(valid=False, reasons=["pending_round"]))
+        del full["orchestrator_passed"]
+        for index, (role, mode, job, parallel) in enumerate((
+                ("full", "full", "mysql", 4), ("accept", "accept", "browser_accept", 8),
+                ("race", "race", "mysql", 4), ("traffic", "db-traffic", "mysql", 8)), 1):
+            if exempt and role in ("race", "traffic"):
+                continue
+            record = reports[role] = deepcopy(full)
+            record.update(mode=mode, parallel=parallel, go_parallel=parallel, run_id=str(index) * 32,
+                          ci=dict(deepcopy(reports["quick"]["ci"]), role=role, mode=mode, job=job, parallel=parallel,
+                                  suite=role if job == "mysql" else None))
+            for key in ("node", "node_files", "node_counts", "node_results"):
+                del record[key]
+            if role == "full":
+                record["ci"]["pending"]["node_tests"] = dict(
+                    source="quick", files={"web/fixture.test.cjs": [["first"], ["second"]]})
+                record.update(go_cached=[], go_commands=[["go", "test", "-json", "-trimpath", "-timeout=40m",
+                                                         "-parallel=4", "-count=1", "./..."]])
+            else:
+                del record["ci"]["go_packages"]
+                record["ci"].pop("go_review", None)
+                for key in ("mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
+                    del record[key]
+                del record["preflight"]["node"]
+            if role == "accept":
+                self.add_browser_evidence(record)
+                name = run_tests.evidence.GO_PREFIX + "TestLocalWorkspaceMySQL"
+                record["go_started"] = [name]
+                record["tests"] = {key: item for key, item in record["tests"].items() if key.startswith(name)}
+                record["go_packages"] = {"relaygauge/internal/relaygauge": "pass"}
+            if role == "race":
+                record.update(race_started=record["go_started"])
+                record["preflight"].update(cgo=record["preflight"]["git"], cc=record["preflight"]["git"])
+            phases = ["mysql_lifecycle", "mysql_startup", "db_traffic" if role == "traffic" else "go_tests",
+                      "mysql_cleanup"]
+            if role == "full":
+                phases = [*phases[:2], "mysql_fault_tests", *phases[2:]]
+            self.record_stages(record, phases)
+            record["planned_stages"].remove("orchestrator_tests")
+            for key, field in (("stages", "name"), ("checkpoints", "point")):
+                record[key] = [item for item in record[key] if item[field] != "orchestrator_tests"]
+        if go:
+            self.ci_go_full(reports["full"])
+        if not exempt:
+            self.ci_traffic(reports["traffic"])
+        return needs, reports
+
+    def ci_traffic(self, report):
+        traffic = TrafficTests().sample_report()["traffic"]
+        commit = report["commit"]
+        traffic.update(paired_versions=True, commits=dict.fromkeys("AB", commit), storage=report["mysql_storage"])
+        report.update(baseline=commit, traffic=traffic, go_runs=[])
+        report["preflight"]["baseline"] = dict(report["preflight"]["git"], commit=commit)
+        common = {key: report.pop(key) for key in ("go_packages", "go_parallel", "go_seconds", "go_exit",
+                                                   "shuffle_seeds", "phases", "create_table_seconds")}
+        for key in ("tests", "go_started"):
+            del report[key]
+        def run(build, test):
+            name = run_tests.evidence.GO_PREFIX + test
+            entry = dict(common, test=test, build=build, stages=[dict(report["stages"][0], name="go_tests")],
+                         go_started=[name], tests={name: dict(status="pass", seconds=1, phases=common["phases"])})
+            report["go_runs"].append(entry)
+            report["checkpoints"].insert(-3, dict(report["checkpoints"][0], point="traffic_run"))
+            return entry
+        for arm in "AB":
+            for test in test_manifest.TRAFFIC_CALIBRATIONS:
+                run(arm, test)
+        for window in traffic["windows"]:
+            window["Start"] = "2026-01-01T00:00:00Z"
+            run(window["arm"], test_manifest.TRAFFIC_WINDOW)["window"] = db_traffic.evidence(window, 1)
+        traffic["verdict"] = db_traffic.evaluate(traffic)
+
+    def write_artifacts(self, reports, artifacts):
+        root = self.tools / "evidence"
+        for role, index in artifacts.items():
+            folder = root / str(index)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        return root
+
+    QUICK_ARTIFACTS = dict(delivery=11, quick=12, accept=13, full=14)
+
+    def test_ci_exempt_round_needs_fresh_evidence_after_rerun(self):
+        needs, reports = self.ci_reports(exempt=True)
+        root = self.tools / "evidence"
+        for attempt in ("2", "3"):
+            if attempt == "3":
+                self.env["GITHUB_RUN_ATTEMPT"] = attempt
+                self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
+                for job in ("security", "mysql"):
+                    for key, value in needs[job]["outputs"].items():
+                        if key.endswith("stamp"):
+                            needs[job]["outputs"][key] = value.replace(":81:2:", ":81:3:")
+                self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
+            for role in self.QUICK_ARTIFACTS:
+                reports[role]["ci"]["attempt"] = attempt
+            self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            for role in ("race", "traffic"):
+                self.assertIn(role + " 免测", result.stdout)
+            self.assertIn(needs["security"]["outputs"]["base"], result.stdout)
+
+    def ci_quick_round(self, needs, reports):
+        root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+        return self.ci_gate("round", root, needs=needs)
+
+    def test_ci_round_full_needs_direct_quick_node_results(self):
+        needs, reports = self.ci_reports(exempt=True)
+
+        def verify(ok, reason):
+            result = self.ci_quick_round(needs, reports)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            self.assertIn(reason, result.stdout)
+            return result.stdout
+
+        self.assertNotIn("go_cases", reports["full"]["ci"]["pending"])
+        self.assertIn("web/fixture.test.cjs", verify(True, "full → quick"))
+        quick = reports["quick"]
+        item, = quick["node_results"]
+        for state in ("failure", "cancelled", "skipped"):
+            with patch.dict(needs["quick"], result=state):
+                verify(False, "quick: " + state)
+        for change in (dict(path=["second"]), dict(path=["renamed"]), dict(status="running"),
+                       dict(status="skip"), dict(status="cancelled"), dict(status="todo"), dict(status="fail")):
+            with self.subTest(change=change), patch.dict(item["outcomes"][0], change):
+                verify(False, "first")
+        with patch.dict(item, outcomes=item["outcomes"][:1]):
+            verify(False, "second")
+        with patch.dict(quick, node_results=[]):
+            verify(False, "web/fixture.test.cjs")
+        with patch.dict(item["outcomes"][0], skipped=True):
+            verify(False, "web/fixture.test.cjs")
+        with patch.dict(item, reason="aborted"):
+            verify(False, "web/fixture.test.cjs")
+        full = reports["full"]
+        ref = full["ci"]["pending"]["node_tests"]
+        for change in (dict(source="accept"), dict(files={}), dict(files={"web/fixture.test.cjs": [["first"]]})):
+            with patch.dict(ref, change):
+                verify(False, "full")
+        with patch.dict(full, node_results=[item]):
+            verify(False, "full")
+        with patch.dict(full["preflight"], node={}):
+            verify(False, "full")
+
+    def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
+        needs, reports = self.ci_reports()
+        artifacts = dict(self.QUICK_ARTIFACTS, race=15, traffic=16)
+
+        def verify(ok, reason=""):
+            root = self.write_artifacts(reports, artifacts)
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            self.assertIn(reason, result.stdout)
+            return result.stdout
+
+        summary = verify(True, "已核验")
+        for role in ("quick", "accept", "full", "traffic", "race"):
+            self.assertIn(role + " → delivery", summary)
+        self.assertIn("test_run_tests.Second.test_inherited", summary)
+        with patch.dict(needs["mysql"]["outputs"], full_artifact="15", race_artifact="14"):
+            verify(False, "full")
+        for role, field, value in (("quick", "attempt", "1"), ("full", "repository", "example/other"),
+                                   ("race", "actions_run_id", "80"), ("accept", "pending", {}),
+                                   ("delivery", "workflow", "other"), ("traffic", "suite", "full")):
+            with self.subTest(field=field), patch.dict(reports[role]["ci"], {field: value}):
+                verify(False, role)
+        with patch.dict(reports["delivery"], orchestrator_passed=reports["delivery"]["orchestrator_passed"][:-1]):
+            verify(False, "Second.test_inherited")
+        with patch.dict(reports["quick"]["ci"]["pending"]["orchestrator_tests"], source="full"):
+            verify(False, "quick")
+        ref = reports["accept"]["ci"]["pending"]["orchestrator_tests"]
+        wrong = ref["cases"].copy()
+        wrong[wrong.index("test_run_tests.Second.test_inherited")] = "test_run_tests.First.test_inherited"
+        with patch.dict(ref, cases=wrong):
+            verify(False, "Second.test_inherited")
+        for role, change in (("delivery", dict(orchestrator_count=0)), ("full", dict(race_started=["extra"])),
+                             ("full", dict(mysql_fault_evidence=[])), ("accept", dict(accept="fail")),
+                             ("race", dict(race_started=[])), ("traffic", dict(go_runs=[])),
+                             ("race", dict(mysql_inventory="fail")), ("quick", dict(orchestrator_passed=[])),
+                             ("full", dict(process_cleanup="unverified")), ("accept", dict(mysql_identity="fail"))):
+            with self.subTest(role=role), patch.dict(reports[role], change):
+                verify(False, role)
+
+    def test_ci_delivery_checks_each_start_and_pass_not_just_required_subset(self):
+        self.ci_tests()
+        self.ci_environment("delivery", self.commit())
+        cmd = ("delivery", "--ci-role", "delivery")
+        result, report = self.reported(*cmd)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(report["ci"]["pending"])
+        missing = "test_run_tests.Second.test_inherited"
+        self.assertIn(missing, report["orchestrator_passed"])
+        self.assertEqual(report["orchestrator_started"], report["orchestrator_passed"])
+        self.assertEqual(set(report["python_counts"]), self.github | self.security)
+        entry = self.repo / "scripts/test_run_tests.py"
+        source = entry.read_text()
+        entry.write_text(source.replace("passed=names", "passed=names[:-1]") + "\nif __name__ == '__main__': raise SystemExit(1)\n")
+        self.ci_environment("delivery", self.commit())
+        result, failed = self.reported(*cmd)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(missing, result.stdout)
+        self.assertIn(missing, failed["orchestrator_started"])
+        self.assertNotIn(missing, failed["orchestrator_passed"])
+        for replacement in ("started=names[:-1]", "passed=names[:-1] + names[:1]", "passed=names * 2"):
+            entry.write_text(source.replace(replacement.split("=")[0] + "=names", replacement))
+            self.ci_environment("delivery", self.commit())
+            result, report = self.reported(*cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("编排器自测", result.stdout)
+            self.assertFalse(report["python_counts"])
+
+    def node_quick(self, source, output):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        (self.repo / "web/fixture.test.cjs").write_text('const test = require("node:test");\n' + source)
+        self.tool("node", f"""case "$1:$3" in
+--test:--help) ;;
+--test:*) {output} ;;
+*) echo v24.0.0;; esac""")
+        self.ci_environment("quick", self.commit())
+        return self.reported("quick", "--ci-role", "quick")
+
+    def test_ci_node_reports_complete_paths_for_shared_test_bodies(self):
+        result, report = self.node_quick("""
+const check = value => async () => {};
+test("first", async (t) => {
+  await t.test("child", check(1));
+});
+test("second", async t => {
+  await t.test("child", check(2));
+});
+""", """echo 'TAP version 13
+# Subtest: first
+    # Subtest: child
+    ok 1 - child
+    1..1
+ok 1 - first
+# Subtest: second
+    # Subtest: child
+    ok 1 - child
+    1..1
+ok 2 - second
+1..2
+# tests 4
+# pass 4
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0'""")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        item, = report["node_results"]
+        self.assertEqual(item["outcomes"], [
+            dict(path=["first", "child"], status="pass"), dict(path=["first"], status="pass"),
+            dict(path=["second", "child"], status="pass"), dict(path=["second"], status="pass")])
+
+    def test_ci_node_checks_current_names_without_running_declarations(self):
+        result, report = self.node_quick("""
+throw new Error("must not load this file");
+test("first", async t => {
+  await t.test("renamed", () => {});
+});
+""", """echo 'TAP version 13
+# Subtest: first
+    # Subtest: old
+    ok 1 - old
+    1..1
+ok 1 - first
+1..1
+# tests 2
+# pass 2
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0'""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("web/fixture.test.cjs", result.stdout)
+        self.assertIn("renamed", result.stdout)
+        self.assertEqual(report["node"], "fail")
+        self.assertEqual(report["status"], "fail")
+
+    def test_ci_node_registration_must_be_unambiguous(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        file = self.repo / "web/fixture.test.cjs"
+        known = file.read_text()
+        for extra in ('test(name, check);', 'test("first", check);', 'await t.test("orphan", check);',
+                      't["test"](name, check);', 'ctx["test"](String(row), check);',
+                      'ctx?.test(String(row), check);', 'value/g.test(String(row), check);',
+                      'const alias = test;', 'test.skip("skip", check);', r'test("a\\nb", check);',
+                      'test("parent", async context => {\n  await context.test(name, check);\n});'):
+            with self.subTest(extra=extra):
+                file.write_text(known + extra)
+                self.ci_environment("quick", self.commit())
+                result, _ = self.reported("quick", "--ci-role", "quick")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("web/fixture.test.cjs:4", result.stdout)
+
+    def test_ci_node_empty_rows_cannot_hide_context_registration(self):
+        result, _ = self.node_quick("""const rows = [];
+async function register(ctx) {
+  for (const row of rows) await ctx.test(String(row), () => {});
+}
+test("parent", register);
+""", """echo 'TAP version 13
+# Subtest: parent
+ok 1 - parent
+1..1
+# tests 1
+# pass 1
+# fail 0
+# skipped 0
+# cancelled 0
+# todo 0'""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("web/fixture.test.cjs:4", result.stdout)
+
+    def test_ci_node_rejects_incomplete_or_inconsistent_tap(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        self.ci_environment("quick", self.commit())
+        tool = self.tools / "node"
+        original = tool.read_text()
+        for old, new in (("1..2", "1..3"), ("1..2", "# Subtest: extra\n1..2"),
+                         ("ok 1 - first", "ok 1 - other"), ("ok 1 - first", "ok 1 - first # SKIP"),
+                         ("ok 2", "ok 1"), ("ok 2", "    ok 2"), ("# Subtest: first", "")):
+            with self.subTest(new=new):
+                tool.write_text(original.replace(old, new))
+                result, report = self.reported("quick", "--ci-role", "quick")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(report["node"], "fail")
+                self.assertIn("web/fixture.test.cjs", result.stdout)
+
+    def test_ci_node_early_exit_preserves_only_safe_diagnostics(self):
+        result, report = self.node_quick('test("first", () => {});', """echo 'SyntaxError: private-marker' >&2; exit 7""")
+        self.assertNotEqual(result.returncode, 0)
+        item, = report["node_results"]
+        self.assertEqual((item["file"], item["exit"], item["outcomes"]), ("web/fixture.test.cjs", 7, []))
+        self.assertIn("SyntaxError", item["reason"])
+        self.assertIn("7", result.stdout)
+        self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+
+        self.tool("node", """case "$1:$3" in
+--test:--help) ;;
+--test:*) echo 'TAP version 13
+# Subtest: web/fixture.test.cjs
+not ok 1 - web/fixture.test.cjs
+  ---
+  exitCode: ~
+  signal: "SIGTERM"
+  error: private-marker
+  ...'
+exit 1;;
+*) echo v24.0.0;; esac""")
+        result, report = self.reported("quick", "--ci-role", "quick")
+        self.assertNotEqual(result.returncode, 0)
+        item, = report["node_results"]
+        self.assertEqual(item["outcomes"], [])
+        self.assertIn("SIGTERM", item["reason"])
+        self.assertIn("SIGTERM", result.stdout)
+        self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+
+    def test_ci_node_cancelled_child_and_unfinished_parent_are_not_passes(self):
+        result, report = self.node_quick("""
+test('parent', async t => {
+  await t.test('child', () => {});
+});
+""", """echo "TAP version 13
+# Subtest: parent
+    # Subtest: child
+    not ok 1 - child
+      ---
+      failureType: 'cancelledByParent'
+      error: 'private-marker'
+      ..."; exit 1""")
+        self.assertNotEqual(result.returncode, 0)
+        item, = report["node_results"]
+        self.assertEqual(item["outcomes"], [dict(path=["parent", "child"], status="cancelled"),
+                                             dict(path=["parent"], status="incomplete")])
+        self.assertIn("parent → child", result.stdout)
+        self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+
+    def test_ci_go_transfers_only_complete_reviewed_roots(self):
+        needs, reports = self.ci_reports(exempt=True, go=True)
+        full, quick = reports["full"], reports["quick"]
+        package = "relaygauge/internal/gptmodel"
+        roots = {package + "/TestIsText", package + "/TestFilterTextPreservesInput"}
+        self.assertEqual(roots | {package + "/TestIsText/alias"}, quick["tests"].keys() - full["tests"].keys())
+        self.assertIn(run_tests.evidence.GO_PREFIX + "TestIsText", full["tests"])
+        self.assertEqual(full["go_packages"][package], "pass")
+        self.assertEqual(full["go_packages"]["relaygauge/cmd/example"], "skip")
+        ref = full["ci"]["pending"]["go_cases"]
+        self.assertEqual(ref["source"], "quick")
+        self.assertEqual(set(ref["cases"]), roots)
+        result = self.ci_quick_round(needs, reports)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(full["ci"]["pending"]), {"orchestrator_tests", "node_tests", "go_cases"})
+        self.assertIn("full → delivery", result.stdout)
+        self.assertIn('web/fixture.test.cjs ["first"]', result.stdout)
+        self.assertIn("full → quick：" + package + "/TestIsText/alias", result.stdout)
+        for name in roots:
+            self.assertIn("full → quick：" + name, result.stdout)
+            self.assertIn(ref["cases"][name]["reason"], result.stdout)
+
+    def test_ci_go_rejects_incomplete_or_conflicting_evidence(self):
+        needs, reports = self.ci_reports(exempt=True, go=True)
+        quick, full = reports["quick"], reports["full"]
+        package = "relaygauge/internal/gptmodel"
+        parent = package + "/TestIsText"
+        child = parent + "/alias"
+
+        def reject(reason):
+            result = self.ci_quick_round(needs, reports)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(reason, result.stdout)
+
+        with patch.dict(quick, node_results=[]):
+            reject("web/fixture.test.cjs")
+        for missing in (parent, child):
+            with patch.dict(quick["tests"]):
+                del quick["tests"][missing]
+                reject(parent)
+        with patch.dict(quick["preflight"]["go"], version="1.25.8"):
+            reject("工具链")
+        with patch.dict(full["tests"], {parent: quick["tests"][parent]}):
+            reject(parent)
+        for status in ("skip", "fail"):
+            with patch.dict(quick["tests"][child], status=status):
+                reject(child)
+        with patch.dict(quick["tests"], {parent + "/extra": dict(status="pass", seconds=1)}):
+            reject(parent)
+        for starts in ([], [child, child]):
+            with patch.dict(quick, go_subtests_started=starts):
+                reject(parent)
+        with patch.dict(quick, go_started=quick["go_started"] + [parent]):
+            reject(parent)
+        with patch.dict(quick, go_cached=[package]):
+            reject("缓存")
+        with patch.dict(quick, go_commands=[["go", "test", "./..."]]):
+            reject("参数")
+        with patch.dict(full["go_packages"]):
+            del full["go_packages"][package]
+            reject(package)
+        with patch.dict(full["go_packages"], {"relaygauge/cmd/example": "fail"}):
+            reject("cmd/example")
+        with patch.dict(full["ci"]["pending"]["go_cases"], source="race"):
+            reject("full")
+
+    def test_ci_go_round_uses_executor_build_and_requires_complete_fallback(self):
+        needs, reports = self.ci_reports(exempt=True, go=True)
+        tool = self.tools / "go"
+        original = tool.read_text()
+        tool.write_text(original.replace('CGO_ENABLED="1"', 'CGO_ENABLED="0"'))
+
+        def verify(ok, reason):
+            result = self.ci_quick_round(needs, reports)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            self.assertIn(reason, result.stdout)
+
+        # 汇总机不能用自身的构建条件否定两端已证明的计划。
+        verify(True, "full → quick：relaygauge/internal/gptmodel/TestIsText/alias")
+        self.ci_environment("quick", reports["quick"]["commit"])
+        # 在执行机上核验本地分片时，仍须复核其声称的等价条件。
+        path = self.tools / "report.json"
+        path.write_text(json.dumps(reports["quick"]))
+        result = self.ci_gate("quick", path)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("构建条件", result.stdout)
+        result, unknown = self.reported("quick", "--ci-role", "quick")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.ci_environment("full", unknown["commit"])
+        with patch.dict(reports, quick=unknown):
+            verify(False, "必须直接引用 quick")
+        with patch.dict(reports["quick"]["ci"]["go_review"]["build"], CGO_ENABLED="0"):
+            verify(False, "实跑计划")
+
+        full = reports["full"]
+        transfer = deepcopy(full["go_commands"])
+        self.ci_go_full(full)
+        tool.write_text(original)
+        self.assertNotIn("go_cases", full["ci"]["pending"])
+        verify(True, "full 实跑")
+        with patch.dict(reports, quick=unknown):
+            verify(True, "full 实跑")
+        parent = "relaygauge/internal/gptmodel/TestIsText"
+        child = parent + "/alias"
+        for name in (parent, child):
+            with patch.dict(full["tests"]):
+                del full["tests"][name]
+                verify(False, parent)
+        with patch.dict(full, go_commands=transfer):
+            verify(False, "参数")
+        with patch.dict(full, go_subtests_started=[]):
+            verify(False, parent)
+        with patch.dict(full["tests"][child], status="skip"):
+            verify(False, child)
+        with patch.dict(full, go_cached=["relaygauge/internal/gptmodel"]):
+            verify(False, "缓存")
+
+    def test_ci_go_review_drift_restores_full_subtree(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="run", Test="TestIsText"),
+                         dict(Action="run", Test="TestLocalWorkspaceMySQL")])
+        self.ci_go_source()
+        self.ci_go_tools()
+        self.ci_tests()
+        self.commit()
+
+        def check(shared):
+            full = dict(ci={})
+            self.ci_go_full(full)
+            self.assertEqual("go_cases" in full["ci"]["pending"], shared)
+            for path in ("TestIsText", "TestIsText/alias", "TestFilterTextPreservesInput"):
+                self.assertEqual("relaygauge/internal/gptmodel/" + path in full["tests"], not shared)
+
+        check(True)
+        go = self.tools / "go"
+        default = go.read_text()
+        for old, new in (("go1.25.7", "go1.25.8"), ('GOFLAGS=""', 'GOFLAGS="-tags=extra"'),
+                         ('CGO_ENABLED="1"', 'CGO_ENABLED="0"'), ('GOWORK=""', 'GOWORK="example"'),
+                         ('print(json.dumps(dict(GOVERSION', 'sys.exit(1); print(json.dumps(dict(GOVERSION')):
+            with self.subTest(build=old):
+                go.write_text(default.replace(old, new))
+                check(False)
+        go.write_text(default)
+        for path in ("internal/gptmodel/model_test.go", "internal/gptmodel/new_test.go",
+                     "internal/gptmodel/testdata/new", "go.mod", "go.sum"):
+            with self.subTest(path=path):
+                target = self.repo / path
+                target.parent.mkdir(exist_ok=True)
+                original = target.read_bytes() if target.exists() else None
+                with target.open("a") as f:
+                    f.write("// changed\n")
+                self.commit()
+                check(False)
+                if original is None:
+                    target.unlink()
+                else:
+                    target.write_bytes(original)
+                self.commit()
+
+    def test_ci_go_requires_every_compiled_package(self):
+        self.ci_tests()
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        entry = self.repo / "cmd/example/main.go"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("package main\nfunc main() {}\n")
+        self.ci_environment("quick", self.commit())
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("relaygauge/internal/relaygauge pass",
+                                             "relaygauge/internal/relaygauge pass\nrelaygauge/cmd/example skip"))
+        args = ("quick", "--ci-role", "quick")
+        result, report = self.reported(*args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("relaygauge/cmd/example", str(report["evidence"]))
+        go.write_text(go.read_text() + """echo '{"Action":"skip","Package":"relaygauge/cmd/example"}'\n""")
+        result, report = self.reported(*args)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        go.write_text(go.read_text() + """echo '{"Action":"build-fail","ImportPath":"relaygauge/cmd/example"}'\n""")
+        failed, _ = self.reported(*args)
+        self.assertNotEqual(failed.returncode, 0)
+        for status in ("fail", "pass"):
+            with patch.dict(report["go_packages"], {"relaygauge/cmd/example": status}):
+                path = self.tools / "report.json"
+                path.write_text(json.dumps(report))
+                result = self.ci_gate("quick", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("relaygauge/cmd/example", result.stdout)
+
+    def test_ci_quick_is_pending_not_formal_and_still_checks_tools(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        (self.repo / "scripts/test_run_tests.py").write_text("""
+import unittest
+class Fixture(unittest.TestCase):
+    def test_never_executed(self): raise AssertionError
+if __name__ == "__main__": raise SystemExit(1)
+""")
+        commit = self.commit()
+        args = ("quick", "--ci-role", "quick")
+        self.assertNotEqual(self.command(*args, "--report", self.tools / "invalid").returncode, 0)
+        self.ci_environment("quick", commit)
+        result, report = self.reported(*args)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["ci"]["pending"], {"orchestrator_tests": dict(
+            source="delivery", cases=["test_run_tests.Fixture.test_never_executed"])})
+        self.assertIn("-count=1", result.stdout)
+        self.assertEqual(report["go_cached"], [])
+        go = self.tools / "go"
+        clean = go.read_text()
+        cached_event = dict(Action="output", Package="relaygauge/internal/relaygauge",
+                            Output="ok    relaygauge/internal/relaygauge    (cached)")
+        go.write_text(clean + f"echo '{json.dumps(cached_event)}'\n")
+        cached, _ = self.reported(*args)
+        self.assertNotEqual(cached.returncode, 0)
+        go.write_text(clean)
+        self.assertNotIn("orchestrator_tests", report["planned_stages"])
+        self.assertNotIn("orchestrator_passed", report)
+        self.assertFalse(report["evidence"]["valid"])
+        self.assertEqual(report["node"], "pass")
+        self.assertEqual(report["tests"][run_tests.evidence.GO_PREFIX + "TestFirst"]["status"], "pass")
+        self.verify(report, commit, code=1)
+        self.verify(dict(report, formal=True, evidence=dict(valid=True, reasons=[])), commit, code=1)
+        self.assertNotEqual(self.command("quick").returncode, 0)
+        (self.tools / "node").unlink()
+        result, report = self.reported(*args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["preflight"]["node"]["status"], "fail")
 
     def test_invalid_arguments_do_not_echo_values(self):
         for args in (("mysql-repeat", "TestFixture", "--count"), ("quick", "--parallel"),
@@ -1930,7 +2792,8 @@ echo 本机升级回归通过
         (package / "fixture_test.go").write_text("".join(f"func {test}(t *testing.T) {{}}\n" for test in sorted(tests)))
         self.go_events(events)
         (self.repo / "web").mkdir()
-        (self.repo / "web/fixture.test.cjs").touch()
+        (self.repo / "web/fixture.test.cjs").write_text(
+            'const test = require("node:test");\ntest("first", () => {});\ntest("second", () => {});\n')
         self.tool("node", '''case "$1" in
 --test) test "$3" = --help || echo 'TAP version 13
 # Subtest: first
@@ -1950,6 +2813,7 @@ ok 2 - second
         data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
         self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
 if test "$*" = 'env GOWORK'; then echo "$GOWORK"; exit; fi
+if test "$1" = list; then echo 'relaygauge/internal/relaygauge pass'; exit; fi
 {checks}
 printf '%s\\n' '{data}' ''')
 
@@ -2316,13 +3180,20 @@ printf"""))
 
     def test_quick_rejects_unexpected_skips_and_impossible_passes(self):
         parser, live = "TestParseOfficialPrices", "TestFetchOfficialPricesLive"
-        self.go_fixture([dict(Action="run", Test=parser), dict(Action="pass", Test=parser),
-                         dict(Action="run", Test=live), dict(Action="skip", Test=live), dict(Action="pass")])
+        events = [dict(Action=action, Test=name) for name in SKIP_EXAMPLES for action in ("run", "skip")]
+        self.go_fixture([dict(Action="run", Test=parser), dict(Action="pass", Test=parser), *events, dict(Action="pass")])
         self.commit()
         result, report = self.reported("quick", "--formal")
         self.assertEqual(result.returncode, 0)
         self.verify(report, "HEAD")
         tests = report["tests"]
+        for name, category in SKIP_EXAMPLES.items():
+            item = tests[run_tests.evidence.GO_PREFIX + name]
+            with self.subTest(name=name):
+                self.assertEqual((item["status"], item["skip_category"], item["reason"]), ("skip", category, category))
+        with patch.dict(tests[run_tests.evidence.GO_PREFIX + live],
+                        reason="historical_binary", skip_category="historical_binary"):
+            self.verify(report, "HEAD", code=1)
         tests[run_tests.evidence.GO_PREFIX + live] = dict(status="pass", seconds=0)
         self.verify(report, "HEAD", code=1)
         tests[run_tests.evidence.GO_PREFIX + parser] = dict(status="skip", seconds=0, reason="quick_mysql",
@@ -2405,7 +3276,7 @@ printf'''))
         report["tests"][run_tests.evidence.GO_PREFIX + other] = dict(status="pass", seconds=0)
         self.verify(report, "HEAD", code=1)
 
-    def mysql_report(self, extra=()):
+    def mysql_report(self, extra=(), *, docs_only=False, go=False):
         name = "TestLocalWorkspaceMySQL"
         events = [dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
                   dict(Action="run", Test=name), dict(Action="output", Test=name,
@@ -2413,7 +3284,15 @@ printf'''))
         for test in extra:
             events.extend([dict(Action="run", Test=test), dict(Action="skip", Test=test)])
         self.go_fixture([*events, dict(Action="pass")])
+        if go:
+            self.ci_go_source()
+            self.ci_go_tools()
+            path = self.repo / "internal/relaygauge/fixture_test.go"
+            path.write_text(path.read_text() + "func TestIsText(t *testing.T) {}\n")
         (self.repo / "requirements.txt").write_text("playwright==1.66.1\n")
+        if docs_only:
+            self.git("update-ref", "refs/remotes/origin/main", self.commit())
+            (self.repo / "README.md").write_text("fixture")
         self.commit()
         result, report = self.reported("quick", "--formal")
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -3630,10 +4509,11 @@ class AffectedSelectionTests(unittest.TestCase):
                          ["relaygauge/internal/relaygauge/TestUnexpectedSkip"])
 
     def test_optional_skips_have_a_report_category(self):
-        expected = {"benchmark", "external_service", "external_cli", "historical_binary"}
         self.assertTrue(test_manifest.OPTIONAL_TESTS)
-        self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= expected)
-        self.assertEqual(set(test_manifest.OPTIONAL_TESTS), run_tests.OPTIONAL)
+        self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= set(SKIP_EXAMPLES.values()))
+        for name, category in SKIP_EXAMPLES.items():
+            with self.subTest(name=name):
+                self.assertEqual(test_manifest.OPTIONAL_TESTS.get(name), category)
 
     def test_framework_paths_select_only_targeted_self_tests(self):
         for path in test_manifest.FULL_RUNNER_PATHS:
@@ -3648,19 +4528,30 @@ class AffectedSelectionTests(unittest.TestCase):
 class CoverageResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.started = []
         self.passed = []
 
+    def startTest(self, test):
+        self.started.append(test_manifest.self_test_id(test))
+        super().startTest(test)
+
     def addSuccess(self, test):
-        self.passed.append(test.id().rsplit(".", 1)[-1])
+        self.passed.append(test_manifest.self_test_id(test))
         super().addSuccess(test)
 
 
 if __name__ == "__main__":
+    ci_results = sys.argv[1:2] == ["--ci-results"]
+    if ci_results:
+        del sys.argv[1]
     runner = unittest.TextTestRunner(verbosity=2, resultclass=CoverageResult)
     with redirect_stdout(sys.stderr):
         result = unittest.main(testRunner=runner, exit=False).result
+    if ci_results:
+        json.dump(dict(started=result.started, passed=result.passed), sys.stdout)
     if result.skipped:
         sys.exit("编排器自测不允许跳过")
     if not result.wasSuccessful():
         sys.exit(1)
-    json.dump(result.passed, sys.stdout)
+    if not ci_results:
+        json.dump([name.rsplit(".", 1)[-1] for name in result.passed], sys.stdout)
