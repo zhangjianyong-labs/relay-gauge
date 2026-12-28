@@ -649,6 +649,7 @@ UNRESOLVED = re.compile(
 
 CHANGE = re.compile(r"(?:改动|变更|修改|实现|修复|新增|摘要|交付内容|改动摘要|变更摘要)\s*[：:]")
 CONDITIONAL = re.compile(r"如果|假如|若|当(?!前|天|日|时)|只要|除非")
+HTTP_STATUS_PAIR = re.compile(r"(?<![a-z0-9_])HTTP[ \t]+[1-5][0-9]{2}\s*/\s*[1-5][0-9]{2}(?![\d/])", re.IGNORECASE)
 TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
 VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|失败恢复流程验证|affected|full|race|accept|\bCI)"
                       r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?=$|[\s，。；、：！,.;:!（(])", re.IGNORECASE)
@@ -674,7 +675,7 @@ def has_unresolved(text):
         return True
     return any(passed != total for line in text.splitlines()
                if VERIFIED.search(line) or re.search(r"通过|更正|实际|仅|只", line)
-               for passed, total in TEST_COUNTS.findall(line))
+               for passed, total in TEST_COUNTS.findall(HTTP_STATUS_PAIR.sub(" ", line)))
 
 
 def needs_manual_review(issue, text):

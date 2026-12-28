@@ -983,6 +983,58 @@ class DeliveryTests(GitHubFixture):
                 record["body_html"] = original.replace("隔离回归测试通过。", note)
                 self.assertIn("关单前检查通过", self.check(0))
 
+    def set_verification_comments(self, note, later=""):
+        record = comment(320)
+        record.update(user={"login": "reviewer"}, updated_at="2026-01-01T00:00:00Z",
+                      body=f"改动：实现工单清单核对。\n合并提交 https://github.com/{REPO}/commit/{MERGE}\n验证：{note}",
+                      body_html=record["body_html"].replace("隔离回归测试通过。", note))
+        notes = [record]
+        if later:
+            notes.append(dict(record, id=421, body=later, body_html=f"<p>{later}</p>"))
+        self.parent["comments"] = len(notes)
+        self.data[ROOT + "/issues/320/comments?per_page=100"] = [notes]
+
+    def test_http_status_pairs_in_joint_check_and_batch_preview(self):
+        self.parent.update(state="open", state_reason=None, body="- [x] 验收", assignees=[{"login": "reviewer"}])
+        self.data["user"] = {"login": "reviewer"}
+        for ticket in (self.parent, self.child):
+            ticket["issue_dependencies_summary"] = {"total_blocked_by": 0}
+            self.data[f"{ROOT}/issues/{ticket['number']}"] = ticket
+            self.data[f"{ROOT}/issues/{ticket['number']}/dependencies/blocked_by?per_page=100"] = [[]]
+        # Keep the preview CLI isolated from installed gh and Gitleaks binaries.
+        for command in ("bash", "dirname", "git", "python3"):
+            (self.root / command).symlink_to(shutil.which(command))
+        scanner = self.root / "gitleaks"
+        scanner.write_text('#!/bin/sh\ncase "$1" in version) echo 8.30.1;; dir) echo "[]";; *) exit 1;; esac\n')
+        scanner.chmod(0o700)
+        plan = self.root / "plan.json"
+
+        def preview(expected, *args):
+            result = subprocess.run([sys.executable, "-I", "-B", SCRIPT.with_name("delivery_batch.py"), plan, *args],
+                                    cwd=SCRIPT.parents[1], env=self.prepare_gh(self.data),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertFalse((self.root / "unexpected").exists())
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return result.stdout + result.stderr
+
+        success = "HTTP 400/422 测试通过。"
+        self.set_verification_comments(success)
+        self.assertIn("关单前检查通过", self.check(0))
+        preview(0, "--init", "320", "325")
+        data = json.loads(plan.read_text())
+        data["tickets"]["320"].update(summary="实现工单清单核对", verification=success)
+        plan.write_text(json.dumps(data))
+        self.assertIn("计划摘要：", preview(0))
+
+        for note, later in (("测试通过 400/422。", ""), ("HTTP 7/8 测试通过。", ""),
+                            ("HTTP 400/422 测试通过，实际仅 7/8 通过。", ""),
+                            ("HTTP 400/422 测试通过，回归测试通过 400/422。", ""),
+                            (success, "更正：测试失败，问题未解决。")):
+            with self.subTest(note=note, later=later):
+                self.set_verification_comments(note, later)
+                self.assertIn("#320 交付后有否定或待办" if later else "#320 验证说明", self.check(1))
+                self.assertIn("#320 现有评论含否定或待办", preview(1))
+
     def test_feature_names_do_not_hide_negative_results(self):
         ticket = batch.parse_issue(issue(322))
         def check(note):
