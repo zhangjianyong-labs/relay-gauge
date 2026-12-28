@@ -162,7 +162,7 @@ python3 -I scripts/delivery_check.py 320 335 --phase after
 
 ### 合并与证据
 
-未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`，按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。运行和四项均须完成且成功。缺少、重复、等待、取消、跳过、失败及未知结果均不放行。任务名随[持续集成](test-framework.md#持续集成)维护；不是 `reg` 到 `main` 的合并门禁检查。
+未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`，按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。运行和四项均须完成且成功。缺少、重复、等待、取消、跳过、失败及未知结果均不放行。新工作流还须核对同轮次的 `Run full race suite` 和 `Verify race` 步骤。仅明确免测且核验成功时允许跳过竞态执行，缺失、重复、取消或异常跳过均不能放行。旧工作流按原步骤识别。任务名随[持续集成](test-framework.md#持续集成)维护；不是 `reg` 到 `main` 的合并门禁检查。
 
 原提交 CI 无记录或尚未结束（包括 `pending`、`requested`、`waiting`）时，停止查找后继证据并保持工单开放。分支前进时，要求当前顶端与合并提交的共同祖先是合并提交。常规验收另从 PR 的 `merged_at` 起分页查询目标分支同一工作流的 `push` 运行。若再次看到合并提交，其运行 ID、轮次、状态和结论须与首次查询一致；发生变化时，即使新轮次显示成功，也须重新执行交付检查，核对该轮次的四项任务。
 
