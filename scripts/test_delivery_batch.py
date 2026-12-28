@@ -9,17 +9,20 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_delivery_check import ROOT, EXACT, JOBS, HEAD, MERGE, comment, issue, runs
+from test_delivery_check import ROOT, REPO, EXACT, JOBS, HEAD, MERGE, comment, issue, runs
 from test_delivery_transport import DeliveryFixture
 
 
+RELEASED = 'f' * 40
 DEPLOYED = 'e' * 40
+RELEASE_PR = ROOT + '/pulls/340'
 PARENT = ROOT + '/issues/320'
 CHILD = ROOT + '/issues/322'
 SUB = '/sub_issues?per_page=100'
 BLOCKERS = '/dependencies/blocked_by?per_page=100'
 COMMENTS = '/comments?per_page=100'
 STEPS = ('comment', 'checklist', 'close')
+NEXT = '待发布：合入 main 并完成本地部署'
 
 
 class BatchCLITests(DeliveryFixture):
@@ -86,10 +89,52 @@ atexit.register(event, 'end')
                 self.assertEqual(active, {'read': 0, 'write': 1})
         self.assertEqual(active, {'read': 0, 'write': 0})
 
+    def closed_at_reg(self, key, number):
+        self.data[key].update(issue(number), body='- [x] 验收')
+        self.data[key + COMMENTS] = [[dict(comment(number), user=self.data['user'], updated_at='time',
+                                           body=f'改动：实现工单清单核对。\nhttps://github.com/example/project/commit/{MERGE}'
+                                                '\n验证：隔离回归测试通过。')]]
+
+    def test_closed_parent_with_only_reg_evidence_requires_manual_review(self):
+        self.group()
+        self.closed_at_reg(CHILD, 322)
+        self.closed_at_reg(PARENT, 320)
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325')
+        self.assertIn('人工核实发布与部署', self.stderr)
+        self.assertFalse(self.plan.exists())
+
+    def test_legacy_plan_without_parent_cannot_certify_release(self):
+        release = self.release_plan()
+        self.closed_at_reg(PARENT, 320)
+        plan = json.loads(self.plan.read_text())
+        plan['tickets'] = {}
+        for key in ('ci', 'commits_digest', 'assignees', 'completed', 'counts'):
+            del plan[key]
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release)
+        self.assertIn('人工核实发布与部署', self.stderr)
+        self.assertFalse(self.writes())
+
     def test_child_becoming_a_parent_blocks_reg_delivery(self):
         self.approved()
         self.data[CHILD]['sub_issues_summary']['total'] = 1
         self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_group_root_with_its_own_parent_requires_manual_review(self):
+        self.group()
+        ancestor = ROOT + '/issues/319'
+        self.data[ancestor] = issue(319)
+        self.data[ancestor + SUB] = [[self.data[PARENT]]]
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325')
+        self.assertIn('人工按层核对', self.stderr)
+        self.assertFalse(self.plan.exists())
+
+    def test_closed_child_gaining_subissues_blocks_release(self):
+        release = self.release_plan()
+        self.data['graph_changes'] = [{}, {CHILD: {'sub_issues_summary': {'total': 1}}}]
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release, '--apply', self.approval)
+        self.assertIn('人工按层核对', self.stderr)
         self.assertFalse(self.writes())
 
     def test_reg_accepts_only_children_without_parent_confirmation(self):
@@ -99,7 +144,7 @@ atexit.register(event, 'end')
         plan['tickets']['320'].update(summary='', verification='', verified=[])
         self.plan.write_text(json.dumps(plan))
         self.preview()
-        self.assertIn('父单 #320 保持开放，等待合入 main 和本地部署成功', self.stdout)
+        self.assertIn(f'父单 #320 保持开放，{NEXT}', self.stdout)
         self.assertNotIn('#320 依赖', self.stdout)
         self.data['graph_changes'] = [{}, {PARENT: {'body': '新增范围\n- [ ] 验收'}}]
         self.apply(1)
@@ -109,10 +154,11 @@ atexit.register(event, 'end')
         self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS])
         self.assertIsNone(self.report['before_parent'])
         self.assertEqual(self.report['waiting_parent'], 320)
-        self.assertEqual(self.report['next_step'], '等待合入 main 和本地部署成功')
+        self.assertEqual(self.report['next_step'], NEXT)
 
         # 部署后用新计划验收父单，原计划和已关闭子单均不改写。
         self.data = json.loads((self.root / 'fixtures.json').read_text())
+        self.parent_progress()
         self.plan = self.plan.with_name('release.json')
         self.init()
         self.assertEqual(list(json.loads(self.plan.read_text())['tickets']), ['320'])
@@ -122,10 +168,45 @@ atexit.register(event, 'end')
         self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
 
     def deployment(self):
+        pr = dict(self.pr, number=340, base=dict(ref='main', repo=dict(full_name=REPO)),
+                  head=dict(ref='reg', repo=dict(full_name=REPO), sha=MERGE), merge_commit_sha=RELEASED)
+        self.data[RELEASE_PR] = pr
+        self.data[ROOT + '/pulls/341'] = dict(pr, number=341)
         self.data[ROOT + '/branches/main'] = dict(name='main', commit=dict(sha=DEPLOYED))
-        self.data[f'{ROOT}/compare/{MERGE}...{DEPLOYED}?per_page=1'] = dict(
-            status='ahead', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
-        return '--verified-local-main', DEPLOYED
+        for base, tip in ((MERGE, RELEASED), (RELEASED, DEPLOYED), (MERGE, DEPLOYED)):
+            self.data[f'{ROOT}/compare/{base}...{tip}?per_page=1'] = dict(
+                status='ahead', base_commit=dict(sha=base), merge_base_commit=dict(sha=base))
+        return '--verified-local-main', DEPLOYED, '--verified-release-pr', '340'
+
+    def release_plan(self):
+        self.group()
+        self.closed_at_reg(CHILD, 322)
+        self.init()
+        release = self.deployment()
+        self.preview(*release)
+        return release
+
+    def test_release_must_be_merged_from_same_repo_reg_into_main(self):
+        release = self.release_plan()
+        pr = self.data[RELEASE_PR]
+        for change in (dict(merged=False), dict(number=341), dict(base=self.pr['base']),
+                       dict(head=dict(pr['head'], ref='feature')),
+                       dict(head=dict(pr['head'], repo=dict(full_name='example/fork'))),
+                       dict(base=dict(pr['base'], repo=dict(full_name='example/other')))):
+            with self.subTest(change=change):
+                self.data[RELEASE_PR] = dict(pr, **change)
+                self.apply(1, *release)
+                self.assertFalse(self.writes())
+
+    def test_release_requires_closed_children_and_distinct_pr(self):
+        self.group()
+        self.init()
+        release = self.deployment()
+        for number in ('0', '325', '320', '322', '340'):
+            with self.subTest(pr=number):
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release[:-1], number)
+                self.assertIn('先完成子单' if number == '340' else '发布 PR', self.stderr)
+                self.assertFalse(self.writes())
 
     def test_parent_continues_after_deployment_with_new_approval(self):
         self.approved()
@@ -133,14 +214,22 @@ atexit.register(event, 'end')
         self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS])
         self.data = json.loads((self.root / 'fixtures.json').read_text())
         release = self.deployment()
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release[:2])
+        self.assertIn('发布 PR', self.stderr)
         self.apply(1, *release)  # 子单摘要不能授权父单。
         self.assertFalse(self.writes())
         self.preview(*release)
         self.assertIn(DEPLOYED, self.stdout)
+        self.assertIn(f'发布 PR #340（合并 {RELEASED}）', self.stdout)
+        self.assertNotIn('#322 依赖', self.stdout)
+        self.apply(1, *release[:-1], '341')
+        self.assertFalse(self.writes())
         self.apply(0, *release)
         self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
         remote = json.loads((self.root / 'fixtures.json').read_text())
-        self.assertIn(f'本地部署核验通过（main） {DEPLOYED}', remote[PARENT + COMMENTS][0][-1]['body'])
+        self.assertIn(f'发布 PR #340（合并 {RELEASED}）；本地部署核验通过（main） {DEPLOYED}，健康检查通过',
+                      remote[PARENT + COMMENTS][0][-1]['body'])
+        self.assertNotIn('发布 PR', remote[CHILD + COMMENTS][0][-1]['body'])
         before = self.report['before_parent']
         self.assertEqual(before['children'], [322])
         self.assertEqual(before['confirmed'], 2)
@@ -148,16 +237,50 @@ atexit.register(event, 'end')
         self.assertEqual(self.report['resumed'], 3)
         self.assertIsNone(self.report['waiting_parent'])
 
-    def test_deployment_requires_both_ancestries_and_rechecks_main_before_close(self):
-        release = self.deployment()
-        self.approved(*release)
-        self.apply(1, release[0], DEPLOYED[:7])
+        # 关单后可按原发布计划再次复核，不能退回 reg 模式或重复写入。
+        self.data = remote
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan)
+        self.assertIn('人工核实发布与部署', self.stderr)
+        self.apply(0, *release)
         self.assertFalse(self.writes())
-        compare = f'{ROOT}/compare/{MERGE}...{DEPLOYED}?per_page=1'
-        self.data[compare].update(status='diverged', merge_base_commit=dict(sha='c' * 40))
+
+    def test_release_merge_is_bound_even_when_another_commit_also_fits(self):
+        release = self.release_plan()
+        self.data[RELEASE_PR]['merge_commit_sha'] = DEPLOYED
         self.apply(1, *release)
         self.assertFalse(self.writes())
-        self.deployment()
+        self.preview(*release)
+        self.assertIn(f'发布 PR #340（合并 {DEPLOYED}）', self.stdout)
+
+    def test_release_change_after_scan_blocks_parent_write(self):
+        release = self.release_plan()
+        self.data['graph_changes'] = [{}, {RELEASE_PR: {'merge_commit_sha': DEPLOYED}}]
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release, '--apply', self.approval)
+        self.assertIn('发布 PR 合并提交已变化', self.stderr)
+        self.assertFalse(self.writes())
+
+    def test_unconfirmed_parent_comment_cannot_switch_release_or_resend(self):
+        release = self.release_plan()
+        self.data['writes']['comment'] = 'not_applied'
+        self.apply(1, *release)
+        self.assertEqual(self.writes(), ['comment 320'])
+        self.data['writes']['comment'] = 'ok'
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release[:-1], '341')
+        self.assertIn('进度不符', self.stderr)
+        self.apply(1, *release)
+        self.assertFalse(self.writes())
+
+    def test_release_chain_and_main_recheck_before_close(self):
+        release = self.release_plan()
+        self.apply(1, release[0], DEPLOYED[:7], *release[2:])
+        self.assertFalse(self.writes())
+        # 即使部署包含功能合并，也不能跳过中间的发布合并。
+        for base, target in ((MERGE, RELEASED), (RELEASED, DEPLOYED)):
+            compare = f'{ROOT}/compare/{base}...{target}?per_page=1'
+            self.data[compare].update(status='diverged', merge_base_commit=dict(sha='c' * 40))
+            self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release)
+            self.assertIn('发布', self.stderr)
+            self.deployment()
         tip = 'd' * 40
         self.data[ROOT + '/branches/main']['commit']['sha'] = tip
         relation = f'{ROOT}/compare/{DEPLOYED}...{tip}?per_page=1'
@@ -166,23 +289,30 @@ atexit.register(event, 'end')
         self.assertFalse(self.writes())
         # main 正常前进不影响验收；父单勾选后的回读发现改写时不能关单。
         self.data[relation].update(status='ahead', merge_base_commit=dict(sha=DEPLOYED))
-        self.data['graph_changes'] = [{}] * 6 + [{ROOT + '/branches/main': dict(commit=dict(sha=MERGE))}]
+        self.data['graph_changes'] = [{}] * 3 + [{ROOT + '/branches/main': dict(commit=dict(sha=MERGE))}]
         self.data[f'{ROOT}/compare/{DEPLOYED}...{MERGE}?per_page=1'] = dict(
             status='behind', base_commit=dict(sha=DEPLOYED), merge_base_commit=dict(sha=MERGE))
         self.apply(1, *release)
-        self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
+        self.assertEqual(self.writes(), ['comment 320', 'checklist 320'])
         self.assertIsNone(self.report['before_parent'])
 
     def test_partial_parent_write_pins_deployment_on_resume(self):
-        release = self.deployment()
-        self.approved(*release)
-        self.data['writes']['checklist'] = {'sequence': ['ok', 'denied']}
+        release = self.release_plan()
+        self.data['writes']['checklist'] = 'denied'
         self.apply(1, *release)
         self.assertEqual(self.writes()[-2:], ['comment 320', 'checklist 320'])
         self.data = json.loads((self.root / 'fixtures.json').read_text())
         self.data['writes']['checklist'] = 'ok'
+        # 旧版本只写过部署 SHA，不把该评论视为未发过。
+        note = self.data[PARENT + COMMENTS][0][-1]
+        original = note.copy()
+        for key in ('body', 'body_html'):
+            note[key] = note[key].replace(f'发布 PR #340（合并 {RELEASED}）；', '').replace('，健康检查通过', '')
+        self.apply(1, *release)
+        self.assertFalse(self.writes())
+        note.update(original)
         # 即使另一版也属于 main 并包含 reg，不能换版本续办已写过父单的计划。
-        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--verified-local-main', MERGE)
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, release[0], RELEASED, *release[2:])
         self.assertIn('评论已变化', self.stderr)
         self.assertFalse(self.writes())
         self.apply(0, *release)
@@ -235,10 +365,10 @@ atexit.register(event, 'end')
         for endpoint in (EXACT, JOBS):
             self.assertIn('GET ' + endpoint, final)
 
-    def approved(self, *options):
+    def approved(self):
         self.group()
         self.init()
-        self.preview(*options)
+        self.preview()
 
     def fresh_plan(self):
         # 同一审批计划的独立故障场景，不能遗留上一轮私有进度。
@@ -246,10 +376,10 @@ atexit.register(event, 'end')
         self.addCleanup(folder.cleanup)
         self.plan = Path(shutil.copy(self.plan, folder.name))
 
-    def interrupt(self, count, *options):
+    def interrupt(self, count):
         # 初始图和扫描后复查通过，在第 count 次实际写入的回读处中断。
         self.data['graphql'] = {'sequence': ['auto'] * (count + 1) + ['denied']}
-        self.apply(1, *options)
+        self.apply(1)
         self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS[:count]])
         remote = json.loads((self.root / 'fixtures.json').read_text())
         del remote['graphql']
@@ -396,15 +526,16 @@ atexit.register(event, 'end')
     def test_reopened_dependency_blocks_parent_close(self):
         release = self.deployment()
         self.group()
+        self.closed_at_reg(CHILD, 322)
         self.data[PARENT]['issue_dependencies_summary'] = {'total_blocked_by': 1}
         self.data[PARENT + BLOCKERS] = [[self.data[CHILD]]]
         self.init()
         self.preview(*release)
         reopened = dict(self.data[CHILD], state='open', state_reason=None)
-        self.data['graph_changes'] = [{}] * 6 + [{CHILD: {'state': 'open', 'state_reason': None},
+        self.data['graph_changes'] = [{}] * 3 + [{CHILD: {'state': 'open', 'state_reason': None},
                                                  PARENT + BLOCKERS: [[reopened]]}]
         self.apply(1, *release)
-        self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
+        self.assertEqual(self.writes(), ['comment 320', 'checklist 320'])
 
     def test_branch_advance_during_pagination_checks_new_tip(self):
         self.group((322, 323))
@@ -434,8 +565,7 @@ atexit.register(event, 'end')
         self.assertEqual(self.writes()[-1], 'close 322')
 
     def test_resume_rejects_reopened_child_or_deleted_confirmed_comment(self):
-        release = self.deployment()
-        self.approved(*release)
+        self.approved()
         initial = self.data
         for step in ('comment', 'close'):
             with self.subTest(step=step):
@@ -443,11 +573,9 @@ atexit.register(event, 'end')
                 writes = dict.fromkeys(STEPS, 'ok')
                 if step == 'comment':
                     writes['checklist'] = 'denied'
-                else:
-                    writes['comment'] = {'sequence': ['ok', 'denied']}
                 self.data = dict(initial, writes=writes)
-                self.apply(1, *release)
-                self.assertEqual(self.writes()[-2], f'{step} 322')
+                self.apply(1 if step == 'comment' else 0)
+                self.assertIn(f'{step} 322', self.writes())
                 self.data = json.loads((self.root / 'fixtures.json').read_text())
                 self.data['writes'] = dict.fromkeys(STEPS, 'ok')
                 if step == 'comment':
@@ -455,26 +583,33 @@ atexit.register(event, 'end')
                     self.data[CHILD + COMMENTS] = [[]]
                 else:
                     self.data[CHILD].update(state='open', state_reason=None)
-                self.apply(1, *release)
+                self.apply(1)
                 self.assertFalse(self.writes())
                 progress, = self.plan.parent.glob('delivery-progress-*.json')
                 self.assertEqual(progress.stat().st_mode & 0o777, 0o600)
                 self.assertNotIn('实现工单', progress.read_text())
 
     def test_final_audit_includes_child_closed_before_resume(self):
+        self.approved()
+        self.data = self.interrupt(3)
         release = self.deployment()
-        self.approved(*release)
-        self.data = self.interrupt(3, *release)
+        self.preview(*release)
         # 子单关闭后恢复：初始、扫描后、父单三次写后读回均正常，最终复核才发现子单评论丢失。
         self.data['graph_changes'] = [{}] * 5 + [{CHILD: {'comments': 0}, CHILD + COMMENTS: [[]]}]
         stats = self.apply(1, *release)
         self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
         self.assertIn('final', stats['phases'])
 
-    def test_objection_blocks_initialization(self):
+    def parent_progress(self, objection=''):
         self.data[PARENT]['comments'] = 1
+        text = f'集成进度：reg PR #325，合并 SHA `{MERGE}`。{NEXT}。{objection}'
+        html = text.replace(f'`{MERGE}`', f'<code>{MERGE}</code>')
         self.data[PARENT + COMMENTS] = [[dict(comment(320), user=self.data['user'], updated_at='time',
-                                              body='撤回验收，仍需复核', body_html='<p>撤回验收，仍需复核</p>')]]
+                                              body=text, body_html=f'<p>{html}</p>')]]
+
+    def test_objection_blocks_initialization(self):
+        self.group()
+        self.parent_progress('撤回验收，仍需复核')
         self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325')
         self.assertIn('否定或待办', self.stderr)
         self.assertFalse(self.plan.exists())

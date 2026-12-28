@@ -21,7 +21,7 @@ from issue_check import (RequestDenied, VerificationError, check_issues, parse_i
                          pending_lines, read_api, rejected)
 
 
-PARENT_NEXT = '等待合入 main 和本地部署成功'
+PARENT_NEXT = '待发布：合入 main 并完成本地部署'
 
 
 def require(condition, reason):
@@ -74,12 +74,12 @@ def draft(issue, data, merge, commits, history):
     return text
 
 
-def pr_info(number, repository):
+def pr_info(number, repository, branch='reg'):
     require(audit.positive(number), 'PR 号无效')
     pr = read_api(f'{audit.ROOT}/pulls/{number}')
     result = audit.AuditResult()
-    merge = audit.check_pr(pr, SimpleNamespace(pr=number, branch='reg', ci_only=False), repository, result)
-    require(merge, 'PR 未合并到目标仓库 reg')
+    merge = audit.check_pr(pr, SimpleNamespace(pr=number, branch=branch, ci_only=False), repository, result)
+    require(merge, f'PR 未合并到目标仓库 {branch}')
     return pr, merge
 
 
@@ -337,7 +337,7 @@ def validate_checkpoint(path, token, approval, done, todo, notes):
     require(path.is_file() and info.st_uid == os.getuid() and not info.st_mode & 0o077, '进度文件须私有')
     saved = json.loads(path.read_bytes())
     error = '原审批计划、已发评论或远端步骤与进度不符，须人工核对后重新预览'
-    # 允许在原计划的已核实前缀上追加发布授权；发布阶段写入后只认同一部署版本。
+    # 可在已核实的子单进度上追加授权；发布阶段写入后只认同一发布 PR、合并提交和部署版本。
     require(saved['binding'] in (digest(token), digest(approval))
             and all(notes.get(n) == value for n, value in saved['comments'].items()), error)
     if 'confirmed' not in saved:
@@ -364,14 +364,28 @@ def checkpoint(path, token, confirmed, notes, pending=None):
     os.replace(stream.name, path)
 
 
-def check_main(deployed):
-    tip = audit.branch_tip('main')
-    require(deployed == tip or audit.contains_merge(deployed, tip, strict=True),
-            '无法证明已部署提交属于 main')
+def ancestor_or_same(base, tip):
+    return base == tip or audit.contains_merge(base, tip, strict=True)
+
+
+def check_release(scope, number, deployed, expected=None):
+    pr, merge = pr_info(number, scope.repository, branch='main')
+    head = pr['head']
+    require(head['ref'] == 'reg' and head['repo']['full_name'] == scope.repository,
+            '发布 PR 来源不是同仓库 reg')
+    if expected is None:
+        require(ancestor_or_same(scope.merge, merge), '无法证明发布 PR 包含 reg 合并提交')
+        require(ancestor_or_same(merge, deployed), '无法证明已部署提交包含发布 PR 合并提交')
+    else:
+        # 固定 SHA 间的包含关系不变，写入前和最终复核只重查发布 PR 与 main。
+        require(merge == expected, '发布 PR 合并提交已变化')
+    require(ancestor_or_same(deployed, audit.branch_tip('main')), '无法证明已部署提交属于 main')
+    return merge
 
 
 def defer_parent(scope, state):
-    if len(scope.numbers) > 1 and scope.issues[scope.parent].state == 'open':
+    if len(scope.numbers) > 1:
+        require(scope.issues[scope.parent].state == 'open', '父单已关闭，请按发布阶段复核或人工核实发布与部署')
         state.waiting_parent = scope.parent
         print(f'父单 #{scope.parent} 保持开放，{PARENT_NEXT}')
 
@@ -379,35 +393,39 @@ def defer_parent(scope, state):
 def execute(scope, plan, args):
     tickets, state = plan['tickets'], args.progress
     require(set(tickets) <= set(map(str, scope.numbers)), '计划范围不符，请重新预览')
-    deployed = args.verified_local_main
-    if deployed is None:
+    deployed, release_pr = args.verified_local_main, args.verified_release_pr
+    if deployed is None and release_pr is None:
         defer_parent(scope, state)
     else:
         require(len(scope.numbers) > 1 and audit.sha(deployed), '父单续办须声明成功部署的 main 完整 SHA')
-        require(scope.merge == deployed or audit.contains_merge(scope.merge, deployed, strict=True),
-                '无法证明已部署提交包含 reg 合并提交')
-        check_main(deployed)
-        print(f'执行者已核实本地成功部署 main：{deployed}')
+        require(str(scope.parent) in tickets, '原计划缺少父单，请人工核实发布与部署')
+        require(audit.positive(release_pr) and release_pr not in (scope.pr, scope.previous, *scope.numbers),
+                '须声明已核实的独立发布 PR 号')
+        require(all(completed(scope.issues[n]) for n in scope.numbers if n != scope.parent),
+                '发布阶段只交付父单，请先完成子单验收关单')
+        release_sha = check_release(scope, release_pr, deployed)
+        print(f'发布 PR #{release_pr}（合并 {release_sha}）；执行者声明本地运行版本 {deployed}，健康检查通过')
     # 保留旧计划已填写的草稿和进度绑定；新计划的空白父单只核对原始指纹。
     drafts = {n: draft(scope.issues[n], tickets[str(n)], scope.merge, scope.commits, scope.history)
               for n in scope.order if str(n) in tickets and
               (n != state.waiting_parent or tickets[str(n)]['summary'])}
     token = digest([plan, drafts, state.plan_digest])
-    if deployed and scope.parent in drafts:
-        drafts[scope.parent] += f'\n\n本地部署核验通过（main） {deployed}'
+    if deployed:
+        drafts[scope.parent] += (f'\n\n发布 PR #{release_pr}（合并 {release_sha}）；'
+                                 f'本地部署核验通过（main） {deployed}，健康检查通过')
     done, todo, bodies = verify(scope, plan, drafts)
     with tempfile.TemporaryDirectory() as folder:
         for n, text in drafts.items():
             Path(folder, f'{n}.md').write_text(text + '\n\n' + bodies[n])
         subprocess.run(['./scripts/check-sensitive.sh', 'snapshot', folder], check=True, capture_output=True)
     check_plan(args)
-    # 进度绑定原计划及写入内容；父单授权还要绑定本次显式声明的部署版本。
-    approval = digest([token, deployed, drafts]) if deployed else token
+    # 保持子单进度绑定不变，父单审批另绑定发布 PR 和部署版本。
+    approval = digest([token, release_pr, release_sha, deployed, drafts]) if deployed else token
     path = args.plan.with_name(f'delivery-progress-{digest(args.plan.name)}.json')
     notes = receipts(scope, done)
     confirmation = validate_checkpoint(path, token, approval, done, todo, notes)
     if args.apply is None:
-        targets = [n for n in drafts if n != state.waiting_parent]
+        targets = [scope.parent] if deployed else [n for n in drafts if n != state.waiting_parent]
         print(f'{scope.repository} PR #{scope.pr}，执行账号 {scope.actor}，交付顺序 {targets}')
         for n in targets:
             text = drafts[n]
@@ -433,7 +451,7 @@ def execute(scope, plan, args):
         require(all(completed(scope.issues[d]) for d in scope.graph[number] if d in scope.issues),
                 f'#{number} 依赖尚未完成')
         if number == scope.parent and deployed:
-            check_main(deployed)
+            check_release(scope, release_pr, deployed, release_sha)
         if step == 'close':
             recheck_ci(scope)
             joint_check(scope, number)
@@ -475,7 +493,7 @@ def execute(scope, plan, args):
         check_plan(args)
         recheck_ci(final)
         if deployed:
-            check_main(deployed)
+            check_release(final, release_pr, deployed, release_sha)
         joint_check(final, children_only=state.waiting_parent is not None)
         if state.waiting_parent:
             print(f'子单复核通过；父单 #{state.waiting_parent} 保持开放，{PARENT_NEXT}')
@@ -487,10 +505,10 @@ def run(args):
             '在仓库根目录执行，使用仓库外私有计划文件')
     if args.init:
         scope = snapshot(*args.init, args.previous_pr)
+        defer_parent(scope, args.progress)
         plan = template(scope)
         with args.plan.open('x') as stream:
             json.dump(plan, stream, ensure_ascii=False, indent=2)
-        defer_parent(scope, args.progress)
         print('已生成本地模板；按依赖顺序核对：', [n for n in scope.order if n != args.progress.waiting_parent])
         return
     require(args.previous_pr is None and not args.plan.is_symlink() and args.plan.is_file(),
@@ -531,12 +549,13 @@ def main():
     actions.add_argument('--init', nargs=2, type=int, metavar=('PARENT', 'PR'))
     actions.add_argument('--apply', metavar='PREVIEW_DIGEST')
     parser.add_argument('--confirm-not-applied', metavar='DIGEST', help='仅限已人工核实待定步骤未生效后随 --apply 指定')
-    parser.add_argument('--verified-local-main', metavar='SHA', help='声明已核实该 main 完整提交在本地部署成功，允许验收父单')
+    parser.add_argument('--verified-release-pr', type=int, metavar='PR', help='同仓库 reg 合入 main 的发布 PR 号')
+    parser.add_argument('--verified-local-main', metavar='SHA', help='声明本地部署成功，已核实 main 运行版本和健康检查')
     parser.add_argument('--previous-pr', type=int)
     parser.add_argument('--json', action='store_true', help='仅输出脱敏结果与请求统计')
     args = parser.parse_args()
-    if args.init and args.verified_local_main is not None:
-        parser.invalid('--verified-local-main 仅用于预览和执行')
+    if args.init and (args.verified_local_main is not None or args.verified_release_pr is not None):
+        parser.invalid('--verified-release-pr 和 --verified-local-main 仅用于预览和执行')
     if args.confirm_not_applied is not None and args.apply is None:
         parser.invalid('--confirm-not-applied 仅用于执行原计划')
     phase = 'init' if args.init else 'preview' if args.apply is None else 'apply'
