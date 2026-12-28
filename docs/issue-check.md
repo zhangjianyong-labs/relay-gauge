@@ -10,7 +10,7 @@
 
 ## 运行
 
-需要 Python 3.9+ 和支持 `gh api --paginate --slurp` 的 GitHub CLI。检查清单还需要父子工单读取权限。使用已登录的 `gh`，在项目根目录运行：
+需要 Python 3.9+ 和支持 `gh api --include` 的 GitHub CLI。检查清单还需要父子工单读取权限。使用已登录的 `gh`，在项目根目录运行：
 
 ```bash
 gh repo view --json nameWithOwner
@@ -139,7 +139,7 @@ python3 -I scripts/delivery_check.py --ci-only --pr 335 --wait --timeout-minutes
 先从当前仓库取得预期仓库名，核对 PR 目标和已合并状态。分支顶端须等于合并提交，或经比较证实包含它。按[合并与证据](#合并与证据)的共同标准核对唯一运行和四项任务；通知任务不计入。独立模式只查原 SHA，不枚举后续提交，即使后续 CI 成功也不能替代原提交的取消或失败。
 
 - 默认立即检查一次。按运行 ID 和轮次分页读取任务，每行须有非空名称和唯一的正整数任务 ID，逐项核对分支、SHA、运行 ID、轮次。先记录任务状态，再查询同一 SHA 复核运行 ID、轮次、状态和结论。仅同一运行进入新轮次时丢弃旧任务并重新核对；同轮不能用后续成功覆盖失败、取消、跳过或异常证据，已完成的运行不能回退或改判。
-- `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次；暂时性网络错误每隔 30 秒重试，全程最多额外 3 次。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，超时保留最后状态。
+- `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次；暂时性网络错误按[请求统计与恢复](#请求统计与恢复)短退避，全程最多额外重试 2 次。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，超时保留最后状态。
 - 等待进展仅在状态变化时写入标准错误。`--json` 的标准输出是一个对象：`pr`、`branch`、`merge_sha`、`contains_merge`，运行的 `run_id`、`run_attempt`、`status`、`conclusion`、`url`，四项 `jobs`，验收 `result` 和原因 `reasons`，以及 `elapsed_seconds`、`query_count`（含首次的检查轮数，不是 HTTP 请求数）、`retries`。未核实的字段为 `null`，任务 `unknown` 表示无法判断，`missing` 表示该轮未列出。不能只看运行的 `conclusion`。
 
 | 退出码 | 验收结果 | 含义 |
@@ -224,3 +224,17 @@ python3 -I scripts/delivery_batch.py "$PLAN" --apply "$DIGEST"
 ```bash
 python3 -I scripts/test_delivery_check.py
 ```
+
+## 请求统计与恢复
+
+`delivery_check.py` 和 `delivery_batch.py` 默认附一行请求摘要。独立 CI、联合检查和批量命令均可加 `--json`，标准输出是一个对象。联合检查保留 `phase` 和 `result`，仅 `--phase after` 通过时给出 `decision=accepted_closed`。批量 JSON 不含计划路径、账号、正文、评论、审批摘要或原始诊断；人工审阅及取得审批摘要仍用**不加** `--json` 的预览。
+
+- `stats` 是本次命令合计，`stats.phases` 用同一口径分阶段。批量初始化为 `init`、预览为 `preview`；执行分 `apply`、写后 `readback`、最终联合复核 `final`。汇总多次命令只加各自的顶层数值，不再叠加阶段值。
+- `logical = rest + graphql`，每次 API 调用、每页各计一次（含失败），`pages` 为其中的分页请求数，`graphql_objects` 为请求的业务对象数。重试不重复计页或对象，`actual = logical + retries`。按工具发出的 API 请求计，不推断 `gh` 内部重定向；`query_count` 仍是 CI 检查轮数。
+- `total_seconds` 为命令处理耗时，分为 `network_seconds`（含调用 `gh` 的开销）、`wait_seconds`（退避和显式等待）及 `local_seconds`（其余本地处理）。并发重叠按墙钟只计一次，网络优先于等待。
+
+只读瞬时故障（如 EOF、连接重置、网关暂时不可用）最多额外重试两次，依次退避 0.25、0.5 秒。一次读取及其分页、退避和重试共用最多 60 秒，只重试失败页。独立 CI 各轮合计最多重试两次，并受显式等待的剩余时间约束。权限或限流错误立即停止。CI 排队、运行中不是网络故障，默认不轮询。
+
+写入不自动重发。评论、勾选或关单响应丢失时先回读核对，只有目标状态和交付证据吻合才继续，`recovered` 记录这种确认次数。无法确认时停止，保留原计划，在其同目录新建私有 `delivery-pending-*.json`，只记计划指纹、工单号、待核对步骤和本次已确认写入数。`reason=write_unverified` 表示需核对；`write_unverified_hint_failed` 表示线索也未能保存。先核实远端再按原计划重新预览，不能把线索当作授权或完成凭据。
+
+离线复现：`python3 -I -B scripts/run_python_suite.py scripts/test_delivery_transport.py`。

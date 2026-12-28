@@ -471,7 +471,7 @@ class DeliveryTests(GitHubFixture):
         jobs[-1]["conclusion"] = "failure"
         self.data[JOBS.replace("attempts/2", "attempts/3")] = [{"total_count": 4, "jobs": jobs}]
         report = self.pre_merge(1, "--wait", "--timeout-minutes", "1")
-        self.assertEqual((report["retries"], report["query_count"], report["elapsed_seconds"]), (1, 2, 30))
+        self.assertEqual((report["retries"], report["query_count"], report["elapsed_seconds"]), (1, 2, 0.25))
         self.assertEqual((report["run_attempt"], report["jobs"][NAMES[-1]]), (3, "failure"))
 
     def test_pre_merge_wait_never_follows_a_moving_baseline_or_ignores_failed_jobs(self):
@@ -627,14 +627,18 @@ class DeliveryTests(GitHubFixture):
     def test_ci_only_retries_only_transient_network_failures_within_one_budget(self):
         self.data[EXACT] = {"sequence": ["network", "network", "network", runs(self.run_info)]}
         self.assertIn("网络", self.ci(2))
+        self.data[EXACT] = {"sequence": ["network", "network", runs(self.run_info)]}
         recovered = self.ci(0, "--wait", "--json")
-        self.assertEqual((recovered["retries"], recovered["elapsed_seconds"]), (3, 90))
+        self.assertEqual((recovered["retries"], recovered["elapsed_seconds"]), (2, 0.75))
+        active = runs(dict(self.run_info, status="queued", conclusion=None))
+        self.data[EXACT] = {"sequence": ["network", active]}
         limited = self.ci(1, "--wait", "--timeout-minutes", "1", "--json")
         self.assertEqual(limited["elapsed_seconds"], 60)
         self.assertIn("超时", limited["reasons"][-1])
+        self.data[EXACT] = {"sequence": ["network", "network", runs(self.run_info)]}
         self.data[JOBS] = {"sequence": ["network", self.data[JOBS]]}
         exhausted = self.ci(2, "--wait", "--json")
-        self.assertEqual((exhausted["retries"], exhausted["elapsed_seconds"]), (3, 90))
+        self.assertEqual((exhausted["retries"], exhausted["elapsed_seconds"]), (2, 0.75))
         self.assertIn("网络", exhausted["reasons"][-1])
         for response in ("denied", "truncated"):
             self.data[EXACT] = {"sequence": [response, runs(self.run_info)]}
@@ -1121,7 +1125,8 @@ class DeliveryTests(GitHubFixture):
         report = self.check(2, "after")
         self.assertIn("无法核实", report)
         self.assertIn("阻塞：#320 未以完成状态关闭", report)
-        self.assertIn("issuecomment-422", report)
+        self.assertNotIn("issuecomment-422", report)
+        self.assertEqual(self.requests()[-1], "GET " + JOBS)
         self.assertNotIn("复核通过", report)
 
     def test_child_precheck_defers_open_parent_evidence_but_not_its_own(self):

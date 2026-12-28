@@ -1,6 +1,7 @@
 """只读核对集成基线、父子工单、PR、合并提交 CI 与交付证据。"""
 
 import argparse
+from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 import json
@@ -13,7 +14,8 @@ from typing import Optional
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from issue_check import NetworkError, VerificationError, check_issues, list_rows, print_report, read_api
+from delivery_stats import stats
+from issue_check import VerificationError, check_issues, list_rows, print_report, read_api
 
 
 ROOT = "repos/{owner}/{repo}"
@@ -402,6 +404,7 @@ class CIReport:
     def output(self, machine):
         if machine:
             fields = asdict(self)
+            fields["stats"] = stats.snapshot()
             fields.update(fields.pop("run"))
             for key in (("merge_sha", "contains_merge") if self.base_sha else ("base_sha", "head_sha")):
                 del fields[key]
@@ -419,7 +422,7 @@ class CIReport:
             print(f"CI：{self.url or '无'} {self.run.status or ''} {self.run.conclusion or ''}")
             for name, state in self.jobs.items():
                 print(f"{name}：{OUTCOMES[state]}")
-            print(f"查询 {self.query_count} 次，网络重试 {self.retries} 次，耗时 {self.elapsed_seconds} 秒")
+            print(f"查询 {self.query_count} 轮；{stats.summary()}")
             print({"passed": "CI 验收通过", "blocked": "阻塞", "unverified": "无法核实"}[self.result],
                   "；".join(self.reasons))
         return {"passed": 0, "blocked": 1, "unverified": 2}[self.result]
@@ -429,7 +432,10 @@ class CIQuery:
     def __init__(self, minutes):
         self.started = time.monotonic()
         self.deadline = self.started + minutes * 60 if minutes else None
-        self.retries = 0
+
+    @property
+    def retries(self):
+        return stats.snapshot()["retries"]
 
     def remaining(self):
         if self.deadline is None:
@@ -440,24 +446,16 @@ class CIQuery:
         return seconds
 
     def pause(self):
-        time.sleep(min(30, self.remaining()))
+        stats.sleep(min(30, self.remaining()))
         self.remaining()
 
-    def once(self, endpoint, *options):
-        try:
-            return read_api(endpoint, *options, timeout=min(60, self.remaining()))
-        finally:
-            self.remaining()
+    def once(self, endpoint, *options, retries=0):
+        result = read_api(endpoint, *options, timeout=self.remaining(), retries=retries)
+        self.remaining()
+        return result
 
     def __call__(self, endpoint, *options):
-        while True:
-            try:
-                return self.once(endpoint, *options)
-            except NetworkError:
-                if self.deadline is None or self.retries >= 3:
-                    raise
-            self.pause()
-            self.retries += 1
+        return self.once(endpoint, *options, retries=max(0, 2 - self.retries))
 
 
 def check_push_candidate(report, api):
@@ -805,7 +803,7 @@ def main(argv=None, *, push_repository=None):
     parser.add_argument("--wait", action="store_true", help="等待对应 CI 完成")
     parser.add_argument("--timeout-minutes", type=int, help="等待总时限（默认 60 分钟）")
     parser.add_argument("--pr", type=int, dest="ci_pr", help="独立验收的 PR 编号")
-    parser.add_argument("--json", action="store_true", help="以 JSON 输出独立验收结果")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出检查结果和请求统计")
     parser.add_argument("--branch", default="reg", help="预期目标分支（默认 reg）")
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
     args = parser.parse_args(argv)
@@ -828,17 +826,30 @@ def main(argv=None, *, push_repository=None):
         if any(value is not None for value in (args.parent, args.phase, args.closing)):
             parser.invalid("独立检查不接受工单和阶段参数")
         args.pr = args.ci_pr
-    elif args.pr is None or not args.phase or args.ci_pr is not None or args.json or args.wait:
+    elif args.pr is None or not args.phase or args.ci_pr is not None or args.wait:
         parser.invalid("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
     if args.closing is not None and (args.phase != "before" or args.closing < 1):
         parser.invalid("--closing 仅限关单前的正整数编号")
     if (not (args.base_ci or args.pre_push) and not positive(args.pr)) or not re.fullmatch(r"[\w./-]+", args.branch):
         parser.invalid("PR 编号或分支名无效")
+    stats.reset("ci" if independent else args.phase)
+    if independent:
+        return ci_only(args)
     try:
-        return ci_only(args) if independent else audit(args)
+        with redirect_stdout(None if args.json else sys.stdout):
+            code = audit(args)
     except VerificationError as error:
-        print(f"无法核实：{error}", file=sys.stderr)
-        return 2
+        if not args.json:
+            print(f"无法核实：{error}", file=sys.stderr)
+        code = 2
+    if args.json:
+        report = dict(result=("passed", "blocked", "unverified")[code], phase=args.phase, stats=stats.snapshot())
+        if code == 0 and args.phase == "after":
+            report["decision"] = "accepted_closed"
+        print(json.dumps(report))
+    else:
+        print(stats.summary())
+    return code
 
 
 if __name__ == "__main__":

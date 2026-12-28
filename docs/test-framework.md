@@ -189,7 +189,7 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 `affected`（含预览）和 `delivery` 在选测前独立枚举 `scripts/` 下的 `test_*.py`，排除明确归类的编排器自测、清单、生命周期脚本和非交付辅助模块。将其余文件与 [`scripts/test_manifest.py`](../scripts/test_manifest.py) 的 `PYTHON_SUITES` 双向核对；未登记、删除或改名后登记失效都会列出文件并阻塞。新增专项要登记测试路径、源文件、共享夹具和间接依赖；需要 Gitleaks 的专项写入 `GITLEAKS_SUITES`，由总清单统一收录。
 
 - 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如钩子诊断测试提供的夹具也供修复测试和[开工预检](agents/issue-tracker.md#代理开工与交付预检)测试使用。
-- 工单检查和共享 `gh` 夹具影响工单、联合交付和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`pre-push` 和 `scripts/reg_push.py` 也由联合交付专项覆盖。无法归类的 `scripts/` 或 `.githooks/` 文件和 CI 工作流改动回退到全部专项。明确无关的辅助脚本保留语法检查及既有浏览器选测，不触发交付专项。
+- 工单读取、请求统计和共享 `gh` 夹具影响工单、交付检查、传输统计和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`pre-push` 和 `scripts/reg_push.py` 也由联合交付专项覆盖。无法归类的 `scripts/` 或 `.githooks/` 文件和 CI 工作流改动回退到全部专项。明确无关的辅助脚本保留语法检查及既有浏览器选测，不触发交付专项。
 
 Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../scripts/test_manifest.py)。浏览器选测由 [`affected_selection`](../scripts/run_tests.py) 单独判断，覆盖页面、扩展、工作台公共入口、验收脚本、首页夹具、模拟上游和线路探测等改动。`affected` 扩大到全仓范围时也追加整套 `accept`，直接运行 `full` 则不追加。路径与用例改名时同步核对两处规则和编排器回归。
 
@@ -216,7 +216,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 `--baseline HEAD` 分别从同一提交的归档和检出目录构建，覆盖双构建路径。`check_db_traffic.py --smoke` 要求从头完成 10 个有效窗口，缺少执行、计量、业务或清理证据即失败。仅将核验通过的 Markdown 摘要写入任务汇总，不跑正式长窗或本机混合专项，不按降幅设门槛。
 
-[批量交付](issue-check.md#批量交付)与只读联合检查同属 `scripts/test_delivery_check.py` 专项，模拟回写、异常中止和续跑，不向真实工单写入。
+[批量交付](issue-check.md#批量交付)与只读联合检查由 `scripts/test_delivery_check.py` 覆盖；`scripts/test_delivery_transport.py` 模拟分页、网络重试和写后回读，不向真实工单写入。
 
 编排器自测不允许跳过。各入口和 CI 都核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
 

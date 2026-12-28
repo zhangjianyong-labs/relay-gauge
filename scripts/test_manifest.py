@@ -133,7 +133,8 @@ TRAFFIC_PATHS = (
     'scripts/*db_traffic*.py', *sorted(FULL_RUNNER_PATHS),
 )
 
-GITHUB_INPUTS = {"scripts/issue_check.py", "scripts/gh_fixture.py"}
+GITHUB_INPUTS = {"scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py"}
+DELIVERY_INPUTS = GITHUB_INPUTS | {"scripts/delivery_check.py", "scripts/delivery_batch.py"}
 NON_DELIVERY_SCRIPTS = {
     "scripts/codex-catalog.py", "scripts/seed-codex-overview-fixture.py",
     "scripts/accept-browser.py", "scripts/accept-route.py",
@@ -154,8 +155,8 @@ GITLEAKS_SUITES = {
 }
 PYTHON_SUITES = {
     "scripts/test_issue_check.py": GITHUB_INPUTS,
-    "scripts/test_delivery_check.py": GITHUB_INPUTS | {
-        "scripts/delivery_check.py", "scripts/delivery_batch.py", "scripts/reg_push.py", ".githooks/pre-push"},
+    "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push"},
+    "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
     **GITLEAKS_SUITES,
 }
 

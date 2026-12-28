@@ -1361,7 +1361,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", preflight}
+    transport = "scripts/test_delivery_transport.py"
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, preflight}
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -2069,7 +2070,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite])
+        self.assert_sample_selection(plan, [suite, self.transport])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)

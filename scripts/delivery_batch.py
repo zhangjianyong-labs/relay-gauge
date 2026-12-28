@@ -1,6 +1,6 @@
 """按已审阅的本地计划交付同一仓库的父单和直接子单。"""
 
-import argparse
+from contextlib import redirect_stdout
 import fcntl
 from graphlib import CycleError, TopologicalSorter
 import hashlib
@@ -15,7 +15,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import delivery_check as audit
-from issue_check import VerificationError, check_issues, list_rows, parse_issue, pending_lines, read_api
+from delivery_stats import stats
+from issue_check import (RequestDenied, VerificationError, check_issues, list_rows, parse_issue,
+                         pending_lines, read_api, rejected)
 
 
 def require(condition, reason):
@@ -202,39 +204,60 @@ def check_target(scope, number, data, text, *, executing=True):
 
 
 def write(scope, number, payload, *, comment=False):
+    """只写一次。False 表示响应不确定，调用方必须验证远端后置条件。"""
     require(read_api('user')['login'] == scope.actor, '操作账号已变动')
     endpoint = f'repos/{scope.repository}/issues/{number}' + ('/comments' if comment else '')
     command = ['gh', 'api', '--method', 'POST' if comment else 'PATCH', endpoint, '--input', '-', '--silent']
     try:
-        subprocess.run(command, input=json.dumps(payload).encode(), capture_output=True, check=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        raise VerificationError(f'#{number} 写入结果不确定，请重新预览，禁止盲目重试') from None
+        with stats.request():
+            subprocess.run(command, input=json.dumps(payload).encode(), capture_output=True, check=True, timeout=60)
+    except subprocess.CalledProcessError as error:
+        if rejected(error.stderr or b''):
+            stats.stopped.set()
+            raise RequestDenied(f'#{number} 写入被拒绝，请核对权限和限流状态') from None
+        return False
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        raise VerificationError(f'#{number} 无法执行 gh 写入') from None
+    return True
 
 
 def deliver(scope, number, data, text):
+    def write_and_check(step, payload):
+        acknowledged = write(scope, number, payload, comment=step == 'comment')
+        scope.progress.pending = dict(number=number, step=step)
+        with stats.phase('readback'):
+            issue, body, posted = check_target(scope, number, data, text)
+            require(posted and (step == 'comment' or issue.complete) and (step != 'close' or completed(issue)),
+                    f'#{number} 写入结果未确认')
+        scope.progress.pending = None
+        scope.progress.confirmed += 1
+        if not acknowledged:
+            scope.progress.recovered += 1
+        return issue, body
+
     issue, body, posted = check_target(scope, number, data, text)
     if completed(issue):
         return
     if not posted:
-        write(scope, number, dict(body=text), comment=True)
-        issue, body, posted = check_target(scope, number, data, text)
-        require(posted, '交付评论未写入')
+        issue, body = write_and_check('comment', dict(body=text))
     if not issue.complete:
-        write(scope, number, dict(body=body))
-        issue, _, posted = check_target(scope, number, data, text)
-        require(issue.complete and posted, '清单写入或交付评论未确认')
+        write_and_check('checklist', dict(body=body))
     options = SimpleNamespace(parent=scope.parent, pr=scope.pr, branch='reg', ci_only=False,
                               phase='before', closing=number)
     require(audit.audit(options) == 0, '关单前联合检查未通过')
     issue, _, posted = check_target(scope, number, data, text)
     require(posted and issue.complete, '关单前证据已变动')
     if not completed(issue):
-        write(scope, number, dict(state='closed', state_reason='completed'))
-    issue, _, _ = check_target(scope, number, data, text)
-    require(completed(issue), f'#{number} 未确认完成')
+        write_and_check('close', dict(state='closed', state_reason='completed'))
 
 
-def execute(scope, plan, approval):
+def progress():
+    return SimpleNamespace(confirmed=0, recovered=0, pending=None)
+
+
+def execute(scope, plan, approval, *, state=None):
     tickets = plan['tickets']
     require(plan == dict(**header(scope), tickets=tickets) and set(tickets) <= set(map(str, scope.numbers)),
             '仓库、账号、合并提交或依赖与计划不符')
@@ -255,7 +278,7 @@ def execute(scope, plan, approval):
             lines = body.splitlines()
             changes[number] = [(index, lines[index - 1]) for index in data['verified']]
             drafts[number] = text
-        subprocess.run(['./scripts/check-sensitive.sh', 'snapshot', folder], check=True)
+        subprocess.run(['./scripts/check-sensitive.sh', 'snapshot', folder], check=True, capture_output=True)
     token = digest([plan, drafts])
     if approval is None:
         for number, text in drafts.items():
@@ -266,20 +289,15 @@ def execute(scope, plan, approval):
         print('计划摘要：' + token)
         return
     require(approval == token, '预览摘要不匹配')
+    scope.progress = state if state is not None else progress()
     for number, text in drafts.items():
         deliver(scope, number, tickets[str(number)], text)
-    require(audit.audit(SimpleNamespace(parent=scope.parent, pr=scope.pr, branch='reg', ci_only=False,
-                                        phase='after', closing=None)) == 0, '关单后复核未通过')
+    with stats.phase('final'):
+        require(audit.audit(SimpleNamespace(parent=scope.parent, pr=scope.pr, branch='reg', ci_only=False,
+                                            phase='after', closing=None)) == 0, '关单后复核未通过')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('plan', type=Path)
-    actions = parser.add_mutually_exclusive_group()
-    actions.add_argument('--init', nargs=2, type=int, metavar=('PARENT', 'PR'))
-    actions.add_argument('--apply', metavar='PREVIEW_DIGEST')
-    parser.add_argument('--previous-pr', type=int)
-    args = parser.parse_args()
+def run(args):
     os.umask(0o077)
     require(Path.cwd() == Path(__file__).resolve().parents[1] and not args.plan.resolve().is_relative_to(Path.cwd()),
             '在仓库根目录执行，使用仓库外私有计划文件')
@@ -301,13 +319,58 @@ def main():
             raise VerificationError('该计划正在使用') from None
         plan = json.load(stream)
         scope = snapshot(plan['parent'], plan['pr'], plan['previous'])
-        execute(scope, plan, args.apply)
+        args.progress.plan_digest = digest(plan)
+        execute(scope, plan, args.apply, state=args.progress)
+
+
+def save_pending(args):
+    # 只保留本次中断的核对线索，不修改审批计划，也不读取线索作为授权。
+    state = args.progress
+    with tempfile.NamedTemporaryFile(mode='w', dir=args.plan.parent, prefix='delivery-pending-',
+                                     suffix='.json', delete=False) as stream:
+        json.dump(dict(**state.pending, plan_digest=state.plan_digest, confirmed=state.confirmed), stream)
+
+
+def main():
+    parser = audit.DeliveryParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('plan', type=Path)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--init', nargs=2, type=int, metavar=('PARENT', 'PR'))
+    actions.add_argument('--apply', metavar='PREVIEW_DIGEST')
+    parser.add_argument('--previous-pr', type=int)
+    parser.add_argument('--json', action='store_true', help='仅输出脱敏结果与请求统计')
+    args = parser.parse_args()
+    phase = 'init' if args.init else 'preview' if args.apply is None else 'apply'
+    stats.reset(phase)
+    args.progress = progress()
+    error = reason = None
+    try:
+        with redirect_stdout(None if args.json else sys.stdout):
+            run(args)
+    except VerificationError as exc:
+        error = str(exc)
+        reason = 'denied' if isinstance(exc, RequestDenied) else 'verification_failed'
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, subprocess.SubprocessError):
+        error = '计划、远端数据或敏感信息检查异常，已停止'
+        reason = 'invalid_data_or_scan'
+    if args.progress.pending:
+        reason = 'write_unverified'
+        error = '写入结果无法核实，先核对远端，禁止盲目重试：' + error
+        try:
+            save_pending(args)
+            error += '；已在计划同目录保留核对线索'
+        except OSError:
+            reason = 'write_unverified_hint_failed'
+            error += '；线索写入失败，请保留原计划'
+    if args.json:
+        print(json.dumps(dict(result='unverified' if error else 'passed', phase=phase, reason=reason,
+                              recovered=args.progress.recovered, stats=stats.snapshot())))
+    else:
+        print(stats.summary(), f"；响应不确定但回读确认 {args.progress.recovered} 次", file=sys.stderr)
+        if error:
+            print(error, file=sys.stderr)
+    return int(bool(error))
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except VerificationError as error:
-        sys.exit(str(error))
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, subprocess.SubprocessError):
-        sys.exit('计划、远端数据或敏感信息检查异常，已停止')
+    sys.exit(main())

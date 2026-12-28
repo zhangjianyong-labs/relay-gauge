@@ -31,7 +31,7 @@ class PreflightTests(HookFixture):
         gh = self.home / "gh"
         gh.write_text(f"#!{sys.executable} -I\n" + FAKE_GH)
         gh.chmod(0o700)
-        for name in ("scripts/preflight_check.py", "scripts/issue_check.py"):
+        for name in ("scripts/preflight_check.py", "scripts/issue_check.py", "scripts/delivery_stats.py"):
             shutil.copy2(ROOT / name, self.repo / name)
         (self.repo / "private-old").write_text("private-content")
         self.git("add", ".")
