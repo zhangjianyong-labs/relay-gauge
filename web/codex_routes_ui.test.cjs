@@ -129,7 +129,7 @@ class Option extends Element {
 
 async function routePage({
   initialRoutes = {}, initialKeyID = "key-id", failRead = false, rankingOverrides = {},
-  jointSite, channel = {}, avoiding = [],
+  jointSite, channel = {}, avoiding = [], preview, afterWrite, readRoutes,
   sidebarStorage = new Map(), sidebarMobile = false,
 } = {}) {
   const document = new Element("document");
@@ -142,6 +142,7 @@ async function routePage({
   document.body = new Element("body");
   document.activeElement = document.body;
   const window = new EventTarget();
+  document.defaultView = window;
   const mobileLayout = Object.assign(new EventTarget(), { matches: sidebarMobile });
   window.matchMedia = () => mobileLayout;
   Object.defineProperty(window, "localStorage", {
@@ -194,7 +195,7 @@ async function routePage({
     if (expected) assert.match(message, expected);
     return confirmed;
   };
-  const routes = new Map(Object.entries(initialRoutes));
+  const routes = new Map(Object.entries(initialRoutes).map(([model, ids]) => [model, [ids].flat()]));
   const overviewCalls = [];
   const mutations = [];
   const requests = [];
@@ -264,8 +265,8 @@ async function routePage({
             .map(group => ({ id: group.id, station_id: station.id, station: station.name,
               name: group.name, models: group.models, judgments: Object.fromEntries(state.detection_conclusions
                 .filter(c => c.group_id === group.id).map(c => [c.model, c.judgment])) })));
-          const route_channels = Object.fromEntries([...routes].map(([model, id]) => [model, [id]]));
-          return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries(routes), groups, route_channels });
+          const route_channels = Object.fromEntries(routes);
+          return Response.json({ key_id: keyID, key_viewable: Boolean(keyID && issuedKeyCount), routes: Object.fromEntries([...routes].map(([model, [id]]) => [model, id])), groups, route_channels });
         }
         case "/api/group-rankings": {
           const model = url.searchParams.get("model");
@@ -319,17 +320,23 @@ async function routePage({
                 judgment: "fail", status: "available", ...channel }] }] });
           }
           if (!options.method) {
-            const items = [...routes].map(([model, group_id]) => ({model, group_id,
-              quality_status: state.detection_conclusions.find(c => c.group_id === group_id && c.model === model)?.judgment || "pending"}));
+            await readRoutes?.();
+            const items = [...routes].map(([model, ids]) => ({model, group_id: ids[0],
+              channels: ids.map((group_id, index) => ({group_id, position: index + 1, status: "available"})),
+              quality_status: state.detection_conclusions.find(c => c.group_id === ids[0] && c.model === model)?.judgment || "pending"}));
             return Response.json({routes: items});
           }
           assert.ok(["POST", "DELETE"].includes(options.method));
           const data = JSON.parse(options.body);
-          if (data.preview) return Response.json({ avoiding });
+          if (data.preview) {
+            await preview?.(data);
+            return Response.json({ avoiding });
+          }
           mutations.push({ method: options.method, ...data });
           if (saveError) return Response.json({ error: saveError }, { status: 400 });
           if (options.method === "DELETE") routes.delete(data.model);
-          else routes.set(data.model, data.group_id);
+          else routes.set(data.model, data.channels || [data.group_id]);
+          await afterWrite?.(routes);
           return Response.json({ ok: true });
         }
         default: throw new Error(`Unexpected request ${path}`);
@@ -1132,13 +1139,162 @@ test("保存前检查新加入渠道的质量关闭，确认不会解除关闭",
   row.editButton.click();
   await settle();
   page.chooseGroup(secondaryGroup.id);
-  page.answerConfirmation(false, /已关闭.*保存不会解除.*手动恢复/);
-  page.saveButton.click();
+  const confirmation = () => page.document.body.querySelector(".action-confirm");
+  await page.save();
+  assert.ok(confirmation()?.open);
+  assert.match(confirmation().textContent, /gpt-5.*已关闭.*保存不会解除.*手动恢复/);
+  assert.match(confirmation().textContent, /备用站 \/ 备用分组/);
+  confirmation().querySelectorAll("button").find(button => button.textContent === "取消").click();
   await settle();
   assert.equal(page.dialog.open, true);
+  assert.equal(page.saveButton.disabled, false);
   assert.deepEqual(page.mutations, []);
-  page.answerConfirmation(true);
-  page.saveButton.click();
+  await page.save();
+  confirmation().querySelectorAll("button").find(button => button.textContent === "保存路由").click();
   await settle();
   assert.deepEqual(page.mutations, [{ method: "POST", model: primaryModel, group_id: secondaryGroup.id }]);
+});
+
+test("多渠道保存从预览到写入锁定同一顺序，重复点击不重发", async () => {
+  const previews = [];
+  let resume;
+  const page = await routePage({
+    initialRoutes: { [primaryModel]: [10, 20, 21] },
+    preview(data) {
+      previews.push(data);
+      return new Promise(resolve => { resume = resolve; });
+    },
+  });
+  await page.open();
+  page.row(primaryModel).editButton.click();
+  await settle();
+  const rows = page.node("route-draft-list").children;
+  rows[2].querySelector("button").click();
+  await page.save();
+  assert.deepEqual(previews, [{ model: primaryModel, channels: [10, 21, 20], preview: true }]);
+  rows[1].querySelector("button").click();
+  page.saveButton.click();
+  assert.ok(rows.every(row => row.querySelectorAll("button").every(button => button.disabled)));
+  assert.deepEqual(page.mutations, []);
+  resume();
+  await settle();
+  assert.equal(previews.length, 1);
+  assert.deepEqual(page.mutations, [{ method: "POST", model: primaryModel, channels: [10, 21, 20] }]);
+  assert.match(page.row(primaryModel).details.textContent, /1\. 主站 \/ 主分组.*2\. 备用站 \/ 待评审分组.*3\. 备用站 \/ 备用分组/);
+});
+
+test("离开页面后迟到的预览不能写入或在新编辑中弹出确认", async () => {
+  let resume;
+  const page = await routePage({
+    initialRoutes: { [primaryModel]: 10 },
+    preview: () => new Promise(resolve => { resume = resolve; }),
+  });
+  await page.open();
+  page.row(primaryModel).editButton.click();
+  await settle();
+  page.chooseGroup(20);
+  await page.save();
+  page.document.defaultView.dispatchEvent(new Event("pagehide"));
+  resume();
+  await settle();
+  assert.deepEqual(page.mutations, []);
+  assert.equal(page.dialog.open, false);
+  assert.equal(page.document.body.querySelector(".action-confirm"), null);
+});
+
+test("整组保存回执丢失后只回读一次，核对完成前不允许重交", async () => {
+  let lost = false, resume;
+  const page = await routePage({
+    initialRoutes: { [primaryModel]: [10, 20, 21] },
+    afterWrite() { lost = true; throw new TypeError("断线"); },
+    readRoutes() {
+      if (lost) return new Promise(resolve => { resume = resolve; });
+    },
+  });
+  await page.open();
+  page.row(primaryModel).editButton.click();
+  await settle();
+  page.node("route-draft-list").children[2].querySelector("button").click();
+  const start = page.requests.length;
+  await page.save();
+  assert.deepEqual(page.requests.slice(start), Array(3).fill("/api/codex/routes"));
+  assert.equal(page.saveButton.disabled, true);
+  page.saveButton.click();
+  lost = false;
+  resume();
+  await settle();
+  assert.deepEqual(page.mutations, [{ method: "POST", model: primaryModel, channels: [10, 21, 20] }]);
+  assert.equal(page.dialog.open, false);
+  assert.match(page.message.textContent, /已核对.*本节点/);
+  assert.match(page.row(primaryModel).details.textContent, /待评审分组.*备用分组/);
+  await page.open();
+  assert.match(page.row(primaryModel).details.textContent, /待评审分组.*备用分组/);
+});
+
+test("回执丢失后即使首选相同也按回读的新顺序显示，不把其他编辑当成本次成功", async () => {
+  const page = await routePage({
+    initialRoutes: { [primaryModel]: [10, 20, 21] },
+    afterWrite(routes) {
+      routes.set(primaryModel, [10, 22, 20]);
+      throw new TypeError("断线");
+    },
+  });
+  await page.open();
+  page.row(primaryModel).editButton.click();
+  await settle();
+  page.node("route-draft-list").children[2].querySelector("button").click();
+  await page.save();
+  assert.equal(page.dialog.open, false);
+  assert.match(page.message.textContent, /不一致.*重新核对/);
+  assert.match(page.row(primaryModel).details.textContent, /主分组.*待检测备用组.*备用分组/);
+  assert.deepEqual(page.mutations, [{ method: "POST", model: primaryModel, channels: [10, 21, 20] }]);
+});
+
+test("删除断线且回读失败时不能依据旧值重交，重新读取只取最新配置", async () => {
+  let offline = false;
+  const page = await routePage({
+    initialRoutes: { [primaryModel]: 10 },
+    afterWrite() { offline = true; throw new TypeError("断线"); },
+    readRoutes() { if (offline) throw new TypeError("断线"); },
+  });
+  await page.open();
+  page.row(primaryModel).removeButton.click();
+  page.confirmButton.click();
+  await settle();
+  assert.equal(page.dialog.open, false);
+  assert.equal(page.node("route-panel").hidden, true);
+  assert.equal(page.retryButton.hidden, false);
+  assert.match(page.message.textContent, /无法核对.*重新读取/);
+  offline = false;
+  await page.retry();
+  assert.deepEqual(page.visibleModels(), []);
+  assert.equal(page.node("route-panel").hidden, false);
+  assert.deepEqual(page.mutations, [{ method: "DELETE", model: primaryModel }]);
+});
+
+test("关闭路由弹窗时撤销质量确认，迟到的预览错误不再反馈", async () => {
+  let rejectPreview;
+  const page = await routePage({
+    initialRoutes: { [primaryModel]: 10 }, avoiding: [21],
+    preview: data => data.channels.includes(20) && new Promise((_, reject) => { rejectPreview = reject; }),
+  });
+  await page.open();
+  page.row(primaryModel).editButton.click();
+  await settle();
+  page.chooseGroup(21);
+  await page.save();
+  const confirmation = page.document.body.querySelector(".action-confirm");
+  assert.ok(confirmation.open);
+  page.dialog.close();
+  await settle();
+  assert.equal(confirmation.open, false);
+  page.row(primaryModel).editButton.click();
+  await settle();
+  page.chooseGroup(20);
+  await page.save();
+  page.dialog.close();
+  rejectPreview(new TypeError("断线"));
+  await settle();
+  assert.equal(page.feedback.hidden, true);
+  assert.deepEqual(page.mutations, []);
 });
