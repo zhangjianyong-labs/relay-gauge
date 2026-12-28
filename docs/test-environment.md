@@ -60,7 +60,7 @@
 
 默认是开发模式，即使工作树干净也不会自动切换。可带改动调试，报告可选。`operation`、`conflict`、`dirty`、`unknown` 或 `revision_changed` 提示进行中的 Git 操作、冲突、改动、无法确认状态或提交漂移。开发报告、预览、独立预检、`serve` 和 `--smoke` 不能充当正式验收。
 
-正式验收前自行确认干净提交和比较基线。面向 `reg` 交付时先做[集成基线检查](issue-check.md#集成基线检查)，真实 CLI 夹具或进程清理变化时先做[窄测](codex-cli.md#开发复验)。把 `OUT` 指向已存在的仓库外私有目录，每次使用新文件。示例假定 `BASE` 是明确的本地比较提交，`TARGET` 是要核验的提交，且本次改动应覆盖浏览器：
+正式验收前自行确认干净提交和比较基线。功能 PR 面向 `reg` 交付时先做[集成基线检查](issue-check.md#集成基线检查)，真实 CLI 夹具或进程清理变化时先做[窄测](codex-cli.md#开发复验)。把 `OUT` 指向已存在的仓库外私有目录，每次使用新文件。示例假定 `BASE` 是明确的本地比较提交，`TARGET` 是要核验的提交，且本次改动应覆盖浏览器：
 
 ```bash
 ./scripts/test.sh affected --formal --base "$BASE" --report "$OUT/affected.json"
@@ -69,7 +69,7 @@
 ./scripts/test.sh verify-report --report "$OUT/full.json" --commit "$TARGET" --mode full --parallel 4 --require-mysql
 ```
 
-本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。全仓 `affected` 同样核验故障注入和清理；局部 MySQL 专项不因此变成全仓验收。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。PR 合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查；[直接推送 reg](issue-check.md#直接推送-reg) 则由钩子核对验收前保存的 `--pre-push` 报告。
+本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。全仓 `affected` 同样核验故障注入和清理；局部 MySQL 专项不因此变成全仓验收。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。PR 合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查；[直接推送 reg](issue-check.md#直接推送-reg) 由钩子检查实际提交范围，无需基线 CI 报告。
 
 `--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；只有文档等未命中实际检查的改动不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
 

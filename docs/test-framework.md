@@ -201,7 +201,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 `reg` 先集成、后验证，`main` 合并前必须通过验证。区分 GitHub 实际触发条件与本机交付检查：
 
-- **功能 PR → `reg`**：GitHub 不在功能 PR 上运行完整测试，合并或直接推送更新 `reg` 后才触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。红色结果不会自动阻止 GitHub 接受后续合入。代理交付时，正式验收前及合并前按[集成基线检查](issue-check.md#集成基线检查)核对现有 `reg`，非绿先暂停定位；修复红基线需要单次人工确认。基线通过不证明候选提交通过。
+- **功能 PR → `reg`**：GitHub 不在功能 PR 上运行完整测试，合并或直接推送更新 `reg` 后才触发完整 CI；连续推送取消旧运行，只保留最新提交的运行。红色结果不会自动阻止 GitHub 接受后续合入。[直接推送 reg](issue-check.md#直接推送-reg) 无需上一轮 CI 通过。功能 PR 正式验收前及合并前按[集成基线检查](issue-check.md#集成基线检查)核对现有 `reg`，非绿先暂停定位；修复红基线需要单次人工确认。基线通过不证明候选提交通过。
 - **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
 `Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
