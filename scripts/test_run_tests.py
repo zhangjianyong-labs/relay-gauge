@@ -1302,7 +1302,7 @@ Path(sys.argv[2]).touch()
     def test_real_mysql_faults_run_on_full_suites_only(self):
         tap = 'TAP version 13\n# Subtest: fixture\nok 1 - fixture\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# cancelled 0\n# todo 0\n'
         for mode, path, expected in (("quick", None, False), ("full", None, True), ("disk", None, True),
-                                     ("affected", "go.mod", True),
+                                     ("affected", "go.mod", False),
                                      ("affected", "internal/relaygauge/group_rankings.go", False)):
             selection = run_tests.affected_selection([path]) if path else None
             with self.subTest(mode=mode, path=path), patch.object(run_tests, "run_framework_tests"), \
@@ -1830,6 +1830,77 @@ ok 1 - $name
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(report["node"], "fail")
             self.assertNotIn("go_started", report)
+
+    def test_affected_pure_go_does_not_require_mysql(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        commit = self.commit()
+        plan = self.preview()
+        self.assertFalse(plan["needs_mysql"])
+        self.assertEqual(plan["go_filters"], {"./internal/relaygauge": "^(TestCompute)$"})
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(report["preflight"]), {"python", "git", "go"})
+        self.assertEqual(report["cleanup"], "not_required")
+        self.assertEqual(report["go_started"], ["relaygauge/internal/relaygauge/TestCompute"])
+        self.verify(report, commit)
+
+    def test_affected_mixed_go_preserves_filters_in_execution_and_verification(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        package = self.repo / "internal/responses"
+        (package / "catalog").mkdir(parents=True)
+        (package / "catalog_test.go").write_text("func TestCatalog(t *testing.T) {}\n")
+        other = self.repo / "internal/relaygauge/unrelated_test.go"
+        other.write_text("func TestReadMySQL(t *testing.T) {}\n")
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        (package / "catalog/models.json").touch()
+        commit = self.commit()
+        plan = self.preview()
+        self.assertEqual(plan["go_filters"], {"./internal/relaygauge": "^(TestCompute)$", "./internal/responses": ""})
+        self.assertFalse(plan["needs_mysql"])
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("printf", """case "$*" in
+*'-run ^(TestCompute)$ ./internal/relaygauge') ;;
+*'-run '*) exit 1;;
+*' ./internal/responses')
+    echo '{"Package":"relaygauge/internal/responses","Action":"run","Test":"TestCatalog"}'
+    echo '{"Package":"relaygauge/internal/responses","Action":"pass","Test":"TestCatalog"}'
+    echo '{"Package":"relaygauge/internal/responses","Action":"pass"}'
+    exit;;
+*) exit 1;;
+esac
+printf"""))
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertCountEqual(report["go_started"], ["relaygauge/internal/relaygauge/TestCompute",
+                                                     "relaygauge/internal/responses/TestCatalog"])
+        self.verify(report, commit)
+        self.verify(dict(report, go_started=report["go_started"][:-1]), commit, code=1)
+        go.write_text(go.read_text().replace("TestCatalog", "TestUnrelated"))
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["status"], "fail")
+
+    def test_affected_cannot_hide_empty_go_package_behind_passed_package(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        package = self.repo / "internal/extra"
+        package.mkdir()
+        (package / "feature.go").touch()
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("printf", """case "$*" in
+*' ./internal/extra') echo '{"Package":"relaygauge/internal/extra","Action":"skip"}'; exit;;
+esac
+printf"""))
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["status"], "fail")
 
     def test_formal_requires_actual_go_and_node_results(self):
         self.go_fixture([dict(Action="output", Output="-test.shuffle 1234\n"),
@@ -2792,18 +2863,39 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(selected["go_packages"], {"./internal/relaygauge"})
         self.assertEqual(selected["go_regex"], [])
 
-    def test_shared_go_dependency_change_runs_full_go_and_node_suites(self):
-        selected = self.select("go.mod")
-        self.assertTrue(selected["full"])
-        self.assertTrue(selected["node"])
-        self.assertTrue(selected["needs_mysql"])
-        self.assertEqual(selected["go_packages"], {"./..."})
+    def test_shared_go_dependency_change_compiles_commands_and_runs_smoke_cases(self):
+        for path in ("go.mod", "go.sum"):
+            selected = self.select(path)
+            self.assertFalse(any(selected[key] for key in ("full", "node", "needs_mysql", "accept")))
+            self.assertIn("./cmd/relaygauge", selected["go_packages"])
+            self.assertRegex("TestWebSession", selected["go_filters"]["./internal/relaygauge"])
+            self.assertTrue(selected["gaps"])
+            self.assertTrue(run_tests.evidence.expected_go("affected", selected, None))
+
+    def test_database_boundaries_survive_mixed_changes_in_either_order(self):
+        for path, required in (
+            ("cache_estimate", ("TestCacheEstimateHistoryMySQL",)),
+            ("endpoint_migration", ("TestEndpointMigrationMySQL", "TestEndpointMigrationExceptionsMySQL")),
+            ("relay_station_lock", ("TestRelayStationChecksDuringTransactionMySQL", "TestRelayStationLosesInstanceLockMySQL")),
+            ("store_named_lock", ("TestConnectionLockReserveMySQL", "TestSharedRelayStationWritesRejectLostMySQLLock")),
+            ("responses_store", ("TestCodexModelRouteMigrationMySQL", "TestCodexModelRouteWritesAndAvailabilityMySQL")),
+        ):
+            with self.subTest(path=path):
+                paths = [f"internal/relaygauge/{path}.go", "internal/relaygauge/official_price_store.go",
+                         "internal/responses/display_preferences.go"]
+                for selected in (self.select(*paths), self.select(*reversed(paths))):
+                    self.assertTrue(selected["needs_mysql"])
+                    regex = selected["go_filters"]["./internal/relaygauge"]
+                    for test in (*required, "TestOfficialPriceDecisions"):
+                        self.assertRegex(test, regex)
+                    self.assertNotRegex("TestUnrelated", regex)
+                    self.assertEqual(selected["go_filters"]["./internal/responses"], "^(TestDisplayPartialReviewHTTP)$")
 
     def test_meter_changes_run_mysql_calibration(self):
         selected = self.select('internal/dbtraffic/mysql.go')
         self.assertTrue(selected['needs_mysql'])
         self.assertIn('./internal/relaygauge', selected['go_packages'])
-        self.assertTrue(not selected['go_regex'] or any('DBTraffic' in regex for regex in selected['go_regex']))
+        self.assertIn('DBTraffic', selected['go_filters']['./internal/relaygauge'])
 
     def test_traffic_runner_requires_full_suite_and_opt_in_windows(self):
         for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', 'scripts/db_traffic_pools.py', db_traffic.VIEW_SOURCE):

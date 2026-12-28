@@ -270,6 +270,23 @@ def node_passed(result):
             and counts == {"tests": total, "pass": total, "fail": 0, "skipped": 0, "cancelled": 0, "todo": 0})
 
 
+GO_TEST = re.compile(r"^func (Test[A-Z0-9_][a-zA-Z0-9_]*)\s*\(", re.MULTILINE)
+
+
+def go_declarations(packages, source):
+    if source is None:
+        for package in packages:
+            paths = Path(".").rglob("*_test.go") if package == "./..." else Path(package).glob("*_test.go")
+            for path in paths:
+                for name in GO_TEST.findall(path.read_text(encoding="utf-8")):
+                    yield path, name
+        return
+    definitions = git("grep", "-z", "-E", r"^func Test[A-Z0-9_][a-zA-Z0-9_]*[[:space:]]*\(", source.commit, "--", "*_test.go")
+    for line in definitions.splitlines():
+        file, declaration = line.split("\0", 1)
+        yield file.split(":", 1)[1], declaration[5:].split("(", 1)[0].strip()
+
+
 def expected_go(mode, selection, source):
     if mode == "accept":
         return {GO_PREFIX + WORKSPACE}
@@ -277,21 +294,19 @@ def expected_go(mode, selection, source):
     patterns = [domain["regex"] for domain in TEST_DOMAINS if domain["name"] == mode]
     if selection:
         patterns = selection["go_regex"]
-    definitions = git("grep", "-z", "-E", r"^func Test[A-Z0-9_][a-zA-Z0-9_]*\(", source.commit, "--", "*_test.go")
+    filters = selection.get("go_filters", {}) if selection else {}
     names = set()
-    for line in definitions.splitlines():
-        file, declaration = line.split("\0", 1)
-        path = file.split(":", 1)[1]
+    for path, test in go_declarations(packages, source):
         directory = Path(path).parent
         # Only race mounts the page fixture in the regular package suite.
         if mode == "race" and path == db_traffic.VIEW_SOURCE:
             directory = Path(TRAFFIC_PACKAGE)
         elif "testdata" in directory.parts:
             continue
-        test = declaration[5:].split("(", 1)[0]
         if test == "TestMain" or ("./..." not in packages and "./" + str(directory) not in packages):
             continue
-        if not patterns or re.search(patterns[0], test):
+        pattern = filters.get("./" + str(directory), patterns[0] if patterns else "")
+        if not pattern or re.search(pattern, test):
             names.add(f"relaygauge/{directory}/{test}")
     return names
 
@@ -346,6 +361,13 @@ def verify_go(entry, expected, report):
     packages = {name.rsplit("/", 1)[0] for name in expected}
     require(all(entry["go_packages"].get(package) == "pass" for package in packages)
             and set(entry["go_packages"].values()) <= {"pass", "skip"}, "Go 包未通过")
+    filters = (report.get("selection") or {}).get("go_filters", {})
+    if mode == "affected" and filters and "./..." not in filters:
+        selected = {"relaygauge/" + package.removeprefix("./") for package in filters}
+        require(set(entry["go_packages"]) == selected, "Go 执行包与选测不符")
+        # 只有入口包允许只编译，且关联包仍须执行实际测试。
+        require(all(package.startswith("relaygauge/cmd/") and entry["go_packages"][package] == "skip"
+                    for package in selected - packages), "Go 包筛选未命中用例")
     seeds = entry["shuffle_seeds"]
     require((packages <= seeds.keys() and all(type(seed) is int for seed in seeds.values())) if shuffle else not seeds,
             "随机顺序与种子不符")
