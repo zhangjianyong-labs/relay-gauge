@@ -335,6 +335,7 @@ func (b sharedWorkbench) waitForExit(t *testing.T) {
 
 func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 	binaries := sharedTestBinaries(t)
+	var sessionID int64
 	tests := []struct {
 		name string
 		stop func(*testing.T, sharedWorkbench, string)
@@ -347,10 +348,6 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 			a.waitForExit(t)
 		}},
 		{"lost MySQL session", func(t *testing.T, a sharedWorkbench, owner string) {
-			var sessionID int64
-			if err := a.fixture.db.QueryRowContext(t.Context(), "SELECT IS_USED_LOCK(?)", instanceLockPrefix+owner).Scan(&sessionID); err != nil {
-				t.Fatal(err)
-			}
 			if _, err := a.fixture.db.ExecContext(t.Context(), fmt.Sprintf("KILL CONNECTION %d", sessionID)); err != nil {
 				t.Fatal(err)
 			}
@@ -373,7 +370,17 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 			f := newSharedGenerationFixture(t, queuedB+1)
 			dirA := writePreflightTestConfig(t, f.config, hex.EncodeToString(f.key))
 			dirB := writePreflightTestConfig(t, f.config, hex.EncodeToString(f.key))
+			// This fixture has a private MySQL account. The first new session
+			// opened by A is its dedicated work session; sample before B starts.
+			const sessions = " FROM information_schema.PROCESSLIST WHERE DB=DATABASE() AND USER=SUBSTRING_INDEX(CURRENT_USER(),'@',1)"
+			var before int64
+			if err := f.db.QueryRow("SELECT MAX(ID)" + sessions).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
 			a := f.startWithConfig(t, binaries[0], dirA, "A", "RELAYGAUGE_PELICAN_CONCURRENCY=1")
+			if err := f.db.QueryRow("SELECT MIN(ID)"+sessions+" AND ID>?", before).Scan(&sessionID); err != nil {
+				t.Fatal(err)
+			}
 			b := f.startWithConfig(t, binaries[1], dirB, "B", "RELAYGAUGE_PELICAN_CONCURRENCY=3")
 
 			historical := a.submit(t, historyGroup)

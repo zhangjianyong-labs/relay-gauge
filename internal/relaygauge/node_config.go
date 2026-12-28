@@ -157,7 +157,7 @@ func (s *store) syncConfig(parent context.Context) error {
 			return err
 		}
 		defer tx.Rollback()
-		if s.leaseConnectionID != 0 {
+		if s.target.DatabaseID != "" {
 			if err := s.checkWorkbenchSession(ctx, tx, nil); err != nil {
 				return err
 			}

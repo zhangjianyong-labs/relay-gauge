@@ -20,24 +20,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"relaygauge/internal/logging"
 	"relaygauge/internal/openai"
 	"relaygauge/internal/relayprotocol"
 	"relaygauge/internal/validation"
 )
 
 const (
-	workerCount        = 4
-	storeTimeout       = 20 * time.Second
-	leaseInterval      = 30 * time.Second
-	leaseProbeAttempts = 3
-	leaseProbeTimeout  = 3 * time.Second
+	workerCount  = 4
+	storeTimeout = 20 * time.Second
 	// Legacy API keys only admit printable ASCII, so the marker cannot match one.
 	encryptedKey = "[已加密]"
 	keyVersion   = 1
 
-	stoppedMessage     = "执行实例已停止"
-	instanceLockPrefix = "relaygauge:instance:"
+	stoppedMessage = "执行实例已停止"
 )
 
 var errStoreUnavailable = errors.New("数据库会话已断开。")
@@ -151,16 +146,16 @@ type runTask struct {
 }
 
 type store struct {
-	syncProgress      sync.Map // connection ID -> immutable browserProgressView
-	config            configPublisher
-	health            codexHealth
-	endpointTasks     endpointTaskSet
-	workbench         workbenchMonitor
-	leaseConnectionID int64
-	cipher            cipher.AEAD
+	syncProgress  sync.Map // connection ID -> immutable browserProgressView
+	config        configPublisher
+	health        codexHealth
+	endpointTasks endpointTaskSet
+	workbench     workbenchMonitor
 
-	// Work transactions use the same physical MySQL connection as the named lock.
-	// Losing the lease also cancels independent request sessions.
+	cipher cipher.AEAD
+
+	// Work transactions stay on the same verified session. Losing it also
+	// cancels independent request sessions; never replay an unknown write.
 	connMu                sync.Mutex
 	conn                  *sql.Conn
 	db                    *sql.DB
@@ -178,12 +173,10 @@ type store struct {
 	serviceNodes          []serviceNode
 	instanceID            string
 	node                  string
-	leaseLost             chan struct{}
-	leaseWake             chan struct{}
-	leaseCheck            func(context.Context, *sql.Conn, string) (sql.NullBool, error)
-	discardLease          func(*sql.Conn)
-	ctx                   context.Context
-	cancel                context.CancelFunc
+	sessionLost           chan struct{}
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	queueMu                  sync.Mutex
 	pelicanSlots             int
@@ -243,7 +236,7 @@ func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, er
 		}
 		return nil, errors.New("无法连接 MySQL，请核对 socket、数据库名和授权账户。")
 	}
-	s := &store{conn: conn, db: db, rankingSummary: true, cipher: aead, leaseLost: make(chan struct{})}
+	s := &store{conn: conn, db: db, rankingSummary: true, cipher: aead, sessionLost: make(chan struct{})}
 	if err := conn.Raw(func(raw any) error {
 		if c, ok := raw.(*guardedConn); ok {
 			s.guard = c.guard
@@ -300,17 +293,12 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	if s.node == "" {
 		s.node = s.instanceID
 	}
-	// Keep this run's lock on its work connection until shutdown or disconnect.
-	// A partially initialized session must release both locks, even on timeout.
-	if err := s.acquireLock(ctx, instanceLockPrefix+s.instanceID, 0); err != nil {
-		discardConnection(s.conn)
-		return err
-	}
-	if err := s.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&s.leaseConnectionID); err != nil {
-		discardConnection(s.conn)
-		return err
-	}
 	initializationLock, err := s.lockInitialization(ctx, database)
+	var first bool
+	var proof *endpointCutover
+	if err == nil {
+		first, proof, err = s.startupCutover(ctx, dir)
+	}
 	if err == nil && dir != "" {
 		err = s.initializeEndpointMode(ctx)
 	}
@@ -319,22 +307,21 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	}
 	// Legacy stores without an identity cannot claim any requests.
 	if err == nil && s.nodeID != "" {
-		if err = s.checkNodeAvailable(ctx); err == nil {
-			err = s.recoverCodexRequests(ctx)
-			if err == nil {
-				err = s.recoverDetections(ctx, true)
-			}
+		if err = s.recoverCodexRequests(ctx); err == nil {
+			err = s.recoverDetections(ctx, true)
 		}
 	}
 	if err == nil {
 		err = s.ensureLegacyProxyNode(ctx)
+	}
+	if err == nil && first {
+		err = s.completeCutover(ctx, proof)
 	}
 	if err != nil {
 		discardConnection(s.conn)
 		return err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.leaseWake = make(chan struct{}, 1)
 	s.proxyWake = make(chan struct{}, 1)
 	s.priceWake = make(chan struct{}, 1)
 	s.rankingWake = make(chan struct{}, 1)
@@ -358,10 +345,6 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 			return err
 		}
 	}
-	if _, err := s.conn.ExecContext(ctx, `INSERT INTO endpoint_workers(node_id,instance_id) VALUES(?,?) ON DUPLICATE KEY UPDATE instance_id=VALUES(instance_id)`, s.nodeID, s.instanceID); err != nil {
-		s.close()
-		return err
-	}
 	if err := s.syncConfig(ctx); err != nil {
 		s.close()
 		return err
@@ -373,14 +356,24 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	if dir != "" {
 		s.startEndpointUpgrade(dir)
 	}
-	s.group.Add(4)
+	s.group.Add(3)
 	go s.scheduleProbes()
 	go s.scheduleGenerations()
 
 	s.group.Go(func() { runBackground(s.ctx, s.reminderWake, s.reminderTick) })
 	s.group.Go(s.runReviewReminders)
 	go s.scheduleProxySubscriptions()
-	go s.watchLease()
+	if s.guard != nil {
+		s.group.Go(func() {
+			select {
+			case <-s.ctx.Done():
+			case <-s.guard.ctx.Done():
+				s.connMu.Lock()
+				defer s.connMu.Unlock()
+				s.stopSessionLocked("identity_mismatch")
+			}
+		})
+	}
 	return nil
 }
 
@@ -404,6 +397,13 @@ func (s *store) initialize(ctx context.Context) error {
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{
+		`CREATE TABLE IF NOT EXISTS independent_legacy_activity (
+ kind VARCHAR(16) CHARACTER SET ascii NOT NULL, record_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ marked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY(kind,record_id)
+ ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS independent_node_cutover (
+			id TINYINT PRIMARY KEY, database_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS config_commit (id TINYINT PRIMARY KEY, stamp BINARY(16) NOT NULL) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS workbench_versions (
  id TINYINT NOT NULL PRIMARY KEY, config BIGINT NOT NULL DEFAULT 0,
@@ -506,7 +506,7 @@ func (s *store) initialize(ctx context.Context) error {
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		egressDDL,
 		endpointDiscoveryDDL,
-		endpointDDL, endpointMigrationDDL, endpointWorkerDDL, staleCatalogDDL,
+		endpointDDL, endpointMigrationDDL, staleCatalogDDL,
 		endpointCatalogDDL,
 		`INSERT IGNORE INTO endpoint_migration (id,phase) VALUES(1,'legacy')`,
 		`CREATE TABLE IF NOT EXISTS station_proxy_bindings (
@@ -1506,114 +1506,36 @@ func (s *store) withConnection(action func(context.Context, *sql.Conn) error) er
 	cancel()
 	var invalid validationError
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.As(err, &invalid) {
-		// Startup migrations run before cancel is installed. Preserve their
-		// original database error instead of probing the run lease prematurely.
+		// A failed statement need not mean the dedicated session died. Check
+		// only after an error, never retry the operation or its COMMIT.
 		if s.cancel != nil {
-			s.checkLeaseLocked()
+			probe, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			if s.conn.PingContext(probe) != nil {
+				s.stopSessionLocked("connection_lost")
+			}
 		}
 	}
 	return err
 }
 
-func (s *store) lost() <-chan struct{} { return s.leaseLost }
+func (s *store) lost() <-chan struct{} { return s.sessionLost }
 
-func (s *store) watchLease() {
-	defer s.group.Done()
-	var rejected <-chan struct{}
-	if s.guard != nil {
-		rejected = s.guard.ctx.Done()
-	}
-	ticker := time.NewTicker(leaseInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-rejected:
-			s.connMu.Lock()
-			if s.conn != nil {
-				s.loseLeaseLocked("identity_mismatch", nil, 0)
-			}
-			s.connMu.Unlock()
-			return
-		case <-ticker.C:
-		case <-s.leaseWake:
-		}
-		s.connMu.Lock()
-		s.checkLeaseLocked()
-		s.connMu.Unlock()
-	}
-}
-
-func (s *store) checkLeaseLocked() {
+func (s *store) stopSessionLocked(reason string) {
 	if s.conn == nil {
 		return
 	}
-	probe := s.leaseCheck
-	if probe == nil {
-		probe = func(ctx context.Context, conn *sql.Conn, lockName string) (sql.NullBool, error) {
-			var owned sql.NullBool
-			err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?) = CONNECTION_ID()", lockName).Scan(&owned)
-			return owned, err
-		}
-	}
-	lockName := instanceLockPrefix + s.instanceID
-	var lastErr error
-	for attempt := 1; attempt <= leaseProbeAttempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), leaseProbeTimeout)
-		owned, err := probe(ctx, s.conn, lockName)
-		cancel()
-		if err == nil {
-			if owned.Valid && owned.Bool {
-				if attempt > 1 {
-					slog.Info("instance.lease_probe_recovered", "event", "instance.lease_probe_recovered", "attempts", attempt)
-				}
-				return
-			}
-			s.loseLeaseLocked("lock_not_owned", nil, attempt)
-			return
-		}
-		lastErr = err
-		if attempt == leaseProbeAttempts {
-			break
-		}
-		timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
-		if s.ctx != nil {
-			select {
-			case <-s.ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
-				return
-			case <-timer.C:
-			}
-		} else {
-			<-timer.C
-		}
-	}
-	s.loseLeaseLocked("probe_failed", lastErr, leaseProbeAttempts)
-}
-
-func (s *store) loseLeaseLocked(reason string, err error, attempts int) {
-	attrs := []any{"event", "instance.lease_lost", "reason", reason, "attempts", attempts}
-	if err != nil {
-		attrs = append(attrs, logging.ErrorAttrs(err)...)
-	}
-	slog.Error("instance.lease_lost", attrs...)
+	slog.Error("database.session_lost", "event", "database.session_lost", "reason", reason)
 	if s.guard != nil {
 		// Fail closed even for a station session or read borrowed before loss.
 		s.guard.stop(errStoreUnavailable)
 	}
-	if s.discardLease != nil {
-		s.discardLease(s.conn)
-	} else {
-		discardConnection(s.conn)
-	}
+	discardConnection(s.conn)
 	s.conn = nil
 	if s.cancel != nil {
 		s.cancel()
 	}
-	close(s.leaseLost)
+	close(s.sessionLost)
 }
 
 func (s *store) close() {

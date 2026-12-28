@@ -12,6 +12,9 @@ import (
 	"time"
 )
 
+// Historical name for negative assertions and legacy rehearsals only.
+const instanceLockPrefix = "relaygauge:instance:"
+
 func TestSharedDatabaseStartupMySQL(t *testing.T) {
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{42}, 32)
@@ -37,8 +40,10 @@ func TestSharedDatabaseStartupMySQL(t *testing.T) {
 	t.Cleanup(func() { discardConnection(legacy) })
 	digest := sha256.Sum256([]byte(target.Database))
 	legacyLock := fmt.Sprintf("pelican-benchmark:%x", digest[:20])
+	// Enrollment closes its connection to release this same lock. Wait for
+	// MySQL to finish that disconnect before simulating the old owner.
 	var acquired int
-	if err := legacy.QueryRowContext(t.Context(), "SELECT GET_LOCK(?, 0)", legacyLock).Scan(&acquired); err != nil || acquired != 1 {
+	if err := legacy.QueryRowContext(t.Context(), "SELECT GET_LOCK(?, 2)", legacyLock).Scan(&acquired); err != nil || acquired != 1 {
 		t.Fatalf("旧版取得整库锁结果为 %d，错误为 %v", acquired, err)
 	}
 
@@ -77,6 +82,10 @@ func TestSharedDatabaseStartupMySQL(t *testing.T) {
 			continue
 		}
 		t.Cleanup(instance.close)
+		var held bool
+		if err := legacy.QueryRowContext(t.Context(), "SELECT IS_USED_LOCK(?) IS NOT NULL", instanceLockPrefix+instance.instanceID).Scan(&held); err != nil || held {
+			t.Errorf("节点仍持有实例运行锁: held=%v err=%v", held, err)
+		}
 		if _, err := instance.state(); err != nil {
 			t.Errorf("新版实例 %d 读取共享库失败，错误为 %v", i+1, err)
 		}

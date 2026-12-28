@@ -30,7 +30,7 @@ func setupJointRelay(t *testing.T) (*store, string, int64) {
 	}
 	s.endpointCheck = func(context.Context, string) error { return nil }
 	for _, action := range []string{"prepare", "activate"} {
-		if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WorkersReady: true}); err != nil {
+		if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -273,7 +273,7 @@ func TestSiteEgressSharedDefaultMySQL(t *testing.T) {
 	owner.endpointCheck = func(context.Context, string) error { return nil }
 	peer.endpointCheck = owner.endpointCheck
 	for _, action := range []string{"prepare", "activate"} {
-		if _, err := owner.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WorkersReady: true}); err != nil {
+		if _, err := owner.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true}); err != nil {
 			t.Fatal(err)
 		}
 	}

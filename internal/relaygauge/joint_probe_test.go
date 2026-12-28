@@ -29,7 +29,7 @@ func jointFixture(t *testing.T, extra ...string) (*store, *store, int64) {
 	if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "prepare"}); err != nil {
 		t.Fatal(err)
 	}
-	report, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "activate", OldStopped: true, OldFenced: true, WorkersReady: true})
+	report, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "activate", OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -137,7 +137,7 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
 	return b
 }
 
-// Keep the normal database identity and instance lock checks. Install the
+// Keep the normal database identity checks. Install the
 // request lifetime after constructing the handler so it starts no background jobs.
 func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, func()) {
 	t.Helper()
@@ -150,14 +150,6 @@ func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, f
 		t.Fatal(err)
 	}
 	s.node, s.nodeID, s.instanceID = node, node, rand.Text()[:24]
-	if err := s.acquireLock(t.Context(), instanceLockPrefix+s.instanceID, 0); err != nil {
-		s.conn.Close()
-		t.Fatal(err)
-	}
-	if err := s.conn.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&s.leaseConnectionID); err != nil {
-		discardConnection(s.conn)
-		t.Fatal(err)
-	}
 	s.rankingDB, s.rankingSummary = b.ranking, true
 	s.selectiveReads = b.policy.BulkCompress == "selective"
 	s.allowPoolFallback = !b.policy.MainCompress && b.policy.BulkCompress != "off"
@@ -169,9 +161,6 @@ func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, f
 	}
 	return h, func() {
 		s.cancel()
-		if err := releaseLock(context.Background(), s.conn, instanceLockPrefix+s.instanceID); err != nil {
-			t.Error(err)
-		}
 		s.conn.Close()
 	}
 }

@@ -128,7 +128,7 @@ func TestStationEndpointManagementMySQL(t *testing.T) {
 	if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "prepare"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "activate", OldStopped: true, OldFenced: true, WorkersReady: true}); err != nil {
+	if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "activate", OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true}); err != nil {
 		t.Fatal(err)
 	}
 	call := endpointAdmin(t, s, c.StationID)

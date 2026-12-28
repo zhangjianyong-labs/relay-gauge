@@ -289,7 +289,7 @@ func TestCodexChannelAndRequestAPIsUseIndependentConnectionMySQL(t *testing.T) {
 	}
 }
 
-func TestCodexChannelReadDeadlinePreservesWorkLeaseMySQL(t *testing.T) {
+func TestCodexChannelReadDeadlinePreservesWorkSessionMySQL(t *testing.T) {
 	s, _ := openRelayTestStore(t)
 	var workConnectionID int64
 	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
@@ -325,19 +325,18 @@ func TestCodexChannelReadDeadlinePreservesWorkLeaseMySQL(t *testing.T) {
 	}
 	select {
 	case <-s.lost():
-		t.Fatal("the work connection lost its lease after a read timeout")
+		t.Fatal("the work connection was lost after a read timeout")
 	default:
 	}
 
-	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return releaseLock(ctx, conn, instanceLockPrefix+s.instanceID)
-	}); err != nil {
+	if _, err := s.db.Exec("UPDATE relaygauge_database_identity SET key_check='invalid'"); err != nil {
 		t.Fatal(err)
 	}
 	err = s.withCodexChannelRead(t.Context(), func(context.Context, *sql.Tx) error {
-		return errors.New("read entered the transaction without an instance lease")
+		t.Fatal("read entered the transaction on a mismatched database")
+		return nil
 	})
-	if !errors.Is(err, errStoreUnavailable) {
-		t.Fatalf("channel read after lease loss = %v", err)
+	if err == nil {
+		t.Fatal("channel accepted mismatched identity")
 	}
 }

@@ -317,7 +317,7 @@ func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testin
 		t.Fatal("fingerprint runner did not start")
 	}
 	owner.connMu.Lock()
-	owner.loseLeaseLocked("lock_not_owned", nil, 1)
+	owner.stopSessionLocked("connection_lost")
 	owner.connMu.Unlock()
 	owner.close()
 	// A peer cannot claim the run. A restart of the accepting node drains

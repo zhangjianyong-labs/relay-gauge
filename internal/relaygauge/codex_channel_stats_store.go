@@ -148,16 +148,8 @@ func (s *store) withCodexChannelRead(parent context.Context, action func(context
 }
 
 func (s *store) channelSnapshot(ctx context.Context, conn *sql.Conn, action func(context.Context, *sql.Tx) error) error {
-	if err := s.target.checkConnection(ctx, conn); err != nil {
+	if err := s.checkWorkbenchSession(ctx, conn, nil); err != nil {
 		return err
-	}
-	var owner sql.NullInt64
-	if err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?)", instanceLockPrefix+s.instanceID).Scan(&owner); err != nil {
-		return err
-	}
-	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
-		signalBackground(s.leaseWake)
-		return errStoreUnavailable
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {

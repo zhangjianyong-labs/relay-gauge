@@ -74,7 +74,7 @@ func testPelicanHistoryUpgrade(t *testing.T, zone string) {
 			t.Fatal(err)
 		}
 	}
-	entry, err := startTestStore(t, db, identity, key)
+	entry, err := startTestUpgrade(t, db, identity, key)
 	if err != nil {
 		t.Fatal(err)
 	}

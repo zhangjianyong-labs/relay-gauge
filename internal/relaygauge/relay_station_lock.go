@@ -55,7 +55,9 @@ func (l *localStationLock) stationContext(parent context.Context) (context.Conte
 type relayStationLockContextKey struct{}
 
 func (lock *storeNamedLock) stationContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return lock.context(context.WithValue(ctx, relayStationLockContextKey{}, lock))
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, relayStationLockContextKey{}, lock))
+	stop := context.AfterFunc(lock.owner.ctx, cancel)
+	return ctx, func() { stop(); cancel() }
 }
 
 func (s *store) relayStationTransaction(ctx context.Context, action func(context.Context, *sql.Tx) error) error {
@@ -73,7 +75,7 @@ func (s *store) relayStationTransaction(ctx context.Context, action func(context
 	if err := lock.checkSession(ctx); err != nil {
 		return err
 	}
-	// MySQL rolls this transaction back if the session holding the station lock dies.
+	// MySQL rolls this transaction back if the session holding the migration lock dies.
 	return s.notifyingTransaction(ctx, lock.conn, action)
 }
 

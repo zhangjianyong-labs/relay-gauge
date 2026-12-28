@@ -73,6 +73,9 @@ func TestRunResultRequiresOwnerAndRunningStatusMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRun("error", sql.NullString{String: stoppedMessage, Valid: true})
+	if err := other.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	retry, err := other.startRuns([]int64{station.(stationView).ID})
 	if err != nil || len(retry) != 1 || retry[0] <= runID {
 		t.Fatalf("retry run %d returned %v, %v", runID, retry, err)

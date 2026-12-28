@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -245,7 +244,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ranking.Close()
-	reader := &store{db: pool, rankingDB: ranking, ctx: s.ctx, target: s.target, cipher: s.cipher, nodeID: s.nodeID, instanceID: s.instanceID, leaseConnectionID: s.leaseConnectionID}
+	reader := &store{db: pool, rankingDB: ranking, ctx: s.ctx, target: s.target, cipher: s.cipher, nodeID: s.nodeID, instanceID: s.instanceID}
 	reader.config.current.Store(s.config.current.Load())
 	measured := newHandler(nil, false)
 	measured.workspace = reader
@@ -388,7 +387,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 
 	// Block the pool, not the work session. Canceling HTTP must unblock the
-	// reader without losing the lease or stopping future reads.
+	// reader without losing the work session or stopping future reads.
 	maxOpen := db.Stats().MaxOpenConnections
 	db.SetMaxIdleConns(0)
 	db.SetMaxOpenConns(1)
@@ -492,19 +491,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 		get(path, 503, nil)
 		exec(`UPDATE relaygauge_database_identity SET key_check=?`, original)
 	}
-	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return releaseLock(ctx, conn, instanceLockPrefix+s.instanceID)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	get("/api/workbench/filter", 503, nil)
-	get(summaryPath, 503, nil)
-	get("/api/workbench/changes", 503, nil)
-	select {
-	case <-s.lost():
-	case <-time.After(time.Second):
-		t.Fatal("lost work lease must stop the instance")
-	}
+	get("/api/workbench/filter", 200, nil)
+	get(summaryPath, 200, nil)
+	get("/api/workbench/changes", 200, nil)
 }
 
 func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {

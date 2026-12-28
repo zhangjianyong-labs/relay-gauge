@@ -80,7 +80,7 @@ func TestSiteEgressEndpointEndToEndMySQL(t *testing.T) {
 
 	migrate := migrationClient(t, s)
 	migrate(`{"action":"prepare"}`, 200)
-	report := migrate(`{"action":"activate","old_stopped":true,"old_fenced":true,"workers_ready":true}`, 200)
+	report := migrate(confirmedMigration("activate"), 200)
 	if len(report.Stations) != 1 || report.Stations[0].DefaultID == 0 {
 		t.Fatal("missing migrated default")
 	}
