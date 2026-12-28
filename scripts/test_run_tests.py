@@ -1387,7 +1387,8 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
-                     "runner_preflight.py", "runner_evidence.py", "runner_docs.py", "mysql_repeat.py", "test_mysql_repeat.py",
+                     "runner_frontend.py", "runner_preflight.py", "runner_evidence.py", "runner_docs.py",
+                     "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         synthetic_storage(scripts)
@@ -1805,6 +1806,91 @@ echo fixture > "$TMPDIR/artifact"
                         run_tests.cli_smoke([])
             self.assertFalse(Path(marker.read_text().strip()).exists())
             marker.unlink()
+
+    def test_login_style_and_copy_are_checked_without_node_mysql_or_browser(self):
+        web = self.repo / "web"
+        web.mkdir()
+        (web / "login.test.cjs").write_text('require("./login.js")')
+        self.base = self.commit()
+        css = web / "login.css"
+        html = web / "login.html"
+        css.write_text('body { color: green; content: "}"; } /* { */')
+        html.write_text('<html><body><h1>登录</h1></body></html>')
+        plan = self.preview()
+        self.assertFalse(any(plan[name] for name in ("go", "node", "needs_mysql", "accept", "full")))
+        self.assertEqual(plan["frontend_static"], ["web/login.css", "web/login.html"])
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["frontend_static"], plan["frontend_static"])
+        self.verify(report, commit)
+        self.verify(dict(report, frontend_static=["web/login.html"]), commit, code=1)
+        self.verify(dict(report, node="pass"), commit, code=1)
+        for path, broken in ((css, "body { color: green;"), (html, "<main><p>登录</section>")):
+            with self.subTest(path=path):
+                path.write_text(broken)
+                result, report = self.reported("affected", "--base", self.base)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(report["stages"][-1]["status"], "fail")
+                self.git("restore", str(path))
+
+    def test_renamed_style_rejects_dangling_page_reference(self):
+        web = self.repo / "web"
+        web.mkdir()
+        html = web / "login.html"
+        html.write_text('<link rel="stylesheet" href="/login.css">')
+        css = web / "login.css"
+        css.write_text("body {color: green}")
+        self.base = self.commit()
+        css.rename(web / "entry.css")
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("页面静态检查失败：web/login.css", result.stdout)
+        html.write_text('<link rel="stylesheet" href="/entry.css">')
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["frontend_static"], ["web/entry.css", "web/login.css", "web/login.html"])
+        self.verify(report, commit)
+
+    def test_scripts_select_only_relevant_node_cases(self):
+        self.go_fixture([dict(Action="run", Test="TestEndpoint"), dict(Action="pass", Test="TestEndpoint"),
+                         dict(Action="pass")])
+        package = self.repo / "internal/openai"
+        package.mkdir()
+        (package / "endpoint_test.go").write_text("func TestEndpoint(t *testing.T) {}")
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("relaygauge/internal/relaygauge", "relaygauge/internal/openai"))
+        (self.repo / "browser-extension").mkdir()
+        (self.repo / "browser-extension/site.test.cjs").touch()
+        (self.repo / "web/endpoint_ui.test.cjs").write_text('require("./endpoint.js")')
+        self.base = self.commit()
+        expected = ["browser-extension/site.test.cjs", "web/endpoint_ui.test.cjs"]
+        for script in ("web/endpoint.js", "browser-extension/site.js", "internal/openai/endpoint.go"):
+            (self.repo / script).touch()
+        plan = self.preview()
+        self.assertEqual(plan["node_files"], expected)
+        self.assertEqual(plan["go_packages"], ["./internal/openai"])
+        self.assertFalse(plan["accept"] or plan["needs_mysql"])
+        commit = self.commit()
+        command = ("affected", "--base", self.base, "--formal")
+        result, report = self.reported(*command)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["node_files"], expected)
+        self.assertIn("relaygauge/internal/openai/TestEndpoint", report["tests"])
+        self.assertEqual(plan, {key: value for key, value in report["selection"].items() if key != "paths"})
+        self.verify(report, commit)
+        self.verify(dict(report, node_results=report["node_results"][:1]), commit, code=1)
+        self.verify(dict(report, tests={}), commit, code=1)
+        node = self.tools / "node"
+        original = node.read_text()
+        for file in expected:
+            with self.subTest(file=file):
+                node.write_text(original + f'\ntest "$3" != "{file}" || exit 1\n')
+                result, report = self.reported(*command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(report["node_results"][-1]["file"], file)
+                self.assertEqual(report["node"], "fail")
 
     def test_node_each_file_needs_a_real_test(self):
         self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"), dict(Action="pass")])
@@ -2724,19 +2810,34 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertNotIn("deploy_local", self.select("docs/deployment.md"))
 
     def test_web_changes_run_node_tests(self):
-        selected = self.select("web/codex_routes_ui.js")
-        self.assertTrue(selected["node"])
-        self.assertFalse(selected["node_all"])
-        self.assertEqual(selected["node_files"], {"web/codex_routes_ui.test.cjs"})
-        self.assertTrue(selected["accept"])
-        self.assertTrue(selected["needs_mysql"])
-        self.assertEqual(selected["go_regex"], ["^TestLocalWorkspaceMySQL$"])
+        for path, tests in (
+                ("web/login.js", {"web/login.test.cjs"}),
+                ("web/official-prices.js", {"web/official_prices_ui.test.cjs"}),
+                ("web/codex_routes_ui.js", {"web/codex_routes_ui.test.cjs"}),
+                ("browser-extension/site.js", {"browser-extension/sub2api.test.cjs"}),
+                ("browser-extension/newapi.js", {"browser-extension/newapi.test.cjs"}),
+                ("web/generation_ui.test.cjs", {"web/generation_ui.test.cjs"})):
+            with self.subTest(path=path):
+                selected = self.select(path)
+                self.assertEqual(selected["node_files"], tests)
+                self.assertTrue(selected["node"])
+                self.assertFalse(any(selected[key] for key in ("node_all", "go", "accept", "needs_mysql")))
 
-    def test_web_changes_without_same_stem_node_test_run_all_node_tests(self):
-        selected = self.select("web/index.html")
-        self.assertTrue(selected["node"])
-        self.assertTrue(selected["node_all"])
-        self.assertEqual(selected["node_files"], set())
+    def test_unknown_extension_script_exposes_gap_and_limits_fallback_to_extension(self):
+        selected = self.select("browser-extension/unknown.js")
+        self.assertFalse(selected["node_all"] or selected["accept"])
+        self.assertTrue(any("unknown.js" in gap for gap in selected["gaps"]))
+        self.assertEqual(selected["node_files"], {str(path) for path in Path("browser-extension").glob("*.test.cjs")})
+
+    def test_web_assets_keep_contributors_without_unrelated_suites(self):
+        selected = self.select("web/index.html", "web/login.css", "browser-extension/newapi.js",
+                               "internal/relaygauge/official_price_store.go")
+        self.assertEqual(selected["frontend_static"], {"web/index.html", "web/login.css"})
+        self.assertEqual(selected["node_files"], {"web/generation_ui.test.cjs", "web/proxy_management_ui.test.cjs",
+                                                 "web/browser_relay_ui.test.cjs", "browser-extension/newapi.test.cjs"})
+        self.assertIn("internal/relaygauge/official_price_store_test.go", selected["go_test_files"])
+        self.assertFalse(selected["node_all"])
+        self.assertFalse(selected["accept"])
 
     def test_go_change_with_same_stem_test_runs_only_companion_test_names(self):
         selected = self.select("internal/relaygauge/official_price_parser.go")
@@ -2883,14 +2984,30 @@ class AffectedSelectionTests(unittest.TestCase):
         ])
 
     def test_browser_coverage_and_full_package_are_not_lost(self):
-        for path in ("web/index.html", "browser-extension/worker.js", "scripts/accept-route.py",
-                     "scripts/seed-codex-overview-fixture.py", "internal/relaygauge/site_egress.go",
-                     "scripts/run_tests.py", "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py",
-                     "scripts/check_mysql_faults.py", "cmd/relaygauge/main.go"):
+        for path, scenario in (
+                ("browser-extension/worker.js", "workspace"),
+                ("scripts/seed-codex-overview-fixture.py", "workspace"),
+                ("scripts/accept-route.py", "route"),
+                ("internal/relaygauge/site_egress.go", "route"),
+                ("web/review-reminders.js", "review"),
+                ("web/desktop-notifications.js", "desktop"),
+                ("scripts/accept-desktop-fixture.py", "desktop"),
+                ("web/model-fingerprint.js", "fingerprint"),
+                ("internal/relaygauge/codex_routes_override.go", "quality-override"),
+                ("scripts/accept-service-nodes.py", "service-nodes")):
             with self.subTest(path=path):
-                self.assertTrue(self.select(path)["accept"])
+                selected = self.select(path)
+                self.assertTrue(selected["accept"])
+                self.assertEqual(selected["browser_scenarios"], [scenario])
+                self.assertFalse(selected["python_tests"])
+                self.assertTrue(any(path in reason and scenario in reason for reason in selected["reasons"]))
                 self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
-        for path in ("docs/example.md", "internal/relaygauge/group_rankings.go"):
+        selected = self.select("web/probe-budget.js", "browser-extension/worker.js", "scripts/accept-route.py")
+        self.assertEqual(selected["browser_scenarios"], ["route", "workspace"])
+        self.assertEqual(selected["node_files"], {"browser-extension/worker.test.cjs", "browser-extension/desktop.test.cjs"})
+        self.assertEqual(self.select("requirements.txt")["browser_scenarios"], sorted(test_manifest.BROWSER_SCENARIOS))
+        for path in ("web/index.html", "web/login.css", "docs/example.md", "internal/relaygauge/group_rankings.go",
+                     "internal/relaygauge/official_price_http.go", "internal/relaygauge/http.go"):
             self.assertFalse(self.select(path)["accept"])
 
     def test_inherited_database_and_external_settings_are_not_used(self):

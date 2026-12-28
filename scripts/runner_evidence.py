@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import check_db_traffic
 import db_traffic
 import runner_docs
+import runner_frontend
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
 from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
@@ -166,6 +167,8 @@ def stages(mode, selection, preflight_only=False):
         if selection.get("tooling"):
             names.append("script_checks")
         names.extend(selection["python_tests"])
+        if selection.get("frontend_static"):
+            names.append("frontend_static")
     plan = runner_preflight.scope(mode, selection)
     if plan["node"]:
         names.append("node_tests")
@@ -220,7 +223,8 @@ def verify_stages(report, selection, source):
     require(scripts == report["checked_scripts"], "缺少改动脚本检查")
     deploy = (selection or {}).get("deploy_local")
     require(report.get("deploy_local") == deploy and (not deploy or deploy in source), "模拟部署执行凭证不符")
-    require(deploy or scripts or suites or "go_tests" in names or "node_tests" in names or "db_traffic" in names, "没有实际选测")
+    require(deploy or scripts or suites or {"go_tests", "node_tests", "db_traffic", "frontend_static"}.intersection(names),
+            "没有实际选测")
 
 
 def verify_preflight(report, selection, source):
@@ -445,6 +449,11 @@ def verify_execution(report, selection, source):
         verify_traffic(report)
     else:
         require(report["baseline"] is None, "流量基线不适用")
+    if selection and selection.get("frontend_static"):
+        require(report.get("frontend_static") == runner_frontend.check_static(selection["frontend_static"], source),
+                "页面静态检查凭证不符")
+    else:
+        require("frontend_static" not in report, "未选择页面静态检查却声称已执行")
     if scope["node"]:
         files = (sorted(path for path in source.files if re.fullmatch(r"(?:web|browser-extension)/[^/]*\.test\.cjs", path))
                  if not selection or selection["node_all"] else selection["node_files"])
@@ -454,6 +463,9 @@ def verify_execution(report, selection, source):
         totals = {key: sum(item["counts"][key] for item in results) for key in results[0]["counts"]}
         require(report["node_counts"] == totals and all(type(value) is int for value in report["node_counts"].values()),
                 "Node 逐文件结果与汇总不一致")
+    elif mode == "affected" and "frontend_static" in selection:
+        require(not {"node", "node_files", "node_results", "node_counts"}.intersection(report),
+                "未选择 Node 测试却声称已执行")
     if scope["go"] and mode != "db-traffic":
         verify_go(report, expected_go(mode, selection, source), report)
     if scope["needs_mysql"]:

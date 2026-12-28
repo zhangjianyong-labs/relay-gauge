@@ -25,6 +25,7 @@ import mysql_repeat
 import runner_coordination
 import runner_docs
 import runner_evidence as evidence
+import runner_frontend
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
@@ -105,25 +106,16 @@ def go_companion_test_names(path, snapshot=None):
     return (str(test_file), names) if names else None
 
 
-def node_companion_test(path, snapshot=None):
-    """Return the same-stem Node test file when the source has an unambiguous companion."""
-    source = Path(path)
-    if source.name.endswith(".test.cjs"):
-        candidate = source
-    else:
-        candidate = source.with_name(source.stem + ".test.cjs")
-    exists = candidate.is_file() if snapshot is None else str(candidate) in snapshot
-    return str(candidate) if exists else None
-
-
 def affected_selection(paths, source=None):
     whole_package = False
     python_tests = set()
+    node_suites = {}
+    browser_scenarios = set()
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
         "go_packages": set(), "go_regex": [], "go_test_files": set(),
         "node_files": set(), "node_all": False, "reasons": [], "full": False,
-        "tooling": False, "accept": False,
+        "tooling": False, "accept": False, "frontend_static": set(),
     }
 
     def reason(message):
@@ -132,6 +124,10 @@ def affected_selection(paths, source=None):
 
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
+        scenarios = runner_frontend.browser_scenarios(path)
+        if scenarios:
+            browser_scenarios.update(scenarios)
+            reason(f"{path} → 浏览器场景 " + "、".join(sorted(scenarios)))
         suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
         if path in FULL_RUNNER_PATHS or path == ".github/workflows/ci.yml":
             reason(f"{path} 编排或 CI 改动 → 全部 Python 专项")
@@ -140,26 +136,11 @@ def affected_selection(paths, source=None):
             for suite in sorted(suites):
                 reason(f"{path} → Python 专项 {suite}")
             python_tests.update(suites)
-        elif path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
+        elif not scenarios and path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
             reason(f"{path} 未归类 → 全部 Python 专项")
             python_tests.update(PYTHON_SUITES)
-        if path == "requirements.txt":
-            selection["accept"] = True
-            reason("requirements.txt → 浏览器验收依赖")
-        if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
-                            "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
-                path.startswith("internal/relaygauge/") and re.search(
-                    r"(http|browser|site_egress|station_egress|overview|route_fixture|local_workspace|app_startup|workspace_auth|codex_routes)", path)):
-            selection["accept"] = True
         if path.startswith(("web/", "browser-extension/")):
-            selection["node"] = True
-            target = node_companion_test(path, source)
-            if target:
-                selection["node_files"].add(target)
-                reason(f"{path} → 同名 Node 测试 {target}")
-            else:
-                selection["node_all"] = True
-                reason(f"{path} 无唯一同名 Node 测试 → 全部前端和扩展 Node 测试")
+            runner_frontend.select_asset(path, source, node_suites, selection, reason, scenarios)
             continue
         if path in {"go.mod", "go.sum"} or path.startswith(("cmd/", "internal/")) and path.endswith(".go"):
             selection["go"] = True
@@ -194,7 +175,6 @@ def affected_selection(paths, source=None):
             domain = classify_go_path(path)
             if domain and domain["name"] == "relaygauge_core":
                 whole_package = True
-                selection["accept"] = True
                 selection["needs_mysql"] = True
                 selection["go_regex"] = []
                 reason(f"{path} 属于 relaygauge_core 公共入口 → relaygauge 全包测试")
@@ -237,10 +217,10 @@ def affected_selection(paths, source=None):
         selection["node_all"] = True
         selection["node_files"].clear()
         selection["go_test_files"].clear()
-        selection["accept"] = True
         reason("完整回归范围 → 全部 Go 与 Node 测试")
+    selection["browser_scenarios"] = sorted(browser_scenarios)
+    selection["accept"] = bool(browser_scenarios)
     if selection["accept"]:
-        reason("涉及工作台或验收流程 → 本地浏览器、扩展及路线验收")
         selection["needs_mysql"] = True
         selection["go"] = True
         selection["go_packages"].add("./internal/relaygauge")
@@ -963,7 +943,7 @@ def parse_args(argv=None):
 
 def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
-    scheduled = any(selection.get(key) for key in ("go", "node", "tooling", "python_tests", "deploy_local"))
+    scheduled = any(selection.get(key) for key in ("go", "node", "tooling", "python_tests", "deploy_local", "frontend_static"))
     if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
         selection["documentation_only"] = True
         selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
@@ -1183,6 +1163,9 @@ def execute(args, selection, env, report):
         experiment.run(args, env, report, invoke, frozen, traffic_database())
         return
     plan = runner_preflight.scope(args.mode, selection)
+    if selection and selection.get("frontend_static"):
+        with measured_stage(report, "frontend_static"):
+            report["frontend_static"] = runner_frontend.check_static(selection["frontend_static"])
     if plan["node"]:
         with measured_stage(report, "node_tests"):
             if args.mode == "affected" and selection and not selection.get("node_all"):
@@ -1200,7 +1183,8 @@ def execute(args, selection, env, report):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
     if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"]
-                                        or selection["python_tests"] or selection.get("deploy_local")):
+                                        or selection["python_tests"] or selection.get("deploy_local")
+                                        or selection.get("frontend_static")):
         print("affected 未发现需要执行的代码测试。")
 
 

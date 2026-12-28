@@ -104,6 +104,9 @@ OPTIONAL_TESTS = {
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
 
+BROWSER_SCENARIOS = ("workspace", "review", "desktop", "route", "fingerprint", "quality-override", "service-nodes")
+
+
 HEAVY_MODES = frozenset({"full", "disk", "race", "accept", "db-traffic"})
 
 
