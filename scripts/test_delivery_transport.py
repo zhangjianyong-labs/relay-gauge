@@ -13,7 +13,7 @@ from gh_fixture import GitHubFixture
 from test_delivery_check import ROOT, REPO, MERGE, HEAD, EXACT, JOBS, NAMES, SINCE_MERGE, runs
 
 
-class TransportTests(GitHubFixture):
+class DeliveryFixture(GitHubFixture):
     def setUp(self):
         super().setUp()
         self.pr = dict(number=325, base=dict(repo=dict(full_name=REPO), ref='reg'),
@@ -29,6 +29,52 @@ class TransportTests(GitHubFixture):
                      ROOT + '/branches/reg': {'name': 'reg', 'commit': {'sha': MERGE}},
                      EXACT: runs(self.run_info), JOBS: [dict(total_count=4, jobs=self.jobs)]}
 
+    def prepare_batch(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_batch'):
+            shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
+        scanner = scripts / 'check-sensitive.sh'
+        scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
+        scanner.chmod(0o700)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.plan = Path(folder.name) / 'plan.json'
+        self.script = scripts / 'delivery_batch.py'
+        target = ROOT + '/issues/320'
+        self.data.update({
+            'user': dict(login='reviewer'), SINCE_MERGE: runs(self.run_info),
+            ROOT + '/pulls/325/commits?per_page=100': [[dict(sha=HEAD)]],
+            target: dict(number=320, comments=0, repository_url=f'https://api.github.com/repos/{REPO}',
+                         state='open', state_reason=None, sub_issues_summary=dict(total=0), body='- [ ] 验收',
+                         body_html='<li><input type="checkbox">验收</li>', assignees=[dict(login='reviewer')],
+                         issue_dependencies_summary=dict(total_blocked_by=0)),
+            target + '/sub_issues?per_page=100': [[]], target + '/dependencies/blocked_by?per_page=100': [[]],
+            target + '/comments?per_page=100': [[]]})
+
+    def init(self, *, timeout=10):
+        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json',
+                       timeout=timeout)
+        stats = self.check_stats('init')['stats']
+        plan = json.loads(self.plan.read_text())
+        for ticket in plan['tickets'].values():
+            ticket.update(summary='实现工单清单核对', verification='隔离回归测试通过', verified=[1])
+        self.plan.write_text(json.dumps(plan))
+        return stats
+
+    def check_stats(self, *phases):
+        report = json.loads(self.stdout)
+        stats = report['stats']
+        self.assertEqual(set(stats['phases']), set(phases))
+        self.assertEqual(stats['actual'], len(self.requests()))
+        self.assertEqual(stats['actual'], sum(row['actual'] for row in stats['phases'].values()))
+        self.assertNotIn('reviewer', self.stdout)
+        self.assertNotIn('实现工单', self.stdout)
+        return report
+
+
+class TransportTests(DeliveryFixture):
     def ci(self, expected, *extra):
         script = Path(__file__).with_name('delivery_check.py')
         self.run_check(expected, self.prepare_gh(self.data), script, '--ci-only', '--pr', '325',
@@ -147,60 +193,23 @@ except NetworkError:
             self.assertEqual(self.requests()[-1], 'GET ' + JOBS)
             self.assertEqual(stats['retries'], 2 if failure == 'network' else 0)
 
-    def batch_plan(self):
-        scripts = self.root / 'scripts'
-        scripts.mkdir()
-        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
-        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_batch'):
-            shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
-        scanner = scripts / 'check-sensitive.sh'
-        scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
-        scanner.chmod(0o700)
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.plan = Path(folder.name) / 'plan.json'
-        self.script = scripts / 'delivery_batch.py'
-        target = ROOT + '/issues/320'
-        self.data.update({
-            'user': dict(login='reviewer'), SINCE_MERGE: runs(self.run_info),
-            ROOT + '/pulls/325/commits?per_page=100': [[dict(sha=HEAD)]],
-            target: dict(number=320, comments=0, repository_url=f'https://api.github.com/repos/{REPO}',
-                         state='open', state_reason=None, sub_issues_summary=dict(total=0), body='- [ ] 验收',
-                         body_html='<li><input type="checkbox">验收</li>', assignees=[dict(login='reviewer')],
-                         issue_dependencies_summary=dict(total_blocked_by=0)),
-            target + '/sub_issues?per_page=100': [[]], target + '/dependencies/blocked_by?per_page=100': [[]],
-            target + '/comments?per_page=100': [[]]})
-        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json')
-        self.check_stats('init')
-        plan = json.loads(self.plan.read_text())
-        plan['tickets']['320'].update(summary='实现工单清单核对', verification='隔离回归测试通过', verified=[1])
-        self.plan.write_text(json.dumps(plan))
-
-    def check_stats(self, *phases):
-        report = json.loads(self.stdout)
-        stats = report['stats']
-        self.assertEqual(set(stats['phases']), set(phases))
-        self.assertEqual(stats['actual'], len(self.requests()))
-        self.assertEqual(stats['actual'], sum(row['actual'] for row in stats['phases'].values()))
-        self.assertNotIn('reviewer', self.stdout)
-        self.assertNotIn('实现工单', self.stdout)
-        return report
-
     def test_batch_init_and_preview_json_hide_private_outputs(self):
-        self.batch_plan()
+        self.prepare_batch()
+        self.init()
         self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, '--json')
         self.assertEqual(self.check_stats('preview')['result'], 'passed')
-        self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+        self.assertTrue(all(line.startswith('GET ') or line == 'POST graphql' for line in self.requests()))
 
     def apply(self, expected, writes):
-        self.batch_plan()
+        self.prepare_batch()
+        self.init()
         self.run_check(0, self.prepare_gh(self.data), self.script, self.plan)
         approval = self.stdout.strip().split('计划摘要：')[-1]
         self.assertRegex(approval, r'^[0-9a-f]{64}$')
         self.data['writes'] = writes
         self.run_check(expected, self.prepare_gh(self.data), self.script, self.plan, '--apply', approval, '--json')
         self.assertNotIn(approval, self.stdout)
-        return [line for line in self.requests() if not line.startswith('GET ')]
+        return [line for line in self.requests() if not line.startswith('GET ') and line != 'POST graphql']
 
     def test_lost_write_responses_require_matching_readbacks_before_continuing(self):
         writes = self.apply(0, dict(comment='lost', checklist='lost', close='lost'))
@@ -210,7 +219,7 @@ except NetworkError:
         self.assertEqual(report['recovered'], 3)
         log = self.requests()
         for write in writes:
-            self.assertEqual(log[log.index(write) + 1], 'GET ' + ROOT + '/issues/320')
+            self.assertEqual(log[log.index(write) + 1], 'POST graphql')
         script = self.script.with_name('delivery_check.py')
         self.run_check(0, {'HOME': str(self.root), 'PATH': str(self.root)}, script,
                        '320', '325', '--phase', 'after', '--json')

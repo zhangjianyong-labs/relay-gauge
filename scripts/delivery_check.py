@@ -304,7 +304,7 @@ def exact_run(runs_url, merge, api=read_api):
     return runs[0] if runs else None
 
 
-def check_ci(repository, branch, merge, merged_at, result):
+def check_ci(repository, branch, merge, merged_at, result, *, strict=False, include_candidates=True):
     print(f"已合并：{merge}")
     tip = branch_tip(branch)
     runs_url = workflow(branch)
@@ -321,13 +321,15 @@ def check_ci(repository, branch, merge, merged_at, result):
             result.pending.append(NEXT_STEPS["merged_pending"])
             return
     if run is not None:
-        for name, job in required_jobs(run, path).items():
+        for name, job in required_jobs(run, path, strict=strict).items():
             require_success(name, job, result)
     if not isinstance(merged_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", merged_at):
         raise VerificationError("缺少有效合并时间")
-    relations = {tip: tip == merge or contains_merge(merge, tip)}
+    relations = {tip: tip == merge or contains_merge(merge, tip, strict=strict)}
     if not relations[tip]:
         result.blockers.append("无法证明目标分支包含合并提交")
+    if not include_candidates:
+        return run
     candidates = pages(f"{runs_url}&created={quote('>=' + merged_at)}&per_page=100", "workflow_runs")
     seen = set()
     for candidate in candidates:
@@ -355,6 +357,7 @@ def check_ci(repository, branch, merge, merged_at, result):
         require_success("合并提交 CI", run, result)
     if tip != merge and not any(candidate["head_sha"] == tip for candidate in candidates):
         print(f"分支最新提交 CI：未运行 {tip}")
+    return run
 
 
 @dataclass(frozen=True)
@@ -771,10 +774,12 @@ def review_comments(issue, comments):
     return record, correction
 
 
-def check_record(issue, commits, result):
+def check_record(issue, commits, result, *, comments=None):
     repository, number = issue.repository, issue.number
     endpoint = f"{ROOT}/issues/{number}/comments?per_page=100"
-    record, correction = review_comments(issue, list_rows(endpoint, f"#{number} 评论"))
+    if comments is None:
+        comments = list_rows(endpoint, f"#{number} 评论")
+    record, correction = review_comments(issue, comments)
     if not record:
         result.pending.append(f"#{number} 缺少可信交付记录")
         return
