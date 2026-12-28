@@ -1030,6 +1030,9 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 		return nil
 	})
 	if err == nil {
+		if !input.BrowserMultiplierMissing {
+			s.recordSyncQuote(input.ConnectionID, input.Revision)
+		}
 		s.probes.invalidate(false)
 		s.wakeScheduler()
 	}

@@ -78,6 +78,9 @@ func (s *store) readStations(ctx context.Context, tx *sql.Tx, c *nodeConfig) err
 			c.groups[g.ID] = nodeGroup{groupView: g, active: true, stationID: st.ID}
 		}
 	}
+	if err := c.readQuoteSites(ctx, tx); err != nil {
+		return err
+	}
 	c.connections = make(map[int64]relayConnection)
 	rows, err := tx.QueryContext(ctx, `SELECT `+relayConnectionFields+`,session_ciphertext IS NOT NULL FROM relay_connections WHERE station_id IS NOT NULL`)
 	if err != nil {
@@ -189,7 +192,7 @@ func (s *store) readNetwork(ctx context.Context, tx *sql.Tx, c *nodeConfig) erro
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var v proxySubscriptionView
+		v := proxySubscriptionView{members: make(map[string]bool)}
 		var sealed []byte
 		var last sql.NullTime
 		if err := rows.Scan(&v.ID, &v.Name, &sealed, &v.AutoRefreshHours, &v.Status, &last); err != nil {
@@ -234,6 +237,9 @@ func (s *store) readNetwork(ctx context.Context, tx *sql.Tx, c *nodeConfig) erro
 			v.Username, v.Password, v.VLESS = credentials.Username, credentials.Password, credentials.VLESS
 		}
 		c.nodes[v.ID] = &v
+		if sub.Valid {
+			c.subscriptions[sub.Int64].members[v.ID] = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err

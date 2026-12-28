@@ -1,7 +1,8 @@
-// The logged-in workspace drives both transports. Only the database grants work.
+// The logged-in workspace drives both transports. The local node grants work across tabs.
 (() => {
   const path = "/api/relay/quotes/";
   const failures = {
+    config_conflict: "配置或报价已更改，请先同步配置后重新核价",
     token: "请在连接设置中更新访问令牌",
     login_required: "请登录官网后重新核价",
     permission_required: "请授权扩展后重新核价",
@@ -40,7 +41,7 @@
     const problem = q.failure || (!q.personal && extension);
     const line = element("div", "station-quote");
     const last = q.checked_ms ? dateLabel(q.checked_ms) : "尚未核查";
-    const parts = ["报价 · " + last];
+    const parts = ["本节点核价 · " + last];
     if (running) parts.push("核查中…");
     else {
       if (q.deviation) parts.push("报价可能已变化");
@@ -89,7 +90,7 @@
           prior.cooldown_ms === q.cooldown_ms) q.missing = prior.missing;
     }
     statuses = new Map(rows.map(q => [q.station_id, q]));
-    const updated = rows.some(q => previous.has(q.station_id) && previous.get(q.station_id).checked_ms !== q.checked_ms);
+    const updated = rows.some(q => q.changed > 0 && previous.has(q.station_id) && previous.get(q.station_id).checked_ms !== q.checked_ms);
     renderStationList();
     if (updated) {
       invalidateGroupRankings();

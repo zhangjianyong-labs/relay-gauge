@@ -283,11 +283,6 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 			return relayConnectionChanged
 		}
 		if action == "verify" {
-			if nexo {
-				if _, err = tx.ExecContext(ctx, "UPDATE relay_quote_checks SET failure='', cooldown_ms=0,due_ms=0 WHERE connection_id=? AND failure='token'", c.ID); err != nil {
-					return err
-				}
-			}
 			_, err = tx.ExecContext(ctx, "UPDATE "+table+" SET verified_ms=?,issue=IF(issue IN ('个人资料 · 查看','用量 · 查看','API 密钥 · 查看'),'',issue) WHERE connection_id=?", time.Now().UnixMilli(), c.ID)
 			return err
 		}
@@ -324,11 +319,6 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM relay_node_sync_progress WHERE node_id=? AND connection_id=? AND NOT pending", s.db.nodeID, c.ID); err != nil {
 			return err
-		}
-		if nexo {
-			if _, err = tx.ExecContext(ctx, "UPDATE relay_quote_checks SET failure='', due_ms=0,cooldown_ms=0,task_id='',lease_ms=0 WHERE connection_id=?", c.ID); err != nil {
-				return err
-			}
 		}
 		if action == "save" {
 			c.Revision++
@@ -396,6 +386,10 @@ func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySy
 }
 
 func (s *store) pacePersonal(ctx context.Context, origin string) context.Context {
+	return s.pacePersonalChecked(ctx, origin, nil)
+}
+
+func (s *store) pacePersonalChecked(ctx context.Context, origin string, check func() error) context.Context {
 	return relayprotocol.WithRequestPacing(ctx, func(ctx context.Context, path string) error {
 		action := "read"
 		if path == "/v1/models" {
@@ -403,6 +397,9 @@ func (s *store) pacePersonal(ctx context.Context, origin string) context.Context
 		}
 		for {
 			until, err := s.browserQuota(ctx, origin, action, 0)
+			if err == nil && until == 0 && check != nil {
+				return check()
+			}
 			if err != nil || until == 0 {
 				return err
 			}

@@ -199,6 +199,7 @@ type store struct {
 	closed                   bool
 	group                    sync.WaitGroup
 	closeOnce                sync.Once
+	quotes                   quoteRuntime
 	quoteHintMu              sync.Mutex
 	quoteHints               map[int64]quoteHint
 	proxyRefreshMu           sync.Mutex

@@ -1889,12 +1889,34 @@ test("a slow quote page can become ready after ten seconds, and always closes", 
   assert.equal(app.extensionCalls.at(-1).action, "batch_close");
 });
 
+test("quote status refreshes rankings only on a new multiplier change", async () => {
+  const window = {};
+  const calls = [];
+  let row = { ...task, checked_ms: 0, changed: 0 };
+  vm.runInNewContext(readFileSync(join(__dirname, "relay-quotes.js"), "utf8"), {
+    window, hasLoaded: false, workspaceDataPage: "groups", renderStationList() {},
+    rankingGroups: [], renderHistory() {}, request: async () => [row],
+    invalidateGroupRankings() { calls.push("invalidate"); },
+    async loadState() { calls.push("state"); },
+    async loadGroupRankings() { calls.push("groups"); },
+  });
+  await window.relaygaugeRefreshQuoteStatus();
+  row = { ...row, checked_ms: 1 };
+  await window.relaygaugeRefreshQuoteStatus();
+  assert.deepEqual(calls, []);
+  row = { ...row, checked_ms: 2, changed: 1 };
+  await window.relaygaugeRefreshQuoteStatus();
+  await window.relaygaugeRefreshQuoteStatus();
+  assert.deepEqual(calls, ["invalidate", "state", "groups"]);
+});
+
 test("quote check explains the failing step and names unverified groups in the station row", async () => {
   for (const [failure, expected] of [
     ["site_permission_denied", /官网拒绝/],
     ["device_verification_required", /设备验证/],
     ["not_ready", /页面.*加载/],
     ["site_timeout", /超时/],
+    ["config_conflict", /同步配置/],
     ["missing_quote", /福利组.*保留/],
   ]) {
     const window = { relaygaugeQuoteCapability: async () => true, relaygaugeReadQuotes: async () => listing() };

@@ -44,6 +44,7 @@ type nodeConfig struct {
 	groups                 map[int64]nodeGroup
 	endpoints              map[int64][]stationEndpoint
 	connections            map[int64]relayConnection
+	quoteSites             map[int64]quoteSite
 	phase                  string
 	egress                 map[int64]siteEgress
 	nodes                  map[string]*proxysub.Node
@@ -196,6 +197,7 @@ func (s *store) syncConfig(parent context.Context) error {
 	s.wakePrices()
 	if previous != nil {
 		s.retireEndpoints(previous, next)
+		signalBackground(s.proxyWake)
 		signalBackground(s.autoWake)
 		signalBackground(s.feishuWake)
 		signalBackground(s.reminderWake)

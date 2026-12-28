@@ -121,6 +121,7 @@ func (c *nodeConfig) mergeStations(m *configMerge, b, a *nodeConfig) {
 	mergeEntries(m, &c.catalogs, b.catalogs, a.catalogs)
 	mergeEntries(m, &c.endpoints, b.endpoints, a.endpoints)
 	mergeEntries(m, &c.connections, b.connections, a.connections)
+	mergeEntries(m, &c.quoteSites, b.quoteSites, a.quoteSites)
 	// Group preferences are independent of the credential/catalog tuple.
 	for id, old := range b.groups {
 		updated, exists := a.groups[id]
