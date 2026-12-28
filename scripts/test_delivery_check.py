@@ -3,7 +3,9 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -304,6 +306,132 @@ class DeliveryTests(GitHubFixture):
         self.assertNotIn("merge_sha", report)
         self.assertIn("未核对 PR", self.independent(0, "--base-ci", "--base-sha", MERGE))
 
+    def push_repo(self):
+        for command in ("git", "bash"):
+            (self.root / command).symlink_to(shutil.which(command))
+        (self.root / "python3").symlink_to(sys.executable)
+        (self.root / "scripts").symlink_to(SCRIPT.parent)
+        self.push_env = dict(HOME=str(self.root), PATH=str(self.root), GIT_CONFIG_NOSYSTEM="1",
+                             GIT_CONFIG_GLOBAL=os.devnull)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, env=self.push_env, text=True).strip()
+
+        git("init", "-q", "-b", "reg")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.com")
+        git("commit", "-qm", "base", "--allow-empty")
+        self.base = git("rev-parse", "HEAD")
+        git("commit", "-qm", "candidate", "--allow-empty")
+        self.head = git("rev-parse", "HEAD")
+        self.git = git
+        self.data = json.loads(json.dumps(self.data).replace(MERGE, self.base))
+        self.data[ROOT] = {"full_name": REPO, "html_url": f"https://github.com/{REPO}"}
+        del self.data[ROOT + "/pulls/325"]
+
+    def push_check(self, expected=0, *options):
+        return self.independent(expected, "--pre-push", "--base-sha", self.base, "--head-sha", self.head,
+                                "--json", *options)
+
+    def test_pre_push_checks_local_candidate_without_a_pr(self):
+        self.push_repo()
+        report = self.push_check()
+        self.assertEqual((report["base_sha"], report["head_sha"], report["pr"], report["result"]),
+                         (self.base, self.head, None, "passed"))
+        self.git("commit", "-qm", "changed", "--allow-empty")
+        self.assertEqual(self.push_check()["head_sha"], self.head)
+        self.head = HEAD
+        self.assertEqual(self.push_check(2)["result"], "unverified")
+        self.git("checkout", "-q", "--orphan", "unrelated")
+        self.git("commit", "-qm", "unrelated", "--allow-empty")
+        self.head = self.git("rev-parse", "HEAD")
+        self.assertIn("不包含", self.push_check(1)["reasons"][0])
+
+    def test_push_candidate_shares_ci_deadline(self):
+        report = batch.audit.CIReport(None, "reg", base_sha=MERGE, head_sha=HEAD)
+        api = batch.audit.CIQuery(1)
+        with patch.object(api, "remaining", side_effect=[0.5, TimeoutError]), patch.object(subprocess, "run") as run:
+            with self.assertRaises(TimeoutError):
+                batch.audit.check_push_candidate(report, api)
+            self.assertEqual(run.call_args.kwargs["timeout"], 0.5)
+
+    def push_hook(self, expected, updates, report=None, url="git@github.com:example/project.git"):
+        env = self.push_env.copy()
+        if report is not None:
+            receipt = self.root / "baseline.json"
+            receipt.write_text(json.dumps(report))
+            env["RELAYGAUGE_REG_REPORT"] = str(receipt)
+        self.prepare_gh(self.data)
+        result = subprocess.run([SCRIPT.parents[1] / ".githooks/pre-push", "origin", url],
+                                input=updates, cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.root / "unexpected").exists(), output)
+        self.assertNotIn("Traceback", output)
+        self.assertNotIn("private-", output)
+        self.assertEqual(result.returncode, expected, output)
+        return output
+
+    def test_push_hook_requires_exact_advertised_update_and_repository(self):
+        self.push_repo()
+        report = self.push_check()
+        update = f"{self.head} {self.head} refs/heads/reg {self.base}\n"
+        other = update.replace("refs/heads/reg", "refs/heads/topic")
+        self.push_hook(0, other, url="private-remote")
+        self.push_hook(0, other + update, report)
+        self.push_hook(0, update, report, "https://github.com/example/project")
+        self.push_hook(1, update, report, "https://github.com/other/project")
+        self.push_hook(2, update, report, "private-remote")
+        self.push_hook(2, update)
+        for invalid in (dict(report, result="blocked"), dict(report, pr=42), {}, dict(report, jobs={}),
+                        {key: value for key, value in report.items() if key != "pr"}):
+            self.push_hook(2, update, invalid)
+        for source in ("HEAD", "refs/heads/reg", self.head[:12]):
+            self.assertIn("完整 SHA", self.push_hook(1, update.replace(self.head, source, 1), report))
+        for changed in (update.replace(self.base, HEAD), update.replace(self.head, HEAD),
+                        update.replace(self.base, "0" * 40), update.replace(self.head, "0" * 40)):
+            self.push_hook(1, changed, report)
+        self.data[ROOT]["html_url"] = f"https://private-host.invalid/{REPO}"
+        self.push_hook(2, update, report)
+        self.data[ROOT] = {"full_name": "other/project", "html_url": "https://github.com/other/project"}
+        self.assertIn("查询仓库不符", self.push_hook(1, update, report))
+
+    def test_push_hook_rechecks_tip_and_ci_after_initial_pass(self):
+        self.push_repo()
+        report = self.push_check()
+        update = f"{self.head} {self.head} refs/heads/reg {self.base}\n"
+        tip = ROOT + "/branches/reg"
+        original = self.data[tip]
+        self.data[tip] = {"sequence": [original, {"name": "reg", "commit": {"sha": HEAD}}]}
+        self.assertIn("冻结基线", self.push_hook(1, update, report))
+        self.data[tip] = original
+        self.data[JOBS][0]["jobs"][0]["conclusion"] = "failure"
+        self.assertIn("Security checks", self.push_hook(1, update, report))
+        self.data[JOBS] = "denied"
+        self.push_hook(2, update, report)
+
+    def test_pre_push_waits_only_on_the_pinned_base(self):
+        self.push_repo()
+        exact = EXACT.replace(MERGE, self.base)
+        self.data[exact] = {"sequence": [runs(), self.data[exact]]}
+        self.assertEqual(self.push_check(0, "--wait")["query_count"], 2)
+        tip = ROOT + "/branches/reg"
+        self.data[tip] = {"sequence": [self.data[tip], {"name": "reg", "commit": {"sha": HEAD}}]}
+        self.assertIn("冻结基线", self.push_check(1, "--wait")["reasons"][0])
+
+    def test_git_invokes_hook_for_reg_but_allows_other_refs(self):
+        self.push_repo()
+        self.push_env.update(GIT_ALLOW_PROTOCOL="file", PATH=str(self.root) + os.pathsep + os.defpath)
+        self.git("init", "-q", "--bare", "remote.git")
+        self.git("config", "core.hooksPath", str(SCRIPT.parents[1] / ".githooks"))
+        self.git("push", "-q", "remote.git", "HEAD:refs/heads/topic")
+        for source, reason in (("HEAD", "完整 SHA"), (self.head, "无法确认 reg 推送目标")):
+            result = subprocess.run(["git", "push", "remote.git", f"{source}:refs/heads/reg"], cwd=self.root,
+                                    env=self.push_env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(reason, result.stderr)
+        self.assertEqual(self.git("ls-remote", "--heads", "remote.git"), self.head + "\trefs/heads/topic")
+
     def test_pre_merge_requires_frozen_open_pr_and_current_base_ancestor(self):
         self.open_pr()
         report = self.pre_merge(0)
@@ -365,6 +493,9 @@ class DeliveryTests(GitHubFixture):
 
     def test_baseline_arguments_cannot_silently_select_another_gate(self):
         for args in (("--pre-merge", "--base-sha", MERGE), ("--pre-merge", "--pr", "325", "--base-sha", MERGE),
+                     ("--pre-push", "--base-sha", MERGE), ("--pre-push", "--base-sha", MERGE, "--head-sha", MERGE),
+                     ("--pre-push", "--base-sha", MERGE, "--head-sha", HEAD, "--pr", "325"),
+                     ("--pre-push", "--base-sha", MERGE, "--head-sha", HEAD, "--branch", "main"),
                      ("--base-ci", "--base-sha", MERGE, "--pr", "325"), ("--base-ci", "--base-sha", "private-input"),
                      ("--base-ci", "--base-sha", MERGE, "--branch", "main"), ("--base-ci", "--ci-only", "--pr", "325"),
                      ("--ci-only", "--pr", "325", "--head-sha", HEAD), ("320", "325", "--phase", "after", "--base-sha", MERGE)):

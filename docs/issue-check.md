@@ -50,7 +50,7 @@ python3 -I scripts/test_issue_check.py
 
 已计划从 `reg` 发布到 `main` 时，先做[发布前的基线预查](#发布前的基线预查)，再冻结最后一次功能集成的提交。普通功能合入沿用下面的检查。
 
-功能 PR 不触发完整 CI。以下检查的是**已经推送到 `reg` 的基线**，不是候选提交的 CI、合并授权或分支保护。先核对仓库，将已同步的比较基线和干净候选提交分别固定为完整 SHA；保留这两个值，不在合并前重新取值覆盖原记录。
+功能 PR 不触发完整 CI。以下检查的是**已经推送到 `reg` 的基线**，不是候选提交的 CI、合并授权或分支保护。先核对仓库，将已同步的比较基线和干净候选提交分别固定为完整 SHA；保留这两个值，不在合入前重新取值覆盖原记录。直接推送走[直接推送 reg](#直接推送-reg)，不重复执行 PR 流程。
 
 ```bash
 BASE=$(git rev-parse --verify 'origin/reg^{commit}')
@@ -64,11 +64,35 @@ python3 -I scripts/delivery_check.py --base-ci --base-sha "$BASE" --wait --timeo
 python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" --head-sha "$TARGET" --json
 ```
 
-- 两种模式只查 `reg`，将远端分支顶端与 `BASE` 比对；用该 SHA 查询 `ci.yml` 的唯一 `push` 运行，按[独立模式](#独立验收合并后-ci)核对最新轮次的四项任务和整体结论。共用其等待预算、退出码和 `--json` 格式；用预期 `base_sha`、`head_sha` 代替 `merge_sha`、`contains_merge`，预查时 `pr` 和 `head_sha` 为空。只安排一个执行者使用 `--wait`。
-- `--pre-merge` 还要求 PR 开放、非草稿、未合并，目标仓库、分支、PR base 和 head 均与预期一致，并通过提交比较证明候选包含基线。每次轮询和放行前重新读取 PR 与远端分支。两种模式在放行前复查版本时如发生网络重试，须在原等待时限内重新核验版本和最新 CI 轮次。
+- 三种基线模式只查 `reg`，将远端分支顶端与 `BASE` 比对；用该 SHA 查询 `ci.yml` 的唯一 `push` 运行，按[独立模式](#独立验收合并后-ci)核对最新轮次的四项任务和整体结论。共用其等待预算、退出码和 `--json` 格式；用预期 `base_sha`、`head_sha` 代替 `merge_sha`、`contains_merge`，`--base-ci` 的 `pr` 和 `head_sha` 为空。只安排一个执行者使用 `--wait`。
+- `--pre-merge` 还要求 PR 开放、非草稿、未合并，目标仓库、分支、PR base 和 head 均与预期一致，并通过提交比较证明候选包含基线。每次轮询和放行前重新读取 PR 与远端分支。放行前复查版本时如发生网络重试，须在原等待时限内重新核验版本和最新 CI 轮次。
 - PR 数据滞后、版本变化或无法核实时暂停，核对同步状态和原证据适用性后再查。只读检查不能原子锁定远端；紧接着按已授权流程合并并限制 head，分支再变须重查。合并后另用 `--ci-only` 核对实际合并提交。
 - 只有 `0` 可继续常规交付。失败时先读对应轮次、任务和失败用例，对齐相关条件做最小复现。例如升级历史测试涉及时间边界时，先运行 `./scripts/test.sh mysql-repeat TestPelicanUpgradeHistoryOnlyMySQL`，核对[环境一致性](mysql-test-environment.md#环境一致性)，不要全局改时区或反复重跑整仓。缺失、取消、跳过和无法核实都不算成功。
 - 若当前 PR 专门修复已定位的红基线，检查仍如实阻塞。由人确认失败归属、修复范围、复现和修复后证据，明确批准单次例外后才可继续；没有自动绕过选项，不适用于 `main` 分支保护。
+
+### 直接推送 reg
+
+在已启用[项目钩子](deployment.md#安装安全钩子)的工作树中，确认 `origin` 指向预期 GitHub 仓库，`OUT` 是仓库外的私有目录。同步后、正式验收前，为本次候选生成独立记录。每步只在上一步成功时继续。
+
+```bash
+BASE=$(git rev-parse --verify 'origin/reg^{commit}')
+TARGET=$(git rev-parse --verify 'HEAD^{commit}')
+REPORT=$(mktemp "$OUT/reg-base.XXXXXXXX")
+python3 -I scripts/delivery_check.py --pre-push --base-sha "$BASE" --head-sha "$TARGET" --json > "$REPORT"
+```
+
+`--pre-push` 不需要 PR。它在每轮和放行前核对远端 `reg`，确认本地存在 `TARGET` 提交且包含 `BASE`。通过后按原版本完成[正式验收](test-environment.md#正式验收与只读核验)，核对全部待推提交、授权和[敏感信息](deployment.md#扫描范围)，再推送冻结的提交：
+
+```bash
+./scripts/check-sensitive.sh range "$BASE" "$TARGET" &&
+  RELAYGAUGE_REG_REPORT="$REPORT" git push origin "$TARGET:refs/heads/reg"
+```
+
+`pre-push` 只对实际更新 `refs/heads/reg` 的推送要求这份通过报告。推送源必须是冻结的完整 SHA，不能传 `HEAD`、分支名或短 SHA。钩子核对 Git 提供的目标仓库、远端旧 SHA 和待推送新 SHA，再只读复查最新基线 CI，不运行本地测试。支持 github.com 标准 HTTPS、`git@github.com:` 和 `ssh://git@github.com/` 地址。缺失记录、创建或删除 `reg`、版本变化、CI 未通过或无法核实均阻止推送。
+
+CI 仍在进行时，报告状态、运行链接和未完成步骤后停止；仅明确要求等待时在预查命令中加 `--wait`。版本变化时先同步、检查冲突和证据适用性，重新冻结并生成新记录，不自动跟随新基线。
+
+钩子仅在当前工作树启用时生效，不是远端分支保护。复查后远端再次变化时由 Git 的引用更新检查拒绝，禁止强推。推送成功后另查实际提交的 CI；红基线修复按单次例外流程走 PR。
 
 ### 发布前的基线预查
 

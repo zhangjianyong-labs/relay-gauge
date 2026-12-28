@@ -57,7 +57,7 @@ fi
 for hook in "$(git rev-parse --git-path hooks)"/*; do
   [[ ! -e $hook || $hook == *.sample ]] || fail '已有 Git 钩子，拒绝覆盖。'
 done
-[[ -x .githooks/pre-commit && -x .githooks/commit-msg && -x scripts/check-sensitive.sh ]] || fail '钩子缺失或不可执行。'
+[[ -x .githooks/pre-commit && -x .githooks/commit-msg && -x .githooks/pre-push && -x scripts/check-sensitive.sh ]] || fail '钩子缺失或不可执行。'
 install_tool
 umask 077
 git config --file "$settings" core.hooksPath .githooks
@@ -75,4 +75,4 @@ if [[ $(git config --get core.hooksPath) != .githooks ]] || ! ./scripts/check-se
   fail '自检未通过，已撤销钩子设置。'
 fi
 trap - ERR
-echo '当前工作树已启用 pre-commit 和 commit-msg 检查。'
+echo '当前工作树已启用 pre-commit、commit-msg 和 pre-push 检查。'
