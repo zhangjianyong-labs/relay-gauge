@@ -12,49 +12,42 @@ import (
 	"relaygauge/internal/routeprobe"
 )
 
-const endpointWorkerDDL = `CREATE TABLE IF NOT EXISTS endpoint_workers (
- node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
- instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
-) ENGINE=InnoDB`
+const migrationBusy = validationError("请等待请求、站点同步、探测和检测任务排空。")
 
-const endpointWorkerLiveSQL = `SELECT EXISTS(SELECT 1 FROM endpoint_workers
- WHERE node_id=? AND IS_USED_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii),instance_id)) IS NOT NULL)`
-
-// The initialization lock serializes this check through worker registration.
-// Until old workers are fenced, honor their existing instance locks too.
-func (s *store) checkNodeAvailable(ctx context.Context) error {
-	var busy bool
-	if err := s.conn.QueryRowContext(ctx, endpointWorkerLiveSQL, s.nodeID, instanceLockPrefix).Scan(&busy); err != nil {
-		return err
-	}
-	if busy {
-		return validationError("服务节点 ID 正在使用，请先排空并停止原进程。")
-	}
-	return nil
+func (in endpointMigrationInput) requiresDrain() bool {
+	return in.Action == "activate" || in.Action == "freeze" || in.Action == "check_rollback"
 }
 
-// Older programs cannot announce readiness or be fenced by new SQL. Require
-// the operator to stop and exclude them even when every known node is live.
-func (s *store) checkEndpointWorkers(ctx context.Context, tx *sql.Tx, in endpointMigrationInput) error {
-	if in.cutover != nil {
-		return s.checkCutover(ctx, tx, in.cutover)
-	}
-	if !in.OldStopped || !in.OldFenced || !in.WorkersReady {
-		return validationError("请先停齐并隔离旧版，确认所有实例和后台执行者就绪。")
-	}
-	for _, node := range s.serviceNodes {
-		var ready bool
-		if err := tx.QueryRowContext(ctx, endpointWorkerLiveSQL, node.ID, instanceLockPrefix).Scan(&ready); err != nil {
-			return err
-		}
-		if !ready {
-			return validationError("预期服务节点未全部就绪。")
-		}
-	}
-	return s.endpointJobsDrained(ctx, tx)
+// Inspect local work before taking a database lock: admission may hold a queue
+// lock across its transaction. No local observation proves a global write stop.
+func (s *store) localMigrationBusy() bool {
+	s.queueMu.Lock()
+	queued := len(s.pendingTasks)+len(s.fingerprintPending) > 0
+	s.queueMu.Unlock()
+	s.probes.mu.Lock()
+	probing := len(s.probes.jobs) > 0
+	s.probes.mu.Unlock()
+	return queued || probing
 }
 
-func (s *store) endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
+func (s *relayService) localSyncBusy() bool {
+	busy := false
+	s.stationLocks.Range(func(_, _ any) bool { busy = true; return false })
+	s.mu.Lock()
+	job := s.syncJob
+	s.mu.Unlock()
+	if busy || job == nil {
+		return busy
+	}
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	return job.Status == "running" || len(job.active) > 0
+}
+
+// Only after explicit isolation and drain confirmation. Lock current records
+// rather than trusting a configuration transaction's earlier snapshot. Session
+// IDs are not stable node identities. Never change or adopt the original rows.
+func endpointJobsDrained(ctx context.Context, tx *sql.Tx, mark bool) error {
 	if err := lockGenerationScheduler(ctx, tx); err != nil {
 		return err
 	}
@@ -62,26 +55,71 @@ func (s *store) endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, `SELECT state FROM relay_sync_batch WHERE id=1 FOR UPDATE`).Scan(&state); err != nil {
 		return err
 	}
-	var sync struct{ Status string }
-	if len(state) != 0 && (json.Unmarshal(state, &sync) != nil || sync.Status == "running" || sync.Status == "paused") {
-		return validationError("请先完成或结束站点同步任务。")
+	var batch struct{ Status string }
+	if len(state) != 0 && json.Unmarshal(state, &batch) != nil {
+		return migrationBusy
 	}
-	var busy bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r JOIN run_owners o ON o.run_id=r.id WHERE r.status='running') OR
- EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE status IN ('queued','running')) OR
- EXISTS(SELECT 1 FROM codex_relay_requests WHERE status IN ('running','active'))`).Scan(&busy)
-	if err != nil {
-		return err
+	if mark && (batch.Status == "running" || batch.Status == "paused") {
+		if err := markLegacyActivity(ctx, tx, "sync", []string{"1"}); err != nil {
+			return err
+		}
 	}
-	// Progress in old snapshots is not a liveness signal. Other nodes must
-	// be drained by the operator before the cutover.
-	s.probes.mu.Lock()
-	probing := len(s.probes.jobs) != 0
-	s.probes.mu.Unlock()
-	if busy || probing {
-		return validationError("请等待旧请求、探测和检测任务排空。")
+	for _, source := range []struct{ kind, query string }{
+		{"browser", `SELECT connection_id,TRUE FROM relay_browser_progress WHERE pending ORDER BY connection_id FOR UPDATE`},
+		{"pelican", `SELECT r.id,e.run_id IS NULL OR IF(JSON_VALID(e.snapshot),JSON_TYPE(e.snapshot)='OBJECT' AND
+ COALESCE(JSON_UNQUOTE(JSON_EXTRACT(e.snapshot,'$.instance_id')),'')='',FALSE)
+ FROM runs r LEFT JOIN run_endpoints e ON e.run_id=r.id WHERE r.status='running' ORDER BY r.id FOR UPDATE`},
+		{"fingerprint", `SELECT id,finished_at IS NULL AND IF(JSON_VALID(sampling_egress_json),JSON_TYPE(sampling_egress_json)='OBJECT' AND
+ COALESCE(JSON_UNQUOTE(JSON_EXTRACT(sampling_egress_json,'$.instance_id')),'')='',FALSE)
+ FROM model_fingerprint_runs WHERE status IN ('queued','running') ORDER BY id FOR UPDATE`},
+		{"request", `SELECT r.id,r.status='running' AND r.node_id IS NULL AND n.request_id IS NULL AND r.finished_at IS NULL
+ FROM codex_relay_requests r LEFT JOIN codex_relay_request_nodes n ON n.request_id=r.id
+ WHERE r.status IN ('running','active') ORDER BY r.id FOR UPDATE`},
+	} {
+		ids, err := legacyActivity(ctx, tx, source.query)
+		if err != nil {
+			return err
+		}
+		if mark {
+			for batch := range slices.Chunk(ids, recoveryBatchSize) {
+				if err := markLegacyActivity(ctx, tx, source.kind, batch); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
+}
+
+func legacyActivity(ctx context.Context, tx *sql.Tx, query string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		var legacy bool
+		if err := rows.Scan(&id, &legacy); err != nil {
+			return nil, err
+		}
+		if !legacy {
+			return nil, migrationBusy
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func markLegacyActivity(ctx context.Context, tx *sql.Tx, kind string, ids []string) error {
+	args := make([]any, 0, 2*len(ids))
+	for _, id := range ids {
+		args = append(args, kind, id)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO independent_legacy_activity(kind,record_id) VALUES `+
+		strings.TrimSuffix(strings.Repeat("(?,?),", len(ids)), ",")+` ON DUPLICATE KEY UPDATE marked_at=marked_at`, args...)
+	return err
 }
 
 // Keep the original per-node rows. In particular a missing proxy must never
@@ -272,7 +310,7 @@ func (s *store) changeEndpointFreeze(ctx context.Context, freeze bool) (endpoint
 			return endpointChanged
 		}
 		if freeze {
-			return s.endpointJobsDrained(ctx, tx)
+			return endpointJobsDrained(ctx, tx, false)
 		}
 		return nil
 	})

@@ -26,76 +26,15 @@ import (
 	"relaygauge/internal/relayprotocol"
 )
 
-func TestLeaseProbeRetriesErrorsBeforeStoppingInstance(t *testing.T) {
-	parent, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	calls := 0
-	s := &store{
-		conn: &sql.Conn{}, leaseLost: make(chan struct{}), ctx: parent, cancel: cancel,
-		instanceID:   "test-instance",
-		discardLease: func(*sql.Conn) {},
-		leaseCheck: func(context.Context, *sql.Conn, string) (sql.NullBool, error) {
-			calls++
-			if calls == 1 {
-				return sql.NullBool{}, errors.New("temporary probe error")
-			}
-			return sql.NullBool{Bool: true, Valid: true}, nil
-		},
+func workSessionID(t *testing.T, s *store) int64 {
+	t.Helper()
+	var id int64
+	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id)
+	}); err != nil {
+		t.Fatal(err)
 	}
-
-	s.checkLeaseLocked()
-	if calls != 2 {
-		t.Fatalf("lease probe calls = %d, want one retry", calls)
-	}
-	select {
-	case <-s.lost():
-		t.Fatal("instance was stopped after a transient probe error")
-	default:
-	}
-	if err := parent.Err(); err != nil {
-		t.Fatalf("instance context canceled after recovered probe: %v", err)
-	}
-}
-
-func TestLeaseProbeStopsOnConfirmedLossOrRepeatedErrors(t *testing.T) {
-	tests := []struct {
-		name      string
-		probe     func(int) (sql.NullBool, error)
-		wantCalls int
-	}{
-		{
-			name:      "confirmed lock loss",
-			probe:     func(int) (sql.NullBool, error) { return sql.NullBool{Bool: false, Valid: true}, nil },
-			wantCalls: 1,
-		},
-		{
-			name:      "repeated probe errors",
-			probe:     func(int) (sql.NullBool, error) { return sql.NullBool{}, errors.New("persistent probe error") },
-			wantCalls: leaseProbeAttempts,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			s := &store{
-				conn: &sql.Conn{}, leaseLost: make(chan struct{}), instanceID: "test-instance",
-				discardLease: func(*sql.Conn) {},
-				leaseCheck: func(context.Context, *sql.Conn, string) (sql.NullBool, error) {
-					calls++
-					return tc.probe(calls)
-				},
-			}
-			s.checkLeaseLocked()
-			if calls != tc.wantCalls {
-				t.Fatalf("lease probe calls = %d, want %d", calls, tc.wantCalls)
-			}
-			select {
-			case <-s.lost():
-			default:
-				t.Fatal("instance remained active after lease was unconfirmed")
-			}
-		})
-	}
+	return id
 }
 
 func TestStationKeyEncryption(t *testing.T) {
@@ -945,10 +884,7 @@ func TestStoreMySQL(t *testing.T) {
 		t.Fatal("accepted a late query result after key rotation")
 	}
 	orphanedRun := startBlockedRun(s, expectedKey)
-	var sessionID int64
-	if err := db.QueryRow("SELECT IS_USED_LOCK(?)", instanceLockPrefix+s.instanceID).Scan(&sessionID); err != nil {
-		t.Fatal(err)
-	}
+	sessionID := workSessionID(t, s)
 	exec(fmt.Sprintf("KILL CONNECTION %d", sessionID))
 	if _, err := s.state(); err == nil {
 		t.Fatal("old store accessed the database after losing its physical connection")

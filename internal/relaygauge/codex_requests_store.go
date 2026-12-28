@@ -95,7 +95,7 @@ func requestSnapshotTransaction(ctx context.Context, conn *sql.Conn, write func(
 
 // Keep the whole transaction, including ordinary pool acquisition, on one
 // deadline. Canceling a MySQL query can discard its connection, so never
-// run it on the session holding the instance lock.
+// run it on the dedicated work session.
 func (s *store) fingerprintTransaction(timeout time.Duration, action func(context.Context, *sql.Tx) error) error {
 	if s.ctx == nil {
 		return errStoreUnavailable
@@ -108,23 +108,10 @@ func (s *store) fingerprintTransaction(timeout time.Duration, action func(contex
 	}
 	defer release()
 	defer conn.Close()
-	if err := s.target.checkConnection(ctx, conn); err != nil {
+	if err := s.checkWorkbenchSession(ctx, conn, nil); err != nil {
 		return err
 	}
-	return inTransaction(ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
-		if err := action(ctx, tx); err != nil {
-			return err
-		}
-		var owner sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT IS_USED_LOCK(?)`, instanceLockPrefix+s.instanceID).Scan(&owner); err != nil {
-			return err
-		}
-		if !owner.Valid || owner.Int64 != s.leaseConnectionID {
-			signalBackground(s.leaseWake)
-			return errStoreUnavailable
-		}
-		return nil
-	})
+	return inTransaction(ctx, conn, action)
 }
 
 // Selection is not an acknowledgement of forwarding. Only terminal success

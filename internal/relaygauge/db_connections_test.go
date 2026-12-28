@@ -352,7 +352,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 		t.Fatal("incomplete wait observations")
 	}
 	// A lost read may restart the whole snapshot on the verified normal pool,
-	// never the lease connection and never with a fresh timeout budget.
+	// never the work connection and never with a fresh timeout budget.
 	var attempts int
 	var deadline time.Time
 	err = s.withCodexChannelRead(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -367,7 +367,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
 			return err
 		}
-		if id == s.leaseConnectionID {
+		if id == workSessionID(t, s) {
 			t.Fatal("borrowed work session")
 		}
 		if _, err := db.Exec(fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
@@ -428,28 +428,24 @@ func TestConnectionLockReserveMySQL(t *testing.T) {
 	if first == nil || first.checkOwner(probe) != nil {
 		t.Fatal("lock holders starved ownership checks")
 	}
-	// A different session holding the same instance name is not our lease.
-	if err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		return releaseLock(ctx, c, instanceLockPrefix+s.instanceID)
-	}); err != nil {
+	// A migration lock is tied only to the session that acquired it.
+	if err := releaseLock(probe, first.conn, first.name); err != nil {
 		t.Fatal(err)
 	}
-	other, err := db.Conn(t.Context())
+	other, err := db.Conn(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer discardConnection(other)
 	var held int
-	if err := other.QueryRowContext(t.Context(), "SELECT GET_LOCK(?,0)", instanceLockPrefix+s.instanceID).Scan(&held); err != nil || held != 1 {
+	if err := other.QueryRowContext(probe, "SELECT GET_LOCK(?,0)", first.name).Scan(&held); err != nil || held != 1 {
 		t.Fatal("replacement lock unavailable")
 	}
-	if first.checkOwner(probe) == nil {
-		t.Fatal("accepted replacement instance lock")
+	if first.checkOwner(probe) == nil || first.checkSession(probe) == nil {
+		t.Fatal("accepted a replacement migration lock")
 	}
-	select {
-	case <-s.lost():
-	case <-time.After(time.Second):
-		t.Fatal("continued after observing a replacement instance lock")
+	if _, err := s.state(); err != nil {
+		t.Fatal("migration session loss stopped independent work")
 	}
 }
 
@@ -482,13 +478,14 @@ func TestConnectionWorkLossMySQL(t *testing.T) {
 	if err := lock.checkSession(t.Context()); err != nil {
 		t.Fatal("lifetime evicted held lock")
 	}
+	id := workSessionID(t, s)
 	calls := 0
 	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		calls++
 		if _, err := tx.ExecContext(ctx, "UPDATE relaygauge_database_identity SET database_id=database_id WHERE id=1"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(fmt.Sprintf("KILL CONNECTION %d", s.leaseConnectionID)); err != nil {
+		if _, err := db.Exec(fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
 			t.Fatal(err)
 		}
 		return nil
@@ -505,7 +502,7 @@ func TestConnectionWorkLossMySQL(t *testing.T) {
 		t.Fatal("did not reject work")
 	}
 	if _, err := s.codexLiveSummary(t.Context(), 15, time.Now()); err == nil {
-		t.Fatal("served pooled read after lease loss")
+		t.Fatal("served pooled read after work session loss")
 	}
 }
 
@@ -554,4 +551,19 @@ func TestConnectionSummaryWorkerMySQL(t *testing.T) {
 		}
 	}
 	t.Fatal("missing ranking worker fallback cost")
+}
+
+// The pool pressure fixture checks the original migration session from a second connection.
+func (lock *storeNamedLock) checkOwner(ctx context.Context) error {
+	var owned bool
+	conn, _, err := lock.owner.borrow(ctx, lock.owner.db, false)
+	if err != nil {
+		return errStoreUnavailable
+	}
+	defer conn.Close()
+	err = conn.QueryRowContext(ctx, `SELECT COALESCE(IS_USED_LOCK(?) = ?, 0)`, lock.name, lock.connectionID).Scan(&owned)
+	if err != nil || !owned {
+		return errStoreUnavailable
+	}
+	return nil
 }

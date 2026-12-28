@@ -284,15 +284,14 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, settings *workbenchSettings) error {
 	var server, database, account, id string
 	var sealed []byte
-	var owner sql.NullInt64
-	query := `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check,IS_USED_LOCK(?)`
-	dest := []any{&server, &database, &account, &id, &sealed, &owner}
+	query := `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check`
+	dest := []any{&server, &database, &account, &id, &sealed}
 	if settings != nil {
 		query += `,@@autocommit,@@transaction_isolation`
 		dest = append(dest, &settings.autocommit, &settings.isolation)
 	}
 	err := db.QueryRowContext(ctx, query+`
- FROM relaygauge_database_identity WHERE id=1`, instanceLockPrefix+s.instanceID).Scan(dest...)
+ FROM relaygauge_database_identity WHERE id=1`).Scan(dest...)
 	if err != nil {
 		if disconnected(err) {
 			return err
@@ -307,11 +306,6 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 	}
 	if err = s.matchIdentity(s.target, id, sealed); err != nil {
 		return s.guard.reject(err)
-	}
-	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
-		// Confirm on the lock-owning session before stopping this instance.
-		signalBackground(s.leaseWake)
-		return errStoreUnavailable
 	}
 	return nil
 }

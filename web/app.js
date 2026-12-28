@@ -252,11 +252,11 @@ async function endpointMigration(action) {
   const list = byId("endpoint-migration-list");
   if (actions.dataset.busy) return;
   const input = action ? { action } : undefined;
-  if (action === "activate") {
-    if (!window.confirm("确认旧版已全部停机并隔离、无法重新接入，所有预期实例与后台执行者均已就绪，旧任务已排空？激活将切换共库全部实例，异常入口可能停止服务。")) return;
-    Object.assign(input, { old_stopped: true, old_fenced: true, workers_ready: true });
+  if (["activate", "freeze", "check_rollback"].includes(action)) {
+    const effect = { activate: "激活将切换全部节点，异常入口可能停止服务。", freeze: "将冻结全部节点的端点和线路配置，直至恢复写入。", check_rollback: "仅核对程序回退条件，不执行回退。" };
+    if (!window.confirm(`${effect[action]}确认旧版已停齐且无法重新接入，所有节点均已禁止新写并排空在途工作（含后台任务）？`)) return;
+    Object.assign(input, { old_stopped: true, old_fenced: true, writes_blocked: true, drained: true });
   }
-  if (action === "freeze" && !window.confirm("确认已停止新流量？将冻结所有实例的端点与线路配置，直至恢复写入。")) return;
   actions.dataset.busy = "1";
   actions.replaceChildren();
   list.replaceChildren();

@@ -196,7 +196,7 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 	}
 }
 
-func TestCodexRecoveryExclusiveNodeMySQL(t *testing.T) {
+func TestCodexRecoveryAfterNodeShutdownMySQL(t *testing.T) {
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
 	target := enrollTestDatabase(t, db, key)
@@ -219,9 +219,6 @@ func TestCodexRecoveryExclusiveNodeMySQL(t *testing.T) {
 	codexOverviewFixture(t, first, "in-flight", now, time.Time{}, "running", nil)
 	for _, state := range []string{"success", "disconnected", "error"} {
 		codexOverviewFixture(t, first, state, now, now.Add(time.Second), state, nil)
-	}
-	if _, err := start(); err == nil || !strings.Contains(err.Error(), "服务节点 ID 正在使用") {
-		t.Fatalf("expected duplicate service node rejection, got %v", err)
 	}
 	var status string
 	if err := db.QueryRow("SELECT status FROM codex_relay_requests WHERE id='in-flight'").Scan(&status); err != nil || status != "active" {

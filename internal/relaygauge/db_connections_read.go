@@ -23,8 +23,7 @@ func (s *store) observeWait(kind string, start time.Time) {
 	}
 }
 
-// Long-held station locks and ordinary reads share a budget. Recovery and
-// lease probes borrow directly; neither ever needs a second ordinary slot.
+// Migration locks and ordinary reads share a budget.
 func (s *store) borrow(ctx context.Context, db *sql.DB, ordinary bool) (*sql.Conn, func(), error) {
 	return s.borrowWithSpare(ctx, db, ordinary, nil)
 }

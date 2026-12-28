@@ -169,13 +169,15 @@ func TestDatabasePreflightProcessMySQL(t *testing.T) {
 	}
 	seedLegacyNewAPIChannelSettings(t, legacy, preflightChannelOrigin, preflightStoredToken)
 	legacy.close()
-	// A normal startup would create the missing table, migrate the plaintext key and interrupt the running row.
+	// Model a pre-cutover installation. Neither preflight operation may mark an
+	// unowned run or enable new writers.
+	execSQL(db, "DELETE FROM independent_node_cutover")
 	execSQL(admin, "DROP TABLE `"+config.Database+"`.station_generation_settings")
 	execSQL(db, `INSERT INTO stations (id, name, base_url, model, api_key)
-		VALUES (1, 'legacy station', 'https://relay.example.com/v1', 'gpt-5-mini', 'legacy-preflight-api-key')`)
+		VALUES (1, 'legacy station', 'http://127.0.0.1/v1', 'gpt-5-mini', 'legacy-preflight-api-key')`)
 	execSQL(db, `INSERT INTO runs (id, station_id, station_name, base_url, model, created_at, status, html)
-		VALUES (1, 1, 'legacy station', 'https://relay.example.com/v1', 'gpt-5-mini', '2026-12-01', 'running', NULL),
-		(2, 1, 'legacy station', 'https://relay.example.com/v1', 'gpt-5-mini', '2026-12-01', 'success', ?)`, preflightHistoricalHTML)
+		VALUES (1, 1, 'legacy station', 'http://127.0.0.1/v1', 'gpt-5-mini', '2026-12-01', 'running', NULL),
+		(2, 1, 'legacy station', 'http://127.0.0.1/v1', 'gpt-5-mini', '2026-12-01', 'success', ?)`, preflightHistoricalHTML)
 
 	readOnlyQueries := []string{
 		"SHOW TABLES",
@@ -279,7 +281,18 @@ func TestDatabasePreflightProcessMySQL(t *testing.T) {
 		})
 	}
 
+	run(t, goodDir, "endpoint-upgrade.json", "-listen", "127.0.0.1:0")
+	assertSnapshot(t, before)
+	node, err := loadOrCreateNodeID(goodDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestCutover(t, goodDir, config.Target, node)
 	baseURL := startPreflightTestWorkbench(t, bin, goodDir)
+	var preserved int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM independent_legacy_activity a JOIN runs r ON a.record_id=r.id WHERE a.kind='pelican' AND r.id=1 AND r.status='running'`).Scan(&preserved); err != nil || preserved != 1 {
+		t.Fatal("unowned historical activity was lost")
+	}
 	before = snapshot()
 	run(t, badKeyDir, "主密钥", "-listen", "127.0.0.1:0")
 	run(t, goodDir, "", "-check-db")

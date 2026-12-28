@@ -355,7 +355,7 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	}
 	defer pool.Close()
 	reader := &store{ctx: owner.ctx, db: pool, target: owner.target, cipher: owner.cipher,
-		instanceID: owner.instanceID, leaseConnectionID: owner.leaseConnectionID}
+		instanceID: owner.instanceID}
 	h := benchmarkHandler{store: reader, workspace: reader}
 	read := func(query string, status int, out any, wantSQL int64) {
 		t.Helper()

@@ -89,7 +89,9 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer work.Close()
-	guard := &databaseGuard{ctx: t.Context(), ordinary: make(chan struct{}, 1)}
+	guardCtx, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	guard := &databaseGuard{ctx: guardCtx, stop: stop, ordinary: make(chan struct{}, 1)}
 	var ordinary, business int
 	guard.waitObserver = func(kind string, _ time.Duration) {
 		if kind == "main" && len(guard.ordinary) == 1 {
@@ -100,7 +102,7 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 		}
 	}
 	s := &store{ctx: owner.ctx, target: owner.target, db: pool, conn: work, guard: guard, cipher: owner.cipher,
-		nodeID: owner.nodeID, instanceID: owner.instanceID, leaseConnectionID: owner.leaseConnectionID,
+		nodeID: owner.nodeID, instanceID: owner.instanceID,
 		fingerprintPending: make(map[int64]fingerprintTask), schedulerWake: make(chan struct{}, 1),
 		fingerprintPackage: fingerprintPackage{Version: "fixture", Candidates: models[:1], Calibrated: true},
 		fingerprintRunner:  func(context.Context, fingerprintTask) (fingerprintResult, error) { return testFingerprintResult(), nil }}
@@ -111,17 +113,23 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), `UPDATE model_fingerprint_policy SET enabled=0,cycle=8 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	// Reject a stale owner at the final lease check, after all three writes.
-	s.leaseConnectionID++
-	if failed, err := s.startFingerprintBatch(in); err != errStoreUnavailable || len(failed.RunIDs) != 0 || len(s.fingerprintPending) != 0 || len(s.schedulerWake) != 0 {
-		t.Fatal("stale lease published a batch")
+	// Reject a changed database identity before publishing the batch.
+	original := s.target.DatabaseID
+	s.target.DatabaseID = "wrong"
+	if failed, err := s.startFingerprintBatch(in); err == nil || len(failed.RunIDs) != 0 || len(s.fingerprintPending) != 0 || len(s.schedulerWake) != 0 {
+		t.Fatal("wrong database identity published a batch")
 	}
 	var residual int
 	if err := db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM model_fingerprint_runs) +
 		(SELECT COUNT(*) FROM model_fingerprint_evidence) + (SELECT COUNT(*) FROM model_fingerprint_batch_runs)`).Scan(&residual); err != nil || residual != 0 {
-		t.Fatal("lease rejection must roll back every round, evidence and batch row")
+		t.Fatal("identity rejection must roll back every round, evidence and batch row")
 	}
-	s.leaseConnectionID--
+	if guard.ctx.Err() == nil {
+		t.Fatal("identity rejection did not stop the guard")
+	}
+	guard.ctx, guard.stop = context.WithCancelCause(t.Context())
+	defer guard.stop(nil)
+	s.target.DatabaseID = original
 	ordinary, business = 0, 0
 	config.meter.Drain()
 	batch, err := s.startFingerprintBatch(in)

@@ -6,7 +6,13 @@ START TRANSACTION;
 INSERT INTO codex_relay_request_nodes (request_id,node_id)
  SELECT id,node_id FROM codex_relay_requests WHERE node_id IS NOT NULL
  UNION ALL
- SELECT id,node_id FROM codex_relay_requests WHERE status IN ('active','running') AND node_id IS NOT NULL;
+ SELECT r.id,COALESCE(r.node_id,'') FROM codex_relay_requests r
+ CROSS JOIN (SELECT 1 UNION ALL SELECT 2) duplicate_guard
+ LEFT JOIN independent_legacy_activity a ON a.kind='request' AND a.record_id=r.id
+ LEFT JOIN codex_relay_request_nodes n ON n.request_id=r.id
+ WHERE r.status='active' OR (r.status='running' AND
+   (r.node_id IS NOT NULL OR r.finished_at IS NOT NULL OR a.record_id IS NULL OR
+    n.request_id IS NOT NULL));
 
 INSERT INTO codex_relay_request_details
  (request_id,protocol,node,station_id,station_name,first_byte_at,input_tokens,output_tokens,total_tokens,cached_tokens,cost_amount,cost_unit)
@@ -48,4 +54,6 @@ INSERT INTO codex_cache_estimates (request_id,basis,calculated_at)
  SELECT id,basis,calculated_at FROM codex_relay_requests WHERE node_id IS NOT NULL AND basis IS NOT NULL;
 
 UPDATE codex_relay_requests SET node_id=NULL WHERE node_id IS NOT NULL;
+-- 允许旧版写入前撤销切换标记。下次升级须重新核对停写、隔离与排空。
+DELETE FROM independent_node_cutover WHERE id=1;
 COMMIT;

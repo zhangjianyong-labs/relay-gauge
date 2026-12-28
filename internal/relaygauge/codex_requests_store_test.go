@@ -154,7 +154,7 @@ func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 	exec := historyListWriter(t, admin)
 	exec("CREATE TABLE backup_requests LIKE codex_relay_requests")
 	exec("INSERT INTO backup_requests SELECT * FROM codex_relay_requests")
-	if before, err := startTestStore(t, db, target, key); err == nil {
+	if before, err := startTestUpgrade(t, db, target, key); err == nil {
 		before.close()
 		t.Fatal("unmigrated store started")
 	}
@@ -171,7 +171,7 @@ func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 		t.Fatal("restore failed", err)
 	}
 	exec(string(upgrade))
-	s, err := startTestStore(t, db, target, key)
+	s, err := startTestUpgrade(t, db, target, key)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,7 @@ func TestSiteCombinationFailoverMySQL(t *testing.T) {
 	if _, err = s.endpointMigration(t.Context(), endpointMigrationInput{Action: "prepare"}); err != nil {
 		t.Fatal(err)
 	}
-	report, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "activate", OldStopped: true, OldFenced: true, WorkersReady: true})
+	report, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: "activate", OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true})
 	if err != nil || len(report.Stations) != 1 {
 		t.Fatal("activate", err)
 	}
