@@ -22,13 +22,9 @@ for scale in single direct small; do
 done
 ```
 
-#527 的 **A 侧**长窗入口（下例各排一窗，由主验证人协调独占资源，按 AB、BA、AB 与 B 交替执行）：
+**长窗口的适用范围**
 
-```bash
-python3 -I -B scripts/db_traffic_routes.py --scenario relay --long --report "$OUT/relay-1A.json"
-python3 -I -B scripts/db_traffic_routes.py --scenario idle --long --report "$OUT/idle-1A.json"
-python3 -I -B scripts/db_traffic_routes.py --scenario quiet --long --report "$OUT/quiet-1A.json"
-```
+本夹具的 `--long` 仅供冻结版本单窗诊断。它没有完整记录请求与探测的共同时间基准、逐轮发布后的实际选路和分阶段 P95，静置窗口靠近维护时刻还可能误报。#527 须在两版使用相同的补充测点，按 AB、BA、AB 交替采样。不要将本入口的单窗结果用于跨版本验收。
 
 每窗仍用 `--verify` 复核。每次采样在构建前按 `db-traffic` 独占[重型回归名额](test-environment.md#重型回归协调)，直至临时实例和后代进程清理结束。冲突立即退出，换新报告路径再试。离线复核不占名额。跨窗和其他影响性能的负载仍须另行协调。报告含冻结提交、测试夹具和原工作负载摘要、环境版本、窗口、各池原始分类计数及汇总，校验和覆盖其余字段。离线检查须使用同一夹具版本，会重算排程、保护条件、对账和汇总；摘要用于识别错版或误改，不是签名。失败窗不参与基线，保留并解释，不能因慢而删除。
 
