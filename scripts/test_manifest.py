@@ -104,6 +104,9 @@ OPTIONAL_TESTS = {
     "TestSharedDatabaseUpgradeAndRollbackMySQL": "historical_binary",
 }
 
+BROWSER_SCENARIOS = ("workspace", "review", "desktop", "route", "fingerprint", "quality-override", "service-nodes")
+
+
 HEAVY_MODES = frozenset({"full", "disk", "race", "accept", "db-traffic"})
 
 
@@ -124,6 +127,54 @@ FULL_RUNNER_PATHS = frozenset({
     "scripts/run_tests.py", "scripts/test.sh", "scripts/test_manifest.py", "scripts/test_run_tests.py",
     "scripts/exec_test_mysql.py", "scripts/test_mysql_lifecycle.py", "scripts/check_mysql_faults.py",
 })
+
+# 定向自测走现有 unittest 入口；名称同时用于执行和核验，完整矩阵由 CI 保留。
+SELECTOR_SMOKE = {
+    "DeliverySelectionTests.test_ordinary_affected_runs_selected_check_without_framework",
+    "DeliverySelectionTests.test_mixed_selector_keeps_required_go_and_node_checks",
+    "DeliverySelectionTests.test_shared_github_changes_explain_all_suites_once",
+    "AffectedSelectionTests.test_framework_paths_select_only_targeted_self_tests",
+}
+FRAMEWORK_CASES = {
+    "runner_frontend": ("DeliverySelectionTests.test_login_style_and_copy_are_checked_without_node_mysql_or_browser",),
+    "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
+    "runner_docs": ("DeliverySelectionTests.test_documentation_only_formal",
+                    "DeliverySelectionTests.test_documentation_only_requires_complete_plain_file_diff"),
+    "runner_preflight": ("DeliverySelectionTests.test_quick_probes_tools_before_tests_but_not_for_docs",
+                         "DeliverySelectionTests.test_preflight_only_is_not_a_test_or_reusable_pass"),
+    "runner_evidence": ("DeliverySelectionTests.test_formal_replays_selection_and_requires_completed_stages",
+                        "DeliverySelectionTests.test_affected_report_records_dependencies_and_timing"),
+    "runner_coordination": ("CoordinationTests.test_actual_heavy_selection_and_repository_boundary",
+                            "CoordinationTests.test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools"),
+    "run_python_suite": ("DeliverySelectionTests.test_affected_and_ci_reject_skipped_cases",
+                         "DeliverySelectionTests.test_affected_and_ci_reject_clean_exit_during_suite_loading"),
+    "mysql_repeat": ("DeliverySelectionTests.test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",),
+    "mysql_lifecycle": ("MySQLLifecycleTests.test_guard_interruption_reaps_server",
+                        "MySQLLifecycleTests.test_unconfirmed_exit_preserves_directory"),
+    "db_traffic": ("TrafficTests.test_report_requires_consistent_stages_and_self_tests",
+                   "TrafficViewTests.test_page_window_must_use_the_shared_fixture"),
+    "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
+    "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
+    "test_manifest": ("AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
+                      "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
+    "run_tests": ("ExecutionPolicyTests.test_framework_rejects_unexpected_skips",
+                  "DeliverySelectionTests.test_unknown_inputs_explain_gaps_and_never_pass_an_empty_run",
+                  "DeliverySelectionTests.test_rename_keeps_old_dependency_and_test_shared_by_repair",
+                  "DeliverySelectionTests.test_documentation_only_never_overrides_registered_inputs_or_hidden_head_changes"),
+}
+
+
+def framework_cases(path):
+    if path not in FULL_RUNNER_PATHS and not (path.startswith("scripts/runner_") and path.endswith(".py")):
+        return set()
+    stem = Path(path).stem
+    if stem not in FRAMEWORK_CASES:
+        stem = stem.removeprefix("test_")
+    group = {"check_db_traffic": "db_traffic", "db_traffic_views": "db_traffic", "db_traffic_views_test": "db_traffic",
+             "exec_test_mysql": "mysql_lifecycle", "check_mysql_faults": "mysql_lifecycle",
+             "test": "run_tests"}.get(stem, stem)
+    return SELECTOR_SMOKE.union(FRAMEWORK_CASES.get(group, ()))
+
 
 TRAFFIC_PATHS = (
     '.github/workflows/ci.yml', 'go.mod', 'go.sum', 'internal/dbtraffic', 'internal/relaygauge/db_traffic*',
@@ -155,7 +206,7 @@ GITLEAKS_SUITES = {
 }
 PYTHON_SUITES = {
     "scripts/test_issue_check.py": GITHUB_INPUTS,
-    "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push"},
+    "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml"},
     "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
     "scripts/test_delivery_batch.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py", "scripts/test_delivery_transport.py"},
     **GITLEAKS_SUITES,
