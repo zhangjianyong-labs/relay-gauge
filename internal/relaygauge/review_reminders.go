@@ -106,9 +106,16 @@ func (s *store) processReviewReminders(now time.Time) error {
 			s.config.mu.Unlock()
 			return nil
 		}
-		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		// Like a route alert, this transaction creates at most one notification.
+		// Reconcile a lost COMMIT receipt by its allocated ID. Retry the full
+		// eligibility check once only if no insert could have committed.
+		write := func(ctx context.Context, tx *sql.Tx) error {
 			return notifyReviewReminder(ctx, tx, id)
-		})
+		}
+		pending, err := s.writeRouteAlert(0, write)
+		if err != nil && pending == 0 && s.ctx.Err() == nil {
+			_, err = s.writeRouteAlert(0, write)
+		}
 		s.config.mu.Unlock()
 		if err != nil {
 			signalBackground(s.reviews.wake)
