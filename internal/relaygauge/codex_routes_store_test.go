@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -284,9 +285,13 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	if current, err := s.responsesUpstream(key, model); err != nil || current.GroupID != first {
 		t.Fatalf("late failures affected a re-added channel: group=%d error=%v", current.GroupID, err)
 	}
+	// Only an actual failed destination, not merely requesting a backup,
+	// can disqualify an otherwise healthy primary for the outage alert.
+	activateTestEndpoints(t, s)
+	s.endpointCheck = func(context.Context, string) error { return context.DeadlineExceeded }
 	primary, err := s.responsesUpstream(key, model)
-	if err != nil || primary.Backup == nil {
-		t.Fatal("missing primary or backup")
+	if err != nil || primary.Backup == nil || !errors.Is(primary.Prepare(t.Context()), responses.ErrUnavailable) {
+		t.Fatal("expected a failed primary and one backup opportunity")
 	}
 	fallback, err := primary.Backup()
 	if err != nil || fallback.GroupID != second {

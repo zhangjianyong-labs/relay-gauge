@@ -607,23 +607,58 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 	return s.selectRelay(c, model, nil)
 }
 
-func (s *store) relayAttemptCandidates(c *nodeConfig, model string, rejected *relayTarget) ([]responsesRouteGroup, map[int64]relayExit) {
-	exits := make(map[int64]relayExit)
-	candidates := s.relayCandidates(c, model, c.channels[model], exits)
-	if rejected != nil {
-		for i, candidate := range candidates {
-			if !rejected.allowsBackup(c.groups[candidate.GroupID], exits[candidate.StationID].snap) {
-				candidates[i].Status = "unavailable"
-			}
+// A failed attempt does not invalidate a replacement credential or endpoint.
+// A quality veto leaves the channel technically available.
+func (t *relayTarget) excludeFailure(c *nodeConfig, candidates []responsesRouteGroup, exits map[int64]relayExit) {
+	if t == nil || !t.addressFailed || !t.matches(c, exits[t.group.stationID].snap) {
+		return
+	}
+	for i, ch := range candidates {
+		if ch.GroupID == t.group.ID && ch.Status == "available" {
+			candidates[i].Status = "unavailable"
 		}
 	}
-	return candidates, exits
+}
+
+// Capture the reason and notification evidence together, without doing
+// notification I/O in a send check or authorizing another attempt.
+func (s *store) rejectRelay(c *nodeConfig, t *relayTarget) error {
+	exits := make(map[int64]relayExit)
+	channels := s.relayCandidates(c, t.model, c.channels[t.model], exits)
+	t.previous.excludeFailure(c, channels, exits)
+	t.excludeFailure(c, channels, exits)
+	next, status := chooseCodexRoute(channels)
+	if next.GroupID == 0 {
+		t.outage = channels
+		if status == "paused" {
+			return responses.ErrQualityUnavailable
+		}
+	}
+	return responses.ErrUnavailable
 }
 
 func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) (responses.Upstream, error) {
 	var upstream responses.Upstream
-	candidates, exits := s.relayAttemptCandidates(c, model, rejected)
+	exits := make(map[int64]relayExit)
+	candidates := s.relayCandidates(c, model, c.channels[model], exits)
+	if len(candidates) == 0 {
+		return upstream, responses.ErrUnavailable
+	}
+	rejected.excludeFailure(c, candidates, exits)
 	choice, status := chooseCodexRoute(candidates)
+	if rejected != nil && choice.GroupID != 0 {
+		// A new request could use this model. Restrict only this retry to
+		// the original authorization; exhaustion here is not an outage.
+		for i, ch := range candidates {
+			if ch.Status == "available" && len(ch.Closures) == 0 && !rejected.allowsBackup(c.groups[ch.GroupID], exits[ch.StationID].snap) {
+				candidates[i].Status = "unavailable"
+			}
+		}
+		choice, status = chooseCodexRoute(candidates)
+		if choice.GroupID == 0 {
+			return upstream, responses.ErrUnavailable
+		}
+	}
 	upstream.RouteReason = codexRouteReasonSnapshot(candidates, c.fingerprint.Enabled, choice, status)
 	if choice.GroupID == 0 {
 		upstream.NotifyUnavailable = func() error { return s.notifyRelayUnavailable(model, candidates) }
@@ -672,26 +707,14 @@ func (s *store) selectRelay(c *nodeConfig, model string, rejected *relayTarget) 
 	}
 	upstream.Transport = transport
 	upstream.Models, upstream.APIKey = slices.Clone(g.Models), g.key
-	target := &relayTarget{digest: c.digest, model: model, channels: c.channels[model], group: g, base: upstream.BaseURL, snap: snap}
+	target := &relayTarget{previous: rejected, digest: c.digest, model: model, channels: c.channels[model], group: g, base: upstream.BaseURL, snap: snap}
 	upstream.BeforeSend = func(ctx context.Context) error { return s.checkRelaySend(ctx, target) }
-	upstream.Prepare = s.prepareRelay(g.stationID, snap, upstream.BeforeSend)
-	// A previously valid destination can disappear during preparation or
-	// before the final send. Never report a model outage for a stale key.
+	upstream.Prepare = s.prepareRelay(target, upstream.BeforeSend)
 	upstream.NotifyUnavailable = func() error {
-		current, err := s.relayConfig(target)
-		if err != nil || len(current.channels[model]) == 0 {
+		if len(target.outage) == 0 {
 			return nil
 		}
-		channels, _ := s.relayAttemptCandidates(current, model, rejected)
-		for i := range channels {
-			if channels[i].GroupID == choice.GroupID && len(channels[i].Closures) == 0 {
-				channels[i].Status = "unavailable"
-			}
-		}
-		if next, _ := chooseCodexRoute(channels); next.GroupID != 0 {
-			return nil
-		}
-		return s.notifyRelayUnavailable(model, channels)
+		return s.notifyRelayUnavailable(model, target.outage)
 	}
 	if rejected == nil && (len(candidates) > 1 || snap.auto) {
 		upstream.Backup = func() (responses.Upstream, error) {

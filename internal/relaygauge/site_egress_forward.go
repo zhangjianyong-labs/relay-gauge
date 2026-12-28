@@ -16,6 +16,11 @@ type relayTarget struct {
 	channels    []int64
 	group       nodeGroup
 	snap        egressSnapshot
+
+	// Used serially by this request's Prepare, BeforeSend and notification.
+	previous      *relayTarget
+	addressFailed bool
+	outage        []responsesRouteGroup
 }
 
 // Only original channels are eligible. The same group is a backup only
@@ -26,6 +31,12 @@ func (t *relayTarget) allowsBackup(g nodeGroup, snap egressSnapshot) bool {
 	}
 	return t.snap.auto && snap.auto && t.snap.version == snap.version &&
 		t.snap.routeKey != snap.routeKey && t.group.sameRelayIdentity(g)
+}
+
+func (t *relayTarget) matches(c *nodeConfig, snap egressSnapshot) bool {
+	return t.group.sameRelayIdentity(c.groups[t.group.ID]) &&
+		(t.snap.endpointID != 0 || c.stations[t.group.stationID].BaseURL == t.base) &&
+		t.snap.checkCurrent(snap) == nil
 }
 
 func (s *store) relayConfig(t *relayTarget) (*nodeConfig, error) {
@@ -49,32 +60,40 @@ func (s *store) checkRelaySend(ctx context.Context, t *relayTarget) error {
 		return err
 	}
 	g := t.group
-	if !slices.Contains(c.channels[t.model], g.ID) || !g.sameRelayIdentity(c.groups[g.ID]) ||
-		t.snap.endpointID == 0 && c.stations[g.stationID].BaseURL != t.base {
-		return responses.ErrUnavailable
+	if !slices.Contains(c.channels[t.model], g.ID) {
+		return s.rejectRelay(c, t)
 	}
 	exits := make(map[int64]relayExit)
 	candidates := s.relayCandidates(c, t.model, []int64{g.ID}, exits)
 	if choice, _ := chooseCodexRoute(candidates); choice.GroupID != g.ID ||
-		t.snap.checkCurrent(exits[g.stationID].snap) != nil {
-		return responses.ErrUnavailable
+		!t.matches(c, exits[g.stationID].snap) {
+		return s.rejectRelay(c, t)
 	}
 	return nil
 }
 
 // Target resolution can block. Do not publish a selection until its
 // destination is checked and the candidate still has permission to send.
-func (s *store) prepareRelay(station int64, snap egressSnapshot, check func(context.Context) error) func(context.Context) error {
+func (s *store) prepareRelay(t *relayTarget, check func(context.Context) error) func(context.Context) error {
+	snap := t.snap
 	return func(ctx context.Context) error {
 		if err := check(ctx); err != nil || snap.endpointID == 0 {
 			return err
 		}
 		if err := s.checkEndpointTarget(ctx, snap.baseURL); err != nil {
-			if snap.auto && ctx.Err() == nil && resolutionFailed(err) {
-				// No HTTP attempt was made: the proxy's trip observer will not run.
-				s.observeTrip(trafficKey{station: station, version: snap.version}, snap, &routeTrip{err: relaytransport.ErrUnavailable}, false, 0)
+			if canceled := ctx.Err(); canceled != nil {
+				return canceled
 			}
-			return responses.ErrUnavailable
+			t.addressFailed = true
+			if snap.auto && resolutionFailed(err) {
+				// No HTTP attempt was made: the proxy's trip observer will not run.
+				s.observeTrip(trafficKey{station: t.group.stationID, version: snap.version}, snap, &routeTrip{err: relaytransport.ErrUnavailable}, false, 0)
+			}
+			c, err := s.relayConfig(t)
+			if err != nil {
+				return err
+			}
+			return s.rejectRelay(c, t)
 		}
 		return check(ctx)
 	}

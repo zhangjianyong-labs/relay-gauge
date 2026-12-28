@@ -2,6 +2,7 @@ package responses_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -16,13 +17,14 @@ import (
 
 func TestQualityNotificationFailurePhase(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		lookupErr error
-		status    int
-		phase     string
+		name                string
+		lookupErr, finalErr error
+		status              int
+		phase               string
 	}{
-		{"unavailable", responses.ErrUnavailable, http.StatusServiceUnavailable, "notify_route_unavailable"},
-		{"paused", responses.ErrQualityUnavailable, http.StatusServiceUnavailable, "notify_quality_paused"},
+		{"unavailable", responses.ErrUnavailable, nil, http.StatusServiceUnavailable, "notify_route_unavailable"},
+		{"paused", responses.ErrQualityUnavailable, nil, http.StatusServiceUnavailable, "notify_quality_paused"},
+		{"paused_before_send", nil, responses.ErrQualityUnavailable, http.StatusServiceUnavailable, "notify_quality_paused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -32,7 +34,11 @@ func TestQualityNotificationFailurePhase(t *testing.T) {
 
 			failure := errors.New("synthetic notification detail")
 			proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
-				return responses.Upstream{NotifyUnavailable: func() error { return failure }}, tc.lookupErr
+				return responses.Upstream{
+					BaseURL:           "https://upstream.example/v1",
+					BeforeSend:        func(context.Context) error { return tc.finalErr },
+					NotifyUnavailable: func() error { return failure },
+				}, tc.lookupErr
 			}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
 				t.Fatal("unavailable route reached upstream")
 				return nil, nil

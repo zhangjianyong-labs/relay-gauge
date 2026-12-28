@@ -404,7 +404,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstream, err := p.lookup(key, input.Model)
 	if err == nil && upstream.Prepare != nil {
 		err = upstream.Prepare(ctx)
-		if errors.Is(err, ErrUnavailable) && ctx.Err() == nil && upstream.Backup != nil {
+		if (errors.Is(err, ErrUnavailable) || errors.Is(err, ErrQualityUnavailable)) && ctx.Err() == nil && upstream.Backup != nil {
 			upstream, err = upstream.Backup()
 			if err == nil && upstream.Prepare != nil {
 				err = upstream.Prepare(ctx)
@@ -425,7 +425,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			entry.WarnStorageFailure("codex.quality_notification_failed", phase, failure)
 		}
 	}
-	notifyUnavailable(err)
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
 	entry.RoutePosition, entry.RouteSwitched, entry.RouteReason = upstream.RoutePosition, upstream.RouteSwitched, upstream.RouteReason
@@ -440,6 +439,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		notifyUnavailable(err)
 		reason = relayFailureReason(err)
 		writeRelayLookupError(w, err, input.Model)
 		return
@@ -503,6 +503,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if upstream.BeforeSend != nil {
 		if err := upstream.BeforeSend(requestCtx); err != nil {
+			if r.Context().Err() != nil {
+				result, reason = "disconnected", "客户端在上游响应前断开。"
+				return
+			}
 			notifyUnavailable(err)
 			reason = relayFailureReason(err)
 			writeRelayLookupError(w, err, input.Model)

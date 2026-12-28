@@ -915,3 +915,40 @@ func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t 
 		})
 	}
 }
+
+func TestProxyDisconnectBeforeSendDoesNotNotify(t *testing.T) {
+	for _, phase := range []string{"prepare", "final"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reject := func(context.Context) error {
+				cancel()
+				return responses.ErrUnavailable
+			}
+			var alerts, backups int
+			up := responses.Upstream{
+				BaseURL:           "https://upstream.example/v1",
+				Backup:            func() (responses.Upstream, error) { backups++; return responses.Upstream{}, responses.ErrUnavailable },
+				NotifyUnavailable: func() error { alerts++; return nil },
+			}
+			if phase == "prepare" {
+				up.Prepare = reject
+			} else {
+				up.BeforeSend = reject
+			}
+			p := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+				return up, nil
+			}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("disconnected request reached upstream")
+				return nil, nil
+			}))
+			var last responses.RequestRecord
+			p.SetRecorder(func(r responses.RequestRecord) error { last = r; return nil })
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, responsesRequest(ctx, `{"model":"gpt-5"}`))
+			if alerts != 0 || backups != 0 || last.Status != "disconnected" || w.Body.Len() != 0 {
+				t.Fatalf("alerts=%d backups=%d status=%s response bytes=%d", alerts, backups, last.Status, w.Body.Len())
+			}
+		})
+	}
+}
