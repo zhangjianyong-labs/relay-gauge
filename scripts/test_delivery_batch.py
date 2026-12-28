@@ -13,6 +13,7 @@ from test_delivery_check import ROOT, EXACT, JOBS, HEAD, MERGE, comment, issue, 
 from test_delivery_transport import DeliveryFixture
 
 
+DEPLOYED = 'e' * 40
 PARENT = ROOT + '/issues/320'
 CHILD = ROOT + '/issues/322'
 SUB = '/sub_issues?per_page=100'
@@ -37,8 +38,8 @@ class BatchCLITests(DeliveryFixture):
             self.data[PARENT + SUB][0].append(ticket)
             self.data.update({key: ticket, key + BLOCKERS: [[]], key + COMMENTS: [[]]})
 
-    def preview(self, *, timeout=10):
-        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, timeout=timeout)
+    def preview(self, *options, timeout=10):
+        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, *options, timeout=timeout)
         self.assertFalse(self.writes())
         self.assertIn('1: - [x] 验收', self.stdout)
         self.approval = self.stdout.strip().split('计划摘要：')[-1]
@@ -85,8 +86,111 @@ atexit.register(event, 'end')
                 self.assertEqual(active, {'read': 0, 'write': 1})
         self.assertEqual(active, {'read': 0, 'write': 0})
 
+    def test_child_becoming_a_parent_blocks_reg_delivery(self):
+        self.approved()
+        self.data[CHILD]['sub_issues_summary']['total'] = 1
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_reg_accepts_only_children_without_parent_confirmation(self):
+        self.group()
+        self.init()
+        plan = json.loads(self.plan.read_text())
+        plan['tickets']['320'].update(summary='', verification='', verified=[])
+        self.plan.write_text(json.dumps(plan))
+        self.preview()
+        self.assertIn('父单 #320 保持开放，等待合入 main 和本地部署成功', self.stdout)
+        self.assertNotIn('#320 依赖', self.stdout)
+        self.data['graph_changes'] = [{}, {PARENT: {'body': '新增范围\n- [ ] 验收'}}]
+        self.apply(1)
+        self.assertFalse(self.writes())
+        del self.data['graph_changes']
+        self.apply()
+        self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS])
+        self.assertIsNone(self.report['before_parent'])
+        self.assertEqual(self.report['waiting_parent'], 320)
+        self.assertEqual(self.report['next_step'], '等待合入 main 和本地部署成功')
+
+        # 部署后用新计划验收父单，原计划和已关闭子单均不改写。
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        self.plan = self.plan.with_name('release.json')
+        self.init()
+        self.assertEqual(list(json.loads(self.plan.read_text())['tickets']), ['320'])
+        release = self.deployment()
+        self.preview(*release)
+        self.apply(0, *release)
+        self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
+
+    def deployment(self):
+        self.data[ROOT + '/branches/main'] = dict(name='main', commit=dict(sha=DEPLOYED))
+        self.data[f'{ROOT}/compare/{MERGE}...{DEPLOYED}?per_page=1'] = dict(
+            status='ahead', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
+        return '--verified-local-main', DEPLOYED
+
+    def test_parent_continues_after_deployment_with_new_approval(self):
+        self.approved()
+        self.apply()
+        self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS])
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        release = self.deployment()
+        self.apply(1, *release)  # 子单摘要不能授权父单。
+        self.assertFalse(self.writes())
+        self.preview(*release)
+        self.assertIn(DEPLOYED, self.stdout)
+        self.apply(0, *release)
+        self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
+        remote = json.loads((self.root / 'fixtures.json').read_text())
+        self.assertIn(f'本地部署核验通过（main） {DEPLOYED}', remote[PARENT + COMMENTS][0][-1]['body'])
+        before = self.report['before_parent']
+        self.assertEqual(before['children'], [322])
+        self.assertEqual(before['confirmed'], 2)
+        self.assertEqual(before['stats']['actual'], self.requests().index('PATCH close'))
+        self.assertEqual(self.report['resumed'], 3)
+        self.assertIsNone(self.report['waiting_parent'])
+
+    def test_deployment_requires_both_ancestries_and_rechecks_main_before_close(self):
+        release = self.deployment()
+        self.approved(*release)
+        self.apply(1, release[0], DEPLOYED[:7])
+        self.assertFalse(self.writes())
+        compare = f'{ROOT}/compare/{MERGE}...{DEPLOYED}?per_page=1'
+        self.data[compare].update(status='diverged', merge_base_commit=dict(sha='c' * 40))
+        self.apply(1, *release)
+        self.assertFalse(self.writes())
+        self.deployment()
+        tip = 'd' * 40
+        self.data[ROOT + '/branches/main']['commit']['sha'] = tip
+        relation = f'{ROOT}/compare/{DEPLOYED}...{tip}?per_page=1'
+        self.data[relation] = dict(status='diverged', base_commit=dict(sha=DEPLOYED), merge_base_commit=dict(sha=MERGE))
+        self.apply(1, *release)
+        self.assertFalse(self.writes())
+        # main 正常前进不影响验收；父单勾选后的回读发现改写时不能关单。
+        self.data[relation].update(status='ahead', merge_base_commit=dict(sha=DEPLOYED))
+        self.data['graph_changes'] = [{}] * 6 + [{ROOT + '/branches/main': dict(commit=dict(sha=MERGE))}]
+        self.data[f'{ROOT}/compare/{DEPLOYED}...{MERGE}?per_page=1'] = dict(
+            status='behind', base_commit=dict(sha=DEPLOYED), merge_base_commit=dict(sha=MERGE))
+        self.apply(1, *release)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
+        self.assertIsNone(self.report['before_parent'])
+
+    def test_partial_parent_write_pins_deployment_on_resume(self):
+        release = self.deployment()
+        self.approved(*release)
+        self.data['writes']['checklist'] = {'sequence': ['ok', 'denied']}
+        self.apply(1, *release)
+        self.assertEqual(self.writes()[-2:], ['comment 320', 'checklist 320'])
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        self.data['writes']['checklist'] = 'ok'
+        # 即使另一版也属于 main 并包含 reg，不能换版本续办已写过父单的计划。
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--verified-local-main', MERGE)
+        self.assertIn('评论已变化', self.stderr)
+        self.assertFalse(self.writes())
+        self.apply(0, *release)
+        self.assertEqual(self.writes(), ['checklist 320', 'close 320'])
+
     def test_ten_issues_request_budget(self):
-        children = (322, 323, 324, 326, 327, 328, 329, 330, 331)
+        # 默认交付十张子单，另有一张保持开放的父单。
+        children = (322, 323, 324, 326, 327, 328, 329, 330, 331, 332)
         self.group(children)
         # 逆序依赖：仅按子单列表顺序写入会过早关闭 #322。
         self.data[CHILD]['issue_dependencies_summary'] = {'total_blocked_by': 1}
@@ -110,22 +214,18 @@ atexit.register(event, 'end')
               f'{apply["graphql_objects"]} 对象')
         self.assertLessEqual(total, 100)
         self.check_concurrency(total)
-        before = self.report['before_parent']
-        self.assertEqual(before['confirmed'], 29)
+        self.assertIsNone(self.report['before_parent'])
+        self.assertEqual(self.report['waiting_parent'], 320)
         self.assertEqual(self.report['confirmed'], 30)
-        self.assertCountEqual(before['children'], children)
         log = self.requests()
-        parent_close = max(i for i, request in enumerate(log) if request == 'PATCH close')
-        self.assertEqual(before['stats']['actual'], parent_close)
         self.assertEqual(init['retries'] + apply['retries'], 0)
         self.assertGreaterEqual(phases['readback']['graphql'], 30)
         self.assertGreaterEqual(phases['final']['graphql_objects'], 10)
         self.assertEqual(apply['graphql'], log.count('POST graphql'))
-        self.assertEqual(apply['graphql_objects'], 12 * apply['graphql'])
+        self.assertEqual(apply['graphql_objects'], 13 * apply['graphql'])
         order = self.writes()
         closed = [int(line.split()[1]) for line in order if line.startswith('close ')]
-        self.assertCountEqual(closed, [320, *children])
-        self.assertEqual(closed[-1], 320)
+        self.assertCountEqual(closed, children)
         self.assertLess(closed.index(331), closed.index(322))
         self.assertEqual(order, [f'{step} {n}' for n in closed for step in STEPS])
         for i, request in enumerate(log):
@@ -135,10 +235,10 @@ atexit.register(event, 'end')
         for endpoint in (EXACT, JOBS):
             self.assertIn('GET ' + endpoint, final)
 
-    def approved(self):
+    def approved(self, *options):
         self.group()
         self.init()
-        self.preview()
+        self.preview(*options)
 
     def fresh_plan(self):
         # 同一审批计划的独立故障场景，不能遗留上一轮私有进度。
@@ -146,10 +246,10 @@ atexit.register(event, 'end')
         self.addCleanup(folder.cleanup)
         self.plan = Path(shutil.copy(self.plan, folder.name))
 
-    def interrupt(self, count):
+    def interrupt(self, count, *options):
         # 初始图和扫描后复查通过，在第 count 次实际写入的回读处中断。
         self.data['graphql'] = {'sequence': ['auto'] * (count + 1) + ['denied']}
-        self.apply(1)
+        self.apply(1, *options)
         self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS[:count]])
         remote = json.loads((self.root / 'fixtures.json').read_text())
         del remote['graphql']
@@ -158,7 +258,7 @@ atexit.register(event, 'end')
     def test_resume_after_each_write(self):
         self.approved()
         original, initial = self.plan, self.data
-        expected = [f'{step} {n}' for n in (322, 320) for step in STEPS]
+        expected = [f'{step} 322' for step in STEPS]
         for count in range(1, 4):
             with self.subTest(after=STEPS[count - 1]):
                 self.fresh_plan()
@@ -214,7 +314,7 @@ atexit.register(event, 'end')
         del self.data['graph_changes']
         self.apply(0, '--confirm-not-applied', latest)
         self.assertEqual(self.report['resumed'], 1)
-        self.assertEqual(self.writes(), ['checklist 322', 'close 322', 'comment 320', 'checklist 320', 'close 320'])
+        self.assertEqual(self.writes(), ['checklist 322', 'close 322'])
         self.assertNotIn(latest, self.stdout)
 
     def test_head_mismatch(self):
@@ -294,15 +394,16 @@ atexit.register(event, 'end')
         self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
 
     def test_reopened_dependency_blocks_parent_close(self):
+        release = self.deployment()
         self.group()
         self.data[PARENT]['issue_dependencies_summary'] = {'total_blocked_by': 1}
         self.data[PARENT + BLOCKERS] = [[self.data[CHILD]]]
         self.init()
-        self.preview()
+        self.preview(*release)
         reopened = dict(self.data[CHILD], state='open', state_reason=None)
         self.data['graph_changes'] = [{}] * 6 + [{CHILD: {'state': 'open', 'state_reason': None},
                                                  PARENT + BLOCKERS: [[reopened]]}]
-        self.apply(1)
+        self.apply(1, *release)
         self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
 
     def test_branch_advance_during_pagination_checks_new_tip(self):
@@ -330,10 +431,11 @@ atexit.register(event, 'end')
         self.apply()
         self.assertLess(self.requests().index(f'GET {ROOT}/compare/{MERGE}...{HEAD}?per_page=1'),
                         self.requests().index('PATCH close'))
-        self.assertEqual(self.writes()[-1], 'close 320')
+        self.assertEqual(self.writes()[-1], 'close 322')
 
     def test_resume_rejects_reopened_child_or_deleted_confirmed_comment(self):
-        self.approved()
+        release = self.deployment()
+        self.approved(*release)
         initial = self.data
         for step in ('comment', 'close'):
             with self.subTest(step=step):
@@ -344,7 +446,7 @@ atexit.register(event, 'end')
                 else:
                     writes['comment'] = {'sequence': ['ok', 'denied']}
                 self.data = dict(initial, writes=writes)
-                self.apply(1)
+                self.apply(1, *release)
                 self.assertEqual(self.writes()[-2], f'{step} 322')
                 self.data = json.loads((self.root / 'fixtures.json').read_text())
                 self.data['writes'] = dict.fromkeys(STEPS, 'ok')
@@ -353,18 +455,19 @@ atexit.register(event, 'end')
                     self.data[CHILD + COMMENTS] = [[]]
                 else:
                     self.data[CHILD].update(state='open', state_reason=None)
-                self.apply(1)
+                self.apply(1, *release)
                 self.assertFalse(self.writes())
                 progress, = self.plan.parent.glob('delivery-progress-*.json')
                 self.assertEqual(progress.stat().st_mode & 0o777, 0o600)
                 self.assertNotIn('实现工单', progress.read_text())
 
     def test_final_audit_includes_child_closed_before_resume(self):
-        self.approved()
-        self.data = self.interrupt(3)
+        release = self.deployment()
+        self.approved(*release)
+        self.data = self.interrupt(3, *release)
         # 子单关闭后恢复：初始、扫描后、父单三次写后读回均正常，最终复核才发现子单评论丢失。
         self.data['graph_changes'] = [{}] * 5 + [{CHILD: {'comments': 0}, CHILD + COMMENTS: [[]]}]
-        stats = self.apply(1)
+        stats = self.apply(1, *release)
         self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
         self.assertIn('final', stats['phases'])
 
@@ -407,7 +510,7 @@ atexit.register(event, 'end')
         self.assertFalse(self.writes())
         self.preview()
         self.apply()
-        self.assertEqual(self.writes()[-1], 'close 320')
+        self.assertEqual(self.writes()[-1], 'close 322')
 
     def test_graph_pages_share_two_retries_for_one_group_read(self):
         self.group((322, 323))

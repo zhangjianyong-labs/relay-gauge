@@ -661,6 +661,8 @@ class DeliveryTests(DeliveryBase):
         self.assertEqual((report["query_count"], report["elapsed_seconds"]), (6, 150))
         self.assertEqual(report["decision"], "ci_accepted")
         self.assertIn("关单前联合检查", report["next_step"])
+        self.assertIn("main", report["next_step"])
+        self.assertIn("本地部署", report["next_step"])
         for state in ("未出现", "queued", "in_progress"):
             self.assertEqual(self.stderr.count(state), 1, self.stderr)
         self.assertEqual(report["result"], "passed")
@@ -1118,7 +1120,7 @@ class DeliveryTests(DeliveryBase):
     def test_http_status_pairs_in_joint_check_and_batch_preview(self):
         self.parent.update(state="open", state_reason=None, body="- [x] 验收", assignees=[{"login": "reviewer"}])
         self.data["user"] = {"login": "reviewer"}
-        self.child.update(body="- [x] 验收", assignees=[self.data["user"]])
+        self.child.update(body="- [x] 验收", assignees=[self.data["user"]], sub_issues_summary={"total": 0})
         self.comments[322].update(user=self.data["user"], updated_at="2026-01-01T00:00:00Z",
                                   body=f"改动：实现工单清单核对。\n合并提交 https://github.com/{REPO}/commit/{MERGE}\n验证：隔离回归测试通过。")
         for ticket in (self.parent, self.child):

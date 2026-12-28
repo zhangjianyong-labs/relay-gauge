@@ -58,7 +58,8 @@ class Group:
         else:
             details = ' '.join(connection(key) for key in ('assignees', 'comments', 'blockedBy'))
             children = connection('subIssues')
-        tickets = '\n'.join(f'i{n}:issue(number:{n}) {{ ...Ticket {children if n == self.parent else ""} }}'
+        count = '' if field else 'subIssues(first:1) { totalCount }'
+        tickets = '\n'.join(f'i{n}:issue(number:{n}) {{ ...Ticket {children if n == self.parent else count} }}'
                             for n in numbers)
         params = ', '.join(f'${key}:String!' for key in variables)
         query = f'''query({params}) {{
@@ -172,6 +173,9 @@ def read_group(repository, parent, numbers, pr):
                         '批量子工单范围已变化或重复')
             else:
                 require(reference(node['parent'], repository) == parent, f'#{number} 父工单不符')
+                count = node['subIssues']['totalCount']
+                require(type(count) is int and count >= 0, f'#{number} 下级工单数无效')
+                require(not count or raw['state'] == 'closed', f'#{number} 也是父单，请先单独完成其发布与部署验收')
             users = [dict(login=login(user)) for user in group.nodes(node, 'assignees')]
             notes = [comment(note, repository, number) for note in group.nodes(node, 'comments')]
             blockers = [status(item, repository) for item in group.nodes(node, 'blockedBy')]

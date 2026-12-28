@@ -30,8 +30,8 @@ NEXT_STEPS = {
     "baseline_checked": "基线已核对，合并授权与本机验收须另行核实",
     "push_checked": "直接推送基线核验通过，仍须核对本机验收、授权与推送保护",
     "merge_allowed": "允许合并：仅限已授权的冻结 PR 合入 reg；合并后另验实际提交 CI",
-    "merged_pending": "已合并待验收，工单保持开放。用 --ci-only --pr 编号 --wait 跟踪合并提交的 CI，通过后继续验收和关单",
-    "ci_accepted": "按原授权逐项验收，关单前联合检查通过后关单并复核",
+    "merged_pending": "已合并待验收，工单保持开放。用 --ci-only --pr 编号 --wait 跟踪合并提交的 CI，通过后按工单层级验收",
+    "ci_accepted": "逐项验收，父单另须合入 main 并核实本地部署成功，关单前联合检查通过后按授权关闭并复核",
 }
 
 
@@ -917,6 +917,8 @@ def audit(args):
     declared = check_scope(pr, issues, result)
     check_phase(args, issues, declared, result)
     scope = declared
+    if args.phase == "before" and len(issues) > 1 and (args.closing or args.parent) == args.parent:
+        print("父单另须核实合入 main 和本地部署成功，本检查不验证部署")
     if args.closing and args.closing != args.parent:
         print(f"本次仅检查 #{args.closing} 的交付记录，不代表父单可关闭")
         scope = declared & {args.closing}
