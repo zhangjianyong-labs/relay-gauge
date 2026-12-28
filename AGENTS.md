@@ -51,7 +51,10 @@ Managed by mini-trellis. Edits outside this block are preserved.
 
 ## 开发与验证
 
+- **小范围改动**：优先复用现有能力，以满足需求的最小改动解决问题。实现细节自主决定；扩大需求范围、引入新运行依赖或改变安全策略前，先核实必要性，关键取舍再向用户确认。
 - 所有分支（含 main）按 `docs/test-environment.md` 与 `docs/mysql-test-environment.md` 在本机隔离验证。不为测试部署或复用常驻服务、账号及数据库。临时 MySQL 优先 tmpfs，不可用时自动使用私有磁盘临时目录；`disk` 强制使用私有磁盘临时实例。
-- 本机默认运行 `./scripts/test.sh affected`，追加 `full` 的条件见[推荐执行分工](docs/test-framework.md#推荐执行分工)。合并与 CI 验收按[持续集成](docs/test-framework.md#持续集成)区分目标分支；关单前后按[交付检查](docs/issue-check.md)核验。
+- **开发阶段**：优先定向验证，覆盖当前改动风险后即可结束本轮开发验证。
+- **集成验证**：扩大验证范围前先用 `./scripts/test.sh affected --dry-run` 预览选测范围。若明显超出预期，先排查原因。确认范围后运行 `./scripts/test.sh affected`。
+- **正式交付**：正式验收和追加 `full` 的条件见[推荐执行分工](docs/test-framework.md#推荐执行分工)。合并与 CI 验收按[持续集成](docs/test-framework.md#持续集成)区分目标分支；关单前后按[交付检查](docs/issue-check.md)核验。
 - 浏览器相关改动由 `affected` 自动运行整套 `accept`；`full` 不含浏览器。若 `affected` 已完成 `accept`，无需重复运行。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
 - 测试中的模型请求只走模拟上游。外部站点仅限另行授权的独立手动验收。真实 CLI 通过 `RELAYGAUGE_TEST_CODEX` 指定本机可执行程序运行 `full`。常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，真实在线价格仅限单独授权的指定 `go test` 用例。

@@ -2,14 +2,30 @@
 set -Eeuo pipefail
 
 usage() {
-  echo "用法：$0 --check | --deploy | --upgrade | --rollback" >&2
-  exit 2
+  cat <<EOF
+用法：$0 <选项>（每次只选一项）
+
+  --check      部署前检查。构建候选程序，核验数据库身份、服务健康、回滚来源
+               和自动排空能力。不替换程序，不重启服务。
+  --deploy     发布当前工作区版本，等待在途请求结束后替换程序并重启。
+               无安全回滚版本时须确认接受无法自动回滚的风险；
+               旧版无法自动排空时须暂停接入并确认请求已结束。
+  --rollback   手动切回已校验的安全版本并重启。不重新构建，不还原数据库。
+  -h, --help   显示本说明，无需部署配置。
+
+日常发布：先运行 --check，通过后再运行 --deploy。
+除检查和帮助外，其他操作均可能短暂停服。构建包含未提交的改动。
+操作手册：docs/deployment.md
+EOF
 }
 
-mode=${1:-}
-shift || true
-[[ $# == 0 ]] || usage
-[[ $mode == --check || $mode == --deploy || $mode == --upgrade || $mode == --rollback ]] || usage
+[[ $# == 1 ]] || { usage >&2; exit 2; }
+mode=$1
+case $mode in
+  -h|--help) usage; exit 0 ;;
+  --check|--deploy|--rollback) ;;
+  *) usage >&2; exit 2 ;;
+esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source deploy/load-config.sh
@@ -78,9 +94,10 @@ save_release() {
   local source=$1 digest=$2 destination directory
   directory="$releases/$digest"
   destination="$directory/relaygauge"
-  mkdir -p -m 700 -- "$directory"
-  if [[ -e $destination ]]; then
-    [[ -f $destination && ! -L $destination && $(hash_file "$destination") == "$digest" ]] ||
+  [[ ! -L $releases && ! -L $directory ]] || fail '版本留存目录不能是符号链接。'
+  mkdir -p -m 700 -- "$releases" "$directory"
+  if [[ -e $destination || -L $destination ]]; then
+    safe_release "$destination" "$digest" ||
       fail "版本留存文件校验失败：$destination"
     return
   fi
@@ -116,6 +133,13 @@ stop_local() {
 
 supports_drain() { LC_ALL=C grep -aFq 'relaygauge:local-drain:v1' -- "$1"; }
 
+confirm_deploy() {
+  local answer
+  [[ -t 0 ]] || fail '需要在交互终端确认，未停止服务或替换程序。'
+  read -r -p "[本机] $1 [y/N]: " answer && [[ $answer == [yY] ]] ||
+    fail '已取消部署，未停止服务或替换程序。'
+}
+
 # Keep fd 8 locked across the transition to systemctl stop. A timeout must
 # exit before the automatic rollback trap (which would itself stop the unit).
 wait_relay_idle() {
@@ -129,7 +153,14 @@ wait_relay_idle() {
     return
   fi
   matches_service_pid "$pid" || fail '当前服务进程与目标程序不符。'
-  supports_drain "$target" || fail '旧版无法自动判断在途请求。请先准备回滚点，暂停接入、排空并停止旧服务后重试。'
+  if ! supports_drain "$target"; then
+    [[ $mode == --deploy ]] || fail '旧版无法自动判断在途请求。手动回滚请先暂停接入、排空并停止旧服务。'
+    echo '[本机] 旧版无法自动判断在途请求。请暂停所有入口和直连客户端，待部署成功后再恢复。' >&2
+    confirm_deploy '已暂停接入并确认所有在途请求都已结束？'
+    [[ $(systemctl --user show "$service" --property=MainPID --value) == "$pid" ]] && matches_service_pid "$pid" ||
+      fail '确认期间服务进程发生变化，请重新核对。'
+    return
+  fi
   exec 8<"/proc/$pid/fd" || fail '无法打开中转请求锁。'
   flock -x -w "$seconds" -E 42 8 || {
     if [[ $? == 42 ]]; then fail "等待在途中转请求结束超时（${seconds} 秒），未停止服务或替换程序。"; fi
@@ -173,22 +204,7 @@ if [[ $mode == --rollback ]]; then
 fi
 
 work=$(mktemp -d "$target_dir/.relaygauge-deploy.XXXXXXXX")
-upgrade_work=
-proof="$config_dir/endpoint-upgrade.json"
-upgrade_step() { python3 -I deploy/local-upgrade.py "$1" "$config_dir" "$upgrade_work"; }
-remove_proof() {
-  if [[ -n $upgrade_work && ! -L $proof && $proof -ef $upgrade_work/proof ]]; then
-    rm -- "$proof" || return 1
-  fi
-}
-cleanup_work() {
-  if [[ -n $upgrade_work ]]; then
-    remove_proof || echo '请检查临时升级确认。' >&2
-    rm -rf -- "$upgrade_work"
-  fi
-  rm -rf -- "$work"
-}
-trap 'timing_finish "$?"; cleanup_work' EXIT
+trap 'timing_finish "$?"; rm -rf -- "$work"' EXIT
 timing_phase 构建程序
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
   -ldflags "-X relaygauge/internal/relaygauge.LocalDrainCapability=relaygauge:local-drain:v1" -o "$work/relaygauge" ./cmd/relaygauge
@@ -200,7 +216,11 @@ timing_phase 核验数据库
 if [[ $mode == --check ]]; then
   timing_phase 检查当前服务
   ready_check || fail "本机服务或登录页健康检查失败。"
-  echo "本机预检通过。未停止服务或修改程序。"
+  if ! compatible_build "$target" && ! (load_safe_previous) 2>/dev/null; then
+    echo '[本机] 警告：未找到安全回滚版本，部署时需确认无法自动回滚。' >&2
+  fi
+  supports_drain "$target" || echo '[本机] 旧版无法自动排空，部署时需人工确认已暂停接入并排空请求。' >&2
+  echo "本机预检通过。可执行 --deploy；未停止服务或修改程序。"
   exit 0
 fi
 
@@ -219,31 +239,28 @@ timing_phase 校验回滚版本
 if [[ $current_was_healthy == true ]] && compatible_build "$target"; then
   previous=$(hash_file "$target")
   save_release "$target" "$previous"
-else
-  load_safe_previous
+elif ! previous=$(load_safe_previous && printf '%s' "$previous"); then
+  previous=
+  echo '[本机] 警告：未找到安全回滚版本。' >&2
+  echo '[本机] 如果新版本启动失败，将无法自动回滚。' >&2
+  confirm_deploy '是否继续部署？'
 fi
-if [[ $mode == --upgrade ]]; then
-  require_deploy_vars RELAYGAUGE_BACKUP_DIR RELAYGAUGE_BACKUP_CNF RELAYGAUGE_UPGRADE_GATE
-  for tool in python3 mysql mysqldump timeout; do command -v "$tool" >/dev/null || fail "缺少命令 $tool。"; done
-  [[ ! -e $proof && ! -L $proof ]] || fail '已有迁移确认，拒绝覆盖。'
-  upgrade_work=$(mktemp -d "$config_dir/.upgrade.XXXXXXXX")
-  timing_phase 暂停接入并排空任务
-  upgrade_step pause || fail '请核对入口暂停状态；未替换程序。'
-else
-  wait_relay_idle
-fi
+wait_relay_idle
 rollback_on_exit=$current_was_healthy
-# Do not start any build on a database that has not been backed up yet.
-if [[ $mode == --upgrade ]]; then rollback_on_exit=false; fi
+if [[ -z $previous ]]; then rollback_on_exit=false; fi
 rollback_deploy() {
   local status=$?
   trap - EXIT HUP INT TERM
-  if [[ $rollback_on_exit == true ]]; then
+  if [[ $rollback_on_exit == true && -z $previous ]]; then
+    echo '[本机] 部署失败，无安全版本可自动回滚，请人工检查服务并重新部署。' >&2
+    stop_local || echo '无法确认服务已停止，请人工核对。' >&2
+    timing_finish "$status"
+  elif [[ $rollback_on_exit == true ]]; then
     timing_phase 自动回滚 "$status"
     local recovery_status=1
     if ! stop_local; then
       echo '无法确认候选已停止，拒绝替换程序，请人工核对。' >&2
-    elif ! remove_proof || ! rollback_allowed "$config_dir"; then
+    elif ! rollback_allowed "$config_dir"; then
       echo '存在未撤销的升级确认，拒绝启动回滚版本。' >&2
     elif ! install_binary "$(release_path "$previous")" "$previous"; then
       echo "候选部署失败，恢复程序文件失败，请检查 $target。" >&2
@@ -259,10 +276,7 @@ rollback_deploy() {
   else
     timing_finish "$status"
   fi
-  if [[ $mode == --upgrade && $status != 0 ]]; then
-    echo '升级中断，未自动恢复接入或还原数据库，请核对服务及迁移状态。' >&2
-  fi
-  cleanup_work
+  rm -rf -- "$work"
   exit "$status"
 }
 trap rollback_deploy EXIT
@@ -272,10 +286,6 @@ trap 'exit 143' TERM HUP
 timing_phase 停止服务
 stop_local || fail '无法确认本机服务、进程及端口已停止，拒绝替换程序。'
 exec 8<&-
-if [[ $mode == --upgrade ]]; then
-  timing_phase 验证隔离并备份
-  upgrade_step backup
-fi
 rollback_on_exit=true
 timing_phase 安装新版本
 install_binary "$work/relaygauge" "$(hash_file "$work/relaygauge")"
@@ -283,18 +293,7 @@ timing_phase 启动服务
 systemctl --user start "$service" || fail "候选程序启动失败。"
 timing_phase 等待服务就绪
 wait_ready || fail "候选服务或登录页健康检查失败。"
-if [[ $mode == --upgrade ]]; then
-  timing_phase 复核迁移状态
-  upgrade_step verify
-  ready_check || fail '升级后服务未就绪。'
-  remove_proof
-  [[ ! -e $proof && ! -L $proof ]] || fail '升级确认文件已被替换。'
-fi
 timing_phase 更新版本记录
 write_previous "$previous"
 rollback_on_exit=false
-if [[ $mode == --upgrade ]]; then
-  timing_phase 恢复接入
-  timeout -k 10s 60s "$RELAYGAUGE_UPGRADE_GATE" resume >/dev/null 2>&1 || fail '已升级，恢复接入失败。'
-fi
 echo "本机部署成功。上一个健康版本为 ${previous:-无}。"
