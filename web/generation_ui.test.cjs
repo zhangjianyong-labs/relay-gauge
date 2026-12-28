@@ -3165,7 +3165,7 @@ async function fingerprintPage({ groups = [primary, secondary], work = [], recor
     input.dispatchEvent(new Event(input.type === "search" ? "input" : "change"));
   };
   const click = (parent, pattern) => {
-    const action = fp(parent).querySelectorAll("button").find(node => pattern.test(node.textContent));
+    const action = fp(parent).querySelectorAll("button").find(node => pattern.exec(node.textContent));
     assert.ok(action, `${pattern} in ${parent}`);
     action.click();
   };
@@ -4455,7 +4455,7 @@ test("指纹历史：计划创建、开始与结束时间分开显示，零时�
   assert.doesNotMatch(waiting.textContent, /开始于|结束于|1970/);
 });
 
-for (const event of ["fingerprint_fallback", "fingerprint_grant_expired"]) test(`指纹通知：${event} 定位当时的评审作品，不把作品编号当成指纹轮次`, async () => {
+async function fingerprintNotification(event) {
   const view = fpOverview();
   const work = run(8, primary);
   const { context, fp, click, window, requests, node } = await fingerprintPage({ work: [work], respond(route) {
@@ -4476,7 +4476,10 @@ for (const event of ["fingerprint_fallback", "fingerprint_grant_expired"]) test(
   await settle();
   assert.equal(node("single-preview").src, "/api/runs/8/preview");
   assert.equal(requests.some(path => path.includes("before_id=9")), false);
-});
+}
+
+test("指纹通知：fingerprint_fallback 定位当时的评审作品，不把作品编号当成指纹轮次", () => fingerprintNotification("fingerprint_fallback"));
+test("指纹通知：fingerprint_grant_expired 定位当时的评审作品，不把作品编号当成指纹轮次", () => fingerprintNotification("fingerprint_grant_expired"));
 
 test("同步配置仅由管理员显式触发，并提示逐节点撤权", async () => {
   const page = await generationPage([], [primary]);
