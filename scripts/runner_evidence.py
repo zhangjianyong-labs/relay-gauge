@@ -2,11 +2,14 @@
 
 import argparse
 from datetime import datetime
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -22,6 +25,8 @@ from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
          *(domain["name"] for domain in TEST_DOMAINS if domain.get("regex")))
+FORMAT_VERSION = 2
+POLICY_VERSION = "affected-2"
 GO_PREFIX = "relaygauge/internal/relaygauge/"
 WORKSPACE = "TestLocalWorkspaceMySQL"
 
@@ -199,7 +204,8 @@ def verify_stages(report, selection, source):
     if "documentation_only" in names:
         require(report.get("documentation_only") == runner_docs.receipt(report), "文档检查凭证不符")
         require(report["python_counts"] == {} and report["checked_scripts"] == [] and set(report) <= {
-            "format_version", "run_id", "started_at", "finished_at", "seconds", "end_to_end_seconds",
+            "format_version", "policy_version", "actual_dependencies", "timing", "environment_digest",
+            "run_id", "started_at", "finished_at", "seconds", "end_to_end_seconds",
             "formal", "evidence", "checkpoints", "mode", "parallel", "shuffle", "base", "baseline",
             "python_counts", "checked_scripts", "stages", "planned_stages", "preflight", "optional_inputs",
             "ranking_rows", "selection", "status", "cleanup", "preflight_only", "host_os", "python_version",
@@ -475,9 +481,79 @@ def verify_execution(report, selection, source):
                 "未选择浏览器却声称已执行")
 
 
-def verify(report, select):
-    if type(report["format_version"]) is not int or report["format_version"] != 1:
+def same(a, b):
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def environment_digest(report, env):
+    # 只保存摘要。预检负责工具版本，此处补充同版本下的工具替换及运行环境变化。
+    checks = report["preflight"]
+    keys = "PATH HOME LANG LC_ALL TZ TMPDIR PYTHONPATH PYTHONHOME VIRTUAL_ENV LD_LIBRARY_PATH".split()
+    if "go" in checks:
+        keys += "GOENV GOROOT GOPATH GOARCH GOOS GOWORK GOEXPERIMENT GOTOOLCHAIN CGO_ENABLED CC CXX".split()
+    if "node" in checks or "chromium" in checks:
+        keys += ["NODE_OPTIONS", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH"]
+    tools = {"git", "go", "node", "gitleaks", "mysql", "mysqld", "mysqldump"} & checks.keys()
+    if "deploy_tools" in checks:
+        tools.update(runner_preflight.DEPLOY_TOOLS)
+    files = [Path(sys.executable)]
+    for name in sorted(tools):
+        binary = shutil.which(name, path=env.get("PATH"))
+        if binary is None:
+            raise RuntimeError("无法核实预检工具")
+        files.append(Path(binary))
+    if "go" in checks and env.get("GOENV") != "off":
+        config = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        goenv = Path(env.get("GOENV") or config / "go/env")
+        if goenv.is_file():
+            files.append(goenv)
+    identities = []
+    for path in files:
+        info = path.stat()
+        identities.append((str(path.resolve()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    values = [platform.machine(), platform.release(), identities, {key: env.get(key) for key in keys}]
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def actual_dependencies(report):
+    # 预检会真实拉起 Chromium，但 MySQL 只做静态预检。启动失败不等于确定未启动。
+    chromium = report["preflight"].get("chromium")
+    mysql = "mysql_storage" in report
+    if not mysql and any(stage["name"] == "mysql_startup" for stage in report["stages"]):
+        mysql = None
+    browser = chromium is not None
+    if chromium and chromium["status"] != "pass":
+        browser = None
+    return dict(mysql=mysql, browser=browser)
+
+
+def timing(report):
+    wait = report.get("coordination", {}).get("wait_seconds", 0)
+    execution = round(report["seconds"] - wait, 3)
+    selection = report.get("selection") or {}
+    target = None
+    if report["mode"] == "affected" and not report["preflight_only"]:
+        if not report["formal"]:
+            target = 10
+        elif (len(selection.get("go_packages", [])) > 1
+              or selection.get("go") and (selection.get("node") or selection.get("accept")
+                                          or selection.get("python_tests") or selection.get("frontend_static"))):
+            target = 120
+        else:
+            target = 60 if selection.get("needs_mysql") else 30
+    return dict(wait_seconds=wait, execution_seconds=execution, target_seconds=target,
+                delta_seconds=round(execution - target, 3) if target is not None else None)
+
+
+def verify(report, select, *, historical=False):
+    if type(report["format_version"]) is not int:
         raise ValueError
+    if historical:
+        require(report["format_version"] == 1 and not {"policy_version", "environment_digest", "actual_dependencies",
+                                                      "timing"}.intersection(report), "仅可核验原始 v1 历史报告")
+        from runner_legacy import selected_files as select
+    else:
+        require(report["format_version"] == FORMAT_VERSION, "版本不符，v1 报告仅支持 --historical 历史核验")
     require(report["formal"] is True and report["preflight_only"] is False and report["mode"] in MODES,
             "不是正式验收")
     require(report["status"] == "pass" and report["evidence"]["valid"] is True
@@ -501,7 +577,7 @@ def verify(report, select):
         selection = select(source.changes(base), source, base)
     elif report["mode"] == "delivery":
         selection = dict(python_tests=sorted(PYTHON_SUITES))
-    require(json.dumps(report["selection"], sort_keys=True) == json.dumps(selection, sort_keys=True), "选测与提交差异不符")
+    require(same(report["selection"], selection), "选测与提交差异不符")
     coordination = report["coordination"]
     require(report["process_cleanup"] == "pass", "子进程清理未确认")
     require(coordination["parallel_verification"] is False, "并行验证不能代替正式验收")
@@ -510,16 +586,26 @@ def verify(report, select):
                 and coordination["wait_seconds"] <= report["seconds"]
                 and type(coordination["previous_cleanup_unverified"]) is bool, "重型回归协调证据不符")
     else:
-        require(coordination["status"] == "not_required", "轻量任务协调状态不符")
+        require(coordination["status"] == "not_required" and "wait_seconds" not in coordination, "轻量任务协调状态不符")
     verify_stages(report, selection, source)
     verify_preflight(report, selection, source)
     verify_execution(report, selection, source)
+    if historical:
+        return
+    require(report["policy_version"] == POLICY_VERSION, "验收策略版本不符")
+    require(re.fullmatch("[0-9a-f]{64}", report["environment_digest"]), "环境摘要无效")
+    scope = runner_preflight.scope(report["mode"], selection)
+    require(same(report["actual_dependencies"], actual_dependencies(report))
+            and report["actual_dependencies"]["mysql"] is scope["needs_mysql"]
+            and report["actual_dependencies"]["browser"] is scope["accept"], "实际启动的依赖不符")
+    require(same(report["timing"], timing(report)), "验收耗时摘要不符")
 
 
 INVALID = (OSError, RuntimeError, LookupError, TypeError, ValueError, AttributeError, ArithmeticError)
 
 
 def finalize(report, select):
+    report.update(actual_dependencies=actual_dependencies(report), timing=timing(report))
     ran = {stage["name"] for stage in report.get("stages", [])}
     report["not_run"] = [dict(name=name, reason="earlier_failure") for name in report["planned_stages"] if name not in ran]
     evidence = report["evidence"]
@@ -545,10 +631,39 @@ def unique_fields(pairs):
     return fields
 
 
+def reuse(args, current, env, select):
+    def probes(report):
+        return {name: {k: v for k, v in item.items() if k != "duration_seconds"}
+                for name, item in report["preflight"].items()}
+
+    try:
+        require(args.reuse_report.is_file(), "未找到已有报告")
+        data = args.reuse_report.read_bytes()
+        saved = json.loads(data, object_pairs_hook=unique_fields)
+        verify(saved, select)
+        for field in ("mode", "commit", "tree", "base", "selection", "parallel", "shuffle", "host_os",
+                      "python_version", "optional_inputs", "ranking_rows", "mysql_environment"):
+            require(same(current.get(field), saved.get(field)), f"复用条件不符：{field}")
+        require(not current["selection"].get("gaps") and not saved["coordination"].get("previous_cleanup_unverified"),
+                "存在未核实的覆盖或清理风险")
+        runner_preflight.check(args, current["selection"], env, current, None)
+        require(current["process_cleanup"] == "pass" and same(probes(current), probes(saved))
+                and environment_digest(current, env) == saved["environment_digest"], "依赖或运行环境变化")
+        checkpoint(current, "final")
+        require(resolve(args.base) == saved["base"] and args.reuse_report.read_bytes() == data,
+                "基线或报告发生变化")
+    except Rejected as error:
+        raise RuntimeError(f"拒绝复用：{error}") from None
+    except INVALID:
+        raise RuntimeError("拒绝复用：无法核实报告、版本或环境") from None
+    print(f"已复用正式报告 {saved['run_id']}，本次只核验条件，未重跑测试")
+
+
 def review(argv, select):
     parser = SafeParser(prog="./scripts/test.sh verify-report", allow_abbrev=False,
                         description="按正式报告的实际选测阶段核验，包含选中的 MySQL 故障与清理凭证。")
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--historical", action="store_true", help="只读核验原始 v1 报告，不用于本版验收")
     parser.add_argument("--commit", required=True)
     parser.add_argument("--base")
     parser.add_argument("--baseline")
@@ -560,7 +675,7 @@ def review(argv, select):
     args = parser.parse_args(argv)
     try:
         report = json.loads(args.report.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
-        verify(report, select)
+        verify(report, select, historical=args.historical)
         if "documentation_only" in report:
             require(args.base is not None, "核验纯文档报告必须指定 --base")
             require(args.parallel is None and args.shuffle is None, "纯文档未覆盖 Go 执行条件")
@@ -586,6 +701,9 @@ def review(argv, select):
         return 2
     if report["coordination"].get("previous_cleanup_unverified"):
         print("警告：此前任务清理未确认，请另行复核。", file=sys.stderr)
+    if args.historical:
+        print(f"v1 历史证据核验通过，归属 {target}，不适用于当前策略")
+        return 0
     if "documentation_only" in report:
         print(f"正式文档证据核验通过：affected documentation_only {target}；未执行业务回归")
         return 0
