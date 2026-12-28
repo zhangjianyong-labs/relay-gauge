@@ -143,7 +143,7 @@ confirm_deploy() {
 # Keep fd 8 locked across the transition to systemctl stop. A timeout must
 # exit before the automatic rollback trap (which would itself stop the unit).
 wait_relay_idle() {
-  local pid state seconds=${RELAYGAUGE_LOCAL_DRAIN_SECONDS-120}
+  local pid state seconds=${RELAYGAUGE_LOCAL_DRAIN_SECONDS-3}
   timing_phase 等待中转请求结束
   [[ $seconds =~ ^[1-9][0-9]{0,4}$ ]] || fail 'RELAYGAUGE_LOCAL_DRAIN_SECONDS 必须是 1 到 99999 的整数。'
   pid=$(systemctl --user show "$service" --property=MainPID --value) || fail '无法读取本机服务进程。'

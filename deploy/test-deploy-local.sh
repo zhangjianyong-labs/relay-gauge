@@ -157,9 +157,11 @@ exec 7<"/proc/$pid/fd"
 flock -s 7
 RELAYGAUGE_LOCAL_DRAIN_SECONDS=0 run 1 --deploy
 grep -Fq 'RELAYGAUGE_LOCAL_DRAIN_SECONDS' "$fixture/log"
+run 1 --deploy
+grep -Fq '中转请求结束超时（3 秒）' "$fixture/log"
 for mode in --deploy --rollback; do
   RELAYGAUGE_LOCAL_DRAIN_SECONDS=1 run 1 "$mode"
-  grep -Fq '中转请求结束超时' "$fixture/log"
+  grep -Fq '中转请求结束超时（1 秒）' "$fixture/log"
   [[ $(cat "$fixture/pid") == "$pid" && $(cat "$previous") == "$prior" && /proc/$pid/exe -ef $target ]]
 done
 # Confirm the waiter rechecks MainPID, then holds the lock through stop.
