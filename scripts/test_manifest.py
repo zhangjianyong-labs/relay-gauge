@@ -114,7 +114,7 @@ def heavy_run(mode, selection):
 FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
-    "scripts/runner_evidence.py",
+    "scripts/runner_evidence.py", "scripts/runner_docs.py",
     "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
     "testdata/db_traffic_views_test.go",

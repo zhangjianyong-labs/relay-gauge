@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import check_db_traffic
 import db_traffic
+import runner_docs
 import runner_preflight
 from check_mysql_faults import verify_faults, verify_self_tests
 from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
@@ -25,12 +26,13 @@ GO_PREFIX = "relaygauge/internal/relaygauge/"
 WORKSPACE = "TestLocalWorkspaceMySQL"
 
 
-def git(*args):
-    offline = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0",
+def git(*args, strip=True, env=None):
+    offline = dict(os.environ if env is None else env, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0",
                    GIT_NO_REPLACE_OBJECTS="1")
     try:
-        return subprocess.check_output(["git", "-c", "core.fsmonitor=false", *args], env=offline,
-                                       stderr=subprocess.DEVNULL, timeout=10).decode().rstrip("\n")
+        text = subprocess.check_output(["git", "-c", "core.fsmonitor=false", *args], env=offline,
+                                       stderr=subprocess.DEVNULL, timeout=10).decode()
+        return text.rstrip("\n") if strip else text
     except (OSError, ValueError, subprocess.SubprocessError):
         raise RuntimeError("无法核实本地 Git 版本或基线") from None
 
@@ -126,7 +128,8 @@ class Snapshot:
         return git("cat-file", "blob", f"{self.commit}:{path}")
 
     def changes(self, base):
-        paths = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", base, self.commit, "--")
+        paths = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--ignore-submodules=none",
+                    "--no-renames", "-z", base, self.commit, "--")
         return sorted(set(paths.split("\0")) - {""})
 
 
@@ -154,6 +157,8 @@ def stages(mode, selection, preflight_only=False):
     names = ["orchestrator", "preflight"]
     if preflight_only:
         return names
+    if mode == "affected" and selection.get("documentation_only"):
+        return [*names, "documentation_only"]
     names.append("go_build" if mode == "mysql-repeat" else "orchestrator_tests")
     if selection:
         if selection.get("deploy_local"):
@@ -191,6 +196,17 @@ def verify_stages(report, selection, source):
         points[index:index] = ["traffic_run"] * len(report["go_runs"])
     require(report["checkpoints"] == [dict(point=point, policy="enforce", commit=report["commit"], tree=report["tree"], worktree="clean")
                                       for point in points], "版本检查点缺失或发生漂移")
+    if "documentation_only" in names:
+        require(report.get("documentation_only") == runner_docs.receipt(report), "文档检查凭证不符")
+        require(report["python_counts"] == {} and report["checked_scripts"] == [] and set(report) <= {
+            "format_version", "run_id", "started_at", "finished_at", "seconds", "end_to_end_seconds",
+            "formal", "evidence", "checkpoints", "mode", "parallel", "shuffle", "base", "baseline",
+            "python_counts", "checked_scripts", "stages", "planned_stages", "preflight", "optional_inputs",
+            "ranking_rows", "selection", "status", "cleanup", "preflight_only", "host_os", "python_version",
+            "commit", "tree", "worktree", "browser", "coordination", "process_cleanup", "not_run", "documentation_only",
+        }, "文档验收不能附带其他测试结果")
+        return
+    require("documentation_only" not in report, "非文档选测不接受文档凭证")
     try:
         verify_self_tests(report["orchestrator_passed"])
     except RuntimeError:
@@ -482,7 +498,7 @@ def verify(report, select):
     source = Snapshot(commit)
     selection = None
     if report["mode"] == "affected":
-        selection = select(source.changes(base), source)
+        selection = select(source.changes(base), source, base)
     elif report["mode"] == "delivery":
         selection = dict(python_tests=sorted(PYTHON_SUITES))
     require(json.dumps(report["selection"], sort_keys=True) == json.dumps(selection, sort_keys=True), "选测与提交差异不符")
@@ -545,6 +561,9 @@ def review(argv, select):
     try:
         report = json.loads(args.report.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
         verify(report, select)
+        if "documentation_only" in report:
+            require(args.base is not None, "核验纯文档报告必须指定 --base")
+            require(args.parallel is None and args.shuffle is None, "纯文档未覆盖 Go 执行条件")
         target = resolve(args.commit)
         if target != report["commit"]:
             if resolve(target, "tree") == report["tree"]:
@@ -567,6 +586,9 @@ def review(argv, select):
         return 2
     if report["coordination"].get("previous_cleanup_unverified"):
         print("警告：此前任务清理未确认，请另行复核。", file=sys.stderr)
+    if "documentation_only" in report:
+        print(f"正式文档证据核验通过：affected documentation_only {target}；未执行业务回归")
+        return 0
     faults = "已核验" if "mysql_fault_tests" in report["planned_stages"] else "未选中"
     print(f"正式证据核验通过：{report['mode']} {target}；MySQL 故障凭证：{faults}")
     return 0
