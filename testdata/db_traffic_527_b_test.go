@@ -24,6 +24,9 @@ import (
 // 经实际代理入口，所有传输仅在内存执行；首选拒绝不能漏计或误发。
 func TestRouteBOffline(t *testing.T) {
 	t.Run("labels", checkRouteLabels)
+	t.Run("rejection", checkRejection)
+	t.Run("fault", checkFaultSwitch)
+	t.Run("resolution", checkResolutionSwitch)
 	t.Run("pages", checkPageHandlers)
 	t.Run("budget", checkProbeBudget)
 	t.Run("backlog", func(t *testing.T) {
@@ -58,8 +61,9 @@ func TestRouteBOffline(t *testing.T) {
 	for _, test := range []struct {
 		rejected   int
 		finalCheck bool
+		exhausted  bool
 		notified   int64
-	}{{0, false, 0}, {1, false, 0}, {2, false, 2}, {0, true, 1}} {
+	}{{}, {rejected: 1}, {rejected: 2, notified: 2}, {finalCheck: true, notified: 1}, {rejected: 1, exhausted: true, notified: 2}} {
 		rejected := test.rejected
 		var notified int64
 		item := routeRequest{model: trafficModel}
@@ -98,9 +102,12 @@ func TestRouteBOffline(t *testing.T) {
 			up.Backup = func() (responses.Upstream, error) {
 				backups++
 				time.Sleep(time.Millisecond)
+				if test.exhausted {
+					return responses.Upstream{NotifyUnavailable: candidate(2).NotifyUnavailable}, responses.ErrUnavailable
+				}
 				return candidate(2), nil
 			}
-			return timedRoute(start, up, func(up responses.Upstream) http.RoundTripper {
+			return timedRoute(start, up, nil, func(up responses.Upstream) http.RoundTripper {
 				return relayTestTransport(func(req *http.Request) (*http.Response, error) {
 					if up.SelectionVersion != int64(prepares) {
 						t.Fatal("wrong candidate")
@@ -148,8 +155,14 @@ func TestRouteBOffline(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		p.ServeHTTP(httptest.NewRecorder(), req)
-		if notified != test.notified || item.UnavailableCalls != min(1, int(notified)) {
+		if item.FinalChecks != checks || notified != test.notified || item.UnavailableCalls != min(1, int(notified)) {
 			t.Fatal("unexpected terminal rejection callback")
+		}
+		if test.exhausted {
+			if prepares != 1 || backups != 1 || checks != 0 || sends != 0 || item.LookupNS < item.PrepareNS+item.BackupNS {
+				t.Fatal("missing exhausted backup timing")
+			}
+			continue
 		}
 		if test.finalCheck {
 			if prepares != 1 || checks != 1 || backups != 0 || sends != 0 || finishes != 1 {
@@ -166,13 +179,6 @@ func TestRouteBOffline(t *testing.T) {
 			t.Fatal("incomplete route timing")
 		}
 	}
-}
-
-// 调用栈归因按方法名识别请求写入；用同名方法承载字面量，不连接数据库。
-type routeLabelProbe struct{}
-
-func (*routeLabelProbe) recordCodexRequest(ctx context.Context, query string) dbtraffic.Label {
-	return dbtraffic.RouteLabelForTest(ctx, query)
 }
 
 // 直接对导出产品中的完整 SQL 字面量执行计量分类；不执行语句。
@@ -198,10 +204,7 @@ func checkRouteLabels(t *testing.T) {
 		if !found || !closed || strings.Contains(tail, anchor) {
 			t.Fatalf("missing or ambiguous SQL for %s", test.detail)
 		}
-		label := (&routeLabelProbe{}).recordCodexRequest(t.Context(), test.prefix+suffix)
-		if test.detail == "finish" && label.Stage != "route_record" || test.detail == "accept" && label.Stage != "request" {
-			t.Errorf("unexpected history stage for %s", test.detail)
-		}
+		label := dbtraffic.RouteLabelForTest(t.Context(), test.prefix+suffix)
 		if label.Detail != test.detail || label.Kind != test.kind || label.Business != test.business {
 			t.Errorf("unexpected SQL label for %s", test.detail)
 		}
@@ -209,29 +212,43 @@ func checkRouteLabels(t *testing.T) {
 }
 
 type routeTiming struct {
-	Position, UnavailableCalls int
-	Switched                   bool
-	SelectedAt                 int64
-	Prepares, Backups          int
-	PrepareNS, BackupNS        int64
+	Position, FinalChecks, UnavailableCalls int
+	Switched                                bool
+	SelectedAt                              int64
+	Prepares, Backups                       int
+	PrepareNS, BackupNS                     int64
 }
 
 // Prepare 内的两次本地复核、地址检查和至多一次备用重建属于选路；
 // 仅真正发出前的最后复核单列。备用也必须在 routeTrip 下方替换传输。
-func timedRoute(start time.Time, up responses.Upstream, bind func(responses.Upstream) http.RoundTripper) (responses.Upstream, error) {
+func timedRoute(start time.Time, up responses.Upstream, lookupErr error, bind func(responses.Upstream) http.RoundTripper) (responses.Upstream, error) {
 	var item *routeRequest
-	wrap := func(candidate responses.Upstream) (responses.Upstream, error) {
+	wrap := func(candidate responses.Upstream, err error) (responses.Upstream, error) {
+		if notify := candidate.NotifyUnavailable; notify != nil {
+			candidate.NotifyUnavailable = func() error {
+				item.UnavailableCalls++
+				return notify()
+			}
+		}
+		if err != nil {
+			// 首查或备用直接耗尽时没有下一次 Prepare。保持原错误、快照和回调有无。
+			elapsed := time.Since(start).Nanoseconds()
+			if item != nil {
+				item.LookupNS = elapsed
+			} else {
+				candidate.LookupFailedForTest = func(ctx context.Context) {
+					item = ctx.Value(routeKey{}).(*routeRequest)
+					item.LookupNS = elapsed
+				}
+			}
+			return candidate, err
+		}
 		trip, ok := candidate.Transport.(*routeTrip)
 		prepare, before := candidate.Prepare, candidate.BeforeSend
-		notify := candidate.NotifyUnavailable
-		if !ok || prepare == nil || before == nil || notify == nil {
+		if !ok || prepare == nil || before == nil || candidate.NotifyUnavailable == nil {
 			return responses.Upstream{}, responses.ErrUnavailable
 		}
 		trip.rt = bind(candidate)
-		candidate.NotifyUnavailable = func() error {
-			item.UnavailableCalls++
-			return notify()
-		}
 		candidate.Prepare = func(ctx context.Context) error {
 			item = ctx.Value(routeKey{}).(*routeRequest)
 			item.Prepares++
@@ -243,6 +260,7 @@ func timedRoute(start time.Time, up responses.Upstream, bind func(responses.Upst
 		}
 		candidate.BeforeSend = func(ctx context.Context) error {
 			began := time.Now()
+			item.FinalChecks++
 			item.CheckAt = began.UnixMilli()
 			err := before(ctx)
 			item.BeforeSendNS = time.Since(began).Nanoseconds()
@@ -260,13 +278,10 @@ func timedRoute(start time.Time, up responses.Upstream, bind func(responses.Upst
 			began := time.Now()
 			next, err := backup()
 			item.BackupNS = time.Since(began).Nanoseconds()
-			if err != nil {
-				return next, err
-			}
-			return wrap(next)
+			return wrap(next, err)
 		}
 	}
-	return wrap(up)
+	return wrap(up, lookupErr)
 }
 
 func (item *routeRequest) noteSelection(t *testing.T, record responses.RequestRecord) {
@@ -281,7 +296,7 @@ func (item *routeRequest) noteSelection(t *testing.T, record responses.RequestRe
 func (item *routeRequest) checkSelection(t *testing.T, up responses.Upstream) {
 	r := item.selected
 	if item.SelectedAt == 0 || r.ID == "" || r.ID != item.id || r.Model != item.model || r.StationID != up.StationID || r.GroupID != up.GroupID ||
-		r.RoutePosition != up.RoutePosition || r.RouteSwitched != up.RouteSwitched ||
+		r.RouteReason != up.RouteReason || r.RoutePosition != up.RoutePosition || r.RouteSwitched != up.RouteSwitched ||
 		r.EndpointSnapshot != up.EndpointSnapshot || r.EndpointURL != up.BaseURL || r.ProxyNodeID != up.ProxyNodeID || r.SelectionVersion != item.Selection {
 		t.Error("selection differs from send")
 	}

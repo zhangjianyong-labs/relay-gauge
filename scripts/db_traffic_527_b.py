@@ -5,13 +5,14 @@ from pathlib import Path
 from db_traffic_527_common import millis, patch
 from db_traffic_routes import db, require
 
-# 开发绑定：截至 #525 首页双摘要合流（含 #520、#521、#526），不是最终产品。
+# 开发绑定：截至 #521 终拒分类与告警去重合流，不是最终产品。
 # 由集成方同时更新产品提交、原始负载摘要，复核测点和断言后再开放采集。
-BASE = 'f4f1eeb9b6086e6e39fb079d2f085be87badc9a8'
+BASE = 'e70f544d791c95e6e4ea22ae52ea744f48320858'
 WORKLOAD = '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0'
 FIXTURE = Path('testdata/db_traffic_527_b_test.go')
 PAGES = Path('testdata/db_traffic_527_b_pages_test.go')
-FILES = [Path(__file__), FIXTURE, PAGES]
+PROXY = Path('testdata/db_traffic_527_b_proxy_test.go')
+FILES = [Path(__file__), FIXTURE, PAGES, PROXY]
 
 
 def section(path, start, end, replacement=''):
@@ -23,7 +24,7 @@ def section(path, start, end, replacement=''):
 
 def adapt(source):
     package = source / db.TRAFFIC_PACKAGE
-    for src in (FIXTURE, PAGES):
+    for src in (FIXTURE, PAGES, PROXY):
         with (package / src.name).open('xb') as out:
             out.write(src.read_bytes())
     shared = package / 'db_traffic_527_test.go'
@@ -66,7 +67,7 @@ def adapt(source):
                 routeCheck(t, h.workspace.configureEgress'''),
           ('StationID: id, Mode: "auto"', 'StationID: id, Version: liveRoute(w, h.workspace, id).Version, Mode: "auto"'))
     adapt_pages(shared, fixture)
-    adapt_requests(fixture)
+    adapt_requests(fixture, source / 'internal/responses/proxy.go')
     adapt_probes(package)
     adapt_labels(source / 'internal/dbtraffic')
 
@@ -88,15 +89,26 @@ def adapt_pages(shared, fixture):
     section(shared, 'func (p *routePages) quote(', '// 首载和首次扩展检查')
 
 
-def adapt_requests(fixture):
-    section(fixture, 'trip, ok := up.Transport.', 'relayTestTransport(func(r *http.Request)',
-            'return timedRoute(began,up,func(up responses.Upstream) http.RoundTripper { return ')
+def adapt_requests(fixture, proxy):
+    # 首查出错没有 Prepare，在临时代理原调用之后仅交给失败测点绑定上下文。
+    lookup = 'upstream, err := p.lookup(key, input.Model)'
+    patch(proxy, ('type Upstream struct {', 'type Upstream struct {\n LookupFailedForTest func(context.Context) `json:"-"`'),
+          (lookup, lookup + '\n if err != nil && upstream.LookupFailedForTest != nil { upstream.LookupFailedForTest(ctx) }'))
+    # 离线用内存传输，和回环入口共用代理、选路和发送测点。
+    patch(fixture, ('h := w.nodes[index]\n\ts := h.workspace\n\tloop, err :=', 'loop, err :='),
+          ('lookup := func(key, model string)', """installRouteClient(w,index,loop)
+        }
+        func installRouteClient(w *trafficWorkload, index int, loop http.RoundTripper) {
+            h := w.nodes[index]
+            s := h.workspace
+            lookup := func(key, model string)"""))
+    section(fixture, 'observeLookup(&up, time.Since(began))', 'relayTestTransport(func(r *http.Request)',
+            'return timedRoute(began,up,err,func(up responses.Upstream) http.RoundTripper { return ')
     section(fixture, 'var dirty int', '// Bind each HTTP input', 'return w.backlog()+localBacklog(w)\n}\n\n')
     section(fixture, 'SELECT r.id,r.status', 'WHERE r.finished_at IS NOT NULL',
             """SELECT r.id,r.status,r.model,r.node_id,r.station_id,r.group_id,r.endpoint_id,r.endpoint_url,
             COALESCE(r.proxy_node_id,''),r.selection_version FROM codex_relay_requests r """)
-    patch(fixture, ('observeLookup(&up, time.Since(began))', ''),
-          ('return up, nil', '})'),
+    patch(fixture, ('return up, nil', '})'),
           ('type routeReceipt struct {', 'type routeReceipt struct {\n routeTiming'),
           ('type routeRequest struct {', 'type routeRequest struct {\n selected responses.RequestRecord'),
           ('phase = &route', '''var i int
@@ -148,7 +160,9 @@ def adapt_labels(meter):
     # 只把实际建连时必需的三个固定语句归连接；仍逐池与 Connect 次数核对。
     patch(meter / 'meter.go',
           ('func classify(', '''func RouteLabelForTest(ctx context.Context, query string) Label {
-              return routeLabels(classify(ctx, query))
+              var wire socket
+              wire.start(classify(ctx, query))
+              return wire.label
           }
           func classify('''),
           ('verb, _, _ := strings.Cut(query, " ")', '''
@@ -164,11 +178,15 @@ def adapt_labels(meter):
     # 终态 UPDATE 混写线路历史，和 A 一样整条归 R，不按字段摊分。
     patch(meter / 'routes.go',
           ('if label.Detail == "routeSnapshot"', 'if label.Detail == "finish" || label.Detail == "routeSnapshot"'),
+          # 终拒回调定义在 selectRelay 内。不能让外层闭包把通知事务覆盖成候选查询。
           ('case "responsesUpstream":', '''case "workbenchRead","workbenchSession":
                 label.Stage="workspace"
                 if label.Business=="stations" || label.Business=="proxy" {label.Stage="page_route"}
             case "quoteStatuses":
                 label.Stage="page_route"
+            case "notifyRelayUnavailable":
+                label.Stage, label.Detail = "health", "route_alert"
+                return label
             case "responsesUpstream","selectRelay":'''),
           ('case strings.HasPrefix(query, "insert into codex_relay_request_routes',
            '''case strings.HasPrefix(query,"insert into codex_relay_requests\\n"):
@@ -203,8 +221,9 @@ def check(w):
     for trace in (w['Trace'], w['WarmTrace']):
         for item in trace:
             # 合成组按新库 ID 依次保存。故障发生在实际发送后，不是选路终拒。
-            require(db.same_record([item.get(k) for k in ('Position', 'Switched', 'UnavailableCalls')],
-                                   [item['Group'], item['Group'] > 1, 0]), '选路顺序、切组或终拒回调不符')
+            fields = ('Position', 'Switched', 'FinalChecks', 'UnavailableCalls')
+            require(db.same_record([item.get(k) for k in fields], [item['Group'], item['Group'] > 1, 1, 0]),
+                    '选路顺序、切组、终检或终拒回调不符')
             count, backups = item['Prepares'], item['Backups']
             prepare, backup = item['PrepareNS'], item['BackupNS']
             require(all(db.nonnegative(v) for v in (count, backups, prepare, backup))

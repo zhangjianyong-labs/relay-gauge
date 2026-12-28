@@ -20,14 +20,14 @@ class Adapter(unittest.TestCase):
             failures = [line for line in result.stdout.splitlines() if 'db_traffic_527_b' in line and '.go:' in line]
             self.assertEqual(result.returncode, 0, failures)
             self.assertTrue('--- PASS: TestRouteBOffline ' in result.stdout)
-            for case in ('backlog', 'labels', 'pages', 'budget'):
+            for case in ('backlog', 'labels', 'pages', 'budget', 'rejection', 'fault', 'resolution'):
                 self.assertTrue(f'--- PASS: TestRouteBOffline/{case} ' in result.stdout, case)
             fixture = (cwd / 'db_traffic_527_test.go').read_text()
             self.assertIn('func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")', fixture)
 
     def test_frozen_sources(self):
         identity = replay.identity('B')
-        self.assertEqual(identity['base'], 'f4f1eeb9b6086e6e39fb079d2f085be87badc9a8')
+        self.assertEqual(identity['base'], 'e70f544d791c95e6e4ea22ae52ea744f48320858')
         self.assertEqual(identity['workload'], '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0')
         self.assertNotEqual(identity['adapter'], replay.identity('A')['adapter'])
         with tempfile.TemporaryDirectory() as root:
@@ -55,7 +55,7 @@ def candidate(scene):
         w[key]['RouteWrite'] = dict(w[key]['Workspace'])
     for item in w['Trace'] + w['WarmTrace']:
         item.update(SelectedAt=item['CheckAt'], RouteWriteNS=0, PrepareNS=500000, Prepares=1, Backups=0, BackupNS=0,
-                    Position=item['Group'], Switched=item['Group'] > 1, UnavailableCalls=0)
+                    Position=item['Group'], Switched=item['Group'] > 1, FinalChecks=1, UnavailableCalls=0)
     periods = {}
     for row in w['Rounds']:
         key = row['Node'], row['Station']
@@ -191,6 +191,20 @@ class Window(unittest.TestCase):
             r['window']['Trace'][6].update(change)
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, '选路'):
                 replay.validate(r)
+
+    def test_final_check_once_without_alert_sql(self):
+        for trace, count in [('WarmTrace', 0), ('Trace', 2), ('Trace', True)]:
+            r = candidate('fault')
+            r['window'][trace][0]['FinalChecks'] = count
+            with self.subTest(trace=trace, count=count), self.assertRaisesRegex(ValueError, '选路'):
+                replay.validate(r)
+        r = candidate('fault')
+        w = r['window']
+        rows = w['Nodes'][0]['Rows']
+        rows.append(dict(rows[0], Stage='health', Detail='route_alert', Business='workspace'))
+        balance(w)
+        with self.assertRaisesRegex(ValueError, '业务 SQL'):
+            replay.validate(r)
 
     def test_prepare_and_rebuild(self):
         r = candidate('relay')
