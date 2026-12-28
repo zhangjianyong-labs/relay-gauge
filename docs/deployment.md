@@ -76,6 +76,8 @@ python3 -I scripts/commit_preflight.py
 
 ## 构建
 
+浏览器扩展修复须先提交并合入 `reg`，再从 `reg` 的对应提交打包测试。开发阶段的隔离验证不能替代合入后的打包测试。
+
 在项目根目录用 Go 1.25.7 或更高版本构建 Linux amd64 可执行文件。构建前的 `full` 需要[本机回归依赖](mysql-test-environment.md#运行条件和隔离)，不含浏览器验收。仅构建时执行第二条命令。
 
 ```bash
@@ -255,7 +257,9 @@ Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由
 ./relaygauge -listen 127.0.0.1:8769 -config-dir /path/to/private-config
 ```
 
-如需一个扩展包支持多个工作台，在**运行工作台的进程**中设置 `RELAYGAUGE_EXTENSION_WORKSPACE_ORIGINS`（逗号分隔，包含协议和必要的端口，不允许通配符）。使用 systemd 时应在私有服务配置中设置，部署客户端的环境不会自动传给服务。变更后需重新下载并加载扩展，生成的 ZIP 包含配置的工作台地址，不应作为公开发布附件。
+默认从哪个工作台入口下载，扩展就只允许该入口连接。启用 `-secure-cookie` 后，从本机 HTTP 回环 IP（如 `127.0.0.1` 或 `[::1]`）下载时仍保留 HTTP 和当前端口；直接使用 TLS 或通过公网 HTTPS 反向代理下载时仍使用 HTTPS。若旧包把本机 HTTP 入口误写为 HTTPS，更新后端后请从该入口重新下载并解压覆盖原扩展目录，在浏览器扩展管理页重新加载，再刷新工作台。无需关闭 `-secure-cookie`。
+
+如需一个扩展包支持多个工作台，在**运行工作台的进程**中设置 `RELAYGAUGE_EXTENSION_WORKSPACE_ORIGINS`（逗号分隔，包含协议和必要的端口，不允许通配符）。显式列表替代自动判断，不会自动追加下载入口。使用 systemd 时应在私有服务配置中设置，部署客户端的环境不会自动传给服务。变更后需重新下载并加载扩展，生成的 ZIP 包含配置的工作台地址，不应作为公开发布附件。
 
 在 HTTPS 反向代理后运行时添加 `-secure-cookie`，并让反向代理保留 `Host`、覆盖 `X-Real-IP`。同一服务也通过本机 HTTP 回环入口访问时，服务会额外接受与请求 Host 完全一致的 HTTP 回环来源，并为该入口发放不带 `Secure` 的会话 Cookie；公网 HTTPS 来源仍按 `-secure-cookie` 和 `Host` 校验，并继续发放带 `Secure` 的 Cookie。其他 HTTP 来源不会因此获准。无 `Origin` 的请求沿用现有 Cookie 安全设置。分别从公网域名和本机回环地址登录，并确认各自会话可用；检查任意非回环 HTTP 来源仍被拒绝。ECS Nginx 站点应保留 `proxy_set_header Host $host;`。
 

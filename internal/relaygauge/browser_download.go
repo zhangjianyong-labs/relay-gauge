@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -23,7 +24,9 @@ func (h *benchmarkHandler) workspaceOrigins(r *http.Request) ([]string, error) {
 	parts := strings.Split(raw, ",")
 	if raw == "" {
 		scheme := "http"
-		if r.TLS != nil || h.secureCookie {
+		host := url.URL{Host: r.Host}
+		address, err := netip.ParseAddr(host.Hostname())
+		if r.TLS != nil || h.secureCookie && (err != nil || !address.IsLoopback()) {
 			scheme = "https"
 		}
 		parts = []string{scheme + "://" + r.Host}
