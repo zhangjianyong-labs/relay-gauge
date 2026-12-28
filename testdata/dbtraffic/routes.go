@@ -52,7 +52,7 @@ func routeLabels(label Label) Label {
 				label.Stage = "auth"
 			case "recordCodexRequest":
 				label.Stage = "request"
-				if label.Detail == "routeSnapshot" {
+				if label.Detail == "routeSnapshot" || label.Detail == "routeReason" {
 					label.Stage = "route_record"
 				}
 			case "probeQueue":
@@ -80,8 +80,15 @@ func routeLabels(label Label) Label {
 
 // Only refine writes already attributed to recordCodexRequest. These exact
 // statement prefixes distinguish the route fields from unrelated history.
-func routeStatement(query string) bool {
-	return strings.HasPrefix(query, "insert into codex_relay_request_stations ") ||
-		strings.HasPrefix(query, "insert into codex_relay_request_egress") ||
-		strings.HasPrefix(query, "insert into codex_request_endpoints ")
+func routeStatement(query string) string {
+	switch {
+	case strings.HasPrefix(query, "insert into codex_relay_request_routes\n"):
+		return "routeReason"
+	case strings.HasPrefix(query, "insert into codex_relay_request_stations "),
+		strings.HasPrefix(query, "insert into codex_relay_request_egress "),
+		strings.HasPrefix(query, "insert into codex_relay_request_egress\n"),
+		strings.HasPrefix(query, "insert into codex_request_endpoints "):
+		return "routeSnapshot"
+	}
+	return ""
 }

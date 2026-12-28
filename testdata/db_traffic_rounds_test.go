@@ -26,10 +26,11 @@ func (s *routeSendCounts) sent(catalog bool) {
 }
 
 type routeRound struct {
-	Node                                                int
-	Station, Seq, Started, Committed, Headers, Catalogs int64
-	Emergency, Complete, Early                          bool
-	Coverage                                            routeprobe.Coverage
+	Node                                            int
+	Station, Seq, Due, Started, Deadline, Committed int64
+	Headers, Catalogs                               int64
+	Emergency, Complete, Early                      bool
+	Coverage                                        routeprobe.Coverage
 }
 
 type routeLog struct {
@@ -45,8 +46,12 @@ func (s *store) routeFinish(j *probeJob, result probeResult, now time.Time) erro
 	log := s.probes.routeLog
 	log.Lock()
 	defer log.Unlock()
+	// nextJoint copied state before advancing Next. Compare that stored due
+	// time and the actual job deadline with the independent replay plan.
+	deadline, _ := j.ctx.Deadline()
 	log.rounds = append(log.rounds, routeRound{
 		Node: log.node, Station: j.station, Seq: j.seq, Started: j.started.UnixMilli(), Committed: time.Now().UnixMilli(),
+		Due: j.state.Next, Deadline: deadline.UnixMilli(),
 		Headers: j.samples.headers.Load(), Catalogs: j.samples.catalogs.Load(), Emergency: len(j.recovery) > 0,
 		Complete: result.complete, Early: j.early, Coverage: result.coverage,
 	})
@@ -100,8 +105,9 @@ func routeStates(w *trafficWorkload) []routeState {
 
 // Move only the first due boundary and its accounting period, before the
 // diagnostic window. Real timers, scheduler, budget and publication still run.
-func advanceRoutes(w *trafficWorkload, states []routeState) {
-	due := time.Now().Add(2 * time.Second)
+func advanceRoutes(w *trafficWorkload, states []routeState) int64 {
+	advanced := time.Now()
+	due := advanced.Add(2 * time.Second)
 	for _, r := range states {
 		s := w.nodes[r.Node].workspace
 		routeCheck(w.t, s.transaction(func(ctx context.Context, tx *sql.Tx) error {
@@ -119,4 +125,5 @@ func advanceRoutes(w *trafficWorkload, states []routeState) {
 		h.workspace.probes.invalidate(false)
 	}
 	time.Sleep(300 * time.Millisecond)
+	return advanced.UnixMilli()
 }

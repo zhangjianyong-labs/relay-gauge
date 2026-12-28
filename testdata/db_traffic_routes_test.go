@@ -165,6 +165,7 @@ type routePlan struct {
 type routeWindow struct {
 	databaseTrafficWindow
 	WarmSeconds      float64
+	AdvancedAt       int64
 	Initial, Final   []routeState
 	Rounds           []routeRound
 	RankingReady     [2]bool
@@ -294,10 +295,22 @@ func matchRoutes(w *trafficWorkload, requests []routeRequest, history int) int {
 	return matched
 }
 
-func runRoutes(w *trafficWorkload, scenario string, seconds, history int) (trafficWork, []routeReceipt, int) {
+type routePhase int
+
+const (
+	routeWarmup routePhase = iota
+	routeSample
+)
+
+func runRoutes(w *trafficWorkload, plan routePlan, phase routePhase, before trafficSnapshot) (trafficWork, []routeReceipt, int) {
 	t := w.t
+	seconds := plan.Seconds
+	if phase == routeWarmup {
+		seconds = plan.Warmup
+	}
+	inject := plan.Scenario == "fault" && phase == routeSample
 	count := 0
-	if scenario == "relay" || scenario == "fault" {
+	if plan.Scenario == "relay" || plan.Scenario == "fault" {
 		count = seconds - 4
 	}
 	requests := make([]routeRequest, 2*count)
@@ -324,6 +337,7 @@ func runRoutes(w *trafficWorkload, scenario string, seconds, history int) (traff
 			return err
 		})
 	}
+	history := before.terminal
 	result := trafficWork{BacklogBefore: routeBacklog(w), History: history}
 	start := time.Now()
 	for tick := range count {
@@ -331,7 +345,7 @@ func runRoutes(w *trafficWorkload, scenario string, seconds, history int) (traff
 		time.Sleep(time.Until(at))
 		for node, model := range []string{trafficModel, trafficSlow} {
 			scheduled := at
-			if scenario == "fault" && history > 0 && node == 1 {
+			if inject && node == 1 {
 				scheduled = at.Add(250 * time.Millisecond)
 			}
 			pending.Go(func() {
@@ -339,7 +353,7 @@ func runRoutes(w *trafficWorkload, scenario string, seconds, history int) (traff
 				i := tick*2 + node
 				item := &requests[i]
 				item.model = model
-				item.inject = scenario == "fault" && history > 0
+				item.inject = inject
 				item.Node, item.Tick = node, tick
 				ctx := context.WithValue(t.Context(), routeKey{}, item)
 				ctx, item.cancel = context.WithCancel(ctx)
@@ -386,9 +400,10 @@ func runRoutes(w *trafficWorkload, scenario string, seconds, history int) (traff
 	result.Drained = result.BacklogAfter == 0
 	result.Relay, result.StartWrite, result.RouteWrite, result.FinishWrite = relay.summary(), accept.summary(), route.summary(), finish.summary()
 	result.BillingCalls = w.billingCalls.Swap(0)
-	snapshot := w.snapshot()
-	result.Queued, result.Matched = snapshot.queued, snapshot.matched
-	result.Terminal, result.TerminalErrors = snapshot.terminal-history, snapshot.failed
+	after := w.snapshot()
+	result.Queued, result.Matched = after.queued, after.matched
+	result.Terminal, result.TerminalErrors = after.terminal-history, after.failed-before.failed
+	result.Generated, result.GenerationErrors = after.generated-before.generated, after.generationErrors-before.generationErrors
 	trace := make([]routeReceipt, len(requests))
 	for i, item := range requests {
 		if target, ok := deliveries.LoadAndDelete(item.id); ok {
@@ -432,10 +447,10 @@ func TestRouteTrafficMySQL(t *testing.T) {
 		r.Compression[i] = [2]bool{negotiatedCompression(t, s.db), negotiatedCompression(t, s.rankingDB)}
 	}
 	start := time.Now()
-	r.Warmup, r.WarmTrace, _ = runRoutes(w, plan.Scenario, plan.Warmup, 0)
+	r.Warmup, r.WarmTrace, _ = runRoutes(w, plan, routeWarmup, w.snapshot())
 	r.WarmSeconds = time.Since(start).Seconds()
 	if plan.Scenario == "idle" && !plan.Long {
-		advanceRoutes(w, r.Initial)
+		r.AdvancedAt = advanceRoutes(w, r.Initial)
 	}
 	var checkID uint64
 	routeCheck(t, w.check.QueryRow("SELECT CONNECTION_ID()").Scan(&checkID))
@@ -454,7 +469,7 @@ func TestRouteTrafficMySQL(t *testing.T) {
 		}
 	}
 	r.Start = time.Now()
-	r.Work, r.Trace, r.Matched = runRoutes(w, plan.Scenario, plan.Seconds, r.Warmup.Terminal)
+	r.Work, r.Trace, r.Matched = runRoutes(w, plan, routeSample, w.snapshot())
 	observer.waitForCheckIdle(t, checkID)
 	r.Seconds = time.Since(r.Start).Seconds()
 	for i, m := range meters {
@@ -478,4 +493,44 @@ func TestRouteTrafficMySQL(t *testing.T) {
 	data, err := json.Marshal(r)
 	routeCheck(t, err)
 	t.Logf("ROUTE_WINDOW %s", data)
+}
+
+// A single request per node exercises the frozen recorder and the physical
+// meter without a performance window.
+func TestRouteEvidenceMySQL(t *testing.T) {
+	meters := [2]*dbtraffic.Meter{{}, {}}
+	w := newTrafficWorkload(t, meters)
+	defer w.close()
+	setupRoutes(w, routePlan{Sites: 1})
+	for i, m := range meters {
+		routeClient(w, i)
+		m.Drain()
+	}
+	_, _, matched := runRoutes(w, routePlan{Scenario: "relay", Seconds: 5}, routeSample, w.snapshot())
+	if matched != 2 {
+		t.Fatal("missing relay receipts")
+	}
+	for _, m := range meters {
+		var writes int64
+		for _, row := range m.Drain().Rows {
+			if row.Stage == "route_record" {
+				writes += row.SQL
+			}
+		}
+		if writes != 5 {
+			t.Fatalf("route history writes = %d, want pending, station, egress, endpoint and route reason", writes)
+		}
+	}
+
+	// Existing reviewed work must not count. Two newly finished runs must,
+	// even though neither leaves a pending job at the end of the phase.
+	before := w.snapshot()
+	saveCodexRouteTestWork(t, w.check, 1, trafficModel, "2026-12-08T00:00:00Z")
+	id := saveCodexRouteTestWork(t, w.check, 1, trafficModel, "2026-12-08T00:00:01Z")
+	_, err := w.check.Exec("UPDATE runs SET status='error' WHERE id=?", id)
+	routeCheck(t, err)
+	work, _, _ := runRoutes(w, routePlan{Scenario: "quiet"}, routeSample, before)
+	if work.Generated != 1 || work.GenerationErrors != 1 {
+		t.Fatal("missing completed generation work")
+	}
 }

@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db_traffic as db
 import run_tests as runner
+import runner_coordination
 
 BASE = 'd2e78e82d214286ccf395d2c2b28139b5eca57b6'
 FRONT = ('candidate', 'before_send', 'observe', 'health', 'route_record')
@@ -94,7 +96,7 @@ def build(root, env, report):
 
     overlay(meter / 'meter.go', ('type Label struct {', 'type Label struct {\n Stage, Detail string'),
             ('for _, category := range categories {',
-             'if routeStatement(query) { label.Detail="routeSnapshot" }\n for _, category := range categories {'))
+             'label.Detail = routeStatement(query)\n for _, category := range categories {'))
     overlay(meter / 'mysql.go', ('label.Pool = wire.pool', 'label = routeLabels(label)\n label.Pool = wire.pool'))
     overlay(package / 'db_traffic_workload_test.go', ('work.seed(db)', 'deferPrices(work, db)'),
             ('httptest.NewServer(upstream)', 'httptest.NewServer(receiveRoutes(t,upstream))'),
@@ -141,10 +143,10 @@ def plan(scenario, scale, long):
                 Warmup=120 if long else 5, Seconds=seconds)
 
 
-def check_work(work, trace, scenario, seconds, history):
+def check_work(work, trace, scenario, seconds, history, *, warmup):
     size = (seconds - 4) * 2 if scenario in ('relay', 'fault') else 0
     outcomes = ['success'] * size
-    if scenario == 'fault' and history:
+    if scenario == 'fault' and not warmup:
         outcomes[:8] = ['error'] * 6 + ['disconnected'] * 2
     failed = size - outcomes.count('success')
     require(len(trace) == size and work['History'] == history and work['Terminal'] == size
@@ -174,6 +176,8 @@ def check_rounds(w, p):
         normal = 2
     start = round(datetime.fromisoformat(w['Start']).timestamp() * 1000)
     stop = start + round(w['Seconds'] * 1000)
+    if scenario == 'idle' and not p['Long']:
+        require(0 <= start - w['AdvancedAt'] <= 1000, '到期平移与窗口起点不符')
     candidates = 2 * (1 + p['Proxies'])
     compared = min(6, candidates)
     coverage = dict(candidates=candidates, screened=min(40, candidates), compared=compared,
@@ -196,11 +200,16 @@ def check_rounds(w, p):
         for seq, r in enumerate(series, 1):
             emergency = fault and seq > 1
             require(r['Seq'] == seq and r['Complete'] is True and not r['Early'] and r['Emergency'] == emergency
-                    and 0 <= r['Committed'] - r['Started'] <= 240000, '探测未完成或超时')
+                    and r['Deadline'] == r['Started'] + 240000
+                    and r['Started'] <= r['Committed'] <= r['Deadline'], '探测未完成或超时')
             require(r['Committed'] < start if seq == 1 else start <= r['Started'] <= r['Committed'] <= stop,
                     '探测跨越窗口边界')
-            if p['Long'] and seq > 1:
-                require(300000 <= r['Started'] - series[seq-2]['Started'] <= 301000, '常规周期异常')
+            if seq > 1 and not emergency:
+                if p['Long']:
+                    due = series[seq - 2]['Started'] + 300000
+                else:
+                    due = w['AdvancedAt'] + 2000 + (node * p['Sites'] + station - 1) * 1000
+                require(r['Due'] == due and 0 <= r['Started'] - due <= 1000, '常规周期异常')
             expect = dict(coverage, candidates=0, screened=0, compared=2, requests=18) if emergency else coverage
             require(r['Coverage'] == expect and r['Headers'] == 3 * expect['screened']
                     and r['Catalogs'] == expect['requests'], '预算、覆盖或实际发送不符')
@@ -235,12 +244,15 @@ def validate(report):
     require(report['fixture'] == db.digest_files(FIXTURE) and report['workload'] == WORKLOAD, '夹具摘要不符')
     require(report['base'] == BASE and db.same_record(p, w['Plan']) and report['calibrated'] is True
             and all(report[k] == 'pass' for k in ('cleanup', 'mysql_identity', 'mysql_inventory')), '版本或环境不符')
+    require(report['coordination']['status'] == 'acquired'
+            and report['coordination']['parallel_verification'] is False
+            and report['process_cleanup'] == 'pass', '重型名额或进程清理未确认')
     require(w['MainReady'] == w['RankingReady'] == [True, True] and w['Compression'] == [[False, True]] * 2
             and 0 <= w['Locks'][0] <= w['Locks'][1] and w['Checks']['SQL'] > 0, '连接或锁计数不符')
     require(p['Warmup'] <= w['WarmSeconds'] <= p['Warmup'] + 1
             and p['Seconds'] <= w['Seconds'] <= p['Seconds'] + 1, '窗口时长不符')
-    history = check_work(w['Warmup'], w['WarmTrace'], p['Scenario'], p['Warmup'], 0)
-    size = check_work(w['Work'], w['Trace'], p['Scenario'], p['Seconds'], history)
+    history = check_work(w['Warmup'], w['WarmTrace'], p['Scenario'], p['Warmup'], 0, warmup=True)
+    size = check_work(w['Work'], w['Trace'], p['Scenario'], p['Seconds'], history, warmup=False)
     require(size == w['Matched'], '独立终态核对不符')
     rounds = check_rounds(w, p)
     summary = measure(w)
@@ -255,10 +267,16 @@ def validate(report):
         require(sql('maintenance', 'hourly') == int(p['Seconds'] == 3600), '小时清理次数异常')
         if p['Seconds'] >= 32:
             require(sql('subscription') and sql('peer'), '缺少后台订阅扫描或实例检查')
+        if p['Scenario'] == 'quiet':
+            # The hourly sweep replaces one ordinary 30-second queue read.
+            require(sql('queue') + sql('maintenance', 'hourly') == p['Seconds'] // 30,
+                    '静置探测队列检查次数异常')
         if p['Long']:
             require(sql('lease') and any(r['Pool'] == 'ranking' and r['SQL'] for r in rows), '缺少后台扫描或租约')
         require(sql('candidate', 'readEgress') == p['Sites'] * size // 2
-                and sql('before_send', 'readEgress') == size // 2 and sql('route_record') == 4 * size // 2
+                and sql('before_send', 'readEgress') == size // 2
+                and sql('route_record', 'routeSnapshot') == 4 * size // 2
+                and sql('route_record', 'routeReason') == size // 2
                 and sql('observe', 'readEgress') == size // 2 - int(p['Scenario'] == 'fault')
                 and sql('health') >= size // 2, '候选、发送、观测或历史归因不符')
         require(sql('publish', 'writeEgress') == rounds // 2 and (sql('sample') > 0) == (rounds > 0),
@@ -296,12 +314,17 @@ def main():
     require(not parent.is_relative_to(Path.cwd()) and not parent.stat().st_mode & 0o077, '需要仓库外已有私有目录')
     env = runner.test_environment(os.environ, 'db-traffic')
     env.update(GOPROXY='off', GOTOOLCHAIN='local', GOWORK='off', RELAYGAUGE_TEST_INTERPOLATE='1')
-    report = dict(base=BASE, scenario=args.scenario, scale=args.scale, long=args.long, status='fail')
+    slot = argparse.Namespace(mode='db-traffic', preflight=False, parallel_verification=False, wait_seconds=0)
+    report = dict(base=BASE, scenario=args.scenario, scale=args.scale, long=args.long, status='fail',
+                  mode=slot.mode, run_id=secrets.token_hex(16), started_at=runner.timestamp(),
+                  selection=None, formal=False, checkpoints=[], evidence=dict(reasons=[]), cleanup='not_started')
     env['ROUTE_PLAN'] = json.dumps(plan(args.scenario, args.scale, args.long))
     with args.report.open('x') as out:
         os.fchmod(out.fileno(), 0o600)
         try:
-            with tempfile.TemporaryDirectory() as directory:
+            runner.evidence.checkpoint(report, 'before_selection')
+            with (runner_coordination.coordinate(slot, report, runner.select_tests),
+                  runner.child_scope(report), tempfile.TemporaryDirectory() as directory):
                 binary, package = build(Path(directory).resolve(), env, report)
                 with runner.database('db-traffic', env, report):
                     invoke(binary, package, env, 'TestDBTrafficMySQL', report)
@@ -309,6 +332,10 @@ def main():
                     invoke(binary, package, env, 'TestRouteTrafficMySQL', report)
             report['summary'] = validate(report)
             report['status'] = 'pass'
+        except RuntimeError as exc:
+            if report.get('coordination', {}).get('status') == 'busy':
+                raise RouteFailure(str(exc)) from None
+            raise
         except RouteFailure as exc:
             report['failure'] = str(exc)
             raise
