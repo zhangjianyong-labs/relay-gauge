@@ -50,24 +50,24 @@ python3 -I scripts/test_issue_check.py
 
 已计划从 `reg` 发布到 `main` 时，先做[发布前的基线预查](#发布前的基线预查)，再冻结最后一次功能集成的提交。普通功能合入沿用下面的检查。
 
-功能 PR 不触发完整 CI。以下检查的是**已经推送到 `reg` 的基线**，不是候选提交的 CI、合并授权或分支保护。先核对仓库，将已同步的比较基线和干净候选提交分别固定为完整 SHA；保留这两个值，不在合入前重新取值覆盖原记录。直接推送走[直接推送 reg](#直接推送-reg)，不重复执行 PR 流程。
+功能 PR 不触发完整 CI。以下核对的是**已推送到 `reg` 的基线**，不是候选的 CI。先核对当前 GitHub 仓库，同步后冻结比较基线和干净候选的完整 SHA；合并前不得重新取值覆盖记录。直接推送另走[强制保护](#直接推送-reg)。
 
 ```bash
 BASE=$(git rev-parse --verify 'origin/reg^{commit}')
 TARGET=$(git rev-parse --verify 'HEAD^{commit}')
-python3 -I scripts/delivery_check.py --base-ci --base-sha "$BASE" --wait --timeout-minutes 15
+python3 -I scripts/delivery_check.py --base-ci --base-sha "$BASE" --pr "$PR" --head-sha "$TARGET"
 ```
 
-`--base-ci` 不需要 PR。通过后按同一 `BASE` 和 `TARGET` 完成[本机正式验收](test-environment.md#正式验收与只读核验)。准备合并时以实际 PR 编号和原冻结值复查：
+正式验收前允许开放的草稿 PR。尚无 PR 时可同时省略 `--pr` 和 `--head-sha`，此时只核对基线，候选须自行核实。使用同一 `BASE` 和 `TARGET` 完成[本机正式验收与报告核验](test-environment.md#正式验收与只读核验)，按[推荐分工](test-framework.md#推荐执行分工)追加必要回归。未获授权或任何必要报告不满足要求时不得合并。
 
 ```bash
 python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" --head-sha "$TARGET" --json
 ```
 
-- 三种基线模式只查 `reg`，将远端分支顶端与 `BASE` 比对；用该 SHA 查询 `ci.yml` 的唯一 `push` 运行，按[独立模式](#独立验收合并后-ci)核对最新轮次的四项任务和整体结论。共用其等待预算、退出码和 `--json` 格式；用预期 `base_sha`、`head_sha` 代替 `merge_sha`、`contains_merge`，`--base-ci` 的 `pr` 和 `head_sha` 为空。只安排一个执行者使用 `--wait`。
-- `--pre-merge` 还要求 PR 开放、非草稿、未合并，目标仓库、分支、PR base 和 head 均与预期一致，并通过提交比较证明候选包含基线。每次轮询和放行前重新读取 PR 与远端分支。放行前复查版本时如发生网络重试，须在原等待时限内重新核验版本和最新 CI 轮次。
-- PR 数据滞后、版本变化或无法核实时暂停，核对同步状态和原证据适用性后再查。只读检查不能原子锁定远端；紧接着按已授权流程合并并限制 head，分支再变须重查。合并后另用 `--ci-only` 核对实际合并提交。
-- 只有 `0` 可继续常规交付。失败时先读对应轮次、任务和失败用例，对齐相关条件做最小复现。例如升级历史测试涉及时间边界时，先运行 `./scripts/test.sh mysql-repeat TestPelicanUpgradeHistoryOnlyMySQL`，核对[环境一致性](mysql-test-environment.md#环境一致性)，不要全局改时区或反复重跑整仓。缺失、取消、跳过和无法核实都不算成功。
+- `--base-ci` 和 `--pre-merge` 只读核对 `reg` 顶端、冻结 SHA 及 `ci.yml` 的唯一 `push` 运行。有 PR 时还核对目标仓库、分支、开放未合并状态、base 和 head，比较提交证明候选包含基线。`--pre-merge` 不接受草稿，要求 `mergeable=true` 且状态 `clean`。冲突、版本漂移或无法核实均暂停。每轮及放行前复查 PR 和远端分支；末次复查发生网络重试则重新核验版本与 CI。
+- 旧基线整体和四项任务成功时 `result=passed`；查询成功无记录、排队或运行中且未发现失败任务时 `result=pending`。两者退出 `0`，**不表示已获授权或候选 CI 通过**。默认 `decision=baseline_checked`。`--pre-merge` 可加 `--authorized --local-verified`，由执行者声明已获本次合入授权、已核验冻结版本全部必要报告；两者齐全且远端检查符合要求才报告 `decision=merge_allowed`，只给一项则阻塞。声明不产生授权、不要求用户重复确认，也不代查本机报告。
+- 其余退出码及 `--json` 字段见[独立模式](#独立验收合并后-ci)，以 `base_sha`、`head_sha` 代替 `merge_sha`、`contains_merge`。默认不等；显式 `--wait` 则按原等待预算等待基线通过。明确失败、取消、跳过、查询异常均不放行。先核对运行轮次、任务和失败用例，按[环境一致性](mysql-test-environment.md#环境一致性)做最小复现，不反复重跑整仓。
+- 检查不能原子锁定远端。已有授权且本机和远端核对完毕时，按冻结 head 合并；版本再变须重新评估。合并后另用 `--ci-only` 核对实际合并提交，不等于可关单，也不触发 `main` 合并或部署。
 - 若当前 PR 专门修复已定位的红基线，检查仍如实阻塞。由人确认失败归属、修复范围、复现和修复后证据，明确批准单次例外后才可继续；没有自动绕过选项，不适用于 `main` 分支保护。
 
 ### 直接推送 reg
@@ -81,7 +81,7 @@ REPORT=$(mktemp "$OUT/reg-base.XXXXXXXX")
 python3 -I scripts/delivery_check.py --pre-push --base-sha "$BASE" --head-sha "$TARGET" --json > "$REPORT"
 ```
 
-`--pre-push` 不需要 PR。它在每轮和放行前核对远端 `reg`，确认本地存在 `TARGET` 提交且包含 `BASE`。通过后按原版本完成[正式验收](test-environment.md#正式验收与只读核验)，核对全部待推提交、授权和[敏感信息](deployment.md#扫描范围)，再推送冻结的提交：
+`--pre-push` 不需要 PR，仍强制要求旧基线整体和四项任务全部成功，不接受 PR 的合并资格声明或待完成结果。它在每轮和放行前核对远端 `reg`，确认本地存在 `TARGET` 提交且包含 `BASE`。通过后按原版本完成[正式验收](test-environment.md#正式验收与只读核验)，核对全部待推提交、授权和[敏感信息](deployment.md#扫描范围)，再推送冻结的提交：
 
 ```bash
 ./scripts/check-sensitive.sh range "$BASE" "$TARGET" &&
@@ -133,14 +133,14 @@ CI 仍在进行时，报告状态、运行链接和未完成步骤后停止；�
 
 ```bash
 python3 -I scripts/delivery_check.py --ci-only --pr 335
-python3 -I scripts/delivery_check.py --ci-only --pr 335 --wait --timeout-minutes 15 --json
 ```
 
 先从当前仓库取得预期仓库名，核对 PR 目标和已合并状态。分支顶端须等于合并提交，或经比较证实包含它。按[合并与证据](#合并与证据)的共同标准核对唯一运行和四项任务；通知任务不计入。独立模式只查原 SHA，不枚举后续提交，即使后续 CI 成功也不能替代原提交的取消或失败。
 
-- 默认立即检查一次。按运行 ID 和轮次分页读取任务，每行须有非空名称和唯一的正整数任务 ID，逐项核对分支、SHA、运行 ID、轮次。先记录任务状态，再查询同一 SHA 复核运行 ID、轮次、状态和结论。仅同一运行进入新轮次时丢弃旧任务并重新核对；同轮不能用后续成功覆盖失败、取消、跳过或异常证据，已完成的运行不能回退或改判。
-- `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次；暂时性网络错误按[请求统计与恢复](#请求统计与恢复)短退避，全程最多额外重试 2 次。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，超时保留最后状态。
-- 等待进展仅在状态变化时写入标准错误。`--json` 的标准输出是一个对象：`pr`、`branch`、`merge_sha`、`contains_merge`，运行的 `run_id`、`run_attempt`、`status`、`conclusion`、`url`，四项 `jobs`，验收 `result` 和原因 `reasons`，以及 `elapsed_seconds`、`query_count`（含首次的检查轮数，不是 HTTP 请求数）、`retries`。未核实的字段为 `null`，任务 `unknown` 表示无法判断，`missing` 表示该轮未列出。不能只看运行的 `conclusion`。
+- 默认立即检查一次。未出现、排队或运行中时，报告“已合并待验收”（`decision=merged_pending`）、状态、可用链接和 `next_step` 后退出 `1`。不轮询、不后台等待、不主动取消，保持工单开放。下次继续时重新执行上面的命令核对实际提交与最新轮次；`decision=ci_accepted` 后仍须逐项验收和联合检查，满足条件即可按原授权关单。
+- 已结束的运行按运行 ID 和轮次分页读取任务，每行须有非空名称和唯一的正整数任务 ID，逐项核对分支、SHA、运行 ID、轮次。先记录任务状态，再查询同一 SHA 复核运行 ID、轮次、状态和结论。仅同一运行进入新轮次时丢弃旧任务并重新核对；同轮不能用后续成功覆盖失败、取消、跳过或异常证据，已完成的运行不能回退或改判。
+- `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次，不计入[网络重试](#请求统计与恢复)。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，超时保留最后状态。
+- 等待进展仅在状态变化时写入标准错误。`--json` 的标准输出是一个对象：`pr`、`branch`、`merge_sha`、`contains_merge`，运行的 `run_id`、`run_attempt`、`status`、`conclusion`、`url`，四项 `jobs`，验收 `result`、原因 `reasons`、`decision` 和 `next_step`，以及 `elapsed_seconds`、`query_count`（含首次的检查轮数，不是 HTTP 请求数）、`retries`。未核实的字段为 `null`，任务 `unknown` 表示无法判断，`missing` 表示该轮未列出。不能只看运行的 `conclusion`。
 
 | 退出码 | 验收结果 | 含义 |
 | --- | --- | --- |
@@ -168,9 +168,30 @@ python3 -I scripts/delivery_check.py 320 335 --phase after
 
 未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`，按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。运行和四项均须完成且成功。缺少、重复、等待、取消、跳过、失败及未知结果均不放行。任务名随[持续集成](test-framework.md#持续集成)维护；不是 `reg` 到 `main` 的合并门禁检查。
 
-分支前进时，要求当前顶端与合并提交的共同祖先是合并提交。另从 PR 的 `merged_at` 起分页查询目标分支同一工作流的 `push` 运行。若再次看到合并提交，其运行 ID、轮次、状态和结论须与首次查询一致；发生变化时，即使新轮次显示成功，也须重新执行交付检查，核对该轮次的四项任务。
+原提交 CI 无记录、排队或运行中时，停止查找后继证据并保持工单开放。分支前进时，要求当前顶端与合并提交的共同祖先是合并提交。常规验收另从 PR 的 `merged_at` 起分页查询目标分支同一工作流的 `push` 运行。若再次看到合并提交，其运行 ID、轮次、状态和结论须与首次查询一致；发生变化时，即使新轮次显示成功，也须重新执行交付检查，核对该轮次的四项任务。
 
-报告逐项列出其他 SHA（包括中间提交）的运行状态、链接及是否包含合并提交。顶端没有运行也不漏查中间运行。不推断取消原因；即使后续提交包含合并提交且 CI 成功，也不能证明原提交通过。原提交缺结果时须复核原轮次或重新完成整套检查。
+默认报告逐项列出其他 SHA（包括中间提交）的运行状态、链接及是否包含合并提交。顶端没有运行也不漏查中间运行。不推断取消原因；即使后续提交包含合并提交且 CI 成功，也不能证明原提交通过。原提交缺结果时须复核原轮次或重新完成整套检查。仅原 CI 因新合并取消时可走下述补充验收。
+
+#### 取消后的补充验收
+
+仍以原 PR 检查工单声明、提交和评论。只在 `reg` 联合检查中用 `--supplement-pr` 指定同仓库、已合并的后继 PR。先按本次待关工单预查，例如：
+
+```bash
+python3 -I scripts/delivery_check.py 320 335 --phase before --closing 322 --supplement-pr 336
+```
+
+原运行必须为 `cancelled` 且复查不变，后继合并提交须包含原提交、仍在 `reg` 历史中，后继提交的同轮四项任务和整体必须成功。证据符合时打印补充验收摘要，未确认仍退出 `1`。摘要绑定仓库、父子单范围、两个 PR、合并 SHA、运行 ID、轮次与结论。失败、缺证、其他分支不能使用此路径。
+
+核实取消确由新合并引起，审查两提交间实际差异及后继测试对原要求的覆盖，按[单次例外记录](#单次例外记录)集中列出依据、工单范围和摘要，取得用户对本批的一次性确认。仅此后由执行者将确认的摘要设为 `DIGEST` 并声明两项审查已完成：
+
+```bash
+python3 -I scripts/delivery_check.py 320 335 --phase before --closing 322 --supplement-pr 336 \
+  --diff-reviewed --coverage-reviewed --confirm-supplement "$DIGEST"
+```
+
+本批其他工单、父单和 `after` 复核沿用同一组补充参数。任一声明缺失、摘要失配或证据变化都不能沿用确认。工具核实提交关系和 CI，不替人判断差异、覆盖或授权真实性。原运行仍记取消，后继只作补充，不改变 `--ci-only` 结果。
+
+#### 交付记录
 
 每单取 `OWNER`、`MEMBER` 或 `COLLABORATOR` 最近一条交付记录，按同仓库提交链接或交付、改动、验证等字段识别。普通致谢不覆盖已有记录；后续撤销、否定或待办仍需确认。新记录不拼接旧证据。请将改动摘要、永久链接、验证方法和实测结果放在同一条评论中，分段书写。例如：
 
@@ -184,7 +205,7 @@ python3 -I scripts/delivery_check.py 320 335 --phase after
 
 工单或交付记录提到人工/手动验收时单列，须由人据实记录“人工验收已通过”“人工验收已完成”或“人工验收：不适用”及依据。协作者身份不等同于验收授权，仍要人工复核作者、范围、原始验证结果与未决事项。
 
-联合检查退出码：`0` 仅表示所选阶段的机械条件满足；`1` 表示有阻塞或待人工确认项；`2` 表示参数、权限、分页、数据来源等无法核实。均只读，不批准、不勾选、不合并、不关闭。报告只供本地回读，对外仅记录脱敏结论。
+联合检查 `--phase after` 通过时报告“已验收关闭”（`--json` 的 `decision=accepted_closed`）。退出码：`0` 仅表示所选阶段的机械条件满足；`1` 表示有阻塞或待人工确认项；`2` 表示参数、权限、分页、数据来源等无法核实。均只读，不批准、不勾选、不合并、不关闭。报告只供本地回读，对外仅记录脱敏结论。
 
 ## 批量交付
 

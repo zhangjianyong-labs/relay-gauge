@@ -283,7 +283,8 @@ class DeliveryTests(GitHubFixture):
         return json.loads(self.stdout) if "--json" in options else self.stdout
 
     def open_pr(self):
-        self.pr.update(merged=False, state="open", merged_at=None, merge_commit_sha="c" * 40)
+        self.pr.update(merged=False, state="open", mergeable=True, mergeable_state="clean",
+                       merged_at=None, merge_commit_sha="c" * 40)
         self.pr["base"]["sha"] = MERGE
         self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
             "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
@@ -305,6 +306,20 @@ class DeliveryTests(GitHubFixture):
         self.assertEqual((report["base_sha"], report["pr"], report["result"]), (MERGE, None, "passed"))
         self.assertNotIn("merge_sha", report)
         self.assertIn("未核对 PR", self.independent(0, "--base-ci", "--base-sha", MERGE))
+
+    def test_baseline_preview_can_pin_the_pr_before_formal_testing_without_authorizing_merge(self):
+        self.open_pr()
+        options = ("--base-ci", "--base-sha", MERGE, "--json")
+        self.data[EXACT] = runs()
+        self.assertEqual(self.independent(0, *options)["result"], "pending")
+        options += ("--pr", "325", "--head-sha", HEAD)
+        report = self.independent(0, *options)
+        self.assertEqual((report["decision"], report["head_sha"]), ("baseline_checked", HEAD))
+        self.pr.update(draft=True, mergeable_state="draft")
+        self.assertEqual(self.independent(0, *options)["decision"], "baseline_checked")
+        self.assertEqual(self.pre_merge(1)["decision"], "stop")
+        self.pr["head"]["sha"] = "c" * 40
+        self.assertEqual(self.independent(1, *options)["decision"], "stop")
 
     def push_repo(self):
         for command in ("git", "bash"):
@@ -414,6 +429,7 @@ class DeliveryTests(GitHubFixture):
         self.push_repo()
         exact = EXACT.replace(MERGE, self.base)
         self.data[exact] = {"sequence": [runs(), self.data[exact]]}
+        self.assertEqual(self.push_check(1)["decision"], "stop")
         self.assertEqual(self.push_check(0, "--wait")["query_count"], 2)
         tip = ROOT + "/branches/reg"
         self.data[tip] = {"sequence": [self.data[tip], {"name": "reg", "commit": {"sha": HEAD}}]}
@@ -449,6 +465,35 @@ class DeliveryTests(GitHubFixture):
         self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"].update(
             status="diverged", merge_base_commit={"sha": "d" * 40})
         self.assertIn("不包含", self.pre_merge(1)["reasons"][0])
+
+    def test_pre_merge_requires_known_mergeability(self):
+        self.open_pr()
+        for state, mergeable, code in (("dirty", False, 1), ("blocked", True, 1), ("unknown", None, 2)):
+            self.pr.update(mergeable=mergeable, mergeable_state=state)
+            self.assertIn("合并", self.pre_merge(code)["reasons"][0])
+
+    def test_only_authorized_verified_pr_can_merge_on_pending_baseline(self):
+        self.open_pr()
+        attest = ("--authorized", "--local-verified")
+        for state in ("completed", None, "queued", "in_progress"):
+            run = self.run_info if state == "completed" else dict(self.run_info, status=state, conclusion=None)
+            self.data[EXACT] = runs(run) if state else runs()
+            report = self.pre_merge(0, *attest)
+            self.assertEqual((report["decision"], report["status"]), ("merge_allowed", state))
+            self.assertEqual(report["result"], "passed" if state == "completed" else "pending")
+            self.assertIn("允许合并", report["next_step"])
+        for flag in attest:
+            self.assertEqual(self.pre_merge(1, flag)["decision"], "stop")
+        active = self.data[EXACT]
+        self.data[EXACT] = runs(dict(self.run_info, status="waiting", conclusion=None))
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+        self.data[EXACT] = active
+        self.jobs[0]["conclusion"] = "failure"
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+        self.data[EXACT] = runs(dict(self.run_info, conclusion="failure"))
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+        self.data[EXACT] = "denied"
+        self.assertEqual(self.pre_merge(2, *attest)["decision"], "stop")
 
     def test_pre_merge_rechecks_pr_and_remote_tip_after_reading_jobs(self):
         self.open_pr()
@@ -486,7 +531,8 @@ class DeliveryTests(GitHubFixture):
         self.data[EXACT] = {"sequence": [runs(), runs(self.run_info)]}
         self.assertEqual(self.pre_merge(0, "--wait")["query_count"], 2)
         self.data[EXACT] = runs()
-        self.assertEqual(self.pre_merge(1)["result"], "blocked")
+        preview = self.pre_merge(0)
+        self.assertEqual((preview["result"], preview["decision"]), ("pending", "baseline_checked"))
         self.data[ROOT + "/branches/reg"] = {"sequence": [self.data[ROOT + "/branches/reg"],
                                                         {"name": "reg", "commit": {"sha": HEAD}}]}
         self.assertEqual(self.pre_merge(1, "--wait")["query_count"], 2)
@@ -597,6 +643,22 @@ class DeliveryTests(GitHubFixture):
         report = self.ci(1, "--json")
         self.assertEqual(report["conclusion"], "cancelled")
         self.assertNotIn("success", report["jobs"].values())
+
+    def test_merged_pending_stops_at_first_observation_then_rechecks_on_resume(self):
+        for state in (None, "queued", "in_progress"):
+            first = runs(dict(self.run_info, status=state, conclusion=None)) if state else runs()
+            self.data[EXACT] = {"sequence": [first, "denied"]}
+            report = self.ci(1, "--json")
+            self.assertEqual((report["decision"], report["status"], report["elapsed_seconds"]),
+                             ("merged_pending", state, 0))
+            self.assertIn("重新核验", report["next_step"])
+            self.assertEqual(bool(report["url"]), bool(state))
+            self.assertIn("已合并待验收", self.ci(1))
+        self.run_info["run_attempt"] = 3
+        self.data[EXACT] = runs(self.run_info)
+        self.data[JOBS.replace("attempts/2", "attempts/3")] = [
+            {"total_count": 4, "jobs": [dict(job, run_attempt=3) for job in self.jobs]}]
+        self.assertEqual(self.ci(0, "--json")["run_attempt"], 3)
 
     def test_ci_only_waits_for_first_run_and_reports_only_changed_states(self):
         queued = runs(dict(self.run_info, status="queued", conclusion=None))
@@ -819,6 +881,13 @@ class DeliveryTests(GitHubFixture):
         self.data[EXACT] = [{"total_count": 0, "workflow_runs": []}]
         self.assertIn("合并提交 CI：未运行", self.check(1))
 
+    def test_joint_check_stops_ci_discovery_when_merged_commit_is_still_pending(self):
+        self.data[SINCE_MERGE] = "denied"
+        self.run_info.update(status="queued", conclusion=None)
+        self.assertIn("已合并待验收", self.check(1))
+        self.data[EXACT] = runs()
+        self.assertIn("已合并待验收", self.check(1))
+
     def test_later_green_run_is_separate_even_if_it_contains_the_merge(self):
         self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
         comparison = {"status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
@@ -834,6 +903,49 @@ class DeliveryTests(GitHubFixture):
         comparison.update(status="diverged", merge_base_commit={"sha": "c" * 40})
         self.run_info["conclusion"] = "success"
         self.assertIn("无法证明目标分支包含合并提交", self.check(1))
+
+    def cancelled_with_successor(self):
+        self.run_info["conclusion"] = "cancelled"
+        self.data[ROOT + "/pulls/326"] = dict(self.pr, number=326, merge_commit_sha=HEAD, body_html="")
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
+            "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
+        successor = dict(self.run_info, id=82, head_sha=HEAD, conclusion="success")
+        self.data[EXACT.replace(MERGE, HEAD)] = runs(successor)
+        self.data[JOBS.replace("runs/81", "runs/82")] = [
+            {"total_count": 4, "jobs": [dict(job, run_id=82, head_sha=HEAD) for job in self.jobs]}]
+        return ("--supplement-pr", "326")
+
+    def test_supplement_requires_review_and_one_confirmation_bound_to_both_attempts(self):
+        options = self.cancelled_with_successor()
+        preview = self.check(1, "before", *options)
+        digest = preview.split("补充验收摘要：")[1].splitlines()[0]
+        review = ("--diff-reviewed", "--coverage-reviewed", "--confirm-supplement", digest)
+        for incomplete in (review[1:], review[:1] + review[2:], review[:2], review[:3] + ("0" * 64,)):
+            self.assertIn("待人工确认", self.check(1, "before", *options, *incomplete))
+        for phase, extra in (("before", ("--closing", "322")), ("after", ())):
+            report = self.check(0, phase, *options, *review, *extra)
+            self.assertIn("原合并提交 CI：取消", report)
+            self.assertIn("补充验收通过", report)
+            if phase == "after":
+                self.assertIn("已验收关闭", report)
+        self.run_info["run_attempt"] = 3
+        self.assertIn("待人工确认", self.check(1, "before", *options, *review))
+
+    def test_supplement_does_not_offer_confirmation_without_matching_ci_and_ancestry(self):
+        options = self.cancelled_with_successor()
+        for key, bad in ((EXACT, runs(dict(self.run_info, conclusion="failure"))),
+                         (EXACT, {"sequence": [runs(self.run_info), runs(dict(self.run_info, run_attempt=3))]}),
+                         (EXACT.replace(MERGE, HEAD), runs()),
+                         (JOBS.replace("runs/81", "runs/82"), [{"total_count": 1, "jobs": [
+                             dict(self.jobs[0], run_id=82, head_sha=HEAD, conclusion="failure")]}]),
+                         (f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1", {
+                             "status": "diverged", "base_commit": {"sha": MERGE},
+                             "merge_base_commit": {"sha": "c" * 40}})):
+            original = self.data[key]
+            self.data[key] = bad
+            self.assertNotIn("补充验收摘要：", self.check(2 if "jobs?" in key else 1, "before", *options))
+            self.data[key] = original
 
     def test_intermediate_runs_have_individual_relationships_even_without_tip_ci(self):
         self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD

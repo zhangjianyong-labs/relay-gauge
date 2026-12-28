@@ -3,6 +3,7 @@
 import argparse
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -23,6 +24,16 @@ REQUIRED = ("Security checks", "Quick checks", "Full suite with isolated MySQL",
             "Browser acceptance with isolated MySQL")
 
 
+NEXT_STEPS = {
+    "stop": "暂停并核对原因",
+    "baseline_checked": "基线已核对，合并授权与本机验收须另行核实",
+    "push_checked": "直接推送基线核验通过，仍须核对本机验收、授权与推送保护",
+    "merge_allowed": "允许合并：仅限已授权的冻结 PR 合入 reg；合并后另验实际提交 CI",
+    "merged_pending": "已合并待验收，工单保持开放；继续时重新核验实际合并提交 CI",
+    "ci_accepted": "按原授权逐项验收并执行关单前联合检查",
+}
+
+
 @dataclass
 class AuditResult:
     blockers: list[str] = field(default_factory=list)
@@ -38,7 +49,7 @@ class AuditResult:
             raise VerificationError("；".join(self.errors))
         if self.blockers or self.pending:
             return 1
-        print("关单后复核通过" if phase == "after" else "关单前检查通过")
+        print("关单后复核通过：已验收关闭" if phase == "after" else "关单前检查通过")
         return 0
 
 
@@ -304,6 +315,11 @@ def check_ci(repository, branch, merge, merged_at, result):
     success = outcome(run) == "success"
     if not success:
         require_success("合并提交 CI", run, result)
+        if run is None or run.get("status") in ("queued", "in_progress"):
+            if run is not None:
+                verified_outcome(run, "合并提交 CI")
+            result.pending.append(NEXT_STEPS["merged_pending"])
+            return
     if run is not None:
         for name, job in required_jobs(run, path).items():
             require_success(name, job, result)
@@ -372,6 +388,7 @@ class CIReport:
     url: Optional[str] = None
     jobs: dict = field(default_factory=lambda: dict.fromkeys(REQUIRED, "unknown"))
     result: str = "blocked"
+    decision: str = "stop"
     reasons: list[str] = field(default_factory=list)
     query_count: int = 1
     retries: int = 0
@@ -405,7 +422,7 @@ class CIReport:
         if machine:
             fields = asdict(self)
             fields["stats"] = stats.snapshot()
-            fields.update(fields.pop("run"))
+            fields.update(fields.pop("run"), next_step=NEXT_STEPS[self.decision])
             for key in (("merge_sha", "contains_merge") if self.base_sha else ("base_sha", "head_sha")):
                 del fields[key]
             print(json.dumps(fields, ensure_ascii=False))
@@ -423,9 +440,11 @@ class CIReport:
             for name, state in self.jobs.items():
                 print(f"{name}：{OUTCOMES[state]}")
             print(f"查询 {self.query_count} 轮；{stats.summary()}")
-            print({"passed": "CI 验收通过", "blocked": "阻塞", "unverified": "无法核实"}[self.result],
+            print({"passed": "CI 验收通过", "pending": "基线 CI 未完成", "blocked": "阻塞",
+                   "unverified": "无法核实"}[self.result],
                   "；".join(self.reasons))
-        return {"passed": 0, "blocked": 1, "unverified": 2}[self.result]
+            print(NEXT_STEPS[self.decision])
+        return {"passed": 0, "pending": 0, "blocked": 1, "unverified": 2}[self.result]
 
 
 class CIQuery:
@@ -483,13 +502,19 @@ def check_push_candidate(report, api):
 
 
 def check_baseline(args, repository, report, api):
-    if args.pre_merge:
+    if report.pr is not None:
         pr = api(f"{ROOT}/pulls/{args.pr}")
         result = AuditResult()
         check_target(pr, args, repository, result, strict=True)
         report.reasons.extend(result.blockers)
-        if pr["merged"] or pr["draft"] or pr["state"] != "open":
-            report.reasons.append("需要开放且非草稿的未合并 PR")
+        preview_draft = args.base_ci and pr["draft"]
+        state = pr.get("mergeable_state")
+        if pr["merged"] or pr["state"] != "open" or (args.pre_merge and pr["draft"]):
+            report.reasons.append("需要开放的未合并 PR，合并前不能是草稿")
+        elif pr.get("mergeable") is False or state in ("dirty", "behind", "blocked", "unstable"):
+            report.reasons.append("PR 存在冲突或合并受阻")
+        elif pr.get("mergeable") is not True or (state != "clean" and not (preview_draft and state == "draft")):
+            raise VerificationError("PR 可合并状态尚未核实")
         if (not sha(pr["base"].get("sha")) or not isinstance(pr.get("head"), dict)
                 or not sha(pr["head"].get("sha"))):
             raise VerificationError("PR 基线或源提交信息异常")
@@ -517,13 +542,17 @@ def inspect_ci(args, report, api):
         if result.blockers:
             report.reasons = result.blockers
             return
+    if args.authorized != args.local_verified:
+        report.reasons.append("合并资格检查须同时确认已有授权与冻结版本的本机验收")
+        return
+    qualified = args.pre_merge and args.authorized and args.local_verified
     previous = None
     while True:
         if report.base_sha:
             check_baseline(args, repository, report, api)
             if report.reasons:
                 return
-            if args.pre_merge and report.query_count == 1 and not contains_merge(args.base_sha, args.head_sha, api, strict=True):
+            if report.pr and report.query_count == 1 and not contains_merge(args.base_sha, args.head_sha, api, strict=True):
                 report.reasons.append("候选提交不包含冻结基线，请先同步并重评验收范围")
                 return
         else:
@@ -534,16 +563,29 @@ def inspect_ci(args, report, api):
                 report.reasons.append("目标分支不包含合并提交")
                 return
         pending = inspect_run(repository, report, api)
-        if not pending and not report.reasons:
+        if pending and args.ci_only:
+            report.decision = "merged_pending"
+        # PR 基线可未完成，只有另行核实授权与本机验收时才报告允许合并。
+        allow_pending = (pending and not args.wait and (args.base_ci or args.pre_merge)
+                         and report.run.status in (None, "queued", "in_progress"))
+        if allow_pending or (not pending and not report.reasons):
             if report.base_sha:
                 retries = api.retries
+                before = len(report.reasons)
                 check_baseline(args, repository, report, api)
-                if report.reasons:
+                if len(report.reasons) != before:
                     return
                 if api.retries != retries:
                     report.query_count += 1
+                    report.reasons.clear()
                     continue
-            report.result = "passed"
+                if qualified:
+                    report.decision = "merge_allowed"
+                else:
+                    report.decision = "push_checked" if args.pre_push else "baseline_checked"
+            else:
+                report.decision = "ci_accepted"
+            report.result = "pending" if pending else "passed"
         if not args.wait or not pending:
             return
         progress = report.progress()
@@ -553,6 +595,7 @@ def inspect_ci(args, report, api):
         api.pause()
         report.query_count += 1
         report.reasons.clear()
+        report.decision = "stop"
 
 
 def read_run(repository, report, api):
@@ -576,6 +619,9 @@ def inspect_run(repository, report, api):
     initial_attempt = report.run.run_attempt
     while True:
         run, path, _ = current
+        if not report.base_sha and api.deadline is None and report.run.status != "completed":
+            report.reasons.append(f"{report.label}：{OUTCOMES[outcome(run)]}")
+            return True
         failed_run = report.run.conclusion not in (None, "success")
         jobs = required_jobs(run, path, api.once if failed_run else api, strict=True)
         report.jobs = {name: verified_outcome(job, name) if job else "missing" for name, job in jobs.items()}
@@ -745,6 +791,44 @@ def check_record(issue, commits, result):
     check_explanation(issue, body.text, result)
 
 
+def check_supplement(args, repository, merge, scope, result):
+    """只补充 CI 证据，PR 声明、提交和交付记录仍按原 PR 检查。"""
+    api = CIQuery(None)
+    original = CIReport(args.pr, "reg", merge_sha=merge)
+    if not read_run(repository, original, api) or original.run.conclusion != "cancelled":
+        result.blockers.append("仅原合并提交 CI 已取消时可补充验收")
+        return
+    print(f"原合并提交 CI：取消 {original.url}")
+    target = argparse.Namespace(pr=args.supplement_pr, branch="reg", ci_only=True)
+    successor = check_pr(api(f"{ROOT}/pulls/{target.pr}"), target, repository, result)
+    if not successor:
+        return
+    if successor == merge or not contains_merge(merge, successor, api, strict=True):
+        result.blockers.append("后继合并提交未包含原合并提交")
+        return
+    tip = branch_tip("reg", api)
+    if tip != successor and not contains_merge(successor, tip, api, strict=True):
+        result.blockers.append("reg 未包含后继合并提交")
+        return
+    evidence = CIReport(target.pr, "reg", merge_sha=successor)
+    inspect_run(repository, evidence, api)
+    print(f"后继 PR #{target.pr}：{successor} CI：{evidence.url or '未出现'}")
+    if evidence.reasons:
+        result.blockers.extend(f"后继 {reason}" for reason in evidence.reasons)
+        return
+    if read_run(repository, original, api)[2] != "stable":
+        result.blockers.append("原合并提交 CI 已变化，请重新核验")
+        return
+    binding = [repository, args.parent, sorted(scope), args.pr, merge, asdict(original.run),
+               target.pr, successor, asdict(evidence.run)]
+    digest = sha256(json.dumps(binding).encode()).hexdigest()
+    print(f"补充验收摘要：{digest}")
+    if not (args.diff_reviewed and args.coverage_reviewed and args.confirm_supplement == digest):
+        result.pending.append("须审查实际差异与测试覆盖，并取得用户对本批补充验收摘要的一次性确认")
+        return
+    print("补充验收通过，原 CI 仍为取消")
+
+
 def audit(args):
     issues = check_issues(args.parent)
     print_report(issues)
@@ -753,17 +837,21 @@ def audit(args):
     print(f"PR #{args.pr} 预期目标：{repository}:{args.branch}")
     pr = read_api(f"{ROOT}/pulls/{args.pr}")
     merge = check_pr(pr, args, repository, result)
-    scope = check_scope(pr, issues, result)
-    check_phase(args, issues, scope, result)
+    declared = check_scope(pr, issues, result)
+    check_phase(args, issues, declared, result)
+    scope = declared
     if args.closing and args.closing != args.parent:
         print(f"本次仅检查 #{args.closing} 的交付记录，不代表父单可关闭")
-        scope &= {args.closing}
+        scope = declared & {args.closing}
     if not pr["merged"]:
         result.pending.append("合并后再核对 CI 与交付记录")
     if merge:
         print(f"永久链接：https://github.com/{repository}/commit/{merge}")
         try:
-            check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
+            if getattr(args, "supplement_pr", None):
+                check_supplement(args, repository, merge, declared, result)
+            else:
+                check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
         except VerificationError as error:
             result.errors.append(f"CI：{error}")
         try:
@@ -798,6 +886,8 @@ def main(argv=None, *, push_repository=None):
     modes.add_argument("--base-ci", action="store_true", help="正式验收前仅预查 reg 基线 CI")
     modes.add_argument("--pre-merge", action="store_true", help="合并前核对开放 PR、冻结版本与 reg 基线 CI")
     modes.add_argument("--pre-push", action="store_true", help="直接推送前核对本地候选提交与 reg 基线 CI")
+    parser.add_argument("--authorized", action="store_true", help="确认已获本次 PR 合入 reg 的授权")
+    parser.add_argument("--local-verified", action="store_true", help="确认已核验冻结版本的全部必要本机报告")
     parser.add_argument("--base-sha", help="预期 reg 基线完整 SHA")
     parser.add_argument("--head-sha", help="预期候选提交完整 SHA")
     parser.add_argument("--wait", action="store_true", help="等待对应 CI 完成")
@@ -806,10 +896,16 @@ def main(argv=None, *, push_repository=None):
     parser.add_argument("--json", action="store_true", help="以 JSON 输出检查结果和请求统计")
     parser.add_argument("--branch", default="reg", help="预期目标分支（默认 reg）")
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
+    parser.add_argument("--supplement-pr", type=int, help="原 CI 取消时用于补充验收的后继 PR")
+    parser.add_argument("--diff-reviewed", action="store_true", help="已核实取消原因并审查实际差异")
+    parser.add_argument("--coverage-reviewed", action="store_true", help="已审查后继测试对原验收要求的覆盖")
+    parser.add_argument("--confirm-supplement", help="经用户集中确认的本批补充验收摘要")
     args = parser.parse_args(argv)
     args.push_repository = push_repository
     if args.timeout_minutes is not None and (not args.wait or not 1 <= args.timeout_minutes <= sys.maxsize):
         parser.invalid("--timeout-minutes 仅限 --wait，须为正整数")
+    if (args.authorized or args.local_verified) and not args.pre_merge:
+        parser.invalid("合并资格声明仅限 --pre-merge")
     if args.base_ci or args.pre_merge or args.pre_push:
         if args.branch != "reg" or not sha(args.base_sha):
             parser.invalid("基线检查需要 reg 和完整 --base-sha")
@@ -818,7 +914,8 @@ def main(argv=None, *, push_repository=None):
         if args.pre_push and args.ci_pr is not None:
             parser.invalid("--pre-push 不接受 PR 编号")
         if args.base_ci and (args.ci_pr is not None or args.head_sha is not None):
-            parser.invalid("--base-ci 不核对 PR，合并前请用 --pre-merge")
+            if not positive(args.ci_pr) or not sha(args.head_sha) or args.head_sha == args.base_sha:
+                parser.invalid("预查 PR 时须同时指定有效的 --pr 和 --head-sha")
     elif args.base_sha is not None or args.head_sha is not None:
         parser.invalid("冻结版本参数仅用于基线检查")
     independent = args.ci_only or args.base_ci or args.pre_merge or args.pre_push
@@ -828,6 +925,11 @@ def main(argv=None, *, push_repository=None):
         args.pr = args.ci_pr
     elif args.pr is None or not args.phase or args.ci_pr is not None or args.wait:
         parser.invalid("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
+    if args.supplement_pr is not None:
+        if independent or args.branch != "reg" or not positive(args.supplement_pr) or args.pr == args.supplement_pr:
+            parser.invalid("补充验收只适用于 reg 联合检查，须指定不同的后继 PR")
+    elif args.diff_reviewed or args.coverage_reviewed or args.confirm_supplement is not None:
+        parser.invalid("补充验收声明需要 --supplement-pr")
     if args.closing is not None and (args.phase != "before" or args.closing < 1):
         parser.invalid("--closing 仅限关单前的正整数编号")
     if (not (args.base_ci or args.pre_push) and not positive(args.pr)) or not re.fullmatch(r"[\w./-]+", args.branch):
