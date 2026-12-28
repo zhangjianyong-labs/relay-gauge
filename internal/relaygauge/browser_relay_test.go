@@ -294,7 +294,7 @@ func TestBrowserRelayPendingAndLocalBindingMySQL(t *testing.T) {
 
 func TestBrowserRelayMergesManualStationMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	db, sqlDB := openRelayTestStore(t)
+	db, peer, sqlDB := testNodePair(t)
 	value, err := db.saveStation(StationInput{Name: "以前手工保存的站点", BaseURL: strings.TrimSuffix(browserRelayGateway, "/v1"), Groups: []GroupInput{
 		{Name: "匹配组", Model: "gpt-5", APIKey: "manual-matched-key", Multiplier: 1},
 		{Name: "旧组", Model: "gpt-5", APIKey: "manual-untouched-key", Multiplier: 2},
@@ -341,25 +341,50 @@ func TestBrowserRelayMergesManualStationMySQL(t *testing.T) {
 		}
 		return result.(browserRelayResponse)
 	}
+	other := configClient(t, peer)
+	other(syncURL, "{}", 200)
 	conflict := call("prepare")
 	if conflict.StationID != station.ID || len(conflict.Create) != 0 ||
 		conflict.Results[0].Code != "group_conflict" || conflict.Results[0].LocalGroupID != groupID {
 		t.Fatalf("manual group was not offered for confirmation: %+v", conflict)
+	}
+	readConfig := configClient(t, db)
+	stations := readConfig(configURL, "", 200).Stations
+	if len(stations) != 1 || !stations[0].Imported || stations[0].OfficialURL != browserRelayOrigin ||
+		stations[0].Name != station.Name || len(stations[0].Groups) != 2 || stations[0].Groups[0].CodexRoutable {
+		t.Fatal("station claim must be visible locally without importing the unconfirmed group")
 	}
 	input.ConfirmLocalGroupID = untouchedID
 	if got := call("prepare"); got.Results[0].Code != "group_conflict" || len(got.Create) != 0 {
 		t.Fatalf("wrong group confirmation was accepted: %+v", got)
 	}
 	input.ConfirmLocalGroupID = groupID
+	peerService := newRelayService(peer)
+	if _, err := peerService.browserRelay(t.Context(), "prepare", input); !errors.Is(err, errConfigConflict) {
+		t.Fatalf("peer must sync the new station association before reserving a Key: %v", err)
+	}
 	plan := call("prepare").Create
 	if len(plan) != 1 {
 		t.Fatal("did not prepare a test Key for the confirmed group")
+	}
+	other(syncURL, "{}", 200)
+	repeated, err := peerService.browserRelay(t.Context(), "prepare", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := repeated.(browserRelayResponse); len(got.Create) != 0 || len(got.Results) != 1 || got.Results[0].Code != "key_pending" {
+		t.Fatal("peer did not retain the pending Key after syncing the station association")
 	}
 	input.Keys = append(input.Keys, browserRelayKey{ID: "100", Name: plan[0].Name, GroupID: plan[0].GroupID})
 	scenario.models[plan[0].APIKey] = []string{"gpt-5", "gpt-6.2-astra"}
 	matched := call("sync")
 	if !matched.Results[0].OK || matched.Results[0].LocalGroupID != groupID {
 		t.Fatalf("did not merge with the confirmed group: %+v", matched)
+	}
+	stations = readConfig(configURL, "", 200).Stations
+	if len(stations) != 1 || stations[0].Name != input.StationName || len(stations[0].Groups) != 2 ||
+		stations[0].Groups[0].ID != groupID || !stations[0].Groups[0].CodexRoutable || stations[0].Groups[1].CodexRoutable {
+		t.Fatal("confirmed group was not immediately routable in the local configuration")
 	}
 	var stationName string
 	if err := sqlDB.QueryRow("SELECT name FROM stations WHERE id = ?", station.ID).Scan(&stationName); err != nil || stationName != input.StationName {

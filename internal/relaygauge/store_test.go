@@ -492,6 +492,18 @@ func TestRelayStoreMySQL(t *testing.T) {
 	if err != nil || op.Status != "unknown" || op.RemoteKeyID != "created-key" || op.APIKey != "" {
 		t.Fatalf("unrevealed remote key was not recorded safely: %v", err)
 	}
+	// A late rejection cannot release a reservation once the remote Key is known.
+	checkReserved := func(want relayKeyOperation) {
+		t.Helper()
+		if err := s.clearRelayKeyOperation(t.Context(), connection.ID, want.ID); err != nil {
+			t.Fatal(err)
+		}
+		got, created, err := s.beginRelayKeyOperation(t.Context(), connection.ID, connection.Revision, "new-remote", "would-duplicate")
+		if err != nil || created || got != want {
+			t.Fatalf("late clear changed %s operation or allowed duplicate creation: %v", want.Status, err)
+		}
+	}
+	checkReserved(op)
 	const key = "key-from-remote"
 	if err := s.completeRelayKeyOperation(t.Context(), connection.ID, op.ID, "created-key", key); err != nil {
 		t.Fatal(err)
@@ -506,6 +518,7 @@ func TestRelayStoreMySQL(t *testing.T) {
 	if len(ciphertext) <= len(key) || bytes.Contains(ciphertext, []byte(key)) {
 		t.Fatal("API Key for the completed operation was not protected by encryption")
 	}
+	checkReserved(op)
 	createdGroup := first
 	createdGroup.RemoteID, createdGroup.RemoteKeyID, createdGroup.APIKey, createdGroup.Name = "new-remote", op.RemoteKeyID, key, "新建测试 Key 的分组"
 	if _, err := s.saveRelayGroup(t.Context(), createdGroup); err != nil {
@@ -515,10 +528,18 @@ func TestRelayStoreMySQL(t *testing.T) {
 	if err != nil || op.Status != "completed" || op.RemoteKeyID != createdGroup.RemoteKeyID || op.APIKey != "" {
 		t.Fatalf("successfully saved group did not discard temporary Key ciphertext: %v", err)
 	}
-	if err := s.clearRelayKeyOperation(t.Context(), connection.ID, op.ID); err != nil {
+	checkReserved(op)
+
+	// Only a definitive rejection before any remote Key ID is known permits a new attempt.
+	pending, created, err := s.beginRelayKeyOperation(t.Context(), connection.ID, connection.Revision, "rejected-remote", "rejected-operation")
+	if err != nil || !created || pending.Status != "unknown" || pending.RemoteKeyID != "" {
+		t.Fatalf("could not reserve operation before rejection: %v", err)
+	}
+	if err := s.clearRelayKeyOperation(t.Context(), connection.ID, pending.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := s.beginRelayKeyOperation(t.Context(), connection.ID, connection.Revision, "new-remote", "new-operation"); err != nil || !created {
+	retry, created, err := s.beginRelayKeyOperation(t.Context(), connection.ID, connection.Revision, "rejected-remote", "new-operation")
+	if err != nil || !created || retry.ID != "new-operation" || retry.Status != "unknown" {
 		t.Fatalf("cleared operation did not allow a new request: %v", err)
 	}
 	if err := s.disconnectRelayConnection(t.Context(), connection.ID); err != nil {
