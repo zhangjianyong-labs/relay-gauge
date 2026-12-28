@@ -29,8 +29,8 @@ NEXT_STEPS = {
     "baseline_checked": "基线已核对，合并授权与本机验收须另行核实",
     "push_checked": "直接推送基线核验通过，仍须核对本机验收、授权与推送保护",
     "merge_allowed": "允许合并：仅限已授权的冻结 PR 合入 reg；合并后另验实际提交 CI",
-    "merged_pending": "已合并待验收，工单保持开放；继续时重新核验实际合并提交 CI",
-    "ci_accepted": "按原授权逐项验收并执行关单前联合检查",
+    "merged_pending": "已合并待验收，工单保持开放。用 --ci-only --pr 编号 --wait 跟踪合并提交的 CI，通过后继续验收和关单",
+    "ci_accepted": "按原授权逐项验收，关单前联合检查通过后关单并复核",
 }
 
 

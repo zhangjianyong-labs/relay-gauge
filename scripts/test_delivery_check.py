@@ -573,14 +573,15 @@ class DeliveryTests(DeliveryBase):
         self.assertEqual(report["conclusion"], "cancelled")
         self.assertNotIn("success", report["jobs"].values())
 
-    def test_merged_pending_stops_at_first_observation_then_rechecks_on_resume(self):
+    def test_ci_snapshot_reports_pending_and_points_to_tracking(self):
         for state in (None, "queued", "in_progress"):
             first = runs(dict(self.run_info, status=state, conclusion=None)) if state else runs()
             self.data[EXACT] = {"sequence": [first, "denied"]}
             report = self.ci(1, "--json")
             self.assertEqual((report["decision"], report["status"], report["elapsed_seconds"]),
                              ("merged_pending", state, 0))
-            self.assertIn("重新核验", report["next_step"])
+            self.assertIn("--ci-only --pr", report["next_step"])
+            self.assertIn("--wait", report["next_step"])
             self.assertEqual(bool(report["url"]), bool(state))
             self.assertIn("已合并待验收", self.ci(1))
         self.run_info["run_attempt"] = 3
@@ -600,6 +601,8 @@ class DeliveryTests(DeliveryBase):
         self.assertEqual((once["query_count"], once["elapsed_seconds"]), (1, 0))
         report = self.ci(0, "--wait", "--json")
         self.assertEqual((report["query_count"], report["elapsed_seconds"]), (6, 150))
+        self.assertEqual(report["decision"], "ci_accepted")
+        self.assertIn("关单前联合检查", report["next_step"])
         for state in ("未出现", "queued", "in_progress"):
             self.assertEqual(self.stderr.count(state), 1, self.stderr)
         self.assertEqual(report["result"], "passed")
