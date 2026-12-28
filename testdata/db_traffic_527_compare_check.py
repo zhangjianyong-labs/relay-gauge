@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from db_traffic_527_compare import compare
+from db_traffic_routes import runner
 
 
 def verified(report):
@@ -56,18 +57,21 @@ def sample(index, scene, arm, seconds, terminal, rounds):
     return dict(arm=arm, scenario=scene, status='pass', scale='main', long=scene != 'fault',
                 contract='527-v1', run_id=f'{index:032x}', checksum=f'{index:064x}',
                 started_at=start.isoformat(), ended_at=(start+timedelta(seconds=seconds+160)).isoformat(),
-                base=arm.lower()*40, head='c'*40, tree='f'*40, fixture='d'*64, instrument='e'*64, mysql_storage='tmpfs',
+                base=arm.lower()*40, fixture='d'*64, instrument='e'*64, mysql_storage='tmpfs',
                 adapter=arm.lower()*64, workload='1'*64, window=window, summary=summary)
 
 
 class ComparisonTests(unittest.TestCase):
     def setUp(self):
+        head = runner.evidence.resolve('HEAD')
+        tree = runner.evidence.resolve(head, 'tree')
         self.batch = []
         for scene, seconds, terminal, rounds in [('relay', 600, 1192, 16), ('idle', 3600, 0, 96),
                                                 ('quiet', 125, 0, 0), ('workspace', 125, 0, 0),
                                                 ('fault', 9, 10, 2)]:
             for arm in 'ABBAAB' if scene in ('relay', 'idle') else 'AB':
-                self.batch.append(sample(len(self.batch), scene, arm, seconds, terminal, rounds))
+                row = sample(len(self.batch), scene, arm, seconds, terminal, rounds)
+                self.batch.append(dict(row, head=head, tree=tree))
 
     def test_sum_then_normalize_each_scene(self):
         result = compare(self.batch[::-1], verified)
@@ -106,6 +110,11 @@ class ComparisonTests(unittest.TestCase):
         rows[2]['adapter'], rows[3]['adapter'] = rows[3]['adapter'], rows[2]['adapter']
         with self.assertRaises(ValueError):
             compare(rows, verified)
+
+    def test_consistently_wrong_revision_across_all_windows(self):
+        for key in ('head', 'tree'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare([dict(r, **{key: '0'*40}) for r in self.batch], verified)
 
     def test_frozen_inputs_and_load_match_across_all_pairs(self):
         rows = self.batch

@@ -12,7 +12,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db_traffic_routes as frozen
-from db_traffic_527_common import millis, prepare
+from db_traffic_527_common import check_revision, millis, prepare
 from db_traffic_routes import RouteFailure, db, require, runner, runner_coordination
 
 
@@ -46,6 +46,23 @@ def plan(scene):
 
 def selected(row):
     return row['Selection'], row['Endpoint'], row['Proxy']
+
+
+def check_request_timing(row):
+    # UnixMilli 向下取整；任意两点的差值误差严格小于 1 ms。
+    # 同时核对分段和累计边界，不能让相邻阶段各借用一次取整余量。
+    ms = 1_000_000
+    check = (row['CheckAt'] - row['BeganAt']) * ms
+    sent = (row['SentAt'] - row['BeganAt']) * ms
+    # B 的准备与备用重建已在 LookupNS 内，选定后才复核；A 复核前另有线路写。
+    selected_at = (row.get('SelectedAt', row['CheckAt']) - row['BeganAt']) * ms
+    ready = row['StartWriteNS'] + row['LookupNS'] + row['RouteWriteNS']
+    review = row['BeforeSendNS']
+    latest_send = row['RelayNS'] - row['FinishWriteNS']
+    require(ready < selected_at + ms and selected_at <= check
+            and review < sent - check + ms and ready + review < sent + ms
+            and check + review < latest_send + ms and sent < latest_send + ms,
+            '请求阶段耗时与复核、发送或终态时刻不符')
 
 
 def timeline(w):
@@ -95,10 +112,9 @@ def timeline(w):
                     and abs(row['BeganAt']-due-row['DelayMS']) <= 1
                     and due <= row['BeganAt'] <= row['CheckAt'] <= row['SentAt'] < origin+seconds*1000
                     and row['BeganAt'] < origin+(seconds-4)*1000
-                    and row['SentAt']-row['CheckAt']+1 >= row['BeforeSendNS']/1e6
-                    and row['SentAt']-row['BeganAt'] <= row['RelayNS']/1e6+1
                     and row['BeganAt']+row['RelayNS']/1e6 <= origin+seconds*1000+1,
                     '发令、复核、发送或排空时刻不符')
+            check_request_timing(row)
             require(row['Station'] == 1 and row['Group'] == (2 if fault and tick >= 3 else 1), '非预期站组')
             # Completed 为测量结束时刻，Committed 在提交返回后采集。复核与提交
             # 重叠时按实读版本消歧，不把毫秒相同误判为严格先后。
@@ -149,6 +165,7 @@ def check_page(w):
     for key, period in [('Changes', 30000), ('Quotes', 60000), ('Beats', 15000)]:
         require(len(page[key]) == 2, '缺少工作台节点')
         for times in page[key]:
+            require(all(page['Opened'] <= t <= page['Closed'] for t in times), '工作台事件越过开闭边界')
             for lo, hi in [(warm, warm+120000), (start, end)]:
                 require(sum(lo <= t < hi for t in times) == 120000//period, '缺少工作台检查')
             if key == 'Beats':
@@ -225,6 +242,7 @@ def validate(report):
     require(all(report[key] == value for key, value in identity(arm).items())
             and report['long'] is p['Long'] and report['scale'] == 'main' and db.same_record(p, w['Plan']),
             '版本、测点或场景不符')
+    check_revision(report)
     points = ['before_selection', 'after_acquire', 'mysql_lifecycle', 'mysql_startup', 'mysql_cleanup', 'final']
     require(report['formal'] is True and report['head'] == report['commit'] and report['worktree'] == 'clean'
             and all(re.fullmatch('[0-9a-f]{40}', report[k]) for k in ('commit', 'tree'))
@@ -249,6 +267,8 @@ def validate(report):
     require(w['Matched'] == len(w['Trace']), '独立终态核对不符')
     rounds = timeline(w)
     check_page(w)
+    if scene == 'workspace':
+        require(w['Page']['Closed'] <= millis(report['ended_at']), '工作台关闭晚于原件结束')
     result = measure(w)
     adapter(arm).check(w)
     result.update(p95_ms=p95, rounds=rounds, terminal=w['Matched'], waits=w['Locks'][1]-w['Locks'][0],

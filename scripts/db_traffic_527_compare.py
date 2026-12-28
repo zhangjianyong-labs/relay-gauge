@@ -8,6 +8,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from db_traffic_527_common import check_revision
 from db_traffic_routes import RouteFailure, db, require
 
 PRIMARY = ('relay', 'idle')
@@ -146,6 +147,7 @@ def workload(w):
 
 def versions(reports):
     first = reports[0]
+    check_revision(first)
     arms = {}
     for r in reports:
         w = r['window']

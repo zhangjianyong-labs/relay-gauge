@@ -130,13 +130,14 @@ def report(scene):
                                  Sent=sql, Received=sql*2))
         w['Nodes'].append(dict(Rows=rows, Total={k: sum(r[k] for r in rows) for k in zero}))
     balance(w)
-    head = 'a'*40
+    head = replay.runner.evidence.resolve('HEAD')
+    tree = replay.runner.evidence.resolve(head, 'tree')
     return dict(replay.identity('A'), scenario=scene, scale='main', long=p['Long'], arm='A', window=w, head=head,
-                commit=head, tree=head, worktree='clean', formal=True, calibrated=True, run_id='a'*32,
+                commit=head, tree=tree, worktree='clean', formal=True, calibrated=True, run_id='a'*32,
                 gomaxprocs=2, mysql_storage='tmpfs', mysql_identity='pass', mysql_inventory='pass', cleanup='pass',
                 status='pass', started_at=iso(START-200000), ended_at=iso(START+1000*p['Seconds']+1000),
                 coordination=dict(status='acquired', parallel_verification=False, previous_cleanup_unverified=False), process_cleanup='pass',
-                checkpoints=[dict(commit=head, tree=head, worktree='clean', policy='enforce', point=k) for k in
+                checkpoints=[dict(commit=head, tree=tree, worktree='clean', policy='enforce', point=k) for k in
                              ['before_selection', 'after_acquire', 'mysql_lifecycle', 'mysql_startup',
                               'mysql_cleanup', 'final']])
 
@@ -177,6 +178,34 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay.timeline(w)
 
+    def test_request_stages_must_fit_the_recorded_milliseconds(self):
+        r = report('relay')
+        for trace in ('WarmTrace', 'Trace'):
+            rows = r['window'][trace]
+            first = rows[0]
+            began = first['BeganAt']
+            # 受理、选路、线路写合计 3.5 ms；再复核 0.5 ms，最后须留 2 ms 写终态。
+            for change in (dict(CheckAt=began), dict(CheckAt=began+2),
+                           dict(SentAt=began+3), dict(SentAt=began+10)):
+                rows[0] = dict(first, **change)
+                with self.subTest(trace=trace, change=change), self.assertRaises(ValueError):
+                    replay.validate(r)
+            # 复核和发送可以落在相同毫秒，只要所有阶段能同时放下。
+            rows[0] = dict(first, SentAt=began+3, BeforeSendNS=499999)
+            replay.validate(r)
+            rows[0] = first
+
+    def test_candidate_lookup_includes_prepare_and_backup_before_selection(self):
+        w = window('relay')
+        for row in w['WarmTrace'] + w['Trace']:
+            row.update(RouteWriteNS=0, SelectedAt=row['CheckAt'], Prepares=2, Backups=1,
+                       PrepareNS=1000000, BackupNS=500000)
+        self.assertEqual(replay.timeline(w), 16)
+        # 受理和选路共 3 ms，选定时刻不能早于第 3 ms。
+        w['Trace'][0]['SelectedAt'] = START+2
+        with self.assertRaises(ValueError):
+            replay.timeline(w)
+
     def test_quiet_checks_phase_not_truncated_hour_count(self):
         from db_traffic_527_a import check_scans
         w = window('quiet')
@@ -194,6 +223,28 @@ class Evidence(unittest.TestCase):
         w['Page']['Quotes'][1].pop()
         with self.assertRaises(ValueError):
             replay.check_page(w)
+
+    def test_workspace_cannot_outlive_its_report(self):
+        r = report('workspace')
+        r['ended_at'] = iso(START+125050)
+        r['summary'] = replay.validate(r)
+        r['window']['Page']['Closed'] += 1
+        r['checksum'] = replay.db.checksum(r)
+        with self.assertRaises(ValueError):
+            replay.verify(r)
+
+    def test_workspace_rejects_beats_outside_subscription(self):
+        r = report('workspace')
+        r['ended_at'] = iso(START+130000)
+        replay.validate(r)
+        page = r['window']['Page']
+        for node, extra in enumerate((page['Opened']-1, page['Closed']+2000)):
+            beats = page['Beats'][node]
+            beats.append(extra)
+            beats.sort()
+            with self.subTest(node=node), self.assertRaises(ValueError):
+                replay.validate(r)
+            beats.remove(extra)
 
     def test_stop_requires_completed_initial_probes(self):
         for scene in ('workspace', 'quiet'):
@@ -228,6 +279,16 @@ class Evidence(unittest.TestCase):
                 r['window']['After']['Received'] += 1
             with self.assertRaises(ValueError):
                 replay.validate(r)
+
+    def test_consistent_checkpoints_cannot_substitute_a_different_tree(self):
+        r = report('quiet')
+        r['summary'] = replay.validate(r)
+        r['tree'] = r['head']
+        for point in r['checkpoints']:
+            point['tree'] = r['tree']
+        r['checksum'] = replay.db.checksum(r)
+        with self.assertRaises(ValueError):
+            replay.verify(r)
 
     def test_no_shortcuts_in_formal_receipts(self):
         for change in (

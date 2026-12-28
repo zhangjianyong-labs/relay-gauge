@@ -3,9 +3,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 
-from db_traffic_routes import FIXTURE, db, require
+from db_traffic_routes import FIXTURE, RouteFailure, db, require, runner
 
 SHARED = Path('testdata/db_traffic_527_test.go')
+
+
+def check_revision(report):
+    # 只解析本地冻结入口，不把原件内容当作 Git 参数。
+    try:
+        revision = runner.evidence.git('rev-parse', 'HEAD', 'HEAD^{tree}').splitlines()
+    except RuntimeError:
+        raise RouteFailure('无法核实本地冻结版本') from None
+    require(revision == [report['head'], report['tree']], '原件与本地冻结提交或树不符')
 
 
 def millis(value):
