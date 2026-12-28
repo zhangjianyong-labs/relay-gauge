@@ -4,11 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+
+	"relaygauge/internal/relaytransport"
 )
 
 func TestEndpointRenameSnapshotMySQL(t *testing.T) {
@@ -19,20 +22,26 @@ func TestEndpointRenameSnapshotMySQL(t *testing.T) {
 	configClient(t, peer)(syncURL, "{}", 200)
 	call := endpointAdmin(t, peer, station)
 	before := call("list", nil, 200).Endpoints[0]
-	var frozen egressSnapshot
-	if err := owner.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		frozen, err = owner.siteEgressNode(ctx, tx, station)
-		return err
-	}); err != nil || frozen.endpointID != before.ID {
-		t.Fatal("未冻结当前端点")
+	freeze := func(s *store) egressSnapshot {
+		t.Helper()
+		snap, err := s.siteEgressNode(t.Context(), nil, station)
+		if err != nil || snap.endpointID != before.ID {
+			t.Fatal("未冻结当前端点")
+		}
+		if err := s.recheckEgress(t.Context(), station, snap); err != nil {
+			t.Fatal("当前授权的新快照不可用")
+		}
+		return snap
 	}
+	ownerRoute, peerRoute := freeze(owner), freeze(peer)
+	syncOwner := configClient(t, owner)
 	rename := func(e stationEndpoint, name string, want int) {
 		t.Helper()
 		call("rename", map[string]any{"id": e.ID, "version": e.Version, "name": name}, want)
 	}
 	rename(before, "新名称", 200)
-	if got := endpointAdmin(t, owner, station)("list", nil, 200).Endpoints[0].Name; got != before.Name {
+	ownerAdmin := endpointAdmin(t, owner, station)
+	if got := ownerAdmin("list", nil, 200).Endpoints[0].Name; got != before.Name {
 		t.Fatal("未同步时管理页采用了其他节点的改名")
 	}
 	after := call("list", nil, 200).Endpoints[0]
@@ -40,13 +49,29 @@ func TestEndpointRenameSnapshotMySQL(t *testing.T) {
 		t.Fatal("改名未更新管理版本")
 	}
 	rename(before, "过期编辑", 400)
-	if err := owner.recheckEgress(t.Context(), station, frozen); err != nil {
-		t.Error("仅改名不应阻断已冻结端点的下一次发送")
+	if err := owner.recheckEgress(t.Context(), station, ownerRoute); err != nil {
+		t.Fatal("同步前改名不应阻断已冻结端点的下一次发送")
+	}
+	if err := peer.recheckEgress(t.Context(), station, peerRoute); err != nil {
+		t.Fatal("本节点仅改名不应阻断已冻结端点的下一次发送")
+	}
+	syncOwner(syncURL, "{}", 200)
+	if got := ownerAdmin("list", nil, 200).Endpoints[0].Name; got != after.Name {
+		t.Fatal("同步后未采用新的端点显示名")
+	}
+	if err := owner.recheckEgress(t.Context(), station, ownerRoute); err != nil {
+		t.Fatal("同步改名不应阻断已冻结端点的下一次发送")
 	}
 	rename(after, "再次改名", 200)
 	rename(after, "过期编辑", 400)
 	current := call("list", nil, 200).Endpoints[0]
 	call("revoke", map[string]any{"id": current.ID, "version": current.Version}, 200)
+	if err := peer.recheckEgress(t.Context(), station, peerRoute); !errors.Is(err, relaytransport.ErrNoRoute) {
+		t.Fatal("本节点撤销后仍可沿用旧授权")
+	}
+	if err := owner.recheckEgress(t.Context(), station, ownerRoute); err != nil {
+		t.Fatal("另一节点同步前不应采用撤销")
+	}
 	row := call("preview", map[string]any{"addresses": []string{before.BaseURL}}, 200).Preview[0]
 	prior := safeRelayTransport
 	t.Cleanup(func() { safeRelayTransport = prior })
@@ -57,8 +82,17 @@ func TestEndpointRenameSnapshotMySQL(t *testing.T) {
 	if view := call("list", nil, 200); view.Blocked || view.Current != before.ID {
 		t.Fatal("重新授权未恢复同一端点")
 	}
-	if err := owner.recheckEgress(t.Context(), station, frozen); err == nil {
-		t.Fatal("撤销再授权不应恢复旧快照")
+	freeze(peer)
+	if err := peer.recheckEgress(t.Context(), station, peerRoute); !errors.Is(err, relaytransport.ErrNoRoute) {
+		t.Fatal("本节点撤销再授权不应恢复旧快照")
+	}
+	if err := owner.recheckEgress(t.Context(), station, ownerRoute); err != nil {
+		t.Fatal("另一节点同步前不应采用新授权")
+	}
+	syncOwner(syncURL, "{}", 200)
+	freeze(owner)
+	if err := owner.recheckEgress(t.Context(), station, ownerRoute); !errors.Is(err, relaytransport.ErrNoRoute) {
+		t.Fatal("同步后同址新授权不应恢复旧快照")
 	}
 }
 
@@ -66,29 +100,28 @@ func TestEndpointManagementWakeMySQL(t *testing.T) {
 	owner, db := openRelayTestStore(t)
 	station := recoveryRelay(t, owner, "https://primary.example/v1", "wake", "gpt-5").StationID
 	activateTestEndpoints(t, owner)
-	// Observe post-commit signals without racing the background consumers.
+	// Automatic detection, pelican and fingerprint queues now share the
+	// generation scheduler. Observe its wake without racing its consumer.
 	conn, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 	s := &store{conn: conn, cipher: owner.cipher, nodeID: owner.nodeID, endpointCheck: owner.endpointCheck,
-		schedulerWake: make(chan struct{}, 1), autoWake: make(chan struct{}, 1)}
+		schedulerWake: make(chan struct{}, 1)}
 	s.config.current.Store(owner.config.current.Load())
 	call := endpointAdmin(t, s, station)
 	s.ctx = owner.ctx
 	check := func(action string, want bool) {
 		t.Helper()
-		for _, ch := range []chan struct{}{s.schedulerWake, s.autoWake} {
-			select {
-			case <-ch:
-				if !want {
-					t.Errorf("%s 意外唤醒调度", action)
-				}
-			default:
-				if want {
-					t.Errorf("%s 未立即唤醒调度", action)
-				}
+		select {
+		case <-s.schedulerWake:
+			if !want {
+				t.Errorf("%s 意外唤醒检测调度", action)
+			}
+		default:
+			if want {
+				t.Errorf("%s 未立即唤醒检测调度", action)
 			}
 		}
 	}

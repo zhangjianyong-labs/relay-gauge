@@ -240,20 +240,21 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, meter := meteredJointNode(t, owner)
-	var headers, catalogs, preferred atomic.Int64
+	var headers, catalogs [2]atomic.Int64
+	var preferred atomic.Int64
 	preferred.Store(first.ID)
 	s.probes.transport = func(*proxysub.Node) http.RoundTripper {
 		return relayTestTransport(func(req *http.Request) (*http.Response, error) {
+			i, target := 0, first.ID
+			if req.URL.Host == "other.fixture.example" {
+				i, target = 1, other.ID
+			}
 			body := ""
 			if req.Header.Get("Authorization") == "" {
-				headers.Add(1)
+				headers[i].Add(1)
 			} else {
-				catalogs.Add(1)
+				catalogs[i].Add(1)
 				body = `{"data":[{"id":"gpt-5"}]}`
-				target := first.ID
-				if req.URL.Host == "other.fixture.example" {
-					target = other.ID
-				}
 				if target == preferred.Load() {
 					body = `{"data":[{"id":"gpt-5.5"}]}`
 				}
@@ -278,22 +279,26 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 	s.group.Add(1)
 	go s.scheduleProbes()
 	t.Cleanup(s.group.Wait)
-	round := func(want int64, changes int, stable bool) {
+	round := func(want int64, changes int, stable bool, wantCatalogs int64) {
 		t.Helper()
 		for deadline := time.Now().Add(4 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			// A regular round can briefly show waiting before its emergency
+			// comparison starts. Count both endpoints before reading status.
+			sampled := catalogs[0].Load() >= wantCatalogs && catalogs[1].Load() >= wantCatalogs
 			view, err := s.egressView()
 			if err != nil {
 				t.Fatal(err)
 			}
 			e := view.Sites[0]
-			if headers.Load() >= 6 && !e.Probing && e.Probe.CompletedAt != 0 && e.Blocked == (want == 0) && (want == 0 || e.EndpointID == want) {
+			if sampled && !e.Probing && e.Probe.Status == "waiting" && e.Probe.CompletedAt != 0 &&
+				e.Blocked == (want == 0) && (want == 0 || e.EndpointID == want) {
 				// Completion observation is in the same accounting window.
 				if snap, err := s.siteEgressNode(t.Context(), nil, id); err == nil {
 					if want == 0 || snap.endpointID != want {
 						t.Fatal("stale selected endpoint")
 					}
 					s.observeTrip(trafficKey{station: id, version: snap.version}, snap, &routeTrip{}, true, time.Millisecond)
-				} else if want != 0 {
+				} else if want != 0 || !errors.Is(err, relaytransport.ErrNoRoute) {
 					t.Fatal(err)
 				}
 				var n, bad int
@@ -308,26 +313,37 @@ func TestJointChoiceCostMySQL(t *testing.T) {
 				}
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("selection not settled: want=%d writes=%d decision=%s blocked=%t endpoint=%d status=%s requests=%d/%d", want, changes, e.Decision, e.Blocked, e.EndpointID, e.Probe.Status, headers.Load(), catalogs.Load())
+				t.Fatalf("selection not settled: want=%d writes=%d decision=%s blocked=%t endpoint=%d status=%s catalogs=%d/%d want=%d each", want, changes, e.Decision, e.Blocked, e.EndpointID, e.Probe.Status, catalogs[0].Load(), catalogs[1].Load(), wantCatalogs)
 			}
 		}
-		h, c := headers.Swap(0), catalogs.Swap(0)
+		for i := range headers {
+			h, c := headers[i].Swap(0), catalogs[i].Swap(0)
+			if h != 3 || c != wantCatalogs {
+				t.Fatalf("target %d: headers=%d catalogs=%d, want 3 and %d", i, h, c, wantCatalogs)
+			}
+		}
 		got := meter.Drain().Total
-		if h != 6 || c < 6 || stable && (c != 6 || got.SQL != 0 || got.Sent+got.Received != 0) {
-			t.Fatalf("headers=%d catalogs=%d SQL=%d bytes=%d", h, c, got.SQL, got.Sent+got.Received)
+		if got.Failed != 0 || stable && (got.SQL != 0 || got.Sent != 0 || got.Received != 0) {
+			t.Fatalf("endpoint=%d stable=%t SQL=%d failed=%d sent=%d received=%d", want, stable, got.SQL, got.Failed, got.Sent, got.Received)
 		}
 	}
-	round(first.ID, 0, true)
+	round(first.ID, 0, true, 3)
 	for _, tc := range []struct {
 		endpoint int64
 		changes  int
 		stable   bool
+		catalogs int64 // per endpoint, including emergency comparisons
 	}{
-		{first.ID, 0, true}, {other.ID, 1, false}, {other.ID, 1, true}, {0, 2, false}, {0, 2, true}, {first.ID, 3, false},
+		{first.ID, 0, true, 3},
+		{other.ID, 1, false, 6},
+		{other.ID, 1, true, 3},
+		{0, 2, false, 3}, // both endpoints still in the one-minute retry cooldown
+		{0, 2, true, 3},
+		{first.ID, 3, false, 6},
 	} {
 		preferred.Store(tc.endpoint)
 		armProbe(s, id, time.Now().Add(100*time.Millisecond))
-		round(tc.endpoint, tc.changes, tc.stable)
+		round(tc.endpoint, tc.changes, tc.stable, tc.catalogs)
 	}
 	var endpoint int64
 	if err := admin.QueryRow("SELECT JSON_EXTRACT(CONVERT(snapshot USING utf8mb4),'$.endpoint_id') FROM station_egress_settings WHERE node_id=? AND station_id=?", owner.nodeID, id).Scan(&endpoint); err != nil || endpoint != first.ID {

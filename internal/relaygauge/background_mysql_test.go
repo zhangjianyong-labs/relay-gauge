@@ -234,7 +234,7 @@ func (c *startupReadConnector) Connect(ctx context.Context) (driver.Conn, error)
 
 func (c *startupReadConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	switch {
-	case strings.Contains(q, "information_schema.tables") && strings.Contains(q, "'codex_relay_requests'"):
+	case strings.Contains(q, "information_schema.tables") && strings.Contains(q, "'independent_node_cutover'"):
 		c.reads.cutover.Add(1)
 	case strings.Contains(q, localRunning):
 		c.reads.recovery.Add(1)
@@ -282,8 +282,9 @@ func TestBackgroundRecoveryMySQL(t *testing.T) {
 	}
 	cutover, schema := reads.cutover.Load(), reads.schema.Load()
 	recovery, rates := reads.recovery.Load(), reads.rates.Load()
-	if total != 4 || cutover != 1 || schema != 1 || recovery != 1 || rates != 1 {
-		t.Fatalf("empty startup: %d request reads; cutover=%d schema=%d recovery=%d rates=%d, want one each", total, cutover, schema, recovery, rates)
+	// The cutover metadata read no longer names the requests table.
+	if total != 3 || cutover != 1 || schema != 1 || recovery != 1 || rates != 1 {
+		t.Fatalf("empty startup: %d request reads, want 3; cutover=%d schema=%d recovery=%d rates=%d, want one each", total, cutover, schema, recovery, rates)
 	}
 	time.Sleep(time.Second)
 	if got := meter.Drain().Total.SQL; got != 0 {
