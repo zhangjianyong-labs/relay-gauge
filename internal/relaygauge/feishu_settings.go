@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -30,7 +31,18 @@ type feishuRobot struct {
 	sealed  []byte
 }
 
+const feishuChanged = validationError("飞书机器人配置已变化，请刷新后重新确认。")
+
+// 删除重建会复用 revision；每次保存重新加密，同值重建也不会复用密文版本。
+func (robot feishuRobot) version() string {
+	if len(robot.sealed) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%x", credentialVersion(robot.sealed))
+}
+
 type feishuStatus struct {
+	Version    string `json:"version,omitempty"`
 	Configured bool   `json:"configured"`
 	Signed     bool   `json:"signed"`
 	Origin     string `json:"origin"`
@@ -72,21 +84,33 @@ func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (fe
 			return nil
 		}
 		status = feishuStatus{}
+		var version string
 		for key, raw := range data {
 			var value *string
-			if json.Unmarshal(raw, &value) != nil || value == nil || (key != "webhook" && key != "secret") {
+			if json.Unmarshal(raw, &value) != nil || value == nil {
 				return validationError("飞书机器人设置无效。")
 			}
-			if key == "webhook" {
+			switch key {
+			case "webhook":
 				robot.Webhook = strings.TrimSpace(*value)
-			} else {
+			case "secret":
 				robot.Secret = strings.TrimSpace(*value)
+			case "version":
+				version = *value
+			default:
+				return validationError("飞书机器人设置无效。")
 			}
 		}
 		if _, ok := data["webhook"]; ok && robot.Webhook == "" {
+			if version == "" || version != robot.version() {
+				return feishuChanged
+			}
 			robot = feishuRobot{}
 			_, err := tx.ExecContext(ctx, `DELETE FROM feishu_robot WHERE id=1`)
 			return err
+		}
+		if _, ok := data["version"]; ok {
+			return validationError("飞书机器人设置无效。")
 		}
 		if !feishuWebhook.MatchString(robot.Webhook) {
 			return validationError("请填写飞书群自定义机器人的 HTTPS Webhook 地址。")
@@ -108,6 +132,7 @@ func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (fe
 			ON DUPLICATE KEY UPDATE credentials=?,revision=revision+1,last_ms=0,last_result=''`, robot.sealed, robot.sealed)
 		return err
 	})
+	status.Version = robot.version()
 	status.Configured = robot.Webhook != ""
 	status.Signed = robot.Secret != ""
 	status.Origin = robot.Origin
@@ -139,6 +164,10 @@ func (h *benchmarkHandler) feishuSettings(w http.ResponseWriter, r *http.Request
 		}
 	}
 	_, status, err := h.workspace.feishuConfig(origin, data)
+	if err == feishuChanged {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	writeStoreResult(w, http.StatusOK, status, err)
 }
 

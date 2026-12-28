@@ -163,6 +163,8 @@ def graph_response(request):
                                            row['issue_dependencies_summary']['total_blocked_by'], status)
         if 'subIssues(' in query and key + sub in data:
             node['subIssues'] = connection(data[key + sub], row['sub_issues_summary']['total'], reference)
+        elif 'subIssues(first:1)' in query:
+            node['subIssues'] = dict(totalCount=row['sub_issues_summary']['total'])
         repo[alias] = node
     return dict(data=dict(viewer=data['user'], repository=repo))
 
