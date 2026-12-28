@@ -190,7 +190,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		if session == nil {
 			return nil, validationError("请输入 New API 个人访问令牌，不能使用模型 API Key。")
 		}
-		ctx = s.db.pacePersonal(ctx, c.PanelURL)
+		ctx = s.db.pacePersonalChecked(ctx, c.PanelURL, func() error { return s.checkSyncConnection(c) })
 		api, err := s.accessProtocol(c)
 		if err != nil {
 			return nil, err
@@ -274,7 +274,11 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		}
 	}
 	deferred := false
-	err = s.changeAccessSync(ctx, action, func(ctx context.Context, tx *sql.Tx, job *relaySyncJob) error {
+	var resetID int64
+	if action == "sync" && in.Force {
+		resetID = c.ID
+	}
+	err = s.changeAccessSync(ctx, action, resetID, func(ctx context.Context, tx *sql.Tx, job *relaySyncJob) error {
 		current, err := requireRelayConnectionMode(ctx, tx, c.ID, c.Revision, true)
 		if err != nil {
 			return err
@@ -290,7 +294,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 			return validationError("该站点正在同步，请完成后重试。")
 		}
 		if action == "sync" {
-			return s.queueAccess(ctx, tx, job, c, in.Force)
+			return s.queueAccess(ctx, tx, job, c)
 		}
 		if action == "remove" {
 			if i := slices.IndexFunc(job.pending, func(p relayConnection) bool { return p.ID == c.ID }); i >= 0 {
@@ -332,7 +336,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 				}
 				return nil
 			}
-			return s.queueAccess(ctx, tx, job, c, false)
+			return s.queueAccess(ctx, tx, job, c)
 		}
 		return nil
 	})
@@ -348,7 +352,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 
 // Single imports share the workspace execution slots. Persist the credential,
 // revision and queue entry atomically, before dispatching remote work.
-func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySyncJob, c relayConnection, force bool) error {
+func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySyncJob, c relayConnection) error {
 	var issue string
 	if err := tx.QueryRowContext(ctx, "SELECT issue FROM "+accessTable(c.Provider)+" WHERE connection_id=?", c.ID).Scan(&issue); err != nil {
 		return validationError("请先保存访问令牌。")
@@ -371,11 +375,6 @@ func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySy
 	}
 	c.Session = nil
 	c.Personal = true
-	if force {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM relay_node_sync_progress WHERE node_id=? AND connection_id=?", s.db.nodeID, c.ID); err != nil {
-			return err
-		}
-	}
 	if i := slices.IndexFunc(job.pending, func(p relayConnection) bool { return p.ID == c.ID }); i >= 0 {
 		job.pending[i] = c
 	} else {
@@ -383,10 +382,6 @@ func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySy
 		job.Total++
 	}
 	return nil
-}
-
-func (s *store) pacePersonal(ctx context.Context, origin string) context.Context {
-	return s.pacePersonalChecked(ctx, origin, nil)
 }
 
 func (s *store) pacePersonalChecked(ctx context.Context, origin string, check func() error) context.Context {

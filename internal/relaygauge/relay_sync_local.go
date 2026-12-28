@@ -49,13 +49,10 @@ func (s *relayService) resetProgress(id int64) error {
 
 // Never mutate a live queue before the corresponding credential write commits.
 // Lock order is service -> job -> configuration writer -> connection.
-func (s *relayService) changeAccessSync(parent context.Context, action string, change func(context.Context, *sql.Tx, *relaySyncJob) error) error {
+func (s *relayService) changeAccessSync(parent context.Context, action string, resetID int64, change func(context.Context, *sql.Tx, *relaySyncJob) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	job := s.syncJob
-	if s.syncInitErr != nil {
-		return s.syncInitErr
-	}
 	next := &relaySyncJob{}
 	if job != nil {
 		job.mu.Lock()
@@ -63,11 +60,8 @@ func (s *relayService) changeAccessSync(parent context.Context, action string, c
 		next.ID, next.Status, next.Total, next.Processed, next.RetryStationID, next.UpdatedAt = job.ID, job.Status, job.Total, job.Processed, job.RetryStationID, job.UpdatedAt
 		next.Results, next.active, next.pending = job.Results, job.active, slices.Clone(job.pending)
 	}
-	write := s.db.relayStationTransaction
-	if action == "save" || action == "remove" || action == "verify" {
-		write = func(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
-			return s.db.configTransaction(ctx, configStations, fn)
-		}
+	if err := s.syncStateError(); err != nil {
+		return err
 	}
 	if job != nil && job.Status == "error" && len(job.active) > 0 {
 		return validationError("请等待本节点仍在执行的站点结束。")
@@ -75,19 +69,33 @@ func (s *relayService) changeAccessSync(parent context.Context, action string, c
 	s.history.mu.Lock()
 	defer s.history.mu.Unlock()
 	var updated relaySyncHistory
-	err := write(parent, func(ctx context.Context, tx *sql.Tx) error {
+	apply := func(ctx context.Context, tx *sql.Tx) error {
 		if err := change(ctx, tx, next); err != nil {
 			return err
 		}
-		if action != "verify" {
-			if err := s.saveBatch(ctx, tx, next); err != nil {
+		if resetID != 0 {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM relay_node_sync_progress WHERE node_id=? AND connection_id=?", s.db.nodeID, resetID); err != nil {
+				return err
+			}
+		}
+		if action == "save" || action == "remove" {
+			if err := s.saveBatch(ctx, tx, next, ""); err != nil {
 				return err
 			}
 		}
 		return updated.readAccess(ctx, tx)
-	})
+	}
+	var err error
+	if action == "sync" {
+		err = s.batchTransaction(parent, next, apply)
+	} else {
+		err = s.db.configTransaction(parent, configStations, apply)
+	}
 	if err != nil {
 		return err
+	}
+	if resetID != 0 {
+		s.db.syncProgress.Delete(resetID)
 	}
 	s.history.newapi, s.history.nexo = updated.newapi, updated.nexo
 	if next.ID == "" {
@@ -111,10 +119,7 @@ func (s *relayService) persistStationFinish(job *relaySyncJob, connectionID int6
 	defer h.mu.Unlock()
 	finished := job.finishedStations
 	var updated relaySyncHistory
-	err := s.db.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := s.saveBatch(ctx, tx, job); err != nil {
-			return err
-		}
+	err := s.batchTransaction(s.db.ctx, job, func(ctx context.Context, tx *sql.Tx) error {
 		if clearManaged {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM relay_node_sync_progress WHERE node_id=? AND connection_id=?", s.db.nodeID, connectionID); err != nil {
 				return err
@@ -129,7 +134,6 @@ func (s *relayService) persistStationFinish(job *relaySyncJob, connectionID int6
 		return nil
 	})
 	if err != nil {
-		job.finishedStations = finished
 		return err
 	}
 	if clearManaged {
@@ -212,5 +216,8 @@ func (s *relayService) changeBrowserSyncJob(id, owner string, change func(*relay
 	}
 	job.mu.Lock()
 	defer job.mu.Unlock()
+	if err := s.syncStateError(); err != nil {
+		return err
+	}
 	return change(job)
 }
