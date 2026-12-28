@@ -1,6 +1,6 @@
 # 父子工单验收清单与交付检查
 
-合入 `reg` 前使用[集成基线检查](#集成基线检查)；只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。`issue_check.py` 与 `delivery_check.py` 只发起 GET 请求。另有独立的[批量交付](#批量交付)脚本，默认预览，仅显式执行才写入远端。
+功能 PR 合入 `reg` 前使用[集成基线检查](#集成基线检查)，直接推送见[直接推送 reg](#直接推送-reg)；只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。`issue_check.py` 与 `delivery_check.py` 只发起 GET 请求。另有独立的[批量交付](#批量交付)脚本，默认预览，仅显式执行才写入远端。
 
 ## 发布前检查
 
@@ -72,27 +72,23 @@ python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" -
 
 ### 直接推送 reg
 
-在已启用[项目钩子](deployment.md#安装安全钩子)的工作树中，确认 `origin` 指向预期 GitHub 仓库，`OUT` 是仓库外的私有目录。同步后、正式验收前，为本次候选生成独立记录。每步只在上一步成功时继续。
+在已启用[项目钩子](deployment.md#安装安全钩子)的工作树中，确认当前分支为 `reg`、上游为预期仓库的 `origin/reg`。同步后核对全部待推提交、授权和[敏感信息](deployment.md#扫描范围)。
 
 ```bash
-BASE=$(git rev-parse --verify 'origin/reg^{commit}')
-TARGET=$(git rev-parse --verify 'HEAD^{commit}')
-REPORT=$(mktemp "$OUT/reg-base.XXXXXXXX")
-python3 -I scripts/delivery_check.py --pre-push --base-sha "$BASE" --head-sha "$TARGET" --json > "$REPORT"
+git fetch origin reg &&
+  git merge-base --is-ancestor origin/reg HEAD &&
+  git log --oneline origin/reg..HEAD
 ```
 
-`--pre-push` 不需要 PR，仍强制要求旧基线整体和四项任务全部成功，不接受 PR 的合并资格声明或待完成结果。它在每轮和放行前核对远端 `reg`，确认本地存在 `TARGET` 提交且包含 `BASE`。通过后按原版本完成[正式验收](test-environment.md#正式验收与只读核验)，核对全部待推提交、授权和[敏感信息](deployment.md#扫描范围)，再推送冻结的提交：
+核对通过后执行以下命令。
 
 ```bash
-./scripts/check-sensitive.sh range "$BASE" "$TARGET" &&
-  RELAYGAUGE_REG_REPORT="$REPORT" git push origin "$TARGET:refs/heads/reg"
+./scripts/check-sensitive.sh range origin/reg HEAD && git push origin reg
 ```
 
-`pre-push` 只对实际更新 `refs/heads/reg` 的推送要求这份通过报告。推送源必须是冻结的完整 SHA，不能传 `HEAD`、分支名或短 SHA。钩子核对 Git 提供的目标仓库、远端旧 SHA 和待推送新 SHA，再只读复查最新基线 CI，不运行本地测试。支持 github.com 标准 HTTPS、`git@github.com:` 和 `ssh://git@github.com/` 地址。缺失记录、创建或删除 `reg`、版本变化、CI 未通过或无法核实均阻止推送。
+已配置上游时也可以直接使用 `git push`。钩子根据 Git 实际提供的远端旧提交和待推送新提交扫描范围，接受分支名、`HEAD` 和提交 SHA。目标必须与 `origin` 的 GitHub 推送仓库一致，只允许快进更新，拒绝创建或删除 `reg`。
 
-CI 仍在进行时，报告状态、运行链接和未完成步骤后停止；仅明确要求等待时在预查命令中加 `--wait`。版本变化时先同步、检查冲突和证据适用性，重新冻结并生成新记录，不自动跟随新基线。
-
-钩子仅在当前工作树启用时生效，不是远端分支保护。复查后远端再次变化时由 Git 的引用更新检查拒绝，禁止强推。推送成功后另查实际提交的 CI；红基线修复按单次例外流程走 PR。
+直接推送无需冻结报告，也不等待上一轮 CI。上轮运行中、已取消或失败均不阻止推送。`delivery_check.py --pre-push` 可按需独立查询基线。推送后核对实际提交的 CI，功能 PR、关单和发布到 `main` 的检查要求保持不变。
 
 ### 发布前的基线预查
 

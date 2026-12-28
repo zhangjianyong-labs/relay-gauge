@@ -134,7 +134,7 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "服务正在停止。")
 			return
 		}
-		defer h.relays.leave()
+		defer h.relays.active.Done()
 		h.responses.ServeHTTP(w, r)
 		return
 	case "/api/codex/routes":

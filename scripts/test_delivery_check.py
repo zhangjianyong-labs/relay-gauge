@@ -192,7 +192,12 @@ class DeliveryTests(DeliveryBase):
         for command in ("git", "bash"):
             (self.root / command).symlink_to(shutil.which(command))
         (self.root / "python3").symlink_to(sys.executable)
-        (self.root / "scripts").symlink_to(SCRIPT.parent)
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "reg_push.py").symlink_to(SCRIPT.with_name("reg_push.py"))
+        scanner = scripts / "check-sensitive.sh"
+        scanner.write_text('#!/bin/bash\necho "$@" > scanned\n[[ ! -e reject ]]\n')
+        scanner.chmod(0o755)
         self.push_env = dict(HOME=str(self.root), PATH=str(self.root), GIT_CONFIG_NOSYSTEM="1",
                              GIT_CONFIG_GLOBAL=os.devnull)
 
@@ -200,6 +205,7 @@ class DeliveryTests(DeliveryBase):
             return subprocess.check_output(["git", *args], cwd=self.root, env=self.push_env, text=True).strip()
 
         git("init", "-q", "-b", "reg")
+        git("remote", "add", "origin", "git@github.com:example/project.git")
         git("config", "user.name", "Fixture")
         git("config", "user.email", "fixture@example.com")
         git("commit", "-qm", "base", "--allow-empty")
@@ -237,13 +243,8 @@ class DeliveryTests(DeliveryBase):
                 batch.audit.check_push_candidate(report, api)
             self.assertEqual(run.call_args.kwargs["timeout"], 0.5)
 
-    def push_hook(self, expected, updates, report=None, url="git@github.com:example/project.git"):
+    def push_hook(self, expected, updates, url="git@github.com:example/project.git"):
         env = self.push_env.copy()
-        if report is not None:
-            receipt = self.root / "baseline.json"
-            receipt.write_text(json.dumps(report))
-            env["RELAYGAUGE_REG_REPORT"] = str(receipt)
-        self.prepare_gh(self.data)
         result = subprocess.run([SCRIPT.parents[1] / ".githooks/pre-push", "origin", url],
                                 input=updates, cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
         output = result.stdout + result.stderr
@@ -254,43 +255,31 @@ class DeliveryTests(DeliveryBase):
         self.assertEqual(result.returncode, expected, output)
         return output
 
-    def test_push_hook_requires_exact_advertised_update_and_repository(self):
+    def test_push_hook_scans_actual_range_without_report_or_ci(self):
         self.push_repo()
-        report = self.push_check()
-        update = f"{self.head} {self.head} refs/heads/reg {self.base}\n"
-        other = update.replace("refs/heads/reg", "refs/heads/topic")
+        scanned = self.root / "scanned"
+        other = f"HEAD {self.head} refs/heads/topic {self.base}\n"
         self.push_hook(0, other, url="private-remote")
-        self.push_hook(0, other + update, report)
-        self.push_hook(0, update, report, "https://github.com/example/project")
-        self.push_hook(1, update, report, "https://github.com/other/project")
-        self.push_hook(2, update, report, "private-remote")
-        self.push_hook(2, update)
-        for invalid in (dict(report, result="blocked"), dict(report, pr=42), {}, dict(report, jobs={}),
-                        {key: value for key, value in report.items() if key != "pr"}):
-            self.push_hook(2, update, invalid)
-        for source in ("HEAD", "refs/heads/reg", self.head[:12]):
-            self.assertIn("完整 SHA", self.push_hook(1, update.replace(self.head, source, 1), report))
-        for changed in (update.replace(self.base, HEAD), update.replace(self.head, HEAD),
-                        update.replace(self.base, "0" * 40), update.replace(self.head, "0" * 40)):
-            self.push_hook(1, changed, report)
-        self.data[ROOT]["html_url"] = f"https://private-host.invalid/{REPO}"
-        self.push_hook(2, update, report)
-        self.data[ROOT] = {"full_name": "other/project", "html_url": "https://github.com/other/project"}
-        self.assertIn("查询仓库不符", self.push_hook(1, update, report))
+        self.assertFalse(scanned.exists())
+        for source in ("refs/heads/reg", "HEAD", self.head, self.head[:12]):
+            update = f"{source} {self.head} refs/heads/reg {self.base}\n"
+            self.push_hook(0, other + update, "https://github.com/example/project")
+            self.assertEqual(scanned.read_text().strip(), f"range {self.base} {self.head}")
+            scanned.unlink()
+        (self.root / "reject").touch()
+        self.push_hook(1, update)
 
-    def test_push_hook_rechecks_tip_and_ci_after_initial_pass(self):
+    def test_push_hook_rejects_wrong_remote_and_unsafe_updates(self):
         self.push_repo()
-        report = self.push_check()
-        update = f"{self.head} {self.head} refs/heads/reg {self.base}\n"
-        tip = ROOT + "/branches/reg"
-        original = self.data[tip]
-        self.data[tip] = {"sequence": [original, {"name": "reg", "commit": {"sha": HEAD}}]}
-        self.assertIn("冻结基线", self.push_hook(1, update, report))
-        self.data[tip] = original
-        self.data[JOBS][0]["jobs"][0]["conclusion"] = "failure"
-        self.assertIn("Security checks", self.push_hook(1, update, report))
-        self.data[JOBS] = "denied"
-        self.push_hook(2, update, report)
+        update = f"refs/heads/reg {self.head} refs/heads/reg {self.base}\n"
+        self.push_hook(1, update, "https://github.com/other/project")
+        self.push_hook(2, update, "private-remote")
+        self.push_hook(2, update + update)
+        self.push_hook(2, "invalid\n")
+        self.push_hook(1, f"HEAD {self.base} refs/heads/reg {self.head}\n")
+        self.push_hook(1, update.replace(self.base, "0" * 40))
+        self.push_hook(1, update.replace(self.head, "0" * 40))
+        self.assertFalse((self.root / "scanned").exists())
 
     def test_pre_push_waits_only_on_the_pinned_base(self):
         self.push_repo()
@@ -308,11 +297,11 @@ class DeliveryTests(DeliveryBase):
         self.git("init", "-q", "--bare", "remote.git")
         self.git("config", "core.hooksPath", str(SCRIPT.parents[1] / ".githooks"))
         self.git("push", "-q", "remote.git", "HEAD:refs/heads/topic")
-        for source, reason in (("HEAD", "完整 SHA"), (self.head, "无法确认 reg 推送目标")):
+        for source in ("HEAD", self.head):
             result = subprocess.run(["git", "push", "remote.git", f"{source}:refs/heads/reg"], cwd=self.root,
                                     env=self.push_env, capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn(reason, result.stderr)
+            self.assertIn("拒绝创建、删除 reg", result.stderr)
         self.assertEqual(self.git("ls-remote", "--heads", "remote.git"), self.head + "\trefs/heads/topic")
 
     def test_pre_merge_requires_frozen_open_pr_and_current_base_ancestor(self):

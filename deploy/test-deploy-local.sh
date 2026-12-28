@@ -3,15 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export fixture
-unset RELAYGAUGE_SAFE_ROLLBACK_SHA256 RELAYGAUGE_LOCAL_DRAIN_SECONDS
+unset RELAYGAUGE_SAFE_ROLLBACK_SHA256
 fixture=$(mktemp -d)
 cleanup() {
   if [[ -s $fixture/pid ]]; then kill "$(cat "$fixture/pid")" 2>/dev/null || true; fi
   rm -rf "$fixture"
 }
 trap cleanup EXIT
-export real_flock
-real_flock=$(command -v flock)
 export PATH="$fixture:$PATH"
 export RELAYGAUGE_DEPLOY_CONFIG="$fixture/deploy.env"
 cat >"$RELAYGAUGE_DEPLOY_CONFIG" <<'CONFIG'
@@ -19,16 +17,6 @@ RELAYGAUGE_LOCAL_TUNNEL_SERVICE=fixture-db-tunnel.service
 RELAYGAUGE_LOCAL_PORT=29100
 CONFIG
 touch "$fixture"/{mysql.json,master-key}
-cat >"$fixture/flock" <<'MOCK'
-#!/usr/bin/env bash
-set -eu
-if [[ $1 == -x && -e $fixture/check-lock ]]; then
-  # Signal only once a real nonblocking attempt has found a busy lock.
-  if "$real_flock" -xn 8; then exit 1; fi
-  touch "$fixture/waiting"
-fi
-exec "$real_flock" "$@"
-MOCK
 cat >"$fixture/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -46,11 +34,6 @@ case "$*" in
   *is-active*) [[ $(cat state) == active ]] ;;
   *' stop '*)
     if [[ -e stop-fails ]]; then rm stop-fails; exit 1; fi
-    if [[ -e check-lock ]]; then
-      exec 6<"/proc/$(cat pid)/fd"
-      if flock -sn 6; then exit 1; fi
-      rm check-lock
-    fi
     if [[ -e add-proof ]]; then touch endpoint-upgrade.json; fi
     if [[ -s pid ]]; then kill "$(cat pid)"; rm pid; fi
     echo inactive >state ;;
@@ -70,7 +53,6 @@ cat >"$2" <<'CHECK'
 #!/usr/bin/env bash
 # relaygauge:estimate-only:v1
 # relaygauge:multi-endpoint:v1
-# relaygauge:local-drain:v1
 [[ $3 == -check-db ]] || exit 1
 exec cp "$fixture/candidate" "$0"
 CHECK
@@ -79,7 +61,7 @@ MOCK
 printf '#!/bin/bash\necho 200\n' >"$fixture/curl"
 printf '#!/bin/bash\ncat "$fixture/port"\n' >"$fixture/ss"
 printf '#!/bin/bash\nexit 1\n' >"$fixture/pgrep"
-chmod +x "$fixture"/{systemctl,go,curl,ss,pgrep,flock}
+chmod +x "$fixture"/{systemctl,go,curl,ss,pgrep}
 cp /bin/bash "$fixture/candidate"
 printf 'relaygauge:estimate-only:v1' >>"$fixture/candidate"
 cp "$fixture/candidate" "$fixture/safe"
@@ -133,8 +115,8 @@ cp "$fixture/billing-only" "$releases/$RELAYGAUGE_SAFE_ROLLBACK_SHA256/relaygaug
 run 1 --rollback
 run 1 --deploy
 cmp /bin/true "$target"
-printf 'relaygauge:multi-endpoint:v1' >>"$fixture/safe"
-printf 'relaygauge:multi-endpoint:v1 relaygauge:local-drain:v1' >>"$fixture/candidate"
+printf 'relaygauge:multi-endpoint:v1 relaygauge:local-drain:v1' >>"$fixture/safe"
+printf 'relaygauge:multi-endpoint:v1' >>"$fixture/candidate"
 export RELAYGAUGE_SAFE_ROLLBACK_SHA256=$(sha256sum "$fixture/safe" | awk '{print $1}')
 mkdir -p "$releases/$RELAYGAUGE_SAFE_ROLLBACK_SHA256"
 cp "$fixture/safe" "$releases/$RELAYGAUGE_SAFE_ROLLBACK_SHA256/relaygauge"
@@ -143,54 +125,32 @@ run 1 --deploy
 cmp "$fixture/safe" "$target"
 [[ $(cat "$fixture/state") == active ]]
 rm "$fixture/reject"
-# Legacy processes have no admission lock. Drain externally for the first cutover.
-run 1 --deploy
-grep -Fq '旧版无法自动判断' "$fixture/log"
-[[ $(cat "$fixture/state") == active ]]
-systemctl --user stop relaygauge.service
-run 0 --deploy
 unset RELAYGAUGE_SAFE_ROLLBACK_SHA256
 run 0 --check
-pid=$(cat "$fixture/pid")
-prior=$(cat "$previous")
-exec 7<"/proc/$pid/fd"
-flock -s 7
-RELAYGAUGE_LOCAL_DRAIN_SECONDS=0 run 1 --deploy
-grep -Fq 'RELAYGAUGE_LOCAL_DRAIN_SECONDS' "$fixture/log"
-run 1 --deploy
-grep -Fq '中转请求结束超时（3 秒）' "$fixture/log"
+# 模拟旧版有请求持锁，部署和手动回滚都应直接切换进程。
+digest=$(sha256sum "$fixture/candidate" | awk '{print $1}')
+safe_digest=$(sha256sum "$fixture/safe" | awk '{print $1}')
 for mode in --deploy --rollback; do
-  RELAYGAUGE_LOCAL_DRAIN_SECONDS=1 run 1 "$mode"
-  grep -Fq '中转请求结束超时（1 秒）' "$fixture/log"
-  [[ $(cat "$fixture/pid") == "$pid" && $(cat "$previous") == "$prior" && /proc/$pid/exe -ef $target ]]
-done
-# Confirm the waiter rechecks MainPID, then holds the lock through stop.
-for scenario in pid_changed normal_stop; do
-  expected=0
-  if [[ $scenario == pid_changed ]]; then expected=1; fi
-  touch "$fixture/check-lock"
-  (RELAYGAUGE_LOCAL_DRAIN_SECONDS=8 run "$expected" --deploy) 7<&- &
-  waiter=$!
-  for ((i=0; i<100; i++)); do
-    if [[ -e $fixture/waiting ]]; then break; fi
-    sleep 0.05
-  done
-  [[ -e $fixture/waiting && $(cat "$fixture/pid") == "$pid" ]]
-  if [[ $scenario == pid_changed ]]; then touch "$fixture/changed"; fi
+  pid=$(cat "$fixture/pid")
+  exec 7<"/proc/$pid/fd"
+  flock -s 7
+  run 0 "$mode"
   exec 7<&-
-  wait "$waiter"
-  rm "$fixture/waiting"
-  if [[ $scenario == pid_changed ]]; then
-    grep -Fq '进程发生变化' "$fixture/log"
-    [[ -e $fixture/check-lock && $(cat "$fixture/pid") == "$pid" ]]
-    rm "$fixture/changed"
-    exec 7<"/proc/$pid/fd"
-    flock -s 7
+  [[ $(cat "$fixture/pid") != "$pid" && $(cat "$fixture/state") == active ]]
+  if [[ $mode == --deploy ]]; then
+    cmp "$fixture/candidate" "$target"
+    [[ $(cat "$previous") == "$safe_digest" ]]
+  else
+    cmp "$fixture/safe" "$target"
+    [[ $(cat "$previous") == "$digest" ]]
   fi
 done
-[[ ! -e $fixture/check-lock ]]
-digest=$(sha256sum "$fixture/candidate" | awk '{print $1}')
-[[ $(cat "$previous") == "$digest" ]]
+# 服务状态与进程不一致时仍须拒绝替换。
+touch "$fixture/changed"
+run 1 --rollback
+rm "$fixture/changed"
+cmp "$fixture/safe" "$target"
+[[ $(cat "$fixture/state") == active ]]
 systemctl --user stop relaygauge.service
 cp /bin/true "$target"
 echo failed >"$fixture/state"
@@ -240,22 +200,20 @@ run 1 --deploy
 grep -Fq '交互终端' "$fixture/log"
 interactive_deploy 1 $'\n'
 grep -Fq '已取消部署' "$fixture/log"
-interactive_deploy 1 $'y\nn\n'
-grep -Fq '已暂停接入' "$fixture/log"
 touch "$fixture/stop-fails"
-interactive_deploy 1 $'y\ny\n'
+interactive_deploy 1 $'y\n'
 grep -Fq '拒绝替换程序' "$fixture/log"
 [[ $(cat "$fixture/pid") == "$pid" && $(cat "$previous") == "$unsafe" ]]
 cmp /bin/bash "$target"
 touch "$fixture/reject"
-interactive_deploy 1 $'y\ny\n'
+interactive_deploy 1 $'y\n'
 grep -Fq '无安全版本可自动回滚' "$fixture/log"
 [[ $(cat "$fixture/state") == inactive && $(cat "$previous") == "$unsafe" ]]
 cmp "$fixture/candidate" "$target"
 rm "$fixture/reject" "$previous"
 cp /bin/bash "$target"
 systemctl --user start relaygauge.service
-interactive_deploy 0 $'y\ny\n'
+interactive_deploy 0 $'y\n'
 [[ ! -e $previous && $(cat "$fixture/state") == active ]]
 cmp "$fixture/candidate" "$target"
 run 0 --check
