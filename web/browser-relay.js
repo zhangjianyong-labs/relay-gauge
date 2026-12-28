@@ -171,6 +171,7 @@
     try {
       if (remember && session && !manualRecovery?.proactive) {
         window.sessionStorage.setItem(resumeKey, JSON.stringify({ session, siteID, targetStationID, officialOrigin, connectionID,
+          ...(siteID === "sub2api" && manualRecovery?.createIssued ? { createIssued: [...manualRecovery.createIssued] } : {}),
           ...(nexoShortcut ? { nexoShortcut, expectedAccountID } : {}),
         }));
       } else window.sessionStorage.removeItem(resumeKey);
@@ -619,6 +620,13 @@
     if (retryMissing && !run.retryMissing?.[site]) {
       throw bridgeError(site === "shuai" ? "shuai_retry_upgrade" : "retry_upgrade", "prepare");
     }
+    let recoveryOnly = Boolean(draft.recovery_only);
+    if (site === "sub2api" && !run.proactive && !draft.key_id) {
+      run.createIssued ??= new Set();
+      recoveryOnly ||= run.createIssued.has(row.id);
+      run.createIssued.add(row.id);
+      if (!run.batch) rememberSession();
+    }
     const result = await sendPrepare({
       account_id: account.account_id,
       official_account_id: account.official_account_id,
@@ -627,7 +635,7 @@
       name: draft.name,
       ...(site === "neko" ? { secret: draft.api_key } : {
         ...(draft.key_id ? { key_id: draft.key_id } : {}),
-        recovery_only: Boolean(draft.recovery_only),
+        recovery_only: recoveryOnly,
         ...(retryMissing ? { retry_missing: true } : {}),
       }),
     });
@@ -1731,6 +1739,9 @@
       targetStationID = saved.targetStationID;
       connectionID = saved.connectionID;
       officialOrigin = saved.officialOrigin;
+      if (siteID === "sub2api" && Array.isArray(saved.createIssued)) {
+        manualOptions.createIssued = new Set(saved.createIssued);
+      }
       if (saved.nexoShortcut === true && siteID === "nexotoken" && Number.isSafeInteger(saved.connectionID) &&
           saved.connectionID > 0 && Number.isSafeInteger(targetStationID) && targetStationID > 0) {
         nexoShortcut = true;

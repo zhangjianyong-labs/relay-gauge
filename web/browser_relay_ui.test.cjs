@@ -815,6 +815,36 @@ const fastTimers = {
   }, clearTimeout,
 };
 
+test("Sub2API first import without checkpoints only looks up a pending Key after cooldown or reload", async () => {
+  const site = { site_id: "sub2api", origin, gateway: origin + "/v1", name: "测试站" };
+  const modes = [];
+  let saved;
+  const options = { timers: fastTimers, extension(message) {
+    if (["open", "resume"].includes(message.action)) return { ...site, ok: true, session: "fixture-session" };
+    if (message.action === "list") return listing({ site_id: site.site_id, account_id: "browser:sub2api:account" });
+    if (message.action === "prepare") {
+      if (!modes.length) saved = app.stored;
+      modes.push(message.recovery_only);
+      return { ok: false, code: modes.length === 1 ? "site_rate_limited" : "create_uncertain" };
+    }
+    return rateExtension(message);
+  }, backend(path) {
+    if (path.endsWith("/discover")) return { ...site, status: "verify_login", proof: "fixture" };
+    assert.ok(path.endsWith("/prepare"));
+    return { create: [{ group_id: group.id, name: "relaygauge-fixture" }] };
+  } };
+  const app = browser(options);
+  app.nodes.get("browser-relay-address").value = origin;
+  app.nodes.get("browser-relay-address-form").listeners.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(modes, [false, true]);
+  assert.match(app.progressCalls.at(-1).results[0].message, /暂时无法确认/);
+  browser({ ...options, resumed: saved });
+  await new Promise(setImmediate);
+  assert.deepEqual(modes, [false, true, true]);
+});
+
 test("a limited fifth model query resumes that group and preserves the other 35 results", async () => {
   const groups = Array.from({ length: 36 }, (_, i) => ({ id: String(i), official_id: String(i), name: "组" + i }));
   const synced = [];

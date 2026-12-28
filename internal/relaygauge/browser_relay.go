@@ -689,7 +689,9 @@ func (s *relayService) browserRelay(ctx context.Context, action string, input br
 		if plan != nil {
 			// Record permission before dispatch. A lost browser response or a
 			// resumed run must never grant a second POST for the same group.
-			if supportsMissingKeyRetry(connection.Provider) && input.Mode == "work" && plan.KeyID == "" {
+			trackCreation := supportsMissingKeyRetry(connection.Provider) && input.Mode == "work" ||
+				connection.Provider == browserSub2APIProvider && input.Mode != ""
+			if trackCreation && plan.KeyID == "" {
 				id := group.bindingID(connection)
 				if progress.CreateIssued[id] {
 					plan.RecoveryOnly, plan.RetryMissing = true, false

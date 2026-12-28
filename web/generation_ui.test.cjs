@@ -1847,7 +1847,12 @@ test("failed and timed-out cards retry their original model in place and respect
   await settle();
   const firstRow = page.historyRow(secondary);
   const retestRow = page.historyRow(primary);
-  const preview = retestRow.cards.get(old.id).preview.querySelector("iframe");
+  const reviewed = retestRow.cards.get(old.id);
+  const preview = reviewed.preview.querySelector("iframe");
+  assert.equal(reviewed.model.textContent, old.model);
+  assert.equal(reviewed.multiplier.textContent, `倍率 ×${old.group_multiplier}`);
+  assert.equal(reviewed.multiplier.hidden, false);
+  assert.equal(reviewed.judgment.textContent, "过关");
   const work = page.node("history").querySelector(".history-latest-work");
   assert.equal(work.querySelector("iframe").src, "/api/runs/1/preview");
   assert.match(retestRow.conclusion.textContent, /过关/);

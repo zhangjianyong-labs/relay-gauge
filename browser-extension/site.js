@@ -254,6 +254,7 @@
     if (keys.some(key => key.usable && keyName.test(key.name))) fail("key_exists");
     assertSub2APISession(token);
 
+    const stopRecovery = ["account_changed", "login_required", "key_unusable", "site_permission_denied", "site_rate_limited"];
     try {
       const created = await request("/api/v1/keys", token, {
         name: message.name, group_id: groupID,
@@ -264,12 +265,12 @@
         return await revealSub2APIKey(token, groups, userID, String(created.id), message);
       }
     } catch (error) {
-      if (["account_changed", "login_required", "key_unusable", "site_permission_denied", "site_rate_limited"].includes(error.message)) throw error;
+      if (stopRecovery.includes(error.message)) throw error;
     }
     // A failed response can follow a committed write. Recheck the complete group list without creating again.
     assertSub2APISession(token);
     const after = await readKeys(token, groups, groupID, userID).catch(error => {
-      if (["account_changed", "login_required"].includes(error.message)) throw error;
+      if (stopRecovery.includes(error.message)) throw error;
       fail("create_uncertain");
     });
     const recovered = after.filter(key => key.name === message.name);

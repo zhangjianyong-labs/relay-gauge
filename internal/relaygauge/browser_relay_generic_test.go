@@ -2,16 +2,247 @@ package relaygauge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"relaygauge/internal/relayprotocol"
 )
+
+type sub2APIWorkflowCalls struct {
+	lookups, generations, forwards atomic.Int32
+}
+
+func mockSub2APIWorkflow(t *testing.T, origin, model string) *sub2APIWorkflowCalls {
+	t.Helper()
+	var calls sub2APIWorkflowCalls
+	mockRecoveryGeneration(t, func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.String() {
+		case origin + "/api/status", origin + "/api/v1/settings/public":
+			if request.Method != http.MethodGet || request.Header.Get("Authorization") != "" {
+				t.Error("unexpected credentials or method during public discovery")
+			}
+			if request.URL.Path == "/api/status" {
+				writer.WriteHeader(http.StatusNotFound)
+				return
+			}
+			fmt.Fprint(writer, `{"code":0,"data":{"version":"2.5.19","backend_mode_enabled":false,"site_name":"梦幻 AI"}}`)
+		case origin + "/v1/models", origin + "/v1/responses":
+			if request.Header.Get("Authorization") != "Bearer fixture-group-key" {
+				t.Error("expected dedicated group Key")
+			}
+			if request.URL.Path == "/v1/models" && request.Method == http.MethodGet {
+				calls.lookups.Add(1)
+				fmt.Fprintf(writer, `{"data":[{"id":%q}]}`, model)
+				return
+			}
+			var body generationResponsesRequest
+			if request.URL.Path != "/v1/responses" || request.Method != http.MethodPost || json.NewDecoder(request.Body).Decode(&body) != nil || body.Model != model {
+				t.Error("unexpected Responses request")
+				writer.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body.Stream {
+				if !body.valid() {
+					t.Error("invalid pelican generation request")
+				}
+				if calls.generations.Add(1) == 1 {
+					writer.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				writeGenerationStream(writer, stubPreview)
+				return
+			}
+			calls.forwards.Add(1)
+			writer.Header().Set("Content-Type", "application/json")
+			writer.Header().Set("X-Client-Request-ID", "fixture-sub2api")
+			writer.Header().Set("X-Request-ID", "other-diagnostic")
+			fmt.Fprint(writer, `{"status":"completed","output":[],"usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}}`)
+		default:
+			t.Error("unexpected upstream request")
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	})
+	return &calls
+}
+
+func browserRelayTestCaller(t *testing.T, service *relayService, input *browserRelayRequest) func(string) browserRelayResponse {
+	t.Helper()
+	return func(action string) browserRelayResponse {
+		t.Helper()
+		result, err := service.browserRelay(t.Context(), action, *input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.(browserRelayResponse)
+	}
+}
+
+func TestSub2APIBrowserWorkflowMySQL(t *testing.T) {
+	const origin = "https://menghuan.example"
+	const gateway = origin + "/v1"
+	const model = "gpt-6.3-astra"
+	const session = "fixture-session"
+	calls := mockSub2APIWorkflow(t, origin, model)
+	db, sqlDB := openRelayTestStore(t)
+	activateTestEndpoints(t, db)
+	service := newRelayService(db)
+	panel, err := service.browserRelayDiscover(t.Context(), origin, session)
+	if err != nil || panel.Status != browserRelayVerifyLogin || panel.SiteID != "sub2api" || panel.Version != "2.5.19" || panel.Gateway != gateway {
+		t.Fatalf("expected standard Sub2API discovery: %v", err)
+	}
+	rate, usable := 0.75, true
+	input := browserRelayRequest{
+		SiteID: panel.SiteID, workspaceSession: session, DiscoveryProof: panel.Proof,
+		AccountID: browserAccountID(panel.SiteID, "42"), OfficialAccountID: "42",
+		Groups: []browserRelayGroup{{ID: "8", OfficialID: "8", Name: "Regular", Multiplier: &rate}},
+		Mode:   "plan", Keys: []browserRelayKey{},
+	}
+	call := browserRelayTestCaller(t, service, &input)
+	review := call("prepare")
+	if review.EndpointReview == nil || review.EndpointReview.BaseURL != gateway || len(review.Create) != 0 || calls.lookups.Load() != 0 {
+		t.Fatal("expected gateway approval before Key creation or model lookup")
+	}
+	input.EndpointApproval = review.EndpointReview
+	start := call("prepare")
+	if start.Run == "" || !slices.Equal(start.Order, []string{"8"}) {
+		t.Fatal("expected one group in the initial sync plan")
+	}
+	input.ConnectionID, input.Run = start.ConnectionID, start.Run
+	input.Mode, input.GroupIDs = "work", start.Order
+	plan := call("prepare")
+	if len(plan.Create) != 1 || plan.Create[0].GroupID != "8" || plan.Create[0].KeyID != "" || plan.Create[0].RecoveryOnly {
+		t.Fatal("expected one dedicated Key for the imported group")
+	}
+	if _, err := sqlDB.Exec("DELETE FROM relay_browser_quota"); err != nil {
+		t.Fatal(err)
+	}
+	if retry := call("prepare"); len(retry.Create) != 1 || !retry.Create[0].RecoveryOnly || retry.Create[0].Name != plan.Create[0].Name {
+		t.Fatal("a stale Key list after cooldown must not authorize another creation in the same run")
+	}
+	key := browserRelayKey{ID: "17", Name: plan.Create[0].Name, GroupID: plan.Create[0].GroupID, Usable: &usable}
+	input.Keys = []browserRelayKey{key}
+	prepared := &browserRelayPreparedKey{ID: key.ID, Name: key.Name, GroupID: key.GroupID, Secret: "fixture-group-key"}
+	input.PreparedKey = prepared
+	saved := call("sync")
+	if saved.StationID == 0 || len(saved.Results) != 1 || !saved.Results[0].OK || calls.lookups.Load() != 1 {
+		t.Fatal("expected verified import")
+	}
+	groupID := saved.Results[0].LocalGroupID
+	input.StationID, input.PreparedKey, input.EndpointApproval = saved.StationID, nil, nil
+	input.Mode, input.GroupIDs = "finish", nil
+	call("prepare")
+	input.Mode, input.Run, input.GroupIDs = "", "", start.Order
+	verifyGroupAndLoadRuns := func(unavailable bool) []runView {
+		t.Helper()
+		state, err := db.state()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stations := state.(benchmarkState).Stations
+		if len(stations) != 1 || stations[0].ID != saved.StationID || stations[0].OfficialURL != origin || stations[0].BaseURL != gateway || len(stations[0].Groups) != 1 {
+			t.Fatal("expected one bound station and one group")
+		}
+		group := stations[0].Groups[0]
+		if group.ID != groupID || group.Multiplier != rate || !slices.Equal(group.Models, []string{model}) || group.RelayUnavailable != unavailable {
+			t.Fatal("imported group lost its identity, rate or model availability")
+		}
+		return state.(benchmarkState).Runs
+	}
+	verifyGroupAndLoadRuns(false)
+	target := detectionTarget{StationID: saved.StationID, GroupID: groupID, Model: model}
+	if _, err := db.startDetectionRun(target); err != nil {
+		t.Fatal(err)
+	}
+	failed := waitPelicanWorks(t, db, 1, "error")
+	if _, err := db.startDetectionRun(target); err != nil {
+		t.Fatal(err)
+	}
+	work := waitPelicanWorks(t, db, 2, "success")
+	if err := db.saveDetectionJudgment(work.ID, "pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.saveCodexModelRoute(model, groupID); err != nil {
+		t.Fatal(err)
+	}
+
+	rate = 1.25
+	if retry := call("prepare"); len(retry.Create) != 0 || len(retry.Results) != 1 || !retry.Results[0].OK {
+		t.Fatal("repeat sync did not reuse the saved Key")
+	}
+	if updated := call("sync"); len(updated.Results) != 1 || !updated.Results[0].OK || calls.lookups.Load() != 2 {
+		t.Fatal("repeat sync did not revalidate the model directory")
+	}
+	verifyGroupAndLoadRuns(false)
+	requireCodexRoutes(t, db, map[string]int64{model: groupID})
+	complete := true
+	input.BatchJobID, input.BatchOwner, input.CatalogComplete = "sub2api-workflow", "page", &complete
+	service.syncJob = &relaySyncJob{ID: input.BatchJobID, Status: "running", browser: map[int64]*relaySyncBrowserWork{
+		input.ConnectionID: {task: relaySyncBrowserTask{ConnectionID: input.ConnectionID}, owner: input.BatchOwner, deadline: time.Now().Add(time.Minute)},
+	}}
+	group := input.Groups[0]
+	input.Groups, input.Keys, input.GroupIDs = []browserRelayGroup{}, []browserRelayKey{}, nil
+	input.PresentGroups, input.BlockedGroups = []browserRelayPresentGroup{}, []browserRelayBlockedGroup{}
+	if removed := call("reconcile").Results; len(removed) != 1 || removed[0].Status != "unavailable" || removed[0].LocalGroupID != groupID {
+		t.Fatal("a complete empty catalog should mark the original group unavailable")
+	}
+	if history := verifyGroupAndLoadRuns(true); len(history) != 2 || history[0].ID != work.ID {
+		t.Fatal("unavailable group lost its history")
+	}
+	input.Groups, input.Keys, input.GroupIDs = []browserRelayGroup{group}, []browserRelayKey{key}, start.Order
+	input.PresentGroups = []browserRelayPresentGroup{{ID: group.ID, OfficialID: group.OfficialID, Name: group.Name}}
+	if restore := call("prepare"); len(restore.Create) != 1 || restore.Create[0].KeyID != key.ID {
+		t.Fatal("restoration must reuse the existing dedicated Key")
+	}
+	input.PreparedKey = prepared
+	if restored := call("sync").Results; len(restored) != 1 || !restored[0].OK || restored[0].LocalGroupID != groupID {
+		t.Fatal("restoring the group changed its identity")
+	}
+	runs := verifyGroupAndLoadRuns(false)
+	if len(runs) != 2 || runs[1].ID != failed.ID || runs[1].Status != "error" || runs[0].ID != work.ID ||
+		runs[0].Judgment == nil || *runs[0].Judgment != "pass" || runs[0].Multiplier != 0.75 || runs[0].Model != model ||
+		runs[0].StationID != saved.StationID || runs[0].GroupID == nil || *runs[0].GroupID != groupID {
+		t.Fatal("sync changed detection history or its original group rate")
+	}
+	if preview, err := db.preview(work.ID); err != nil || preview != stubPreview {
+		t.Fatal("reviewed preview unavailable after sync")
+	}
+	requireCodexRoutes(t, db, map[string]int64{model: groupID})
+	checkSub2APIForward(t, db, target)
+	if calls.generations.Load() != 2 || calls.forwards.Load() != 1 {
+		t.Fatal("expected two manual attempts and one forwarded request")
+	}
+}
+
+func checkSub2APIForward(t *testing.T, db *store, target detectionTarget) {
+	t.Helper()
+	key, _, err := db.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := newWebJSON("/v1/responses", fmt.Sprintf(`{"model":%q,"input":[]}`, target.Model))
+	request.Header.Set("Authorization", "Bearer "+key)
+	if result := callWeb(newHandler(db, false), request, nil); result.Code != http.StatusOK {
+		t.Fatalf("forward after sync returned HTTP %d", result.Code)
+	}
+	records, err := db.listCodexRequests()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("expected only the business request in history: %v", err)
+	}
+	record := records[0]
+	if record.StationID == nil || *record.StationID != target.StationID || record.GroupID != target.GroupID || record.Model != target.Model ||
+		record.UpstreamRequest == nil || record.UpstreamRequest.ID != "fixture-sub2api" || record.UpstreamRequest.IDStatus != "protocol" ||
+		record.InputTokens == nil || *record.InputTokens != 7 || record.OutputTokens == nil || *record.OutputTokens != 2 {
+		t.Fatal("wrong station, group, model, protocol request ID or usage")
+	}
+}
 
 func TestSub2APIGroupKeyModelsMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
@@ -47,14 +278,7 @@ func TestSub2APIGroupKeyModelsMySQL(t *testing.T) {
 		OfficialAccountID: "42", AccountID: browserAccountID("sub2api", "42"),
 		Groups: []browserRelayGroup{group}, GroupIDs: []string{group.ID}, Keys: []browserRelayKey{},
 	}
-	call := func(action string) browserRelayResponse {
-		t.Helper()
-		raw, err := service.browserRelay(t.Context(), action, input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw.(browserRelayResponse)
-	}
+	call := browserRelayTestCaller(t, service, &input)
 	plan := call("prepare")
 	if len(plan.Create) != 1 || requests != 0 {
 		t.Fatal("expected one Key creation plan before model lookup")
