@@ -593,7 +593,20 @@ func upgradeSeedBrowser(t *testing.T, s *store, conn relayConnection) (relayConn
 func upgradeRequireNoSessions(t *testing.T, f *sharedGenerationFixture, admin *sql.DB) {
 	t.Helper()
 	f.db.SetMaxIdleConns(0)
-	requireUpgradeCount(t, admin, 0, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER=?", f.config.User)
+	// MySQL can still be processing the last connection close after the
+	// process exits. Never start a dump while this account has a session.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var sessions int
+		if err := admin.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER=?", f.config.User).Scan(&sessions); err != nil {
+			t.Fatal(err)
+		}
+		if sessions == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("upgrade blocked by %d remaining sessions", sessions)
+		}
+	}
 }
 
 func upgradeHasColumn(t *testing.T, db *sql.DB, table, column string) bool {
