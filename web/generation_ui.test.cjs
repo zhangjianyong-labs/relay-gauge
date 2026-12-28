@@ -2208,6 +2208,212 @@ test("站内增量在途时收到新事件，保留未决编号并补齐后页�
   assert.equal(node("notification-count").textContent, "3");
 });
 
+async function startBell(node, context) {
+  node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+}
+
+test("铃铛增量读到其他节点的更大编号，连续两轮空闲检查不再读列表", async () => {
+  const page = await generationPage();
+  const { node, context } = page;
+  const reads = [];
+  const items = [];
+  const notifications = { latest_id: 0, unread: 0, judged: 0 };
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/workbench/changes") {
+      const state = await (await fetch(path, options)).json();
+      return Response.json({ ...state, notifications });
+    }
+    if (!path.startsWith("/api/notifications")) return fetch(path, options);
+    reads.push(path);
+    if (path.endsWith("/summary")) return Response.json(notifications);
+    return Response.json({ items: path.includes("?after=") ? items : items.toReversed() });
+  };
+  await startBell(node, context);
+  node("notification-bell").click();
+  await settle();
+  notifications.latest_id = notifications.unread = 1;
+  items.push(...[1, 2].map(id => ({ id, created_ms: Date.now(), run: run(id, id === 1 ? primary : secondary), pending: true })));
+  reads.length = 0;
+  await page.poll([], 30000);
+  assert.deepEqual(reads, ["/api/notifications?after=0&view=all", "/api/notifications?view=pending"]);
+  assert.equal(node("notification-list").children.length, 2);
+  reads.length = 0;
+  await page.poll([], 30000);
+  await page.poll([], 30000);
+  assert.deepEqual(reads, []);
+});
+
+test("首页改判事件更新铃铛全部和当前预览，未读数不变时也不漏判或重发", async () => {
+  let current = { ...run(7, primary), judgment: "fail", judgment_revision: 1 };
+  const page = await generationPage([current], [primary], undefined, undefined, undefined, undefined, true);
+  const { node, context, window } = page;
+  const notifications = { latest_id: 1, unread: 0, judged: 1 };
+  const reads = [];
+  const seen = [];
+  window.relaygaugeDesktop = { seen(id) { seen.push(id); } };
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/workbench/changes") {
+      const revision = current.judgment_revision;
+      return Response.json({ revision, reviews: revision, notifications, runs: [], fingerprints: [] });
+    }
+    if (path.startsWith("/api/notifications") || path.startsWith("/api/workbench/review")) reads.push(path);
+    if (path.endsWith("/notifications/summary")) return Response.json(notifications);
+    if (path.endsWith("?view=pending")) return Response.json({ items: [] });
+    if (path.endsWith("?view=all")) return Response.json({ items: [
+      { id: 1, created_ms: Date.now(), run: current, read: true, result: "success" },
+    ] });
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  await page.event("ready", 1);
+  node("notification-bell").click();
+  await settle();
+  node("notification-all").click();
+  await settle();
+  const list = node("notification-list");
+  assert.match(list.textContent, /不过关/);
+  reads.length = 0;
+  current = { ...current, judgment: "pass", judgment_revision: 2 };
+  page.updateState([current]);
+  await page.event("change", 2);
+  assert.match(list.textContent, /已过关/);
+  assert.deepEqual(reads, ["/api/notifications?view=all"]);
+  list.children[0].click();
+  await settle();
+  assert.equal(node("preview-pass").disabled, true);
+  reads.length = 0;
+  current = { ...current, judgment: "fail", judgment_revision: 3 };
+  page.updateState([current]);
+  await page.event("change", 3);
+  await page.event("heartbeat", 3);
+  assert.equal(node("preview-fail").disabled, true);
+  assert.deepEqual(reads, ["/api/workbench/review?id=7"]);
+  assert.deepEqual(seen, [1]);
+  node("preview-pass").click();
+  await settle();
+  assert.deepEqual(page.reviews, [{ runId: 7, judgment: "pass", judgment_revision: 3 }]);
+});
+
+test("铃铛共享校准失败保留刷新意图，校准成功后增量失败只补增量", async () => {
+  const { node, context, timers } = await generationPage();
+  const headers = [];
+  const deltas = [];
+  const item = { id: 1, created_ms: Date.now(), run: run(1, primary), pending: true };
+  let cached = { latest_id: 0, unread: 0, judged: 0 };
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/notifications/summary") {
+      const cache = options.headers?.["Cache-Control"];
+      headers.push(cache);
+      if (headers.length === 2) throw new Error("断线");
+      if (headers.length > 2 && cache === "no-cache") cached = { ...cached, latest_id: 1, unread: 1 };
+      return Response.json(cached);
+    }
+    if (path.includes("/notifications?after=")) {
+      deltas.push(path);
+      if (deltas.length === 1) throw new Error("断线");
+      return Response.json({ items: [item] });
+    }
+    if (path.endsWith("?view=pending")) return Response.json({ items: [item] });
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  node("notification-bell").click();
+  await settle();
+  await retryBell(timers);
+  assert.deepEqual(headers, ["no-cache", "no-cache", "no-cache"]);
+  await retryBell(timers);
+  assert.equal(headers.length, 3);
+  assert.deepEqual(deltas, Array(2).fill("/api/notifications?after=0&view=all"));
+  assert.equal(node("notification-count").textContent, "1");
+  assert.equal(node("notification-read-all").disabled, false);
+  assert.equal(node("notification-list").children.length, 1);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+});
+
+async function retryBell(timers) {
+  const retries = [...timers].filter(([, timer]) => timer.delay === 5000);
+  assert.equal(retries.length, 1);
+  const [[id, timer]] = retries;
+  timers.delete(id);
+  await timer.callback();
+  await settle();
+}
+
+test("首次校准连续失败后停止自动查库，重新打开铃铛可恢复", async () => {
+  const page = await generationPage();
+  const { node, context, timers } = page;
+  const headers = [];
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/notifications/summary") {
+      headers.push(options.headers?.["Cache-Control"]);
+      if (headers.length <= 6) throw new Error("断线");
+      return Response.json({ latest_id: 1, unread: 1, judged: 0 });
+    }
+    if (path.endsWith("?view=pending")) return Response.json({ items: [] });
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  await retryBell(timers);
+  await retryBell(timers);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+  assert.deepEqual(headers, Array(3).fill("no-cache"));
+  node("notification-bell").click();
+  await settle();
+  await retryBell(timers);
+  await retryBell(timers);
+  assert.match(node("notification-status").textContent, /重新打开铃铛/);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+  node("notification-bell").click();
+  node("notification-bell").click();
+  await settle();
+  assert.deepEqual(headers, Array(7).fill("no-cache"));
+  assert.doesNotMatch(node("notification-status").textContent, /重新打开铃铛/);
+  assert.equal(node("notification-count").textContent, "1");
+  assert.equal(node("notification-read-all").disabled, false);
+});
+
+test("重新打开铃铛时旧列表迟到，不能覆盖共享历史中摘要不变的改判", async () => {
+  const { node, context } = await generationPage();
+  const held = deferred();
+  const work = run(7, primary);
+  const history = judgment => Response.json({ items: [{
+    id: 1, created_ms: Date.now(), read: true, run: { ...work, judgment, judgment_revision: judgment === "fail" ? 1 : 2 },
+  }] });
+  let reads = 0;
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path.endsWith("/notifications/summary")) return Response.json({ latest_id: 1, unread: 0, judged: 1 });
+    if (path.endsWith("?view=pending")) return Response.json({ items: [] });
+    if (path.endsWith("?view=all")) {
+      reads++;
+      if (reads === 2) return held.promise;
+      return history(reads === 1 ? "fail" : "pass");
+    }
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  const bell = node("notification-bell");
+  bell.click();
+  await settle();
+  node("notification-all").click();
+  await settle();
+  bell.click();
+  bell.click();
+  await settle();
+  assert.equal(reads, 2);
+  bell.click();
+  bell.click();
+  held.resolve(history("fail"));
+  await settle();
+  assert.match(node("notification-list").textContent, /已过关/);
+});
+
 test("站内通知只弹出新增消息，点击打开对应作品，全部已读限定在列表最新编号", async () => {
   const page = await generationPage();
   const { node, context, document } = page;

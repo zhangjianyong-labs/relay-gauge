@@ -25,19 +25,23 @@ const fingerprintNotificationTitles = {
   const endpoint = "/api/notifications";
   const titles = { success: "鹈鹕测试完成", error: "鹈鹕测试失败", timeout: "鹈鹕测试超时" };
   const views = ["pending", "exceptions", "all"];
+  const historyAttempts = 3;
   let view = "pending";
   let items = [];
+  // Shared deltas may already include IDs beyond the local summary.
+  let cursor;
   let latest;
   let unread;
   let judged;
   let timer;
   let polling = false;
   let pending = false;
-  let reconcile = true;
+  let reconcile = { remaining: historyAttempts };
   let listVersion = 0;
   let refreshNeeded = true;
 
   function setStatus(message) {
+    if (reconcile?.remaining === 0) message = "未读数未能更新，请重新打开铃铛重试。" + message;
     status.textContent = message;
     status.hidden = !message;
   }
@@ -175,8 +179,13 @@ const fingerprintNotificationTitles = {
     }
   }
 
-  async function poll(snapshot, refresh = false) {
-    reconcile ||= refresh;
+  async function poll(snapshot, { refresh = false, reviewed = false } = {}) {
+    // A changed judgment can leave all three summary fields unchanged.
+    if (refresh || reviewed) {
+      listVersion++;
+      refreshNeeded = true;
+    }
+    if (refresh) reconcile = { remaining: historyAttempts };
     window.clearTimeout(timer);
     if (document.visibilityState === "hidden") return;
     if (polling) {
@@ -184,12 +193,15 @@ const fingerprintNotificationTitles = {
       return;
     }
     polling = true;
-    const history = reconcile;
-    reconcile = false;
+    const history = reconcile?.remaining ? reconcile : null;
+    let summary;
     try {
-      const summary = history || !snapshot ? await request(endpoint + "/summary", undefined, { refresh: history }) : snapshot;
+      summary = history || !snapshot ? await request(endpoint + "/summary", undefined, { refresh: !!history }) : snapshot;
+      // A later open may have requested another reconciliation in flight.
+      if (history === reconcile) reconcile = null;
       if (summary.latest_id !== latest) window.relaygaugeDesktop?.seen(summary.latest_id);
       if (summary.latest_id !== latest || summary.unread !== unread || summary.judged !== judged) refreshNeeded = true;
+      latest = summary.latest_id;
       judged = summary.judged;
       unread = summary.unread;
       count.hidden = !unread;
@@ -197,23 +209,27 @@ const fingerprintNotificationTitles = {
       bell.setAttribute("aria-label", unread ? "站内通知，" + unread + " 条未读" : "站内通知");
       readAll.disabled = !unread;
       // The first successful poll establishes a baseline without replaying history.
-      if (latest === undefined) latest = summary.latest_id;
-      while (latest < summary.latest_id && document.visibilityState !== "hidden") {
-        const page = await request(endpoint + "?after=" + latest + "&view=all");
+      cursor ??= latest;
+      while (cursor < latest && document.visibilityState !== "hidden") {
+        const page = await request(endpoint + "?after=" + cursor + "&view=all");
         for (const item of page.items) {
-          latest = item.id;
+          cursor = item.id;
           if (!item.read && panel.hidden && (item.result !== "success" || item.pending)) toast(item);
         }
         if (page.blocked) throw new Error("等待较早通知提交");
         if (!page.more || !page.items.length) {
-          latest = Math.max(latest, summary.latest_id);
+          cursor = Math.max(cursor, latest);
           break;
         }
       }
       if (!panel.hidden && refreshNeeded) await loadPage();
     } catch {
-      // Retry a failed delta, not the whole history, and never poll on success.
-      if (document.visibilityState !== "hidden") timer = window.setTimeout(poll, 5000);
+      if (history && history === reconcile && --history.remaining === 0) {
+        setStatus("");
+        return;
+      }
+      // Once reconciled, retry a failed delta without reloading shared history.
+      if (document.visibilityState !== "hidden") timer = window.setTimeout(() => poll(summary), 5000);
     } finally {
       polling = false;
       if (pending) {
@@ -228,8 +244,7 @@ const fingerprintNotificationTitles = {
     toasts.replaceChildren();
     panel.hidden = false;
     bell.setAttribute("aria-expanded", "true");
-    refreshNeeded = true;
-    void poll(undefined, true);
+    void poll(undefined, { refresh: true });
   });
   for (const name of views) {
     byId("notification-" + name).addEventListener("click", () => {
@@ -241,7 +256,7 @@ const fingerprintNotificationTitles = {
       void loadPage();
     });
   }
-  readAll.addEventListener("click", () => void markRead(latest, true));
+  readAll.addEventListener("click", () => void markRead(cursor, true));
   more.addEventListener("click", () => void loadPage(true));
   document.addEventListener("click", event => {
     if (!root.contains(event.target)) closePanel();

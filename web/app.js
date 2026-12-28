@@ -2587,10 +2587,13 @@ function pauseWorkbench() {
   workbenchEvents = undefined;
 }
 
-function receiveWorkbench(data) {
+function receiveWorkbench(data, force = false) {
   const previous = workbenchSnapshot;
   workbenchSnapshot = data;
-  if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications);
+  const reviewed = (data.reviews ?? 0) !== (previous?.reviews ?? 0);
+  if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications, { reviewed });
+  const refreshNavigation = watchingGroups() && previous && (force || data.works !== previous.works);
+  if (reviewed || refreshNavigation) detectionView?.refresh();
   const finished = (data.fingerprint_results ?? 0) !== (previous?.fingerprint_results ?? 0);
   const progress = finished || JSON.stringify(previous?.fingerprints) !== JSON.stringify(data.fingerprints);
   if (progress) detectionView?.progress(data.fingerprints ?? [], finished);
@@ -2658,7 +2661,7 @@ async function loadStateOnce(signal, force) {
       watchWorkbench();
       const data = await request("/api/workbench/changes", undefined, { signal, refresh: force });
       if (signal.aborted || !watchingGroups()) return;
-      receiveWorkbench(data);
+      receiveWorkbench(data, force);
       const previous = workVersions;
       const configChanged = force || data.config !== previous?.config;
       const reviewChanged = force || data.reviews !== previous?.reviews;
@@ -2706,7 +2709,6 @@ async function loadStateOnce(signal, force) {
           }
         }
       }
-      if (previous && (reviewChanged || worksChanged)) detectionView?.refresh();
     }
     byId("loading-status").textContent = "";
     byId("load-notice").hidden = true;
