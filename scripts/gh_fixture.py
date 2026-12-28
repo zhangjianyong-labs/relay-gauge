@@ -17,8 +17,16 @@ import re
 
 args = sys.argv[1:]
 prefix = ["api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
-log = Path(__file__).with_name("requests").open("a")
-fcntl.flock(log, fcntl.LOCK_EX)
+# prepare_gh 预建日志以启用记录；只读预检不创建日志文件。
+log_path = Path(__file__).with_name("requests")
+log = log_path.open("a") if log_path.exists() else None
+if log is not None:
+    fcntl.flock(log, fcntl.LOCK_EX)
+
+def record(method, target):
+    if log is not None:
+        print(method, target, file=log)
+
 fixtures = Path(__file__).with_name("fixtures.json")
 data = json.loads(fixtures.read_text())
 
@@ -37,7 +45,7 @@ if args == ["api", "graphql", "--input", "-"]:
     request = json.load(sys.stdin)
     assert request["query"].strip().startswith("query") and isinstance(request["variables"], dict)
     endpoint = "graphql"
-    print("POST graphql", file=log)
+    record("POST", "graphql")
     if data.get('graph_changes'):
         for key, change in data['graph_changes'].pop(0).items():
             if isinstance(data.get(key), dict) and isinstance(change, dict):
@@ -56,7 +64,7 @@ elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent
     payload = json.load(sys.stdin)
     step = 'comment' if comment else 'checklist' if 'body' in payload else 'close'
     assert method == ('POST' if comment else 'PATCH')
-    print(method, step, file=log)
+    record(method, step)
     with Path(__file__).with_name('write-order').open('a') as order:
         print(step, number, file=order)
     outcome = next_response(data['writes'][step])
@@ -95,7 +103,7 @@ elif args[:5] == prefix and len(args) >= 6:
     if args[6:] != options:
         Path(__file__).with_name("unexpected").touch()
         sys.exit(1)
-    print("GET", target, file=log)
+    record("GET", target)
 else:
     endpoint = None
 if endpoint != 'graphql' and endpoint not in data:
