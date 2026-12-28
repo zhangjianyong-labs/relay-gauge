@@ -1302,7 +1302,7 @@ Path(sys.argv[2]).touch()
     def test_real_mysql_faults_run_on_full_suites_only(self):
         tap = 'TAP version 13\n# Subtest: fixture\nok 1 - fixture\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# cancelled 0\n# todo 0\n'
         for mode, path, expected in (("quick", None, False), ("full", None, True), ("disk", None, True),
-                                     ("affected", "go.mod", True),
+                                     ("affected", "go.mod", False),
                                      ("affected", "internal/relaygauge/group_rankings.go", False)):
             selection = run_tests.affected_selection([path]) if path else None
             with self.subTest(mode=mode, path=path), patch.object(run_tests, "run_framework_tests"), \
@@ -1380,7 +1380,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
-                     "runner_preflight.py", "runner_evidence.py", "runner_docs.py", "mysql_repeat.py", "test_mysql_repeat.py",
+                     "runner_preflight.py", "runner_evidence.py", "runner_legacy.py", "runner_docs.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         synthetic_storage(scripts)
@@ -1446,6 +1446,126 @@ class Example(unittest.TestCase):
             target = self.tools / "new.json"
             target.unlink(missing_ok=True)
             self.assertNotEqual(self.command("affected", "--formal", *flags, "--report", target).returncode, 0)
+
+    def test_affected_report_records_dependencies_and_timing(self):
+        base = self.commit()
+        with (self.repo / "scripts/test_issue_check.py").open("a") as stream:
+            stream.write("# changed\n")
+        commit = self.commit()
+        for flags, target in [((), 10), (("--formal",), 30)]:
+            result, report = self.reported("affected", "--base", base, *flags)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(report["format_version"], 2)
+            self.assertTrue(report["policy_version"])
+            self.assertEqual(report["actual_dependencies"], {"mysql": False, "browser": False})
+            self.assertTrue(report["selection"]["reasons"])
+            self.assertEqual(report["timing"], dict(wait_seconds=0, execution_seconds=report["seconds"],
+                                                   target_seconds=target, delta_seconds=round(report["seconds"] - target, 3)))
+        self.verify(report, commit)
+        for change in (dict(policy_version="invalid"), dict(timing={}), dict(actual_dependencies={}),
+                       dict(environment_digest=""), dict(actual_dependencies=dict(mysql=0, browser=False)),
+                       dict(coordination=dict(report["coordination"], wait_seconds=-5),
+                            timing=dict(report["timing"], wait_seconds=-5, execution_seconds=round(report["seconds"] + 5, 3),
+                                        delta_seconds=round(report["seconds"] - 25, 3)))):
+            self.verify(dict(report, **change), commit, code=1)
+
+    def test_slow_verification_is_a_warning_and_does_not_hide_failures(self):
+        # 仅给合成仓库的总计时加偏移，避免真实休眠。
+        runner = self.repo / "scripts/run_tests.py"
+        runner.write_text(runner.read_text().replace('report["seconds"] = round(time.monotonic() - started, 3)',
+                                                     'report["seconds"] = round(time.monotonic() - started + 35, 3)'))
+        base = self.commit()
+        for fail in (False, True):
+            with (self.repo / "scripts/test_issue_check.py").open("a") as stream:
+                stream.write("        self.assertTrue(" + str(not fail) + ")\n")
+            commit = self.commit()
+            result, report = self.reported("affected", "--formal", "--base", base)
+            self.assertIn("超出耗时目标", result.stdout)
+            self.assertGreater(report["timing"]["delta_seconds"], 0)
+            self.assertEqual(result.returncode != 0, fail)
+            self.verify(report, commit, code=int(fail))
+
+    def test_reuse_checks_frozen_inputs_and_never_reexecutes(self):
+        first = self.commit()
+        base = self.commit()
+        with (self.repo / "scripts/test_issue_check.py").open("a") as stream:
+            stream.write('        from pathlib import Path\n        with Path(".git/runs").open("a") as log: log.write("run")\n')
+        commit = self.commit()
+        flags = ("affected", "--formal", "--base", base)
+        result, report = self.reported(*flags)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        path = self.tools / "report.json"
+        original = path.read_bytes()
+        reuse = ("--reuse-report", path, "--no-new-risk")
+        result = self.command(*flags, *reuse)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(report["run_id"], result.stdout)
+        self.assertEqual(path.read_bytes(), original)
+        for args in (flags + reuse[:-1], ("affected", *reuse), (*flags, *reuse, "--report", self.tools / "new"),
+                     (*flags[:-1], first, *reuse), (*flags, *reuse, "--parallel", "4"), (*flags, *reuse, "--shuffle")):
+            self.assertNotEqual(self.command(*args).returncode, 0)
+        with patch.dict(self.env, PYTHONPATH="private-marker"):
+            result = self.command(*flags, *reuse)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("private-marker", result.stdout)
+        path.write_bytes(b"{")
+        self.assertNotEqual(self.command(*flags, *reuse).returncode, 0)
+        for change in (dict(format_version=1), dict(formal=False), dict(policy_version="outdated"),
+                       dict(stages=[]), dict(selection={}), dict(process_cleanup="unverified"),
+                       dict(host_os="different"), dict(python_counts={}), dict(preflight={})):
+            path.write_text(json.dumps(dict(report, **change)))
+            self.assertNotEqual(self.command(*flags, *reuse).returncode, 0, change)
+        path.write_bytes(original)
+        (self.repo / "dirty").touch()
+        self.assertNotEqual(self.command(*flags, *reuse).returncode, 0)
+        (self.repo / "dirty").unlink()
+        git = self.tools / "git"
+        executable = git.resolve()
+        git.unlink()
+        self.tool("git", f'if [ "$1" = "--version" ]; then echo git version 99.0.0; else exec "{executable}" "$@"; fi')
+        self.assertNotEqual(self.command(*flags, *reuse).returncode, 0)
+        git.unlink()
+        git.symlink_to(executable)
+        self.assertNotEqual(self.commit(), commit)
+        self.assertNotEqual(self.command(*flags, *reuse).returncode, 0)
+        self.assertEqual((self.repo / ".git/runs").read_text(), "run")
+
+    def test_historical_go_declarations_keep_v1_spacing_rule(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst")])
+        with (self.repo / "internal/relaygauge/fixture_test.go").open("a") as stream:
+            stream.write("func TestSpaced (t *testing.T) {}\n")
+        source = SimpleNamespace(commit=self.commit())
+        prefix = run_tests.evidence.GO_PREFIX
+        with patch.object(run_tests.evidence, "git", side_effect=self.git):
+            self.assertEqual(run_tests.evidence.expected_go("full", None, source), {prefix + "TestFirst", prefix + "TestSpaced"})
+            self.assertEqual(run_tests.evidence.expected_go("full", None, source, historical=True), {prefix + "TestFirst"})
+
+    def test_historical_verification_preserves_legacy_scope_and_original_report(self):
+        base = self.commit()
+        report = self.mysql_report()
+        self.add_browser_evidence(report)
+        report["browser"]["scenarios"] = [dict(report["browser"]["scenarios"][0], scenario=name)
+                                          for name in ("workspace", "route")]
+        for key in ("policy_version", "actual_dependencies", "timing", "environment_digest"):
+            del report[key]
+        report.update(mode="affected", base=base, format_version=1, selection=dict(
+            paths=self.git("diff", "--name-only", base, "HEAD").splitlines(),
+            accept=True, full=True, go=True, go_packages=["./..."], go_regex=[], go_test_files=[],
+            needs_mysql=True, node=True, node_all=True, node_files=[], python_tests=[], tooling=False,
+            reasons=["Go 入口或依赖改动 → 全部 Go 回归",
+                     "internal/relaygauge/fixture_test.go → 同名 Go 测试 internal/relaygauge/fixture_test.go（2 个顶层用例）",
+                     "requirements.txt → 浏览器验收依赖", "web/fixture.test.cjs → 同名 Node 测试 web/fixture.test.cjs",
+                     "完整回归范围 → 全部 Go 与 Node 测试", "涉及工作台或验收流程 → 本地浏览器、扩展及路线验收",
+                     "包含独立 Go 包改动 → 该包运行全部测试"]))
+        flags = ("--base", base, "--require-mysql", "--require-browser")
+        self.assertIn("历史", self.verify(report, "HEAD", *flags, "--historical"))
+        self.verify(report, "HEAD", *flags, code=1)
+        result = self.command("affected", "--formal", "--base", base, "--no-new-risk",
+                              "--reuse-report", self.tools / "review.json")
+        self.assertNotEqual(result.returncode, 0)
+        for change in (dict(mysql_fault_evidence=[]), dict(orchestrator_passed=[]),
+                       dict(selection=dict(report["selection"], reasons=[])), dict(actual_dependencies={})):
+            self.verify(dict(report, **change), "HEAD", *flags, "--historical", code=1)
 
     def test_git_checks_stop_formal_execution_between_suites(self):
         self.gitleaks("8.30.1")
@@ -1851,6 +1971,77 @@ ok 1 - $name
             self.assertEqual(report["node"], "fail")
             self.assertNotIn("go_started", report)
 
+    def test_affected_pure_go_does_not_require_mysql(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        commit = self.commit()
+        plan = self.preview()
+        self.assertFalse(plan["needs_mysql"])
+        self.assertEqual(plan["go_filters"], {"./internal/relaygauge": "^(TestCompute)$"})
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(report["preflight"]), {"python", "git", "go"})
+        self.assertEqual(report["cleanup"], "not_required")
+        self.assertEqual(report["go_started"], ["relaygauge/internal/relaygauge/TestCompute"])
+        self.verify(report, commit)
+
+    def test_affected_mixed_go_preserves_filters_in_execution_and_verification(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        package = self.repo / "internal/responses"
+        (package / "catalog").mkdir(parents=True)
+        (package / "catalog_test.go").write_text("func TestCatalog(t *testing.T) {}\n")
+        other = self.repo / "internal/relaygauge/unrelated_test.go"
+        other.write_text("func TestReadMySQL(t *testing.T) {}\n")
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        (package / "catalog/models.json").touch()
+        commit = self.commit()
+        plan = self.preview()
+        self.assertEqual(plan["go_filters"], {"./internal/relaygauge": "^(TestCompute)$", "./internal/responses": ""})
+        self.assertFalse(plan["needs_mysql"])
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("printf", """case "$*" in
+*'-run ^(TestCompute)$ ./internal/relaygauge') ;;
+*'-run '*) exit 1;;
+*' ./internal/responses')
+    echo '{"Package":"relaygauge/internal/responses","Action":"run","Test":"TestCatalog"}'
+    echo '{"Package":"relaygauge/internal/responses","Action":"pass","Test":"TestCatalog"}'
+    echo '{"Package":"relaygauge/internal/responses","Action":"pass"}'
+    exit;;
+*) exit 1;;
+esac
+printf"""))
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertCountEqual(report["go_started"], ["relaygauge/internal/relaygauge/TestCompute",
+                                                     "relaygauge/internal/responses/TestCatalog"])
+        self.verify(report, commit)
+        self.verify(dict(report, go_started=report["go_started"][:-1]), commit, code=1)
+        go.write_text(go.read_text().replace("TestCatalog", "TestUnrelated"))
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["status"], "fail")
+
+    def test_affected_cannot_hide_empty_go_package_behind_passed_package(self):
+        self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
+                         dict(Action="pass")])
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").touch()
+        package = self.repo / "internal/extra"
+        package.mkdir()
+        (package / "feature.go").touch()
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("printf", """case "$*" in
+*' ./internal/extra') echo '{"Package":"relaygauge/internal/extra","Action":"skip"}'; exit;;
+esac
+printf"""))
+        result, report = self.reported("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["status"], "fail")
+
     def test_formal_requires_actual_go_and_node_results(self):
         self.go_fixture([dict(Action="output", Output="-test.shuffle 1234\n"),
                          dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
@@ -2019,6 +2210,7 @@ printf'''))
         report["stages"] = [dict(report["stages"][0], name=name) for name in names]
         points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
         report["checkpoints"] = [dict(report["checkpoints"][0], point=point) for point in points]
+        report["actual_dependencies"]["mysql"] = "mysql_startup" in names
 
     def test_verify_requires_mysql_identity_inventory_faults_and_cleanup(self):
         report = self.mysql_report()
@@ -2042,6 +2234,7 @@ printf'''))
         report["preflight"]["chromium"] = dict(status="pass", reason="可用", hint="fixture", duration_seconds=0.01,
                                                cleanup="pass", channel="chromium", **versions)
         scenarios = [dict(scenario=name, **versions) for name in ("workspace", "route")]
+        report["actual_dependencies"]["browser"] = True
         report.update(accept="pass", browser=dict(selected=True, status="pass", scenarios=scenarios))
         return scenarios
 
@@ -2854,18 +3047,39 @@ class AffectedSelectionTests(unittest.TestCase):
         self.assertEqual(selected["go_packages"], {"./internal/relaygauge"})
         self.assertEqual(selected["go_regex"], [])
 
-    def test_shared_go_dependency_change_runs_full_go_and_node_suites(self):
-        selected = self.select("go.mod")
-        self.assertTrue(selected["full"])
-        self.assertTrue(selected["node"])
-        self.assertTrue(selected["needs_mysql"])
-        self.assertEqual(selected["go_packages"], {"./..."})
+    def test_shared_go_dependency_change_compiles_commands_and_runs_smoke_cases(self):
+        for path in ("go.mod", "go.sum"):
+            selected = self.select(path)
+            self.assertFalse(any(selected[key] for key in ("full", "node", "needs_mysql", "accept")))
+            self.assertIn("./cmd/relaygauge", selected["go_packages"])
+            self.assertRegex("TestWebSession", selected["go_filters"]["./internal/relaygauge"])
+            self.assertTrue(selected["gaps"])
+            self.assertTrue(run_tests.evidence.expected_go("affected", selected, None))
+
+    def test_database_boundaries_survive_mixed_changes_in_either_order(self):
+        for path, required in (
+            ("cache_estimate", ("TestCacheEstimateHistoryMySQL",)),
+            ("endpoint_migration", ("TestEndpointMigrationMySQL", "TestEndpointMigrationExceptionsMySQL")),
+            ("relay_station_lock", ("TestRelayStationChecksDuringTransactionMySQL", "TestRelayStationLosesInstanceLockMySQL")),
+            ("store_named_lock", ("TestConnectionLockReserveMySQL", "TestSharedRelayStationWritesRejectLostMySQLLock")),
+            ("responses_store", ("TestCodexModelRouteMigrationMySQL", "TestCodexModelRouteWritesAndAvailabilityMySQL")),
+        ):
+            with self.subTest(path=path):
+                paths = [f"internal/relaygauge/{path}.go", "internal/relaygauge/official_price_store.go",
+                         "internal/responses/display_preferences.go"]
+                for selected in (self.select(*paths), self.select(*reversed(paths))):
+                    self.assertTrue(selected["needs_mysql"])
+                    regex = selected["go_filters"]["./internal/relaygauge"]
+                    for test in (*required, "TestOfficialPriceDecisions"):
+                        self.assertRegex(test, regex)
+                    self.assertNotRegex("TestUnrelated", regex)
+                    self.assertEqual(selected["go_filters"]["./internal/responses"], "^(TestDisplayPartialReviewHTTP)$")
 
     def test_meter_changes_run_mysql_calibration(self):
         selected = self.select('internal/dbtraffic/mysql.go')
         self.assertTrue(selected['needs_mysql'])
         self.assertIn('./internal/relaygauge', selected['go_packages'])
-        self.assertTrue(not selected['go_regex'] or any('DBTraffic' in regex for regex in selected['go_regex']))
+        self.assertIn('DBTraffic', selected['go_filters']['./internal/relaygauge'])
 
     def test_traffic_runner_requires_traffic_self_tests_and_opt_in_windows(self):
         for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', 'scripts/db_traffic_pools.py', db_traffic.VIEW_SOURCE):
