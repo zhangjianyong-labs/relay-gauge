@@ -624,7 +624,8 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	if reason == "" {
 		reason = failure
 	}
-	for s.saveFingerprintReport(task, reason, report) != nil {
+	var unconfirmedArchive time.Time
+	for s.saveFingerprintReport(task, reason, report, &unconfirmedArchive) != nil {
 		select {
 		case <-s.ctx.Done():
 			return
@@ -676,7 +677,7 @@ type fingerprintWrite struct {
 	progress              fingerprintProgress
 }
 
-// Called after configWitness has waited out the writer. A still queued row
+// Called after configWitness or a terminal CAS waited out the writer. A queued row
 // permits another terminal CAS, not another upstream request.
 func (w *fingerprintWrite) committed(ctx context.Context, db workbenchReader, s *store) (bool, error) {
 	if s.instanceID == "" || s.nodeID == "" {
@@ -699,7 +700,7 @@ func (w *fingerprintWrite) committed(ctx context.Context, db workbenchReader, s 
 	return finished, nil
 }
 
-func (s *store) saveFingerprintReport(task fingerprintTask, reason string, report fingerprintResult) error {
+func (s *store) saveFingerprintReport(task fingerprintTask, reason string, report fingerprintResult, unconfirmedArchive *time.Time) error {
 	status := "success"
 	if reason != "" {
 		status = "error"
@@ -711,25 +712,66 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 	s.queueMu.Lock()
 	at := s.detections.now()
 	s.queueMu.Unlock()
-	return s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+	w := fingerprintWrite{target: task.target(), runID: task.ID, cycle: task.cycle, covered: task.covered,
+		identity: task.evidenceIdentity, status: status, at: at}
+	writeResult := func(ctx context.Context, tx *sql.Tx) (bool, error) {
 		result, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,started_at=FROM_UNIXTIME(?/1000),finished_at=CURRENT_TIMESTAMP(3)
  WHERE id=? AND status='queued' AND accepted_instance=?`, status, reason, payload, task.live.StartedAt.UnixMilli(), task.ID, s.instanceID)
 		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		return n == 1, err
+	}
+	// Archive failures even while an unrelated configuration write is pending.
+	// Never replace this round's own pending commit witness or publish config.
+	c := s.config.current.Load()
+	unrelatedPending := c != nil && c.status.Pending && (c.fpWrite == nil || c.fpWrite.runID != task.ID)
+	if reason != "" && (unrelatedPending || !unconfirmedArchive.IsZero()) {
+		w.decision = fingerprintDecision{Verdict: "ignored", Triggers: task.triggers}
+		if len(task.triggers) > 0 && reason != fingerprintCancelledReason && reason != fingerprintReviewExpired {
+			w.decision.Verdict = "error"
+		}
+		var updated bool
+		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			updated, err = writeResult(ctx, tx)
+			// The CAS waits out a previous COMMIT. On a lost reply, verify
+			// that exact terminal row before applying local backoff once.
+			if err == nil && !updated && !unconfirmedArchive.IsZero() {
+				w.at = *unconfirmedArchive
+				updated, err = w.committed(ctx, tx, s)
+				return err
+			}
+			if err != nil || !updated {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_evidence SET started_day=?,
+ decision=JSON_SET(decision,'$.verdict',?,'$.reason','配置提交结果待核实','$.last_run_id',run_id)
+ WHERE run_id=?`, fingerprintDay(task.live.StartedAt.UnixMilli()), w.decision.Verdict, task.ID)
+			if err == nil && w.decision.Verdict == "error" {
+				*unconfirmedArchive = w.at
+			}
+			return err
+		})
+		if err == nil && updated && w.decision.Verdict == "error" {
+			s.observeFingerprintDecision(w)
+		}
+		return err
+	}
+	return s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+		if updated, err := writeResult(ctx, tx); err != nil || !updated {
 			return err
 		}
-		if n, err := result.RowsAffected(); err != nil || n == 0 {
+		if _, err := tx.ExecContext(ctx, "UPDATE model_fingerprint_evidence SET started_day=? WHERE run_id=?", fingerprintDay(task.live.StartedAt.UnixMilli()), task.ID); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE model_fingerprint_evidence SET started_day=? WHERE run_id=?", fingerprintDay(task.live.StartedAt.UnixMilli()), task.ID); err != nil {
+		if err := next.finishFingerprintDecision(ctx, tx, task, report, reason, &w.decision); err != nil {
 			return err
 		}
-		var d fingerprintDecision
-		if err := next.finishFingerprintDecision(ctx, tx, task, report, reason, &d); err != nil {
-			return err
-		}
-		if d.Verdict != "ignored" {
-			next.fpWrite = &fingerprintWrite{target: task.target(), runID: task.ID, cycle: task.cycle, covered: task.covered,
-				identity: task.evidenceIdentity, status: status, at: at, decision: d, progress: next.fpProgress[task.target()]}
+		if w.decision.Verdict != "ignored" {
+			w.progress = next.fpProgress[task.target()]
+			next.fpWrite = &w
 		}
 		return nil
 	})
