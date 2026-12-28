@@ -19,6 +19,7 @@ class Element extends EventTarget {
     super();
     this.tagName = tag.toUpperCase();
     this.children = [];
+    if (this.tagName === "SELECT") this.options = this.children;
     this.dataset = {};
     this.className = "";
     this.classList = { toggle() {}, add() {}, remove() {} };
@@ -2268,6 +2269,76 @@ test("鹈鹕任务通过本机事件显示取消中，不重读作品或评审",
   assert.match(page.jobList.textContent, /正在取消/);
   assert.equal(page.jobList.querySelector("button").disabled, true);
   assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
+test("首页双标签：重连补齐错过的完成事件，后续心跳只更新内存指标", async () => {
+  let revision = 0, requests = 0;
+  const rates = { as_of: "2026-12-11T06:26:27Z", rpm: 1, tpm: 23 };
+  function respond(path) {
+    if (path === "/api/workbench/changes") return Response.json({ revision, requests, runs: [], fingerprints: [] });
+    if (path.startsWith("/api/codex/overview/rates?")) return Response.json(rates);
+    if (path.startsWith("/api/codex/overview/live?")) return Response.json({
+      ...rates, request_revision: requests, cache_rate: null,
+      output_tps: { samples: 0, average_tps: null }, duration: { samples: 0, average_ms: null },
+    });
+    if (path.startsWith("/api/codex/overview/period?")) {
+      const count = requests + 1;
+      const tokens = known_sum => ({ known_count: count, missing_count: 0, known_sum });
+      return Response.json({
+        as_of: rates.as_of, period: "today", request_revision: requests,
+        requests: { total: count, success: count, error: 0, disconnected: 0, interrupted: 0, running: 0 },
+        input_tokens: tokens(requests ? "24" : "20"), output_tokens: tokens(requests ? "4" : "3"), total_tokens: tokens(requests ? "28" : "23"),
+        estimated_requests: 0, unestimated_requests: count,
+      });
+    }
+  }
+  const storage = new Map();
+  const open = () => generationPage([], [primary], undefined, undefined, storage, undefined, true, { respond });
+  const tabs = await Promise.all([open(), open()]);
+  async function tick(page, delay) {
+    const [id, timer] = [...page.timers].find(([, entry]) => entry.delay === delay);
+    page.timers.delete(id);
+    timer.callback();
+    await settle();
+  }
+  function check(page, rpm, tpm) {
+    const overview = page.node("relay-overview");
+    const cards = overview.querySelectorAll("button");
+    const value = key => cards.find(b => b.dataset.metric === key).querySelector("strong").textContent;
+    assert.deepEqual([value("rpm"), value("tpm")], [rpm, tpm]);
+    assert.match(overview.textContent, /时段更新/);
+    assert.match(overview.textContent, requests ? /成功 2 · 失败 0/ : /成功 1 · 失败 0/);
+  }
+  for (const page of tabs) {
+    await page.event("ready", revision);
+    await tick(page, 1000);
+    check(page, "1", "23");
+    assert.deepEqual(page.requests.slice(page.startupRequests.length), ["/api/workbench/changes"]);
+    page.requests.length = 0;
+  }
+  revision++;
+  requests++;
+  Object.assign(rates, { as_of: "2026-12-11T06:26:42Z", rpm: 2, tpm: 28 });
+  await tabs[0].event("change", revision);
+  await tabs[1].event("ready", revision);
+  for (const page of tabs) {
+    await tick(page, 1000);
+    check(page, "2", "28");
+    assert.deepEqual(page.requests.map(path => path.split("?")[0]).sort(), [
+      "/api/codex/overview/live", "/api/codex/overview/period", "/api/workbench/changes",
+    ]);
+    page.requests.length = 0;
+  }
+  revision++; // 非请求变化，重连与心跳都只能校准当前版本。
+  Object.assign(rates, { as_of: "2026-12-11T06:26:57Z", rpm: 1, tpm: 5 });
+  for (const page of tabs) {
+    await page.event("heartbeat", revision);
+    await page.event("ready", revision);
+    await tick(page, 1000);
+    await tick(page, 15000);
+    check(page, "1", "5");
+    assert.deepEqual(page.requests, ["/api/workbench/changes", "/api/codex/overview/rates?scope=current"]);
+  }
 });
 
 test("工作台全页共享一条事件流，重连与心跳不读历史，隐藏后只补一次通知", async () => {
