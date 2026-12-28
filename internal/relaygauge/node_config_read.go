@@ -303,12 +303,10 @@ func (s *store) readRuntimeSettings(ctx context.Context, tx *sql.Tx, c *nodeConf
 	if c.auto, err = readAutoPelican(ctx, tx, false); err != nil {
 		return err
 	}
-	if c.quality, err = readCodexQuality(ctx, tx); err != nil {
-		return err
-	}
 	c.fingerprint = defaultFingerprintPolicy()
+	var enabled bool
 	var raw []byte
-	if err = tx.QueryRowContext(ctx, `SELECT settings,cycle FROM model_fingerprint_policy WHERE id=1`).Scan(&raw, &c.fingerprintCycle); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT settings,cycle,enabled FROM model_fingerprint_policy WHERE id=1`).Scan(&raw, &c.fingerprintCycle, &enabled); err != nil {
 		return err
 	}
 	if len(raw) > 0 {
@@ -316,7 +314,7 @@ func (s *store) readRuntimeSettings(ctx context.Context, tx *sql.Tx, c *nodeConf
 			return err
 		}
 	}
-	c.fingerprint.Enabled = c.quality.FingerprintEnabled
+	c.fingerprint.Enabled = enabled
 	if err = c.fingerprint.validate(); err != nil {
 		return err
 	}

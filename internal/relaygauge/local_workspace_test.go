@@ -342,7 +342,6 @@ func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) func() {
 	}
 	setPelicanTestRoutes(t, s, targets...)
 	for _, query := range []string{
-		`UPDATE codex_quality_settings SET policy='strict',needs_confirmation=0 WHERE id=1`,
 		`UPDATE auto_pelican_settings SET enabled=0 WHERE id=1`,
 		`UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE id=1`,
 	} {

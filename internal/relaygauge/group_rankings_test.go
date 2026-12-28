@@ -591,7 +591,7 @@ func TestGroupRankingsMySQL(t *testing.T) {
 				t.Fatal("expected only the older unjudged request")
 			}
 			if routes := get(t, "?period=all&model=gpt-5-mini&passed_only=true").Groups; len(routes) != 2 || !has(routes, alpha) || !has(routes, mixed) {
-				t.Fatal("only groups with a passing judgment for the selected model should become route candidates")
+				t.Fatal("passed_only must restrict rankings to passing judgments for the selected model")
 			}
 			if has(ranked.Groups, hidden) || !has(ranked.Groups, alpha) || !has(ranked.Groups, mixed) || has(ranked.Groups, pendingGroup) || !has(ranked.Groups, free) || getAlpha("?period=7d&exclude_failed=true").Total != all.Total-2 {
 				t.Fatalf("unexpected mixed-model filter: %+v", ranked.Groups)

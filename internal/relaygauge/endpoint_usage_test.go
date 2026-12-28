@@ -323,7 +323,6 @@ func TestEndpointRetryCredentialRotationMySQL(t *testing.T) {
 func TestEndpointClientModelsMySQL(t *testing.T) {
 	first, peer, db := testNodePair(t)
 	target := recoveryRelay(t, first, "https://shared.fixture.example/v1", "shared", qualityModel, "gpt-5-mini")
-	saveCodexRoutePassingWork(t, first, db, target.GroupID, qualityModel)
 	if err := first.saveCodexModelRoute(qualityModel, target.GroupID); err != nil {
 		t.Fatal(err)
 	}
@@ -340,11 +339,6 @@ func TestEndpointClientModelsMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	work := saveCodexRouteTestWork(t, db, target.GroupID, qualityModel, "2026-12-08T01:00:00Z")
-	if err := first.saveDetectionJudgment(work, "fail"); err != nil {
-		t.Fatal(err)
-	}
-	qualityAdmin(t, first, "strict", 200)
 	key, _, err := first.issueCodexKey()
 	if err != nil {
 		t.Fatal(err)
@@ -354,7 +348,8 @@ func TestEndpointClientModelsMySQL(t *testing.T) {
 		t.Error("unexpected catalog request")
 		w.WriteHeader(503)
 	})
-	for _, entry := range []*store{first, peer} {
+	check := func(entry *store, visible bool, code string) {
+		t.Helper()
 		h := newHandler(entry, false)
 		useQualityUpstream(h, func(string) { t.Error("unexpected forwarding") })
 		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
@@ -366,15 +361,32 @@ func TestEndpointClientModelsMySQL(t *testing.T) {
 		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &list) != nil {
 			t.Fatalf("models HTTP %d", res.Code)
 		}
-		if entry == first && (len(list.Models) != 1 || list.Models[0].Slug != qualityModel) || entry == peer && len(list.Models) != 0 {
-			t.Fatal("models not limited to saved routes with local technical availability")
+		if visible && (len(list.Models) != 1 || list.Models[0].Slug != qualityModel) || !visible && len(list.Models) != 0 {
+			t.Fatal("catalog must exclude locally unavailable or closed channels")
+		}
+		if visible {
+			return
 		}
 		req = newWebJSON("/v1/responses", `{"model":"gpt-5.5","input":[]}`)
 		req.Header.Set("Authorization", "Bearer "+key)
-		if result := callWeb(h, req, nil); result.Code != 503 {
+		if result := callWeb(h, req, nil); result.Code != 503 || !strings.Contains(result.Body.String(), code) {
 			t.Fatalf("expected forwarding rejection, HTTP %d", result.Code)
 		}
 	}
+	// The unreviewed model is listed only where its endpoint is available.
+	check(first, true, "")
+	check(peer, false, "relay_unavailable")
+	work := saveCodexRouteTestWork(t, db, target.GroupID, qualityModel, "2026-12-08T01:00:00Z")
+	if err := first.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	configClient(t, peer)(syncURL, "{}", 200)
+	check(first, false, "relay_quality_unavailable")
+	check(peer, false, "relay_unavailable")
+	restoreManualRoute(t, first, target.GroupID)
+	configClient(t, peer)(syncURL, "{}", 200)
+	check(first, true, "")
+	check(peer, false, "relay_unavailable")
 }
 
 func TestEndpointDetectionAdmissionMySQL(t *testing.T) {

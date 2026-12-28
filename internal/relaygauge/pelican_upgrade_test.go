@@ -79,9 +79,6 @@ func testPelicanHistoryUpgrade(t *testing.T, zone string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(entry.close)
-	if qualityAdmin(t, entry, "", 200) != "notify_only" {
-		t.Fatal("history-only upgrade applied strict policy")
-	}
 	var last int64
 	var plans int
 	if err := db.QueryRow(`SELECT last_success_ms,(SELECT COUNT(*) FROM pelican_recovery_plans) FROM pelican_progress
@@ -136,7 +133,6 @@ func TestPelicanUpgradeMySQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			exec(`DELETE FROM codex_quality_settings`)
 			exec(`UPDATE auto_pelican_settings SET enabled=?, interval_minutes=45, next_check_ms=1`, legacy.enabled)
 			exec(`UPDATE auto_pelican_request_settings SET mode=?,request_threshold=?,request_count=190,retry_count=?`, legacy.mode, legacy.threshold, legacy.retries)
 			exec(`CREATE TABLE IF NOT EXISTS auto_pelican_counted_requests (id BIGINT AUTO_INCREMENT PRIMARY KEY,request_id VARCHAR(80) NOT NULL)`)
@@ -205,9 +201,6 @@ func TestPelicanUpgradeMySQL(t *testing.T) {
 				if err != nil || settings.Enabled != legacy.enabled || int(settings.RequestThreshold) != legacy.want || settings.RetryCount != legacy.retries || settings.ValidityMinutes != 120 || settings.CooldownMinutes != 15 || !settings.PendingLimit {
 					t.Fatalf("unexpected migrated settings: threshold %d retries %d: %v", settings.RequestThreshold, settings.RetryCount, err)
 				}
-				if policy := qualityAdminSettings(t, entry, "", 200); policy.Policy != "notify_only" || !policy.NeedsConfirmation {
-					t.Fatal("upgrade changed quality routing or lost the confirmation prompt")
-				}
 				requests, err := entry.listCodexRequests()
 				if err != nil || len(requests) != 1 || requests[0].CostAmount == nil || *requests[0].CostAmount != amount {
 					t.Fatalf("lost business cost: %v", err)
@@ -239,7 +232,6 @@ func TestPelicanUpgradeMySQL(t *testing.T) {
 			if !slices.Equal(firstLocal.PelicanReasons, []string{"first"}) || calls.Load() != 1 {
 				t.Fatal("attributed legacy detection to a new node")
 			}
-			qualityAdmin(t, first, "strict", 200)
 			first.close()
 			second.close()
 			restarted, err := startTestStoreOnNode(t, db, identity, bytes.Repeat([]byte{73}, 32), "second")
@@ -247,9 +239,6 @@ func TestPelicanUpgradeMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(restarted.close)
-			if policy := qualityAdminSettings(t, restarted, "", 200); policy.Policy != "strict" || policy.NeedsConfirmation {
-				t.Fatal("repeated migration reset policy")
-			}
 			setPelicanTestClock(t, at.Add(119*time.Minute), restarted)
 			reviewBusinessRequest(t, restarted, target, 200)
 			waitPelicanWorks(t, restarted, 6, "success")

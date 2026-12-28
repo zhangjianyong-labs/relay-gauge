@@ -78,7 +78,6 @@ func (c *nodeConfig) merge(scope configScope, b, a *nodeConfig) error {
 	}
 	if scope&configSettings != 0 {
 		mergeField(&m, &c.auto, b.auto, a.auto)
-		mergeField(&m, &c.quality, b.quality, a.quality)
 		mergeField(&m, &c.fingerprint, b.fingerprint, a.fingerprint)
 		mergeField(&m, &c.fingerprintCycle, b.fingerprintCycle, a.fingerprintCycle)
 		mergeField(&m, &c.defaultModel, b.defaultModel, a.defaultModel)

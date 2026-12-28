@@ -183,7 +183,7 @@ func (robot feishuRobot) text(item notification, completed int64) string {
 	result := map[string]string{"timeout": "生成超时", "error": "生成失败", "fail": "人工判定不过关"}[item.Result]
 	switch item.Event {
 	case "quality_paused":
-		result = "因质量暂停转发：无过关渠道"
+		result = "因质量暂停转发：无可用渠道"
 	case "recovery_exhausted":
 		result = "恢复额度耗尽，最后结果：" + result
 	case "auto_failed":

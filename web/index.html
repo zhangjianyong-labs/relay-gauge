@@ -277,19 +277,6 @@
           <span class="route-tag" id="route-count"></span>
           <button class="button button-primary" id="route-add" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
         </div>
-        <div id="route-quality" hidden>
-          <div class="route-heading">
-            <label for="route-quality-policy">全局质量策略</label>
-            <select class="input-small" id="route-quality-policy" aria-describedby="route-quality-hint">
-              <option value="strict">严格模式</option>
-              <option value="prefer_pass">优先过关渠道</option>
-              <option value="notify_only">仅提醒</option>
-            </select>
-            <button class="button button-outline button-small" type="button" id="route-quality-save">保存策略</button>
-          </div>
-          <p class="muted" id="route-quality-hint"></p>
-          <p class="action-message" id="route-quality-preview" role="status" hidden></p>
-        </div>
         <p id="egress-message" role="status" class="action-message" hidden></p>
         <table class="route-table" id="route-table">
           <thead><tr><th scope="col">模型</th><th scope="col">中转站</th><th scope="col">分组</th><th scope="col">状态</th><th scope="col">站点出口</th><th scope="col">操作</th></tr></thead>
@@ -298,7 +285,7 @@
         <div id="route-blank" class="route-blank" hidden>
           <span class="route-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h5a4 4 0 0 1 4 4v5M3 18h8m-3-3 3 3-3 3"/></svg></span>
           <h3>还没有模型路由</h3>
-          <p>请先绑定已过关的分组。</p>
+          <p>选择支持该模型的可用分组，无需先评审。</p>
           <button class="button button-primary" id="route-add-empty" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
         </div>
       </section>
@@ -560,25 +547,25 @@
           <button class="button button-outline" id="route-reselect" type="button">重新选择</button>
         </div>
         <div>
-          <div class="route-heading"><h3>渠道顺序</h3><small>同档从上到下，跳过冻结渠道</small></div>
-          <p class="field-note">实际渠道受质量策略和避让影响。严格模式下无符合条件的渠道时将暂停转发。</p>
+          <div class="route-heading"><h3>渠道顺序</h3><small>按配置顺序从上到下</small></div>
+          <p class="field-note">未评审的分组也可转发。跳过冻结、已关闭和技术不可用的渠道，无可用渠道时暂停转发并提醒。</p>
           <div id="route-draft-list" class="route-draft-list"></div>
           <button class="button button-outline button-small" id="route-add-channel" type="button">添加所选渠道</button>
-          <div class="route-heading"><h3>可添加分组</h3><small>全部历史 · 仅显示已过关分组</small></div>
+          <div class="route-heading"><h3>可添加分组</h3><small>全部历史 · 评审状态不影响顺序</small></div>
           <div id="route-results" hidden>
             <input id="route-search" type="search" aria-label="搜索中转站或分组" placeholder="搜索中转站或分组" autocomplete="off">
             <div class="route-choices">
               <div class="route-choice route-legend" aria-hidden="true"><i></i>中转站 / 分组<span>计算倍率 · 80% 基准</span><span>标称倍率</span><span>首字耗时</span><span>输出速度</span></div>
               <div id="route-candidates"></div>
-              <p class="route-empty" id="route-no-match" hidden>没有匹配的过关分组。</p>
+              <p class="route-empty" id="route-no-match" hidden>没有匹配的分组。</p>
             </div>
             <small class="rate-note">按该模型的估算有效倍率升序，缺少有效样本按标称倍率排序，无报价排最后。</small>
           </div>
           <div class="route-empty" id="route-no-groups" hidden>
             <h3 id="route-empty-title"></h3>
             <p id="route-empty-note"></p>
-            <button class="button button-outline" id="route-detect" type="button">去检测</button>
           </div>
+          <button class="button button-outline" id="route-detect" type="button">去检测</button>
         </div>
         <small id="route-change-note">保存后仅影响新请求，在途请求不变。</small>
       </div>
@@ -679,7 +666,7 @@
           <h3 id="fp-settings-title" tabindex="-1">自动指纹检测</h3>
           <strong id="fp-saved" role="status"></strong>
         </div>
-        <p>随业务采样，无需鹈鹕作品。异常按质量策略影响新请求，关闭后忽略指纹限制，重开可能恢复避让。</p>
+        <p>随业务采样，无需鹈鹕作品。正式异常会关闭对应渠道，停用检测不会解除关闭。</p>
         <fieldset id="fp-editor" hidden>
           <label class="auto-pelican-toggle"><input type="checkbox" id="fp-enabled">开启自动指纹检测</label>
           <details id="fp-advanced">
@@ -731,7 +718,7 @@
                   <div class="settings-timeout-fields">
                     <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
                   </div>
-                  <small class="field-note">不过关后可自动复测，最多 3 个任务，含各自重试。生成后等你评审，重开不补额度。</small>
+                  <small class="field-note">评审不过关会关闭对应渠道，复测后仍需在「模型与接入」手动恢复。</small>
                   <small class="field-note">各节点独立累计，重启后次数清零。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>
                 </div>
                 <small class="field-note">关闭后停止累计、排队和重试，当前尝试可完成。重开保留进度。</small>

@@ -30,8 +30,10 @@ func TestFingerprintNotificationKeys(t *testing.T) {
 	if _, _, err := fingerprintNotificationKey("unsupported", 0, midnight); err == nil {
 		t.Fatal("accepted missing avoidance run")
 	}
-	if _, _, err := fingerprintNotificationKey("unknown", 1, midnight); err == nil {
-		t.Fatal("accepted unknown event")
+	for _, kind := range []string{"unknown", "fallback", "grant_expired"} {
+		if _, _, err := fingerprintNotificationKey(kind, 1, midnight); err == nil {
+			t.Fatalf("accepted retired or unknown event %s", kind)
+		}
 	}
 }
 

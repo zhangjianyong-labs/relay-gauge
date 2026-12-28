@@ -139,9 +139,6 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/routes":
 		h.codexRoutes(w, r)
 		return
-	case "/api/codex/quality":
-		h.codexQuality(w, r)
-		return
 
 	}
 

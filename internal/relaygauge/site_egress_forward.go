@@ -55,7 +55,7 @@ func (s *store) checkRelaySend(ctx context.Context, t *relayTarget) error {
 	}
 	exits := make(map[int64]relayExit)
 	candidates := s.relayCandidates(c, t.model, []int64{g.ID}, exits)
-	if choice, _ := chooseCodexRoute(candidates, c.quality); choice.GroupID != g.ID ||
+	if choice, _ := chooseCodexRoute(candidates); choice.GroupID != g.ID ||
 		t.snap.checkCurrent(exits[g.stationID].snap) != nil {
 		return responses.ErrUnavailable
 	}

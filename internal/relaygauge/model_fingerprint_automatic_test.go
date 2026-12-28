@@ -65,7 +65,7 @@ func fpToggle(t *testing.T, node *store, enabled bool) {
 	view := fpOverview(t, node)
 	p := view.Policy
 	p.Enabled = enabled
-	if err := node.saveFingerprintPolicy(p, true, view.PausedModels); err != nil {
+	if err := node.applyFingerprintPolicy(fingerprintPolicyChange{Policy: p, Confirmed: true}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -176,7 +176,7 @@ func TestFingerprintOverviewProgressMySQL(t *testing.T) {
 	row := fingerprintManualSampler(t, owner, owner, db, target)(1, 2)
 	prior := fpOverview(t, owner).Policy
 	fpToggle(t, owner, false)
-	if err := owner.saveFingerprintPolicy(prior, true, nil); err == nil {
+	if err := owner.applyFingerprintPolicy(fingerprintPolicyChange{Policy: prior, Confirmed: true}); err == nil {
 		t.Fatal("accepted stale policy")
 	}
 	if after := fpOverview(t, owner).Targets[0]; !after.Avoiding || after.AffectingRunID != row.AffectingRunID {
@@ -249,7 +249,7 @@ func TestFingerprintUnrestrictedRoundsMySQL(t *testing.T) {
 	p.Enabled = true
 
 	p.AllClients = true
-	if err := one.saveFingerprintPolicy(p, true, nil); err != nil {
+	if err := one.applyFingerprintPolicy(fingerprintPolicyChange{Policy: p, Confirmed: true}); err != nil {
 		t.Fatal(err)
 	}
 	configClient(t, two)(syncURL, "{}", 200)
@@ -359,7 +359,7 @@ func TestFingerprintReviewClearedWithEvidenceMySQL(t *testing.T) {
 	}
 	p := fpOverview(t, owner).Policy
 	p.MismatchThreshold++
-	if err := owner.saveFingerprintPolicy(p, true, nil); err != nil {
+	if err := owner.applyFingerprintPolicy(fingerprintPolicyChange{Policy: p, Confirmed: true}); err != nil {
 		t.Fatal(err)
 	}
 	if after := fpOverview(t, owner).Targets[0]; after.Mismatches != 0 || after.NextMS != 0 {

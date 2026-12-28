@@ -2300,20 +2300,28 @@ test("铃铛分类保留已读异常和历史，评审后跨组合继续，不�
   assert.match(node("preview-review-message").textContent, /没有更多待评审作品/);
 });
 
-test("耗尽通知显示最后结果并直达模型路由处理", async () => {
+test("技术不可用与历史耗尽通知直达模型路由处理", async () => {
   const latest = run(8, primary);
   const { node, context } = await generationPage([latest]);
   const originalFetch = context.fetch;
   context.fetch = async (path, options) => {
     if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
     if (path.endsWith("/summary")) return Response.json({ latest_id: 1, unread: 0, judged: 1 });
-    return Response.json({ items: [{ id: 1, run: latest, event: "recovery_exhausted", result: "fail", read: true, created_ms: Date.now() }] });
+    return Response.json({ items: [
+      { id: 2, run: { id: 0, model: latest.model }, event: "route_unavailable", result: "alert", read: true, created_ms: Date.now() },
+      { id: 1, run: latest, event: "recovery_exhausted", result: "fail", read: true, created_ms: Date.now() },
+    ] });
   };
   node("notification-panel").hidden = true;
   vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
   node("notification-bell").click();
   await settle();
-  const item = node("notification-list").children[0];
+  const [outage, item] = node("notification-list").children;
+  assert.match(outage.textContent, /无可用渠道.*查看模型与接入/);
+  assert.ok(outage.textContent.includes(latest.model));
+  outage.click();
+  await settle();
+  assert.equal(node("page-crumb").textContent, "模型与接入");
   assert.match(item.textContent, /恢复额度耗尽.*仍不过关.*处理计划/);
   item.click();
   await settle();
@@ -4010,7 +4018,7 @@ function fpOverview() {
     policy: { revision: 3, enabled: true, all_clients: false, validity_minutes: 120, success_threshold: 200,
       cooldown_minutes: 15, review_minutes: 5, concurrency: 2,
       confidence_percent: 90, mismatch_threshold: 2, window_hours: 24 },
-    used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1, quality_policy: "strict", paused_models: [],
+    used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1,
     targets: [target, { ...target, group_id: secondary.id, model: secondary.model, avoiding: false, affecting_run_id: 0,
       matches: 0, mismatches: 1, last_verdict: "uncertain", plan_limit: 0, plan_used: 0 }],
   };
@@ -4355,7 +4363,6 @@ test("指纹策略：提交结果未知时刷新原概览，设置仍待核对�
 test("指纹策略：校验整数、冷却和阈值，确认停转及费用后按读取版本保存，手动清单不丢失", async () => {
   const view = fpOverview();
   view.policy.enabled = false;
-  view.paused_models = [primary.model];
   const { node, fp, change, writes, requests } = await fpManagementPage(view, (route, data) => {
     if (route === "policy" && data) return Response.json({ ...view, policy: { ...data.policy, revision: 4 } });
   });

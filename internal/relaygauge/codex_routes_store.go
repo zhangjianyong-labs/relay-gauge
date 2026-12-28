@@ -12,7 +12,6 @@ type responsesRoute struct {
 	GroupID         int64                 `json:"group_id"`
 	Channels        []responsesRouteGroup `json:"channels,omitempty"`
 	QualityStatus   string                `json:"quality_status"`
-	StrictPaused    bool                  `json:"strict_paused"`
 	SelectedGroupID int64                 `json:"selected_group_id,omitempty"`
 }
 
@@ -36,18 +35,13 @@ type responsesRouteGroup struct {
 }
 
 func (s *store) listResponsesRoutes() ([]responsesRoute, error) {
-	items, _, err := s.codexRouteOverview()
-	return items, err
-}
-
-func (s *store) codexRouteOverview() ([]responsesRoute, codexQualitySettings, error) {
-
 	c, err := s.currentConfig()
 	if err != nil {
-		return nil, codexQualitySettings{}, err
+		return nil, err
 	}
-	return s.routesFromConfig(c), c.quality, nil
+	return s.routesFromConfig(c), nil
 }
+
 func (s *store) routesFromConfig(c *nodeConfig) []responsesRoute {
 	items := make([]responsesRoute, 0)
 	exits := make(map[int64]relayExit)
@@ -57,8 +51,8 @@ func (s *store) routesFromConfig(c *nodeConfig) []responsesRoute {
 			continue
 		}
 		candidates := s.relayCandidates(c, model, list, exits)
-		choice, status := chooseCodexRoute(candidates, c.quality)
-		items = append(items, responsesRoute{Model: model, GroupID: list[0], Channels: candidates, QualityStatus: status, SelectedGroupID: choice.GroupID, StrictPaused: status == "paused"})
+		choice, status := chooseCodexRoute(candidates)
+		items = append(items, responsesRoute{Model: model, GroupID: list[0], Channels: candidates, QualityStatus: status, SelectedGroupID: choice.GroupID})
 	}
 	return items
 }
@@ -96,8 +90,11 @@ func (s *store) previewRouteAvoidance(model string, groups []int64) ([]int64, er
 	avoiding := []int64{}
 	for _, id := range groups {
 		g := c.groups[id]
-		if _, ok := c.closures[g.qualityKey(detectionTarget{g.stationID, id, model}, "fingerprint")]; ok {
-			avoiding = append(avoiding, id)
+		for _, reason := range []string{"manual", "fingerprint"} {
+			if _, ok := c.closures[g.qualityKey(detectionTarget{g.stationID, id, model}, reason)]; ok {
+				avoiding = append(avoiding, id)
+				break
+			}
 		}
 	}
 	return avoiding, nil

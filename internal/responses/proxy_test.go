@@ -427,12 +427,13 @@ func TestResponsesUsesStationTransportSnapshot(t *testing.T) {
 
 func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
 	var records []responses.RequestRecord
-	var lookups, checks int
+	var lookups, checks, alerts int
 	upstream := responses.Upstream{
 		GroupID: 7, RoutePosition: 2, RouteSwitched: true, EgressMode: "direct",
-		RouteReason:      `{"version":1,"status":"fallback_single","selected_group_id":7,"fingerprint_basis_group_id":7}`,
-		BaseURL:          "https://alternate.example/v1",
-		EndpointSnapshot: responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
+		RouteReason:       `{"version":1,"status":"unreviewed","selected_group_id":7}`,
+		NotifyUnavailable: func() error { alerts++; return nil },
+		BaseURL:           "https://alternate.example/v1",
+		EndpointSnapshot:  responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
 		BeforeSend: func(context.Context) error {
 			checks++
 			if len(records) != 2 || records[1].WriteStep() != responses.RouteAfterAcceptance {
@@ -454,7 +455,7 @@ func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
 	})
 	w := httptest.NewRecorder()
 	proxy.ServeHTTP(w, responsesRequest(t.Context(), `{"model":"gpt-5"}`))
-	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || len(records) != 3 {
+	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || alerts != 1 || len(records) != 3 {
 		t.Fatalf("HTTP %d, lookups=%d checks=%d records=%d", w.Code, lookups, checks, len(records))
 	}
 	for _, r := range records[1:] {

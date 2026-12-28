@@ -2811,7 +2811,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const channelName = c => `${c.station_name || "未知站点"} / ${c.group_name || `分组 #${c.group_id}`}`;
     const selected = snapshot.channels.find(c => c.group_id === snapshot.selected_group_id);
     const fields = [
-      ["全局质量策略", policies[snapshot.policy] || "未知"], ["指纹避让", snapshot.fingerprint_enabled ? "开启" : "关闭"],
+      ...(snapshot.policy ? [["全局质量策略", policies[snapshot.policy] || "未知"]] : []),
+      [snapshot.policy ? "指纹避让" : "自动指纹检测", snapshot.fingerprint_enabled ? "开启" : "关闭"],
       ["原首选", channelName(snapshot.channels[0])], ["实际渠道", selected ? channelName(selected) : "未选中"],
       ["选路依据", snapshot.reason, true],
     ];
@@ -2820,6 +2821,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       const fingerprint = c.fingerprint_status || (c.fingerprint_avoiding ? "避让中" : "无避让记录");
       const technical = { frozen: "临时冻结", unavailable: "技术不可用", egress_unavailable: "出口不可用" }[c.status];
       const summary = [channelName(c), technical || c.impact, `人工：${review}`, `指纹：${fingerprint}`];
+      for (const v of c.closures || []) {
+        summary.push(`${v.reason === "manual" ? "人工评审" : "指纹异常"}关闭 · 证据 #${v.run_id} · 修订 ${v.revision}`);
+      }
       if (c.override_until) summary.push(`人工放行至 ${requestTime(c.override_until).textContent}`);
       if (c.fingerprint_override_until) summary.push(`指纹放行至 ${requestTime(c.fingerprint_override_until).textContent}`);
       const detail = element("div");

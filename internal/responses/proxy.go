@@ -50,28 +50,28 @@ type Upstream struct {
 	EndpointSnapshot
 	// Prepare can wait for target validation. Only a rejected, unsent
 	// candidate may be replaced. BeforeSend is the final local veto.
-	Prepare         func(context.Context) error `json:"-"`
-	Backup          func() (Upstream, error)    `json:"-"`
-	BeforeSend      func(context.Context) error `json:"-"`
-	Observe         func(RequestRecord, bool)   `json:"-"`
-	Health          func(HealthResult)          `json:"-"`
-	BaseURL         string
-	APIKey          string
-	Models          []string
-	StationID       int64
-	StationName     string
-	GroupID         int64
-	GroupName       string
-	RoutePosition   int
-	RouteSwitched   bool
-	RouteReason     string
-	EgressMode      string
-	ProxyNodeID     string
-	ProxyName       string
-	RequestIDHeader string
-	CostSnapshot    CostSnapshot
-	Transport       http.RoundTripper `json:"-"`
-	NotificationErr error             `json:"-"`
+	Prepare           func(context.Context) error `json:"-"`
+	Backup            func() (Upstream, error)    `json:"-"`
+	BeforeSend        func(context.Context) error `json:"-"`
+	Observe           func(RequestRecord, bool)   `json:"-"`
+	Health            func(HealthResult)          `json:"-"`
+	BaseURL           string
+	APIKey            string
+	Models            []string
+	StationID         int64
+	StationName       string
+	GroupID           int64
+	GroupName         string
+	RoutePosition     int
+	RouteSwitched     bool
+	RouteReason       string
+	EgressMode        string
+	ProxyNodeID       string
+	ProxyName         string
+	RequestIDHeader   string
+	CostSnapshot      CostSnapshot
+	Transport         http.RoundTripper `json:"-"`
+	NotifyUnavailable func() error      `json:"-"`
 }
 
 // HealthResult is emitted after a request has finished using one selected
@@ -411,13 +411,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if upstream.NotificationErr != nil {
-		phase := "notify_quality_fallback"
-		if errors.Is(err, ErrQualityUnavailable) {
-			phase = "notify_quality_paused"
+	// Selection and both send checks are read-only. Publish only after a
+	// terminal rejection, never for a primary replaced by a usable backup.
+	notifyUnavailable := func(err error) {
+		if upstream.NotifyUnavailable == nil || !(errors.Is(err, ErrUnavailable) || errors.Is(err, ErrQualityUnavailable)) {
+			return
 		}
-		entry.WarnStorageFailure("codex.quality_notification_failed", phase, upstream.NotificationErr)
+		if failure := upstream.NotifyUnavailable(); failure != nil {
+			phase := "notify_route_unavailable"
+			if errors.Is(err, ErrQualityUnavailable) {
+				phase = "notify_quality_paused"
+			}
+			entry.WarnStorageFailure("codex.quality_notification_failed", phase, failure)
+		}
 	}
+	notifyUnavailable(err)
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
 	entry.RoutePosition, entry.RouteSwitched, entry.RouteReason = upstream.RoutePosition, upstream.RouteSwitched, upstream.RouteReason
@@ -495,6 +503,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if upstream.BeforeSend != nil {
 		if err := upstream.BeforeSend(requestCtx); err != nil {
+			notifyUnavailable(err)
 			reason = relayFailureReason(err)
 			writeRelayLookupError(w, err, input.Model)
 			return
