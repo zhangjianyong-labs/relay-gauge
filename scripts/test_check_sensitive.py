@@ -24,7 +24,7 @@ class SensitiveTests(unittest.TestCase):
                         GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                         PATH=os.environ['PATH'] + ':' + str(Path.home() / '.local/bin'))
         for name in ('.gitleaks.toml', '.gitignore', SCAN, INSTALL, 'scripts/check_sensitive.py',
-                     'scripts/reviewed-lines.json', '.githooks/pre-commit', '.githooks/commit-msg'):
+                     'scripts/reviewed-lines.json', '.githooks/pre-commit', '.githooks/commit-msg', '.githooks/pre-push'):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.cmd('git', 'init', '-q', '-b', 'main')

@@ -21,7 +21,7 @@ class HookFixture(unittest.TestCase):
         self.repo.mkdir()
         self.env = dict(HOME=str(self.home), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                         PATH=os.environ['PATH'] + os.pathsep + str(Path.home() / '.local/bin'))
-        for name in ('.gitleaks.toml', '.githooks/pre-commit', '.githooks/commit-msg',
+        for name in ('.gitleaks.toml', '.githooks/pre-commit', '.githooks/commit-msg', '.githooks/pre-push',
                      'scripts/install-security-hooks.sh', 'scripts/check-sensitive.sh',
                      'scripts/check_sensitive.py', 'scripts/reviewed-lines.json', DOCTOR, PREFLIGHT):
             (self.repo / name).parent.mkdir(exist_ok=True)
@@ -75,19 +75,26 @@ class HookTests(HookFixture):
             (tools / name).symlink_to(shutil.which(name, path=self.env['PATH']))
         (local / 'bash').symlink_to(shutil.which('bash'))
         self.env['PATH'] = str(tools)
-        for missing in ('bash', 'HOME'):
+        for missing in ('bash', 'python3', 'HOME'):
             with self.subTest(missing=missing):
-                if missing == 'HOME':
+                if missing == 'python3':
                     (tools / 'bash').symlink_to(shutil.which('bash'))
+                    (tools / 'python3').rename(local / 'python3')
+                    self.preflight('runtime=missing')
+                    (local / 'python3').rename(tools / 'python3')
+                    continue
+                if missing == 'HOME':
                     del self.env['HOME']
                 hook = subprocess.run(['.githooks/pre-commit'], cwd=self.repo, env=self.env,
                                       capture_output=True, timeout=30)
                 self.assertNotEqual(hook.returncode, 0)
                 self.preflight('runtime=missing')
 
-    def test_preflight_rechecks_both_hooks_without_running_them(self):
+    def test_preflight_rechecks_hooks_without_running_them(self):
         self.install()
-        self.preflight('pre-commit=ok', 'commit-msg=ok', status=0)
+        self.preflight('pre-commit=ok', 'commit-msg=ok', 'pre-push=ok', status=0)
+        (self.repo / '.githooks/pre-push').chmod(0o644)
+        self.preflight('pre-push=not-executable')
         (self.repo / '.githooks/pre-commit').chmod(0o644)
         message = self.repo / '.githooks/commit-msg'
         message.write_text('#!/bin/sh\ntouch ran\n')

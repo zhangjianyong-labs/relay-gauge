@@ -16,7 +16,7 @@
 python3 -I scripts/commit_preflight.py
 ```
 
-预检核对当前目录、项目入口和 Git 工作树归属（含关联工作树的反向引用），再复用[只读诊断](#只读诊断当前工作树)检查实际生效的两个钩子、工具和规则。它不依赖钩子触发，不安装、修复或改写配置。开发初期可以主动运行；阅读和日常测试不要求当前工作树已安装钩子。
+预检核对当前目录、项目入口和 Git 工作树归属（含关联工作树的反向引用），再复用[只读诊断](#只读诊断当前工作树)检查实际生效的钩子、工具和规则。它不依赖钩子触发，不安装、修复或改写配置。开发初期可以主动运行；阅读和日常测试不要求当前工作树已安装钩子。
 
 - **退出 0**：只证明当前工作树此刻的检查通过。不保存结果，不跨提交或工作树复用。继续核对文件、暂存差异和提交说明，运行 `./scripts/check-sensitive.sh staged`。提交时仍由 `pre-commit` 扫描暂存内容、`commit-msg` 扫描说明；推送前仍须检查[提交范围](#扫描范围)。预检不拦截任意直接执行的 `git commit`。
 - **非零或未完成**：暂停提交。退出 1 按下方诊断状态核对配置、组件和规则；退出 2 先核对工作树根目录、Git 登记、配置和诊断入口，排除 `GIT_DIR`、`GIT_COMMON_DIR`、`GIT_WORK_TREE`、`GIT_CONFIG` 临时覆盖。不要自动安装、修复或降级。核实原模式并经授权处理后，重新运行预检；不要公开私有配置、路径或原始日志。
@@ -27,7 +27,7 @@ python3 -I scripts/commit_preflight.py
 
 ```bash
 # 在项目根目录选择一种安装方式
-./scripts/install-security-hooks.sh             # 公共规则，启用 pre-commit 和 commit-msg
+./scripts/install-security-hooks.sh             # 公共规则，启用 pre-commit、commit-msg 和 pre-push
 # ./scripts/install-security-hooks.sh --private  # 公共规则 + 必需的本机私有规则
 # ./scripts/install-security-hooks.sh --tool-only  # 仅安装扫描工具（不修改 Git）
 ```
@@ -36,7 +36,7 @@ python3 -I scripts/commit_preflight.py
 
 ### 只读诊断当前工作树
 
-在**每个工作树根目录**、与提交相同的环境中运行 `python3 -I scripts/security_hooks.py`。它核对 Git 实际解析的钩子位置、配置来源与安装脚本格式，逐一检查 `pre-commit`（暂存内容）、`commit-msg`（提交说明）、执行权限和扫描入口。启动钩子需要原始 `PATH` 能找到 Bash，且 `HOME` 非空；仅扫描入口启动后才追加 `$HOME/.local/bin` 查找工具。不执行钩子、不改配置、不安装工具、不扫描工作区内容；仅在临时目录用合成样本验证公共规则，按扫描器原有要求校验已启用的私有规则。输出不含路径和规则原文。
+在**每个工作树根目录**、与提交相同的环境中运行 `python3 -I scripts/security_hooks.py`。它核对 Git 实际解析的钩子位置、配置来源与安装脚本格式，逐一检查 `pre-commit`（暂存内容）、`commit-msg`（提交说明）、`pre-push`（[直接推送 reg](issue-check.md#直接推送-reg)）、执行权限和扫描入口。启动钩子需要原始 `PATH` 能找到 Bash 和 Python 3，且 `HOME` 非空；仅扫描入口启动后才追加 `$HOME/.local/bin` 查找工具。不执行钩子、不改配置、不安装工具、不扫描工作区内容；仅在临时目录用合成样本验证公共规则，按扫描器原有要求校验已启用的私有规则。输出不含路径和规则原文。
 
 - 退出 **0**：`owner=managed config=active` 且各项检查通过。`mode=public` 对应 `private=disabled`；需要私有检查时必须看到 `mode=private` 和 `private=ok`。
 - 退出 **1**：未安装、异常或无法确认。`not-installed` 表示未发现安装记录，确认无既有配置后按需安装。`missing-reference`、`missing-file`、`missing-hookspath` 分别表示缺少登记、目标文件或生效路径；`broken-reference` 表示引用不匹配。`legacy` 或 `legacy-*` 提示改名前的引用或键。先核对原设置和备份，模式不明时不要按公共模式重装。
@@ -58,7 +58,7 @@ python3 -I scripts/commit_preflight.py
 
 持锁复诊通过是迁移提交点。在此之前失败会尝试仅撤销本次写入；锁丢失、配置被并发修改或新文件已被其他工作树引用时，不强行覆盖或删除。提交点之后才释放各锁，全部释放后才报告成功。解锁异常返回 **2**，列出异常锁及恢复状态；已提交的迁移保留，不在失锁后回滚。若提示未恢复、残留锁、临时文件残留或进程意外中断，停止提交，核对锁归属、最近备份和现场。先确认旧文件及其原权限，再逐项核对当前工作树的条件引用和新文件，**不要用整份旧 `config` 覆盖并发改动**。确认无冲突后人工恢复并重新诊断。
 
-验证实际提交拦截用 `python3 -I -B scripts/test_security_hooks_repair.py`，仅在临时仓库用合成数据测试双钩子、正常提交、并发冲突与失败回滚；不要在日常仓库试提交违规样本。
+验证实际提交拦截用 `python3 -I -B scripts/test_security_hooks_repair.py`，仅在临时仓库用合成数据测试两项提交钩子、正常提交、并发冲突与失败回滚；不要在日常仓库试提交违规样本。
 
 ### 扫描范围
 

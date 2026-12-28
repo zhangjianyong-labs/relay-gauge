@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Optional
@@ -186,13 +187,17 @@ def pages(endpoint, key, api=read_api):
     return rows
 
 
+def attempt_path(run_id, attempt):
+    return f"actions/runs/{run_id}/attempts/{attempt}"
+
+
 def run_path(run, repository, branch, commit):
     if (not positive(run.get("id")) or not positive(run.get("run_attempt"))
             or not isinstance(run.get("repository"), dict) or run["repository"].get("full_name") != repository
             or run.get("path") != ".github/workflows/ci.yml" or run.get("event") != "push"
             or run.get("head_branch") != branch or run.get("head_sha") != commit):
         raise VerificationError("CI 运行来源、提交或轮次不符")
-    return f"actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+    return attempt_path(run['id'], run['run_attempt'])
 
 
 OUTCOMES = {"missing": "未运行", "in_progress": "运行中", "waiting": "等待", "unknown": "未知",
@@ -403,7 +408,10 @@ class CIReport:
             print(json.dumps(fields, ensure_ascii=False))
         else:
             if self.base_sha:
-                candidate = f"PR #{self.pr} 预期 head：{self.head_sha}" if self.pr else "仅预查，未核对 PR"
+                candidate = "仅预查，未核对 PR"
+                if self.head_sha:
+                    source = f"PR #{self.pr}" if self.pr else "直接推送"
+                    candidate = f"{source} 预期 head：{self.head_sha}"
                 print(f"{self.branch} 预期基线：{self.base_sha}，{candidate}；CI 仅对应基线")
             else:
                 relation = {None: "未知", True: "是", False: "否"}[self.contains_merge]
@@ -452,6 +460,30 @@ class CIQuery:
             self.retries += 1
 
 
+def check_push_candidate(report, api):
+    def git(*args):
+        try:
+            return subprocess.run(["git", "--no-replace-objects", *args], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=min(10, api.remaining()))
+        finally:
+            api.remaining()
+
+    try:
+        head = git("cat-file", "-t", report.head_sha)
+        head.check_returncode()
+        if head.stdout.strip() != b"commit":
+            raise VerificationError("冻结候选不是提交")
+        ancestor = git("merge-base", "--is-ancestor", report.base_sha, report.head_sha)
+        if ancestor.returncode == 1:
+            report.reasons.append("候选提交不包含冻结基线，请先同步并重评验收范围")
+        else:
+            ancestor.check_returncode()
+    except TimeoutError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        raise VerificationError("无法核实本地候选或提交包含关系，请检查本地历史") from None
+
+
 def check_baseline(args, repository, report, api):
     if args.pre_merge:
         pr = api(f"{ROOT}/pulls/{args.pr}")
@@ -467,6 +499,8 @@ def check_baseline(args, repository, report, api):
             report.reasons.append("PR base 或 head 与冻结版本不符，请重新评估验收范围")
     if branch_tip(args.branch, api) != args.base_sha:
         report.reasons.append("目标分支顶端与冻结基线不符，请重新核对远端")
+    if args.pre_push and not report.reasons:
+        check_push_candidate(report, api)
 
 
 def inspect_ci(args, report, api):
@@ -474,6 +508,11 @@ def inspect_ci(args, report, api):
     repository = repo.get("full_name") if isinstance(repo, dict) else None
     if not isinstance(repository, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
         raise VerificationError("目标仓库信息异常")
+    if args.pre_push and repo.get("html_url") != f"https://github.com/{repository}":
+        raise VerificationError("无法确认查询仓库位于 github.com")
+    if args.push_repository and repository.lower() != args.push_repository.lower():
+        report.reasons.append("推送目标与 GitHub 查询仓库不符")
+        return
     if args.ci_only:
         result = AuditResult()
         report.merge_sha = check_pr(api(f"{ROOT}/pulls/{args.pr}"), args, repository, result)
@@ -750,7 +789,7 @@ class DeliveryParser(argparse.ArgumentParser):
         super().error(message)
 
 
-if __name__ == "__main__":
+def main(argv=None, *, push_repository=None):
     parser = DeliveryParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("parent", type=int, nargs="?", help="父工单编号")
     parser.add_argument("pr", type=int, nargs="?", help="PR 编号")
@@ -759,27 +798,31 @@ if __name__ == "__main__":
     modes.add_argument("--ci-only", action="store_true", help="仅核实合并提交 CI")
     modes.add_argument("--base-ci", action="store_true", help="正式验收前仅预查 reg 基线 CI")
     modes.add_argument("--pre-merge", action="store_true", help="合并前核对开放 PR、冻结版本与 reg 基线 CI")
+    modes.add_argument("--pre-push", action="store_true", help="直接推送前核对本地候选提交与 reg 基线 CI")
     parser.add_argument("--base-sha", help="预期 reg 基线完整 SHA")
-    parser.add_argument("--head-sha", help="预期 PR 源提交完整 SHA")
+    parser.add_argument("--head-sha", help="预期候选提交完整 SHA")
     parser.add_argument("--wait", action="store_true", help="等待对应 CI 完成")
     parser.add_argument("--timeout-minutes", type=int, help="等待总时限（默认 60 分钟）")
     parser.add_argument("--pr", type=int, dest="ci_pr", help="独立验收的 PR 编号")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出独立验收结果")
     parser.add_argument("--branch", default="reg", help="预期目标分支（默认 reg）")
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    args.push_repository = push_repository
     if args.timeout_minutes is not None and (not args.wait or not 1 <= args.timeout_minutes <= sys.maxsize):
         parser.invalid("--timeout-minutes 仅限 --wait，须为正整数")
-    if args.base_ci or args.pre_merge:
+    if args.base_ci or args.pre_merge or args.pre_push:
         if args.branch != "reg" or not sha(args.base_sha):
             parser.invalid("基线检查需要 reg 和完整 --base-sha")
-        if args.pre_merge and (not sha(args.head_sha) or args.head_sha == args.base_sha):
-            parser.invalid("--pre-merge 需要与基线不同的完整 --head-sha")
+        if (args.pre_merge or args.pre_push) and (not sha(args.head_sha) or args.head_sha == args.base_sha):
+            parser.invalid("候选检查需要与基线不同的完整 --head-sha")
+        if args.pre_push and args.ci_pr is not None:
+            parser.invalid("--pre-push 不接受 PR 编号")
         if args.base_ci and (args.ci_pr is not None or args.head_sha is not None):
             parser.invalid("--base-ci 不核对 PR，合并前请用 --pre-merge")
     elif args.base_sha is not None or args.head_sha is not None:
         parser.invalid("冻结版本参数仅用于基线检查")
-    independent = args.ci_only or args.base_ci or args.pre_merge
+    independent = args.ci_only or args.base_ci or args.pre_merge or args.pre_push
     if independent:
         if any(value is not None for value in (args.parent, args.phase, args.closing)):
             parser.invalid("独立检查不接受工单和阶段参数")
@@ -788,10 +831,14 @@ if __name__ == "__main__":
         parser.invalid("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
     if args.closing is not None and (args.phase != "before" or args.closing < 1):
         parser.invalid("--closing 仅限关单前的正整数编号")
-    if (not args.base_ci and not positive(args.pr)) or not re.fullmatch(r"[\w./-]+", args.branch):
+    if (not (args.base_ci or args.pre_push) and not positive(args.pr)) or not re.fullmatch(r"[\w./-]+", args.branch):
         parser.invalid("PR 编号或分支名无效")
     try:
-        raise SystemExit(ci_only(args) if independent else audit(args))
+        return ci_only(args) if independent else audit(args)
     except VerificationError as error:
         print(f"无法核实：{error}", file=sys.stderr)
-        raise SystemExit(2)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -20,6 +20,7 @@ SCANNER_SHA256 = '4f5d5972e9fe10d58134570eebd54106509102ceb3f695e667af87c82fbaff
 HOOKS = {
     'pre-commit': HEADER + 'exec ./scripts/check-sensitive.sh staged\n',
     'commit-msg': HEADER + 'exec ./scripts/check-sensitive.sh message "$1"\n',
+    'pre-push': HEADER + 'exec python3 -I -B scripts/reg_push.py "$2" >&2\n',
 }
 ADVICE = {
     'not-installed': '核对现有配置后按需安装。',
@@ -216,7 +217,7 @@ def load_scanner():
 
 
 def check_components(hook_startup):
-    runtime = hook_startup and all(shutil.which(name) for name in ('dirname', 'python3'))
+    runtime = hook_startup and shutil.which('dirname')
     yield 'runtime', 'ok' if runtime else 'missing'
     for hook, expected in HOOKS.items():
         path = Path(git('rev-parse', '--git-path', f'hooks/{hook}'))
@@ -238,7 +239,7 @@ def diagnose():
     config = inspect_config()
     path = os.environ['PATH']
     home = os.environ.get('HOME')
-    hook_startup = bool(home and path and shutil.which('/usr/bin/env') and shutil.which('bash'))
+    hook_startup = bool(home and path and all(shutil.which(name) for name in ('/usr/bin/env', 'bash', 'python3')))
     try:
         if home:
             os.environ['PATH'] = path + os.pathsep + home + '/.local/bin'

@@ -141,6 +141,7 @@ NON_DELIVERY_SCRIPTS = {
 SCANNER_INPUTS = {
     "scripts/check_sensitive.py", "scripts/check-sensitive.sh", "scripts/install-security-hooks.sh",
     "scripts/reviewed-lines.json", ".gitleaks.toml", ".githooks/pre-commit", ".githooks/commit-msg",
+    ".githooks/pre-push",
 }
 HOOK_INPUTS = SCANNER_INPUTS | {"scripts/security_hooks.py", "scripts/commit_preflight.py"}
 GITLEAKS_SUITES = {
@@ -153,7 +154,8 @@ GITLEAKS_SUITES = {
 }
 PYTHON_SUITES = {
     "scripts/test_issue_check.py": GITHUB_INPUTS,
-    "scripts/test_delivery_check.py": GITHUB_INPUTS | {"scripts/delivery_check.py", "scripts/delivery_batch.py"},
+    "scripts/test_delivery_check.py": GITHUB_INPUTS | {
+        "scripts/delivery_check.py", "scripts/delivery_batch.py", "scripts/reg_push.py", ".githooks/pre-push"},
     **GITLEAKS_SUITES,
 }
 
