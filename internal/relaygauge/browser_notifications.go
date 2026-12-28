@@ -16,9 +16,10 @@ type desktopEvent struct {
 }
 
 type desktopPage struct {
-	Cursor int64          `json:"cursor"`
-	Items  []desktopEvent `json:"items"`
-	More   bool           `json:"more"`
+	Cursor      int64          `json:"cursor"`
+	Items       []desktopEvent `json:"items"`
+	More        bool           `json:"more"`
+	Independent bool           `json:"independent,omitempty"`
 }
 
 // New extensions send their existing random workspace binding. It separates
@@ -45,15 +46,25 @@ func (h *benchmarkHandler) browserNotifications(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "通知订阅编号无效。")
 		return
 	}
-	page, err := h.workspace.desktopDelivery(after, subscriber)
+	var legacyThrough int64
+	if query.Has("legacy_through") {
+		var err error
+		legacyThrough, err = strconv.ParseInt(query.Get("legacy_through"), 10, 64)
+		if err != nil || subscriber == "" || after < 0 || legacyThrough <= after {
+			writeError(w, http.StatusBadRequest, "通知升级游标无效。")
+			return
+		}
+	}
+	page, err := h.workspace.desktopDelivery(after, subscriber, legacyThrough)
+	page.Independent = after < 0
 	writeStoreResult(w, http.StatusOK, page, err)
 }
 
 func (s *store) desktopNotifications(after int64) (desktopPage, error) {
-	return s.desktopDelivery(after, "")
+	return s.desktopDelivery(after, "", 0)
 }
 
-func (s *store) desktopDelivery(after int64, subscriber string) (desktopPage, error) {
+func (s *store) desktopDelivery(after int64, subscriber string, legacyThrough int64) (desktopPage, error) {
 	m := &s.workbench
 	m.mu.Lock()
 	summary := m.bell
@@ -102,8 +113,9 @@ func (s *store) desktopDelivery(after int64, subscriber string) (desktopPage, er
 			if event == "" {
 				continue
 			}
-			if subscriber == "" {
-				// Compatibility for pre-binding extensions.
+			// Old claims carry no binding. Keep shared ownership only through
+			// the upgrade boundary, in the same transaction as the new cursor.
+			if subscriber == "" || item.ID <= legacyThrough {
 				result, err := tx.ExecContext(ctx, `INSERT IGNORE INTO desktop_notification_claims(notification_id) VALUES (?)`, item.ID)
 				if err != nil {
 					return err
