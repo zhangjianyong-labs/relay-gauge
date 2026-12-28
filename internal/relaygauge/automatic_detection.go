@@ -79,6 +79,8 @@ type detectionActivity struct {
 }
 
 type detectionDemand struct {
+	requestID  string
+	selected   bool
 	reasons    []string
 	at         time.Time
 	generation uint64
@@ -136,7 +138,7 @@ func (s *store) observeAutomaticDetection(record responses.RequestRecord, select
 		u := s.detections.progress(key)
 		latest := c.judgments[c.groups[t.GroupID].qualityKey(t, "manual")]
 		pending := p.PendingLimit && (latest.Pending || u.lastWork > latest.LatestWorkID)
-		s.observeUsage(c, key, detectionRules{p.ValidityMinutes, p.CooldownMinutes, int64(p.RequestThreshold)}, selected, pending, p.Generation)
+		s.observeUsage(c, key, detectionRules{p.ValidityMinutes, p.CooldownMinutes, int64(p.RequestThreshold)}, record.ID, selected, pending, p.Generation)
 	}
 	f := c.fingerprint
 	pkg := s.fingerprintPackage
@@ -148,11 +150,11 @@ func (s *store) observeAutomaticDetection(record responses.RequestRecord, select
 			*u = detectionUsage{identity: identity}
 			delete(s.detections.waiting, key)
 		}
-		s.observeUsage(c, key, detectionRules{f.ValidityMinutes, f.CooldownMinutes, int64(f.SuccessThreshold)}, selected, false, uint64(c.fingerprintCycle))
+		s.observeUsage(c, key, detectionRules{f.ValidityMinutes, f.CooldownMinutes, int64(f.SuccessThreshold)}, record.ID, selected, false, uint64(c.fingerprintCycle))
 	}
 }
 
-func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules, selected, pending bool, generation uint64) {
+func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules, requestID string, selected, pending bool, generation uint64) {
 	now := s.detections.now()
 	u := s.detections.progress(k)
 	reasons := u.observe(rules, now, selected)
@@ -186,7 +188,7 @@ func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules
 			}
 		}
 	}
-	s.detections.waiting[k] = detectionDemand{reasons: reasons, at: now, generation: generation}
+	s.detections.waiting[k] = detectionDemand{reasons: reasons, at: now, generation: generation, requestID: requestID, selected: selected}
 	s.wakeScheduler()
 }
 
@@ -214,23 +216,41 @@ func (s *store) submitDetections() time.Time {
 	slices.SortFunc(keys, func(a, b detectionKey) int { return s.detections.waiting[a].at.Compare(s.detections.waiting[b].at) })
 	s.queueMu.Unlock()
 	for _, k := range keys {
-		var err error
 		if k.fingerprint {
-			err = s.submitFingerprintDemand(k)
+			s.submitFingerprintDemand(k)
 		} else {
-			_, err = s.enqueueGenerationRuns([]RunTarget{{StationID: k.StationID, GroupID: k.GroupID}}, k.Model, localPelicanDemand)
-		}
-		if err != nil && !errors.Is(err, errGroupRunActive) {
-			slog.Warn("自动检测未能入队", "group_id", k.GroupID, "fingerprint", k.fingerprint, "error_type", fmt.Sprintf("%T", err))
+			s.enqueueGenerationRuns([]RunTarget{{StationID: k.StationID, GroupID: k.GroupID}}, k.Model, localPelicanDemand)
 		}
 	}
 	return next
 }
 
-func (s *store) submitFingerprintDemand(k detectionKey) error {
+// Attribute coalesced work to the request that created the demand. A scheduled
+// review has no originating business request.
+func (d detectionDemand) warnSubmission(k detectionKey, err error) {
+	if err == nil || errors.Is(err, errGroupRunActive) {
+		return
+	}
+	if d.requestID == "" {
+		slog.Warn("自动检测未能入队", "group_id", k.GroupID, "fingerprint", k.fingerprint, "error_type", fmt.Sprintf("%T", err))
+		return
+	}
+	kind, phase := "pelican", "_request_succeeded"
+	if k.fingerprint {
+		kind = "fingerprint"
+	}
+	if d.selected {
+		phase = "_channel_selected"
+	}
+	record := responses.RequestRecord{ID: d.requestID}
+	record.WarnStorageFailure("codex."+kind+"_submit_failed", kind+phase, err)
+}
+
+func (s *store) submitFingerprintDemand(k detectionKey) (err error) {
 	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
 	d, ok := s.detections.waiting[k]
+	defer func() { d.warnSubmission(k, err) }()
+	defer s.queueMu.Unlock()
 	if !ok || s.closed || s.ctx.Err() != nil || s.detections.now().Before(d.at) {
 		return nil
 	}
