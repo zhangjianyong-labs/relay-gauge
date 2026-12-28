@@ -87,13 +87,19 @@ func (s *store) notifications(before, after int64) (notificationPage, error) {
 	return s.notificationFeed(before, after, "")
 }
 
+const workOrder = `CONVERT_TZ(LEFT(work.created,19),RIGHT(work.created,6),'+00:00') DESC,
+        RPAD(SUBSTRING(work.created,21,CHAR_LENGTH(work.created)-26),9,'0') DESC,work.id DESC`
+const successfulWorks = `(SELECT id,station_id,model,REPLACE(created_at,'Z','+00:00') AS created FROM runs WHERE status='success'
+    ) work JOIN run_groups grp ON grp.run_id=work.id`
+
 const latestWorks = `SELECT work.id,ROW_NUMBER() OVER (
-	PARTITION BY work.station_id,grp.group_id,BINARY work.model
-	ORDER BY CONVERT_TZ(LEFT(work.created,19),RIGHT(work.created,6),'+00:00') DESC,
-		RPAD(SUBSTRING(work.created,21,CHAR_LENGTH(work.created)-26),9,'0') DESC,work.id DESC
-	) AS position_in_group FROM (
-		SELECT id,station_id,model,REPLACE(created_at,'Z','+00:00') AS created FROM runs WHERE status='success'
-	) work JOIN run_groups grp ON grp.run_id=work.id`
+    PARTITION BY work.station_id,grp.group_id,BINARY work.model ORDER BY ` + workOrder + `
+    ) AS position_in_group FROM ` + successfulWorks
+
+// Single-work rechecks use the same total order without ranking every group.
+const latestPendingRun = `d.judgment IS NULL AND r.id=(SELECT work.id FROM ` + successfulWorks + `
+    WHERE work.station_id=r.station_id AND grp.group_id=g.group_id AND BINARY work.model=BINARY r.model
+    ORDER BY ` + workOrder + ` LIMIT 1)`
 
 const pendingWork = `n.outcome='success' AND latest.position_in_group=1 AND d.judgment IS NULL`
 

@@ -42,18 +42,9 @@ func (h *benchmarkHandler) reviewReminderSettings(w http.ResponseWriter, data ma
 		return
 	}
 	err := h.workspace.configTransaction(context.Background(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
 		_, err := tx.ExecContext(ctx, `UPDATE review_reminder_settings SET enabled=?,interval_minutes=? WHERE id=1`,
 			settings.Enabled, settings.IntervalMinutes)
-		if err == nil && !settings.Enabled {
-			_, err = tx.ExecContext(ctx, `DELETE FROM review_reminders`)
-		}
 		return err
 	})
-	if data != nil && err == nil {
-		signalBackground(h.workspace.reminderWake)
-	}
 	writeStoreResult(w, http.StatusOK, settings, err)
 }

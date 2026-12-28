@@ -207,8 +207,6 @@ func (s *store) syncConfig(parent context.Context) error {
 		s.retireEndpoints(previous, next)
 		signalBackground(s.proxyWake)
 		signalBackground(s.autoWake)
-		signalBackground(s.feishuWake)
-		signalBackground(s.reminderWake)
 		s.probes.invalidate(true)
 		s.wakeScheduler()
 		s.signalWorkbench()
@@ -220,6 +218,12 @@ func (s *store) syncConfig(parent context.Context) error {
 // admission and terminal decisions. Even a subsequent resume must not restart
 // a frozen round. Never wait for the queue while holding a database connection.
 func (s *store) publishConfigWithFingerprintControl(previous, next *nodeConfig) {
+	if previous != nil && previous.notifications["feishu"].Enabled && !next.notifications["feishu"].Enabled {
+		s.feishu.disabledAt.Store(next.revision)
+	}
+	if previous != nil && (previous.reminders != next.reminders || previous.status.Pending) {
+		defer s.reviews.reschedule(next.reminders.Enabled)
+	}
 	if previous == nil || previous.release.enabled == next.release.enabled && maps.Equal(previous.release.revoked, next.release.revoked) {
 		s.publishConfig(next)
 		return

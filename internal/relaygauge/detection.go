@@ -92,7 +92,6 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 	})
 	if err == nil {
 		signalBackground(s.autoWake)
-		signalBackground(s.feishuWake)
 	}
 	return err
 }

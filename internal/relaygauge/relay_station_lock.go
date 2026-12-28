@@ -74,7 +74,7 @@ func (s *store) relayStationTransaction(ctx context.Context, action func(context
 		return err
 	}
 	// MySQL rolls this transaction back if the session holding the station lock dies.
-	return inTransaction(ctx, lock.conn, action)
+	return s.notifyingTransaction(ctx, lock.conn, action)
 }
 
 type browserStationKey struct {

@@ -78,21 +78,21 @@ func notifyRecoveryExhausted(ctx context.Context, tx *sql.Tx, runID int64) error
 }
 
 func notifyReviewException(ctx context.Context, tx *sql.Tx, kind string, runID int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
 		SELECT ?,r.id,CASE WHEN d.judgment='fail' THEN 'fail' WHEN d.timed_out THEN 'timeout' ELSE 'error' END
 		FROM runs r LEFT JOIN run_detection d ON d.run_id=r.id
 		WHERE r.id=? AND (d.judgment='fail' OR r.status='error')
 		ON DUPLICATE KEY UPDATE source_id=source_id`, kind, runID)
-	return err
+	return recordNotification(ctx, result, err)
 }
 
 func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
-		SELECT 'review_reminder',latest.id,'success' FROM (`+latestWorks+`) latest
-		LEFT JOIN run_detection d ON d.run_id=latest.id
-		WHERE latest.id=? AND latest.position_in_group=1 AND d.judgment IS NULL
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+		SELECT 'review_reminder',r.id,'success' FROM runs r JOIN run_groups g ON g.run_id=r.id
+		LEFT JOIN run_detection d ON d.run_id=r.id
+		WHERE r.id=? AND `+latestPendingRun+`
 		ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
-	return err
+	return recordNotification(ctx, result, err)
 }
 
 func (item *notification) classify(automatic bool, trigger string) {

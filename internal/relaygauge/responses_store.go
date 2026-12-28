@@ -710,16 +710,10 @@ func (s *store) notifyRelayQuality(model string, candidates []responsesRouteGrou
 			}
 			return notifyFingerprint(ctx, tx, detectionTarget{alert.StationID, alert.GroupID, model}, alertKind, source)
 		})
-		if err == nil {
-			signalBackground(s.feishuWake)
-		}
 	} else if pausedRunID != 0 {
 		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			return notifyQualityPaused(ctx, tx, pausedRunID)
 		})
-		if err == nil {
-			signalBackground(s.feishuWake)
-		}
 	}
 	return err
 }

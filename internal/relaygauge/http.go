@@ -112,8 +112,7 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		h.responses.SetRecorder(s.recordCodexRequest)
 		h.responses.SetLiveObserver(h.activeRequests.update)
 		if s.ctx != nil {
-			s.group.Add(1)
-			go h.dispatchFeishu()
+			s.feishu.once.Do(func() { s.group.Go(h.dispatchFeishu) })
 		}
 	}
 	return h

@@ -453,7 +453,6 @@ func (s *store) releaseFingerprints(ids []int64) {
 	s.queueMu.Unlock()
 	s.signalWorkbench()
 	s.wakeScheduler()
-	signalBackground(s.feishuWake)
 }
 
 func (s *store) archiveQueuedFingerprints(ids []int64, reason string) {

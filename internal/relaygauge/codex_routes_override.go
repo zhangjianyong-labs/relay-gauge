@@ -138,7 +138,6 @@ func (s *store) setScopedQualityOverride(target detectionTarget, minutes int, gr
 	})
 	if err == nil {
 		signalBackground(s.reminderWake)
-		signalBackground(s.feishuWake)
 	}
 	return err
 }
@@ -257,4 +256,31 @@ func (s *store) expireQualityOverrides() error {
 		}
 		return nil
 	})
+}
+
+func (s *store) reminderTick() (time.Time, error) {
+	start := time.Now()
+	var manual, fingerprint sql.NullInt64
+	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
+		return c.QueryRowContext(ctx, `SELECT
+            TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(expires_at) FROM codex_quality_overrides)),
+            TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(expires_at) FROM codex_quality_fingerprint_overrides))`).Scan(&manual, &fingerprint)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	var expires time.Time
+	for _, delay := range []sql.NullInt64{manual, fingerprint} {
+		if delay.Valid {
+			expires = earlier(expires, start.Add(time.Duration(delay.Int64)*time.Microsecond))
+		}
+	}
+	if !expires.IsZero() && !expires.After(start) {
+		if sweepErr := s.expireQualityOverrides(); sweepErr != nil {
+			return time.Time{}, sweepErr
+		}
+		// Check for another batch without spinning on rows locked by a peer.
+		expires = time.Now().Add(200 * time.Millisecond)
+	}
+	return expires, nil
 }

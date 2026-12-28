@@ -53,15 +53,6 @@ func notifyFingerprint(ctx context.Context, tx *sql.Tx, target detectionTarget, 
 			return err
 		}
 	}
-	var notices fingerprintNotices
-	return notices.publish(ctx, tx, target, kind, runID, nowMS)
-}
-
-// A scheduler pass can encounter many blocked combinations. Only wake the
-// subscriber after a committed insert, never on repeated deduplication hits.
-type fingerprintNotices struct{ created bool }
-
-func (n *fingerprintNotices) publish(ctx context.Context, tx *sql.Tx, target detectionTarget, kind string, runID, nowMS int64) error {
 	event, source, err := fingerprintNotificationKey(kind, runID, nowMS)
 	if err != nil {
 		return err
@@ -81,11 +72,11 @@ func (n *fingerprintNotices) publish(ctx context.Context, tx *sql.Tx, target det
 	if created, err := result.RowsAffected(); err != nil || created == 0 {
 		return err
 	}
-	n.created = true
 	id, err := result.LastInsertId()
 	if err != nil {
 		return err
 	}
+	rememberNotificationID(ctx, id)
 	if kind == "budget" {
 		_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_notifications
 			(notification_id,station_id,station_name,group_id,group_name,model) VALUES (?,0,'',0,'','')`, id)

@@ -191,7 +191,8 @@ type store struct {
 	schedulerWake            chan struct{}
 	autoWake                 chan struct{}
 	reminderWake             chan struct{}
-	feishuWake               chan struct{}
+	feishu                   feishuDispatch
+	reviews                  reviewSchedule
 	rankingWake              chan struct{}
 	daily                    dailyRuntime
 	proxyWake                chan struct{}
@@ -340,7 +341,9 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.schedulerWake = make(chan struct{}, 1)
 	s.autoWake = make(chan struct{}, 1)
 	s.reminderWake = make(chan struct{}, 1)
-	s.feishuWake = make(chan struct{}, 1)
+	s.reviews.wake = make(chan struct{}, 1)
+	s.reviews.now = time.Now
+	s.feishu.wake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
 	s.probes.init()
@@ -375,6 +378,7 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	go s.scheduleGenerations()
 
 	s.group.Go(func() { runBackground(s.ctx, s.reminderWake, s.reminderTick) })
+	s.group.Go(s.runReviewReminders)
 	go s.scheduleProxySubscriptions()
 	go s.watchLease()
 	return nil
@@ -884,7 +888,6 @@ func (s *store) initialize(ctx context.Context) error {
 			enabled BOOLEAN NOT NULL,
 			events_json TEXT NOT NULL
 		) ENGINE=InnoDB`,
-		reviewReminderQueueSchema,
 		reviewReminderSettingsSchema,
 		`INSERT IGNORE INTO review_reminder_settings (id) VALUES (1)`,
 		`CREATE TABLE IF NOT EXISTS desktop_notification_claims (
@@ -1421,6 +1424,7 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 	if timedOut {
 		status = "error"
 	}
+	var generated bool
 	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE runs JOIN run_owners ON run_owners.run_id = runs.id
 			SET runs.status = ?, runs.error = ?, runs.html = ?
@@ -1443,22 +1447,19 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
-			VALUES ('detection', ?, ?)`, id, outcome); err != nil {
+		notice, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
+			VALUES ('detection', ?, ?)`, id, outcome)
+		if err := recordNotification(ctx, notice, err); err != nil {
 			return err
 		}
-		if outcome == "success" {
-			if err := scheduleReviewReminder(ctx, tx, id); err != nil {
-				return err
-			}
-		}
-
+		generated = outcome == "success"
 		return nil
 	})
 	if err == nil {
+		if generated {
+			s.scheduleReviewReminder(task)
+		}
 		s.wakeScheduler()
-		signalBackground(s.reminderWake)
-		signalBackground(s.feishuWake)
 	}
 	return err
 }
@@ -1476,7 +1477,7 @@ func (s *store) preview(runID int64) (string, error) {
 
 func (s *store) transaction(action func(context.Context, *sql.Tx) error) error {
 	return s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return inTransaction(ctx, conn, action)
+		return s.notifyingTransaction(ctx, conn, action)
 	})
 }
 

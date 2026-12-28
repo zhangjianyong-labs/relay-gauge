@@ -3,118 +3,146 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"errors"
+	"log/slog"
+	"sync"
 	"time"
 )
 
-const reviewReminderQueueSchema = `CREATE TABLE IF NOT EXISTS review_reminders (
-	run_id BIGINT NOT NULL PRIMARY KEY,
-	generated_ms BIGINT NOT NULL,
-	KEY review_reminders_generated (generated_ms)
-) ENGINE=InnoDB`
-
-func scheduleReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO review_reminders(run_id,generated_ms)
-		SELECT source_id,UNIX_TIMESTAMP(created_at)*1000 FROM workspace_notifications
-		JOIN review_reminder_settings settings ON settings.id=1 AND settings.enabled
-		WHERE kind='detection' AND source_id=?`, runID)
-	return err
+type reviewReminder struct {
+	id                  int64
+	target              detectionTarget
+	generated, firstUse time.Time
 }
 
-func (s *store) processReviewReminders(now time.Time) error {
-	var clock any
-	if !now.IsZero() {
-		clock = now.UnixMilli()
+// All pending works share one interval. Registration order is therefore
+// deadline order even after an interval change. Index by target so that a
+// successful relay only visits matching works.
+type reviewSchedule struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	wake     chan struct{}
+	timer    *time.Timer
+	pending  []*reviewReminder
+	byTarget map[detectionTarget][]*reviewReminder
+}
+
+func (q *reviewSchedule) reschedule(enabled bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !enabled {
+		if q.timer != nil {
+			q.timer.Stop()
+		}
+		q.pending = nil
+		q.byTarget = nil
+		return
 	}
-	for range notificationPageSize {
-		var found, notify bool
+	signalBackground(q.wake)
+}
+
+func (s *store) scheduleReviewReminder(task runTask) {
+	q := &s.reviews
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	c, err := s.currentConfig()
+	if err != nil || !c.reminders.Enabled {
+		return
+	}
+	target := detectionTarget{StationID: task.stationID, GroupID: task.groupID, Model: task.model}
+	work := &reviewReminder{id: task.id, target: target, generated: q.now()}
+	if q.byTarget == nil {
+		q.byTarget = make(map[detectionTarget][]*reviewReminder)
+	}
+	q.byTarget[target] = append(q.byTarget[target], work)
+	q.pending = append(q.pending, work)
+	if len(q.pending) == 1 {
+		signalBackground(q.wake)
+	}
+}
+
+func (s *store) observeReviewActivity(target detectionTarget, finished time.Time) {
+	q := &s.reviews
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, work := range q.byTarget[target] {
+		if finished.After(work.generated) {
+			// Keep the earliest qualifying completion so shortening the
+			// interval never counts use outside the new window.
+			work.firstUse = earlier(work.firstUse, finished)
+		}
+	}
+}
+
+func (s *store) runReviewReminders() {
+	defer s.reviews.reschedule(false)
+	q := &s.reviews
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-q.wake:
+		}
+		if err := s.processReviewReminders(time.Time{}); err != nil {
+			slog.Warn("notification.reminder_failed", "event", "notification.reminder_failed")
+		}
+	}
+}
+
+// Serialize setting changes with the decision to consume one deadline.
+// Never hold the activity lock during SQL or wait for config under it.
+func (s *store) processReviewReminders(now time.Time) error {
+	for {
+		s.config.mu.Lock()
+		id := s.takeReviewReminder(now)
+		if id == 0 {
+			s.config.mu.Unlock()
+			return nil
+		}
 		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			var runID, generatedMS, minutes int64
-			err := tx.QueryRowContext(ctx, `SELECT run_id,generated_ms,interval_minutes FROM review_reminders
-				JOIN review_reminder_settings settings ON settings.id=1 AND settings.enabled
-				WHERE generated_ms <= COALESCE(?,UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000) - interval_minutes*60000
-				ORDER BY generated_ms,run_id LIMIT 1`, clock).Scan(&runID, &generatedMS, &minutes)
-			if err == sql.ErrNoRows {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			found = true
-			var active bool
-			generated := time.UnixMilli(generatedMS).UTC()
-			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs work
-				JOIN run_groups grp ON grp.run_id=work.id
-				JOIN codex_relay_requests req ON req.group_id=grp.group_id AND BINARY req.model=BINARY work.model
-				LEFT JOIN codex_relay_request_stations station ON station.request_id=req.id AND station.station_id=work.station_id
-				LEFT JOIN codex_relay_cli_requests cli ON cli.request_id=req.id
-				WHERE IF(req.node_id IS NULL,station.request_id IS NOT NULL AND cli.request_id IS NOT NULL,
-                     req.station_id=work.station_id AND req.codex_cli)
-                    AND work.id=? AND req.status='success' AND req.finished_at>? AND req.finished_at<=?)`,
-				runID, generated, generated.Add(time.Duration(minutes)*time.Minute)).Scan(&active)
-			if err != nil {
-				return err
-			}
-			if err := lockGenerationScheduler(ctx, tx); err != nil {
-				return err
-			}
-			result, err := tx.ExecContext(ctx, `DELETE pending FROM review_reminders pending
-				JOIN review_reminder_settings settings ON settings.id=1 AND settings.enabled
-				WHERE pending.run_id=? AND settings.interval_minutes=?`, runID, minutes)
-			if err != nil {
-				return err
-			}
-			if changed, err := result.RowsAffected(); err != nil || changed == 0 || !active {
-				return err
-			}
-			notify = true
-			return notifyReviewReminder(ctx, tx, runID)
+			return notifyReviewReminder(ctx, tx, id)
 		})
-		if err != nil || !found {
+		s.config.mu.Unlock()
+		if err != nil {
+			signalBackground(s.reviews.wake)
 			return err
 		}
-		if notify {
-			signalBackground(s.feishuWake)
-		}
 	}
-	return nil
 }
 
-func (s *store) reminderTick() (time.Time, error) {
-	start := time.Now()
-	var review, manual, fingerprint sql.NullInt64
-	// Grant expiry is independent of the review reminder switch. Read all
-	// three relative deadlines together using the database clock.
-	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		return c.QueryRowContext(ctx, `SELECT IF(enabled,(SELECT MIN(generated_ms) FROM review_reminders)+interval_minutes*60000-CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),NULL),
-            TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(expires_at) FROM codex_quality_overrides)),
-            TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),(SELECT MIN(expires_at) FROM codex_quality_fingerprint_overrides))
-            FROM review_reminder_settings WHERE id=1`).Scan(&review, &manual, &fingerprint)
-	})
-	if err != nil {
-		return time.Time{}, err
+func (s *store) takeReviewReminder(now time.Time) int64 {
+	q := &s.reviews
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	c, err := s.currentConfig()
+	if err != nil || !c.reminders.Enabled {
+		return 0
 	}
-	var next time.Time
-	if review.Valid {
-		if review.Int64 > 0 {
-			next = start.Add(time.Duration(review.Int64) * time.Millisecond)
-		} else if err = s.processReviewReminders(time.Time{}); err == nil {
-			next = time.Now()
+	if now.IsZero() {
+		now = q.now()
+	}
+	for len(q.pending) > 0 {
+		work := q.pending[0]
+		due := work.generated.Add(time.Duration(c.reminders.IntervalMinutes) * time.Minute)
+		if due.After(now) {
+			if q.timer == nil {
+				q.timer = time.AfterFunc(due.Sub(now), func() { signalBackground(q.wake) })
+			} else {
+				q.timer.Reset(due.Sub(now))
+			}
+			return 0
+		}
+		q.pending[0] = nil
+		q.pending = q.pending[1:]
+		matching := q.byTarget[work.target]
+		matching[0] = nil
+		if len(matching) == 1 {
+			delete(q.byTarget, work.target)
+		} else {
+			q.byTarget[work.target] = matching[1:]
+		}
+		if !work.firstUse.IsZero() && !work.firstUse.After(due) {
+			return work.id
 		}
 	}
-	var expires time.Time
-	for _, delay := range []sql.NullInt64{manual, fingerprint} {
-		if delay.Valid {
-			expires = earlier(expires, start.Add(time.Duration(delay.Int64)*time.Microsecond))
-		}
-	}
-	if !expires.IsZero() && !expires.After(start) {
-		if sweepErr := s.expireQualityOverrides(); sweepErr != nil {
-			return next, errors.Join(err, sweepErr)
-		}
-		signalBackground(s.feishuWake)
-		// Check for another batch without spinning on rows locked by a peer.
-		expires = time.Now().Add(200 * time.Millisecond)
-	}
-	return earlier(next, expires), err
+	return 0
 }

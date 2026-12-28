@@ -191,7 +191,6 @@ func (s *store) verifyFingerprintBuiltin(pkg fingerprintPackage) error {
 		s.fingerprintPackage = verified
 		s.fingerprintCatalogMu.Unlock()
 		signalBackground(s.schedulerWake)
-		signalBackground(s.feishuWake)
 	}
 	return err
 }

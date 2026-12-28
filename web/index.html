@@ -613,7 +613,7 @@
       <label>生成后
         <span class="settings-input-unit"><input id="review-reminder-interval" type="number" min="1" max="1440" step="1" required disabled aria-label="补提醒间隔（分钟）"><span>分钟</span></span>
       </label>
-      <p class="field-note">仅当该站点、分组和模型仍在使用，且作品仍是最新、未评审时补提醒一次，已读也会提醒。</p>
+      <p class="field-note">仅当生成节点在间隔内又成功处理同一站点、分组和模型的 Codex CLI 请求，且作品仍是最新、未评审时补提醒一次。已读仍会提醒，重启不补发。</p>
       <div class="modal-actions">
         <span id="review-reminder-status" class="action-message" role="status"></span>
         <button id="review-reminder-save" class="button button-outline button-small" type="submit" disabled>保存补提醒</button>

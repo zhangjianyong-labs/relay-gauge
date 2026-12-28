@@ -145,6 +145,7 @@ func (s *store) observeCodexSelection(record responses.RequestRecord) {
 func (s *store) observeCodexSuccess(record responses.RequestRecord) {
 	target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
 	if record.CodexCLI {
+		s.observeReviewActivity(target, record.FinishedAt)
 		var due bool
 		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			var err error

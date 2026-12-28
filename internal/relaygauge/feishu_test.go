@@ -183,11 +183,20 @@ func TestFeishuSettingsMySQL(t *testing.T) {
 	} {
 		admin(robotPath, `{"webhook":"`+invalid+`"}`, 400)
 	}
+	if other(robotPath, "", 200).Configured {
+		t.Fatal("peer adopted robot before sync")
+	}
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if saved := other(robotPath, "", 200); !saved.Configured || !saved.Signed || saved.Origin != "https://workspace.example.test" {
 		t.Fatal("expected shared masked settings and the authenticated workbench origin")
 	}
 	if changed := other(robotPath, `{"secret":""}`, 200); changed.Signed || !changed.Configured {
 		t.Fatal("clearing signature must keep the webhook")
+	}
+	if err := first.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	if admin(robotPath, `{"webhook":""}`, 200).Configured {
 		t.Fatal("removing the webhook must clear the robot")

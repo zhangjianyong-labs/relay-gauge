@@ -409,7 +409,6 @@ func (s *store) applyFingerprintPolicy(change fingerprintPolicyChange) error {
 	})
 	if err == nil {
 		s.wakeScheduler()
-		signalBackground(s.feishuWake)
 	}
 	return err
 }
@@ -512,7 +511,6 @@ func (s *store) manageFingerprint(in fingerprintAction) error {
 	})
 	if err == nil {
 		s.wakeScheduler()
-		signalBackground(s.feishuWake)
 	}
 	return err
 }
