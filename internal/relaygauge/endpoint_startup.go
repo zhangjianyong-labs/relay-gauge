@@ -100,26 +100,29 @@ func (s *store) confirmCutover(ctx context.Context, tx *sql.Tx, c *endpointCutov
 // Run under the initialization lock before any schema or recovery writes.
 // Only an empty install may start without proof or a completed cutover.
 func (s *store) startupCutover(ctx context.Context, dir string) (bool, *endpointCutover, error) {
-	var id string
-	err := s.conn.QueryRowContext(ctx, "SELECT database_id FROM independent_node_cutover WHERE id=1").Scan(&id)
-	if err == nil {
-		if id != s.target.DatabaseID {
-			return false, nil, endpointNeedsReview
-		}
-		return false, nil, nil
+	// A missing marker is normal on a fresh installation. Check metadata
+	// first so a successful bootstrap never issues a failing SELECT.
+	var marker, existing bool
+	if err := s.conn.QueryRowContext(ctx, `SELECT
+	 EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='independent_node_cutover'),
+	 EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND BINARY table_name<>'relaygauge_database_identity')`).Scan(&marker, &existing); err != nil {
+		return false, nil, err
 	}
-	legacySchema := missingTable(err)
-	if legacySchema {
-		var existing bool
-		if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.tables
-		 WHERE table_schema=DATABASE() AND BINARY table_name<>'relaygauge_database_identity')`).Scan(&existing); err != nil {
+	if !existing {
+		return true, nil, nil
+	}
+	if marker {
+		var id string
+		err := s.conn.QueryRowContext(ctx, "SELECT database_id FROM independent_node_cutover WHERE id=1").Scan(&id)
+		if err == nil {
+			if id != s.target.DatabaseID {
+				return false, nil, endpointNeedsReview
+			}
+			return false, nil, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
 			return false, nil, err
 		}
-		if !existing {
-			return true, nil, nil
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return false, nil, err
 	}
 	if dir == "" {
 		return false, nil, endpointNeedsReview
@@ -128,7 +131,7 @@ func (s *store) startupCutover(ctx context.Context, dir string) (bool, *endpoint
 	if err != nil || c == nil {
 		return false, nil, endpointNeedsReview
 	}
-	if err := c.checkEpoch(ctx, s.conn, legacySchema); err != nil {
+	if err := c.checkEpoch(ctx, s.conn, !marker); err != nil {
 		return false, nil, err
 	}
 	return true, c, nil
