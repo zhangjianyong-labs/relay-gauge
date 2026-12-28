@@ -1,13 +1,12 @@
 """通过隔离的 gh 和合成 REST 数据验证联合交付与独立 CI 报告。"""
 
-from contextlib import redirect_stdout
-from io import StringIO
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -48,136 +47,6 @@ def comment(number):
 
 
 class BatchTests(unittest.TestCase):
-    def setUp(self):
-        capture = redirect_stdout(StringIO())
-        capture.__enter__()
-        self.addCleanup(capture.__exit__, None, None, None)
-        self.scope = SimpleNamespace(parent=1, pr=7, repository=REPO, actor='reviewer', merge=MERGE,
-                                     previous=None, history='', numbers=[1, 2], commits={MERGE},
-                                     order=[2, 1], graph={1: [], 2: []})
-        self.raw = {number: dict(issue(number), state='open', state_reason=None, comments=0,
-                                 assignees=[dict(login='reviewer')], body='- [ ] 验收',
-                                 body_html='<li><input type="checkbox">验收</li>',
-                                 issue_dependencies_summary=dict(total_blocked_by=0)) for number in (1, 2)}
-        self.notes = {1: [], 2: []}
-        self.events = []
-        self.write_api = batch.write
-        self.scope.rows = {key: (batch.parse_issue(raw), raw) for key, raw in self.raw.items()}
-        for target, method, behavior in (
-            (batch, 'read_api', lambda path: self.raw[int(path.split('/')[-1])]),
-            (batch, 'list_rows', lambda *args: []),
-            (batch, 'comments', lambda number: list(self.notes[number])),
-            (batch.audit, 'list_rows', lambda path, label: self.notes[int(path.split('/')[-2])]),
-            (batch, 'write', self.remote_write),
-            (batch.audit, 'audit', lambda args: self.events.append((args.phase, args.closing)) or 0),
-            (batch.subprocess, 'run', lambda *args, **kwargs: None),
-        ):
-            mock = patch.object(target, method, side_effect=behavior)
-            mock.start()
-            self.addCleanup(mock.stop)
-        self.plan = batch.template(self.scope)
-        for data in self.plan['tickets'].values():
-            data.update(summary='实现工单清单核对', verification='隔离回归测试通过', verified=[1])
-
-    def remote_write(self, scope, number, payload, **kwargs):
-        raw = self.raw[number]
-        if kwargs.get('comment'):
-            self.notes[number].append(dict(comment(number), **payload, user=dict(login='reviewer'), updated_at='time'))
-            raw['comments'] += 1
-            self.events.append(('comment', number))
-        else:
-            raw.update(payload)
-            if 'body' in payload:
-                raw['body_html'] = issue(number)['body_html']
-            self.events.append((next(iter(payload)), number))
-
-    def preview(self):
-        output = StringIO()
-        with redirect_stdout(output):
-            batch.execute(self.scope, self.plan, None)
-        self.assertIn('1: - [x] 验收', output.getvalue())
-        return output.getvalue().strip().split('计划摘要：')[-1]
-
-    def test_preview_confirmation_resume_and_final_audit(self):
-        approval = self.preview()
-        self.assertFalse(self.events)
-        with self.assertRaises(batch.VerificationError):
-            batch.execute(self.scope, self.plan, 'wrong')
-        self.assertFalse(self.events)
-        with patch.object(batch.audit, 'audit', return_value=1), self.assertRaises(batch.VerificationError):
-            batch.execute(self.scope, self.plan, approval)
-        self.assertEqual(self.events, [('comment', 2), ('body', 2)])
-        self.assertEqual(approval, self.preview())
-        batch.execute(self.scope, self.plan, approval)
-        self.assertEqual(self.events[2:], [('before', 2), ('state', 2), ('comment', 1), ('body', 1),
-                                          ('before', 1), ('state', 1), ('after', None)])
-        self.events.clear()
-        batch.execute(self.scope, self.plan, approval)
-        self.assertEqual(self.events, [('after', None)])
-
-    def test_changed_body_comment_owner_or_missing_confirmation_blocks_all_writes(self):
-        approval = self.preview()
-        for change in [dict(body='新说明\n- [ ] 验收'), dict(assignees=[]), dict(comments=1),
-                       dict(issue_dependencies_summary=dict(total_blocked_by=1))]:
-            with patch.dict(self.raw[1], change), self.assertRaises(batch.VerificationError):
-                batch.execute(self.scope, self.plan, approval)
-        self.plan['tickets']['1']['verified'] = []
-        with self.assertRaises(batch.VerificationError):
-            self.preview()
-        self.assertFalse(self.events)
-
-    def test_scan_failure_and_changed_operator_block_before_post(self):
-        approval = self.preview()
-        with patch.object(batch.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'scan')), \
-                self.assertRaises(subprocess.CalledProcessError):
-            batch.execute(self.scope, self.plan, approval)
-        with patch.object(self.scope, 'actor', 'another'), self.assertRaises(batch.VerificationError):
-            batch.execute(self.scope, self.plan, approval)
-        self.assertFalse(self.events)
-
-    def test_writes_target_only_the_confirmed_account_and_repo(self):
-        with patch.object(batch, 'read_api', return_value={'login': 'reviewer'}) as actor, \
-                patch.object(batch.subprocess, 'run') as command:
-            payload = dict(body='交付记录')
-            self.write_api(self.scope, 2, payload, comment=True)
-            args, options = command.call_args
-            self.assertEqual(args[0], ['gh', 'api', '--method', 'POST', f'repos/{REPO}/issues/2/comments',
-                                       '--input', '-', '--silent'])
-            self.assertEqual(json.loads(options['input']), payload)
-            actor.return_value = {'login': 'another'}
-            with self.assertRaises(batch.VerificationError):
-                self.write_api(self.scope, 2, dict(state='closed'))
-            command.assert_called_once()
-
-    def test_existing_objections_or_untrusted_post_stop_delivery(self):
-        self.raw[2]['comments'] = 1
-        self.scope.rows[2] = (batch.parse_issue(self.raw[2]), self.raw[2])
-        self.notes[2].append(dict(comment(2), body_html='<p>撤回验收，仍需复核</p>'))
-        with self.assertRaisesRegex(batch.VerificationError, '否定或待办'):
-            batch.template(self.scope)
-        self.notes[2].clear()
-        self.raw[2]['comments'] = 0
-        approval = self.preview()
-        with patch.object(batch.audit, 'audit', return_value=1), self.assertRaises(batch.VerificationError):
-            batch.execute(self.scope, self.plan, approval)
-        self.notes[2][0]['author_association'] = 'NONE'
-        with self.assertRaisesRegex(batch.VerificationError, '本次账号'):
-            batch.execute(self.scope, self.plan, approval)
-        self.assertEqual(self.events, [('comment', 2), ('body', 2)])
-
-    def test_deleted_comment_after_checklist_write_stops_before_close(self):
-        approval = self.preview()
-
-        def disappear(scope, number, payload, **kwargs):
-            self.remote_write(scope, number, payload, **kwargs)
-            if not kwargs.get('comment'):
-                self.notes[number].clear()
-                self.raw[number]['comments'] = 0
-
-        with patch.object(batch, 'write', side_effect=disappear), self.assertRaises(batch.VerificationError):
-            batch.execute(self.scope, self.plan, approval)
-        self.assertEqual(self.events, [('comment', 2), ('body', 2)])
-
     def test_repair_must_contain_prior_merge_and_show_its_red_run(self):
         run = dict(id=81, run_attempt=2, path='.github/workflows/ci.yml', event='push', head_branch='reg',
                    head_sha=HEAD, repository=dict(full_name=REPO), status='completed', conclusion='failure')
@@ -196,26 +65,6 @@ class BatchTests(unittest.TestCase):
         for invalid in ({1: [], 2: [1]}, {1: [], 2: [3], 3: [2]}):
             with self.assertRaises(batch.VerificationError):
                 batch.order(1, invalid)
-
-    def test_reopened_dependency_blocks_close_after_audit(self):
-        self.scope.graph[1] = [2]
-        self.plan['dependencies']['1'] = [2]
-        self.raw[1]['issue_dependencies_summary']['total_blocked_by'] = 1
-
-        def blockers(path, label):
-            return [self.raw[2]] if '/issues/1/' in path else []
-
-        def reopen_child(args):
-            if args.closing == 1:
-                self.raw[2].update(state='open', state_reason=None)
-            return 0
-
-        with patch.object(batch, 'list_rows', side_effect=blockers), patch.object(batch.audit, 'audit', side_effect=reopen_child):
-            approval = self.preview()
-            with self.assertRaisesRegex(batch.VerificationError, '依赖'):
-                batch.execute(self.scope, self.plan, approval)
-        self.assertIn(('state', 2), self.events)
-        self.assertNotIn(('state', 1), self.events)
 
     def test_only_explicit_task_lines_can_change(self):
         body = '说明\r\n- [x] 原项\r\n- [ ] 新项\r\n'
@@ -243,28 +92,46 @@ class BatchTests(unittest.TestCase):
                 batch.draft(item, dict(data, **change), MERGE, {MERGE}, '')
 
 
-class DeliveryTests(GitHubFixture):
+class DeliveryBase(GitHubFixture):
+    def setUp(self):
+        super().setUp()
+        self.pr = dict(number=325, base=dict(repo=dict(full_name=REPO), ref='reg'),
+                       merged_at='2026-01-01T00:00:00Z', head=dict(sha=HEAD), body_html='<p>Refs #320</p>',
+                       state='closed', merged=True, draft=False, merge_commit_sha=MERGE, commits=1)
+        self.run_info = dict(id=81, run_attempt=2, repository=dict(full_name=REPO), event='push',
+                             head_branch='reg', head_sha=MERGE, path='.github/workflows/ci.yml',
+                             status='completed', conclusion='success')
+        self.jobs = [dict(id=i, name=name, head_sha=MERGE, run_id=81, run_attempt=2,
+                          head_branch='reg', status='completed', conclusion='success')
+                     for i, name in enumerate(NAMES, 1)]
+        self.data = {ROOT: {'full_name': REPO}, ROOT + '/pulls/325': self.pr,
+                     ROOT + '/branches/reg': {'name': 'reg', 'commit': {'sha': MERGE}},
+                     EXACT: runs(self.run_info), JOBS: [dict(total_count=4, jobs=self.jobs)]}
+
+    def batch_workspace(self):
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_batch'):
+            shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
+        scanner = scripts / 'check-sensitive.sh'
+        scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
+        scanner.chmod(0o700)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.plan = Path(folder.name) / 'plan.json'
+        self.script = scripts / 'delivery_batch.py'
+
+
+class DeliveryTests(DeliveryBase):
     def setUp(self):
         super().setUp()
         self.parent = dict(issue(320), sub_issues_summary={"total": 1})
         self.child = issue(322)
-        self.pr = {"number": 325, "base": {"repo": {"full_name": REPO}, "ref": "reg"},
-                   "merged_at": "2026-01-01T00:00:00Z",
-                   "head": {"sha": HEAD}, "body_html": "<p>Refs #320 · Refs #322</p>",
-                   "state": "closed", "merged": True, "draft": False, "merge_commit_sha": MERGE, "commits": 1}
-        self.data = {ROOT + "/issues/320": self.parent,
-                     ROOT + "/issues/320/sub_issues?per_page=100": [[self.child]],
-                     ROOT + "/pulls/325": self.pr}
-        self.run_info = {"id": 81, "run_attempt": 2, "repository": {"full_name": REPO},
-                         "event": "push", "head_branch": "reg", "head_sha": MERGE,
-                         "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
-        self.jobs = [{"id": number, "name": name, "head_sha": MERGE, "run_id": 81, "run_attempt": 2,
-                      "head_branch": "reg", "status": "completed", "conclusion": "success"}
-                     for number, name in enumerate(NAMES, 1)]
-        self.data[EXACT] = [{"total_count": 1, "workflow_runs": [self.run_info]}]
+        self.pr["body_html"] = "<p>Refs #320 · Refs #322</p>"
+        self.data[ROOT + "/issues/320"] = self.parent
+        self.data[ROOT + "/issues/320/sub_issues?per_page=100"] = [[self.child]]
         self.data[SINCE_MERGE] = self.data[EXACT]
-        self.data[JOBS] = [{"total_count": 4, "jobs": self.jobs}]
-        self.data[ROOT + "/branches/reg"] = {"name": "reg", "commit": {"sha": MERGE}}
         self.data[ROOT + "/pulls/325/commits?per_page=100"] = [[{"sha": HEAD}]]
         self.comments = {number: comment(number) for number in (320, 322)}
         for number, record in self.comments.items():
@@ -283,7 +150,8 @@ class DeliveryTests(GitHubFixture):
         return json.loads(self.stdout) if "--json" in options else self.stdout
 
     def open_pr(self):
-        self.pr.update(merged=False, state="open", merged_at=None, merge_commit_sha="c" * 40)
+        self.pr.update(merged=False, state="open", mergeable=True, mergeable_state="clean",
+                       merged_at=None, merge_commit_sha="c" * 40)
         self.pr["base"]["sha"] = MERGE
         self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
             "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
@@ -305,6 +173,20 @@ class DeliveryTests(GitHubFixture):
         self.assertEqual((report["base_sha"], report["pr"], report["result"]), (MERGE, None, "passed"))
         self.assertNotIn("merge_sha", report)
         self.assertIn("未核对 PR", self.independent(0, "--base-ci", "--base-sha", MERGE))
+
+    def test_baseline_preview_can_pin_the_pr_before_formal_testing_without_authorizing_merge(self):
+        self.open_pr()
+        options = ("--base-ci", "--base-sha", MERGE, "--json")
+        self.data[EXACT] = runs()
+        self.assertEqual(self.independent(0, *options)["result"], "pending")
+        options += ("--pr", "325", "--head-sha", HEAD)
+        report = self.independent(0, *options)
+        self.assertEqual((report["decision"], report["head_sha"]), ("baseline_checked", HEAD))
+        self.pr.update(draft=True, mergeable_state="draft")
+        self.assertEqual(self.independent(0, *options)["decision"], "baseline_checked")
+        self.assertEqual(self.pre_merge(1)["decision"], "stop")
+        self.pr["head"]["sha"] = "c" * 40
+        self.assertEqual(self.independent(1, *options)["decision"], "stop")
 
     def push_repo(self):
         for command in ("git", "bash"):
@@ -403,6 +285,7 @@ class DeliveryTests(GitHubFixture):
         self.push_repo()
         exact = EXACT.replace(MERGE, self.base)
         self.data[exact] = {"sequence": [runs(), self.data[exact]]}
+        self.assertEqual(self.push_check(1)["decision"], "stop")
         self.assertEqual(self.push_check(0, "--wait")["query_count"], 2)
         tip = ROOT + "/branches/reg"
         self.data[tip] = {"sequence": [self.data[tip], {"name": "reg", "commit": {"sha": HEAD}}]}
@@ -439,6 +322,48 @@ class DeliveryTests(GitHubFixture):
             status="diverged", merge_base_commit={"sha": "d" * 40})
         self.assertIn("不包含", self.pre_merge(1)["reasons"][0])
 
+    def test_pre_merge_requires_known_mergeability(self):
+        self.open_pr()
+        for state, mergeable, code in (("dirty", False, 1), ("blocked", True, 1), ("unknown", None, 2)):
+            self.pr.update(mergeable=mergeable, mergeable_state=state)
+            self.assertIn("合并", self.pre_merge(code)["reasons"][0])
+
+    def test_only_authorized_verified_pr_can_merge_on_pending_baseline(self):
+        self.open_pr()
+        attest = ("--authorized", "--local-verified")
+        for state in ("completed", None, "queued", "in_progress"):
+            run = self.run_info if state == "completed" else dict(self.run_info, status=state, conclusion=None)
+            self.data[EXACT] = runs(run) if state else runs()
+            report = self.pre_merge(0, *attest)
+            self.assertEqual((report["decision"], report["status"]), ("merge_allowed", state))
+            self.assertEqual(report["result"], "passed" if state == "completed" else "pending")
+            self.assertIn("允许合并", report["next_step"])
+        for flag in attest:
+            self.assertEqual(self.pre_merge(1, flag)["decision"], "stop")
+        active = self.data[EXACT]
+        self.data[EXACT] = runs(dict(self.run_info, status="waiting", conclusion=None))
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+        self.data[EXACT] = active
+        self.jobs[0]["conclusion"] = "failure"
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+        self.data[EXACT] = runs(dict(self.run_info, conclusion="failure"))
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+        self.data[EXACT] = "denied"
+        self.assertEqual(self.pre_merge(2, *attest)["decision"], "stop")
+
+    def test_pre_merge_verifies_baseline_that_completes_during_recheck(self):
+        self.open_pr()
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[EXACT] = {"sequence": [active, runs(self.run_info)]}
+        attest = ("--authorized", "--local-verified")
+        report = self.pre_merge(0, *attest)
+        self.assertEqual((report["decision"], report["result"], report["query_count"]), ("merge_allowed", "passed", 1))
+        self.assertEqual(self.requests().count("GET " + JOBS), 2)
+        self.assertEqual(self.requests().count("GET " + EXACT), 3)
+        failed = [*self.jobs[:-1], dict(self.jobs[-1], conclusion="failure")]
+        self.data[JOBS] = {"sequence": [self.data[JOBS], [dict(total_count=4, jobs=failed)]]}
+        self.assertEqual(self.pre_merge(1, *attest)["decision"], "stop")
+
     def test_pre_merge_rechecks_pr_and_remote_tip_after_reading_jobs(self):
         self.open_pr()
         for path, changed in (("/pulls/325", dict(self.pr, head={"sha": "c" * 40})),
@@ -460,7 +385,7 @@ class DeliveryTests(GitHubFixture):
         jobs[-1]["conclusion"] = "failure"
         self.data[JOBS.replace("attempts/2", "attempts/3")] = [{"total_count": 4, "jobs": jobs}]
         report = self.pre_merge(1, "--wait", "--timeout-minutes", "1")
-        self.assertEqual((report["retries"], report["query_count"], report["elapsed_seconds"]), (1, 2, 30))
+        self.assertEqual((report["retries"], report["query_count"], report["elapsed_seconds"]), (1, 2, 0.25))
         self.assertEqual((report["run_attempt"], report["jobs"][NAMES[-1]]), (3, "failure"))
 
     def test_pre_merge_wait_never_follows_a_moving_baseline_or_ignores_failed_jobs(self):
@@ -475,7 +400,8 @@ class DeliveryTests(GitHubFixture):
         self.data[EXACT] = {"sequence": [runs(), runs(self.run_info)]}
         self.assertEqual(self.pre_merge(0, "--wait")["query_count"], 2)
         self.data[EXACT] = runs()
-        self.assertEqual(self.pre_merge(1)["result"], "blocked")
+        preview = self.pre_merge(0)
+        self.assertEqual((preview["result"], preview["decision"]), ("pending", "baseline_checked"))
         self.data[ROOT + "/branches/reg"] = {"sequence": [self.data[ROOT + "/branches/reg"],
                                                         {"name": "reg", "commit": {"sha": HEAD}}]}
         self.assertEqual(self.pre_merge(1, "--wait")["query_count"], 2)
@@ -587,6 +513,22 @@ class DeliveryTests(GitHubFixture):
         self.assertEqual(report["conclusion"], "cancelled")
         self.assertNotIn("success", report["jobs"].values())
 
+    def test_merged_pending_stops_at_first_observation_then_rechecks_on_resume(self):
+        for state in (None, "queued", "in_progress"):
+            first = runs(dict(self.run_info, status=state, conclusion=None)) if state else runs()
+            self.data[EXACT] = {"sequence": [first, "denied"]}
+            report = self.ci(1, "--json")
+            self.assertEqual((report["decision"], report["status"], report["elapsed_seconds"]),
+                             ("merged_pending", state, 0))
+            self.assertIn("重新核验", report["next_step"])
+            self.assertEqual(bool(report["url"]), bool(state))
+            self.assertIn("已合并待验收", self.ci(1))
+        self.run_info["run_attempt"] = 3
+        self.data[EXACT] = runs(self.run_info)
+        self.data[JOBS.replace("attempts/2", "attempts/3")] = [
+            {"total_count": 4, "jobs": [dict(job, run_attempt=3) for job in self.jobs]}]
+        self.assertEqual(self.ci(0, "--json")["run_attempt"], 3)
+
     def test_ci_only_waits_for_first_run_and_reports_only_changed_states(self):
         queued = runs(dict(self.run_info, status="queued", conclusion=None))
         active = runs(dict(self.run_info, status="in_progress", conclusion=None))
@@ -602,6 +544,17 @@ class DeliveryTests(GitHubFixture):
             self.assertEqual(self.stderr.count(state), 1, self.stderr)
         self.assertEqual(report["result"], "passed")
 
+    def test_ci_only_wait_deadline_expiring_during_request_keeps_last_state(self):
+        self.run_info.update(status="in_progress", conclusion=None)
+        self.data[JOBS] = "request_timeout"
+        for minutes, code, result in (("1", 1, "blocked"), ("2", 2, "unverified")):
+            with self.subTest(minutes=minutes):
+                report = self.ci(code, "--wait", "--timeout-minutes", minutes, "--json")
+                self.assertEqual((report["result"], report["elapsed_seconds"], report["status"]),
+                                 (result, 60, "in_progress"))
+                self.assertEqual(report["retries"], 0)
+                self.assertEqual(self.requests()[-1], "GET " + JOBS)
+
     def test_ci_only_timeout_keeps_latest_attempt_without_resetting_deadline(self):
         active = dict(self.run_info, status="in_progress", conclusion=None)
         self.data[EXACT] = {"sequence": [runs(), runs(active), runs(dict(active, run_attempt=3))]}
@@ -616,14 +569,18 @@ class DeliveryTests(GitHubFixture):
     def test_ci_only_retries_only_transient_network_failures_within_one_budget(self):
         self.data[EXACT] = {"sequence": ["network", "network", "network", runs(self.run_info)]}
         self.assertIn("网络", self.ci(2))
+        self.data[EXACT] = {"sequence": ["network", "network", runs(self.run_info)]}
         recovered = self.ci(0, "--wait", "--json")
-        self.assertEqual((recovered["retries"], recovered["elapsed_seconds"]), (3, 90))
+        self.assertEqual((recovered["retries"], recovered["elapsed_seconds"]), (2, 0.75))
+        active = runs(dict(self.run_info, status="queued", conclusion=None))
+        self.data[EXACT] = {"sequence": ["network", active]}
         limited = self.ci(1, "--wait", "--timeout-minutes", "1", "--json")
         self.assertEqual(limited["elapsed_seconds"], 60)
         self.assertIn("超时", limited["reasons"][-1])
+        self.data[EXACT] = {"sequence": ["network", "network", runs(self.run_info)]}
         self.data[JOBS] = {"sequence": ["network", self.data[JOBS]]}
         exhausted = self.ci(2, "--wait", "--json")
-        self.assertEqual((exhausted["retries"], exhausted["elapsed_seconds"]), (3, 90))
+        self.assertEqual((exhausted["retries"], exhausted["elapsed_seconds"]), (2, 0.75))
         self.assertIn("网络", exhausted["reasons"][-1])
         for response in ("denied", "truncated"):
             self.data[EXACT] = {"sequence": [response, runs(self.run_info)]}
@@ -804,6 +761,17 @@ class DeliveryTests(GitHubFixture):
         self.data[EXACT] = [{"total_count": 0, "workflow_runs": []}]
         self.assertIn("合并提交 CI：未运行", self.check(1))
 
+    def test_joint_check_stops_ci_discovery_when_merged_commit_is_still_pending(self):
+        self.data[SINCE_MERGE] = "denied"
+        for state in ("queued", "in_progress", "requested", "waiting", "pending"):
+            with self.subTest(state=state):
+                self.run_info.update(status=state, conclusion=None)
+                self.assertIn("已合并待验收", self.check(1))
+                self.assertNotIn("GET " + JOBS, self.requests())
+                self.assertNotIn("GET " + SINCE_MERGE, self.requests())
+        self.data[EXACT] = runs()
+        self.assertIn("已合并待验收", self.check(1))
+
     def test_later_green_run_is_separate_even_if_it_contains_the_merge(self):
         self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
         comparison = {"status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
@@ -819,6 +787,49 @@ class DeliveryTests(GitHubFixture):
         comparison.update(status="diverged", merge_base_commit={"sha": "c" * 40})
         self.run_info["conclusion"] = "success"
         self.assertIn("无法证明目标分支包含合并提交", self.check(1))
+
+    def cancelled_with_successor(self):
+        self.run_info["conclusion"] = "cancelled"
+        self.data[ROOT + "/pulls/326"] = dict(self.pr, number=326, merge_commit_sha=HEAD, body_html="")
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
+            "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
+        successor = dict(self.run_info, id=82, head_sha=HEAD, conclusion="success")
+        self.data[EXACT.replace(MERGE, HEAD)] = runs(successor)
+        self.data[JOBS.replace("runs/81", "runs/82")] = [
+            {"total_count": 4, "jobs": [dict(job, run_id=82, head_sha=HEAD) for job in self.jobs]}]
+        return ("--supplement-pr", "326")
+
+    def test_supplement_requires_review_and_one_confirmation_bound_to_both_attempts(self):
+        options = self.cancelled_with_successor()
+        preview = self.check(1, "before", *options)
+        digest = preview.split("补充验收摘要：")[1].splitlines()[0]
+        review = ("--diff-reviewed", "--coverage-reviewed", "--confirm-supplement", digest)
+        for incomplete in (review[1:], review[:1] + review[2:], review[:2], review[:3] + ("0" * 64,)):
+            self.assertIn("待人工确认", self.check(1, "before", *options, *incomplete))
+        for phase, extra in (("before", ("--closing", "322")), ("after", ())):
+            report = self.check(0, phase, *options, *review, *extra)
+            self.assertIn("原合并提交 CI：取消", report)
+            self.assertIn("补充验收通过", report)
+            if phase == "after":
+                self.assertIn("已验收关闭", report)
+        self.run_info["run_attempt"] = 3
+        self.assertIn("待人工确认", self.check(1, "before", *options, *review))
+
+    def test_supplement_does_not_offer_confirmation_without_matching_ci_and_ancestry(self):
+        options = self.cancelled_with_successor()
+        for key, bad in ((EXACT, runs(dict(self.run_info, conclusion="failure"))),
+                         (EXACT, {"sequence": [runs(self.run_info), runs(dict(self.run_info, run_attempt=3))]}),
+                         (EXACT.replace(MERGE, HEAD), runs()),
+                         (JOBS.replace("runs/81", "runs/82"), [{"total_count": 1, "jobs": [
+                             dict(self.jobs[0], run_id=82, head_sha=HEAD, conclusion="failure")]}]),
+                         (f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1", {
+                             "status": "diverged", "base_commit": {"sha": MERGE},
+                             "merge_base_commit": {"sha": "c" * 40}})):
+            original = self.data[key]
+            self.data[key] = bad
+            self.assertNotIn("补充验收摘要：", self.check(2 if "jobs?" in key else 1, "before", *options))
+            self.data[key] = original
 
     def test_intermediate_runs_have_individual_relationships_even_without_tip_ci(self):
         self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
@@ -972,6 +983,64 @@ class DeliveryTests(GitHubFixture):
                 record["body_html"] = original.replace("隔离回归测试通过。", note)
                 self.assertIn("关单前检查通过", self.check(0))
 
+    def set_verification_comments(self, note, later=""):
+        record = comment(320)
+        record.update(user={"login": "reviewer"}, updated_at="2026-01-01T00:00:00Z",
+                      body=f"改动：实现工单清单核对。\n合并提交 https://github.com/{REPO}/commit/{MERGE}\n验证：{note}",
+                      body_html=record["body_html"].replace("隔离回归测试通过。", note))
+        notes = [record]
+        if later:
+            notes.append(dict(record, id=421, body=later, body_html=f"<p>{later}</p>"))
+        self.parent["comments"] = len(notes)
+        self.data[ROOT + "/issues/320/comments?per_page=100"] = [notes]
+
+    def test_http_status_pairs_in_joint_check_and_batch_preview(self):
+        self.parent.update(state="open", state_reason=None, body="- [x] 验收", assignees=[{"login": "reviewer"}])
+        self.data["user"] = {"login": "reviewer"}
+        self.child.update(body="- [x] 验收", assignees=[self.data["user"]])
+        self.comments[322].update(user=self.data["user"], updated_at="2026-01-01T00:00:00Z",
+                                  body=f"改动：实现工单清单核对。\n合并提交 https://github.com/{REPO}/commit/{MERGE}\n验证：隔离回归测试通过。")
+        for ticket in (self.parent, self.child):
+            ticket["issue_dependencies_summary"] = {"total_blocked_by": 0}
+            self.data[f"{ROOT}/issues/{ticket['number']}"] = ticket
+            self.data[f"{ROOT}/issues/{ticket['number']}/dependencies/blocked_by?per_page=100"] = [[]]
+        self.batch_workspace()
+        plan = self.plan
+
+        def preview(expected, *args):
+            return self.run_check(expected, self.prepare_gh(self.data), self.script, plan, *args)
+
+        success = "HTTP 400/422 测试通过。"
+        self.set_verification_comments(success)
+        self.assertIn("关单前检查通过", self.check(0))
+        preview(0, "--init", "320", "325")
+        data = json.loads(plan.read_text())
+        data["tickets"]["320"].update(summary="实现工单清单核对", verification=success)
+        plan.write_text(json.dumps(data))
+        self.assertIn("计划摘要：", preview(0))
+
+        for note, expected in (("HTTP 状态码 400/422 测试通过。", 0), ("HTTP 400/422 项测试通过（共 422 项）。", 1)):
+            with self.subTest(draft=note):
+                self.set_verification_comments(success)
+                data["tickets"]["320"]["verification"] = note
+                plan.write_text(json.dumps(data))
+                preview(expected)
+            with self.subTest(record=note):
+                self.set_verification_comments(note)
+                self.check(expected)
+        data["tickets"]["320"]["verification"] = success
+        plan.write_text(json.dumps(data))
+        for note, later in (("测试通过 400/422。", ""), ("HTTP 7/8 测试通过。", ""),
+                            ("HTTP 400/422 测试通过，实际仅 7/8 通过。", ""),
+                            ("HTTP 400/422 测试通过，回归测试通过 400/422。", ""),
+                            (success + "\n回归结果：7/8。", ""), (success + "<br>回归结果：7/8。", ""),
+                            (success + "<br />\n回归结果：7/8。", ""),
+                            (success, "更正：测试失败，问题未解决。")):
+            with self.subTest(note=note, later=later):
+                self.set_verification_comments(note, later)
+                self.assertIn("#320 交付后有否定或待办" if later else "#320 验证说明", self.check(1))
+                self.assertIn("#320 现有评论含否定或待办", preview(1))
+
     def test_feature_names_do_not_hide_negative_results(self):
         ticket = batch.parse_issue(issue(322))
         def check(note):
@@ -1058,7 +1127,8 @@ class DeliveryTests(GitHubFixture):
         report = self.check(2, "after")
         self.assertIn("无法核实", report)
         self.assertIn("阻塞：#320 未以完成状态关闭", report)
-        self.assertIn("issuecomment-422", report)
+        self.assertNotIn("issuecomment-422", report)
+        self.assertEqual(self.requests()[-1], "GET " + JOBS)
         self.assertNotIn("复核通过", report)
 
     def test_child_precheck_defers_open_parent_evidence_but_not_its_own(self):

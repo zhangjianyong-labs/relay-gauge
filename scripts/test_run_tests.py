@@ -1361,7 +1361,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", preflight}
+    transport = "scripts/test_delivery_transport.py"
+    batch = "scripts/test_delivery_batch.py"
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -1385,7 +1387,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
-                     "runner_preflight.py", "runner_evidence.py", "mysql_repeat.py", "test_mysql_repeat.py",
+                     "runner_preflight.py", "runner_evidence.py", "runner_docs.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
         synthetic_storage(scripts)
@@ -1507,10 +1509,156 @@ class Example(unittest.TestCase):
         self.verify({}, commit, code=2)
         self.verify(dict(report, formal=False), commit, code=1)
 
+    def docs_base(self):
+        for path in ("scripts/check_sensitive.py", "scripts/reviewed-lines.json", ".gitleaks.toml"):
+            shutil.copy2(path, self.repo / path)
+        self.tool("gitleaks", 'case "$1" in version) echo 8.30.1;; dir) echo "[]";; *) exit 1;; esac')
+        (self.repo / "scripts/test_run_tests.py").write_text("raise SystemExit(1)\n")
+        self.base = self.commit()
+
+    def test_documentation_only_formal(self):
+        self.docs_base()
+        for path in ("README.md", "CODING_STANDARDS.md", "docs/agents/domain.md",
+                     ".trellis/spec/guides/logging.md", ".trellis/research/db-traffic-baseline.md"):
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("# Example\n")
+        self.assertTrue(self.preview().get("documentation_only"))
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(report["evidence"]["valid"])
+        self.assertNotIn("orchestrator_passed", report)
+        self.assertEqual(report["planned_stages"], ["orchestrator", "preflight", "documentation_only"])
+        self.assertIn("documentation_only", self.verify(report, commit, "--mode", "affected", "--base", self.base))
+
+    def test_documentation_only_resolves_duplicate_heading_links(self):
+        self.docs_base()
+        (self.repo / "README.md").write_text(
+            "# Here\n# Here\n[second](\n  #here-1\n)\n[also second](#here-1)\n"
+            "`[example](\n missing.md\n)`\n```md\n[example](\n missing.md\n)\n```\n")
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("documentation_only", self.verify(report, commit, "--mode", "affected", "--base", self.base))
+
+    def test_documentation_only_cannot_replace_business_evidence(self):
+        self.docs_base()
+        (self.repo / "scripts/issue_check.py").write_text("pass\n")
+        base = self.commit()
+        (self.repo / "README.md").write_text("# Example\n")
+        commit = self.commit()
+        result, report = self.reported("affected", "--base", base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        other = self.commit()
+        flags = ("--base", base)
+        self.verify(report, commit, *flags)
+        self.verify(report, other, *flags, code=1)
+        self.verify(report, commit, "--base", self.base, code=1)
+        self.verify(dict(report, base=self.base), commit, "--base", self.base, code=1)
+        for extra in ((), ("--base", base, "--mode", "full"), ("--base", base, "--require-mysql"),
+                      ("--base", base, "--require-browser"), ("--base", base, "--parallel", "8")):
+            with self.subTest(extra=extra):
+                self.verify(report, commit, *extra, code=1)
+        for change in (dict(documentation_only={}), dict(python_counts={"extra": 1}), dict(node="pass"),
+                       dict(tests={}), dict(orchestrator_passed=[]), dict(stages=report["stages"][:-1])):
+            with self.subTest(field=list(change)):
+                self.verify(dict(report, **change), commit, *flags, code=1)
+
+    def test_documentation_only_requires_complete_plain_file_diff(self):
+        self.base = self.commit()
+        doc = self.repo / "README.md"
+        for name in ("docs/unknown.md", "AGENTS.md", ".trellis/index.md", ".agents/skills/demo/SKILL.md",
+                     "web/embedded.md", "scripts/generator.md", "internal/example/input.md"):
+            with self.subTest(name=name):
+                other = self.repo / name
+                other.parent.mkdir(parents=True, exist_ok=True)
+                other.write_text("example\n")
+                self.assertFalse(self.preview().get("documentation_only"))
+                other.unlink()
+        doc.symlink_to("scripts/test.sh")
+        self.assertFalse(self.preview().get("documentation_only"))
+        doc.unlink()
+        doc.write_text("example\n")
+        doc.chmod(0o755)
+        self.assertFalse(self.preview().get("documentation_only"))
+        doc.chmod(0o644)
+        source = self.repo / "scripts/issue_check.py"
+        source.write_text("pass\n")
+        self.git("add", "scripts")
+        source.write_text("")  # 工作区与基线相同，但暂存区有代码改动。
+        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        doc.unlink()
+        source.rename(doc)
+        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+
+    def test_documentation_only_never_overrides_registered_inputs_or_hidden_head_changes(self):
+        with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
+            manifest.write('\nPYTHON_SUITES["scripts/test_issue_check.py"] = {"GLOSSARY.md"}\n')
+        self.base = self.commit()
+        doc = self.repo / "GLOSSARY.md"
+        doc.write_text("# Example\n")
+        plan = self.preview()
+        self.assertIn("scripts/test_issue_check.py", plan["python_tests"])
+        self.assertFalse(plan.get("documentation_only"))
+        doc.unlink()
+        source = self.repo / "scripts/issue_check.py"
+        source.write_text("pass\n")
+        self.commit()
+        source.write_text("")
+        self.git("add", "scripts")
+        (self.repo / "README.md").write_text("# Example\n")
+        self.assertFalse(self.preview().get("documentation_only"))
+
+    def test_documentation_only_rejects_incomplete_checks(self):
+        self.docs_base()
+        doc = self.repo / "README.md"
+        for case, data in (("empty", b""), ("binary", b"# Title\x00\n"), ("encoding", b"\xff\n"),
+                           ("whitespace", b"# Title  \n"), ("fence", b"~~~text\n"),
+                           ("link", b"[private-marker](missing.md)\n"),
+                           ("multiline", b"[broken](\n  missing.md\n)\n"),
+                           ("escape", b"[bad](../README.md)\n"),
+                           ("html", b'<img src="missing.png">\n'),
+                           ("anchor", b"# Here\n[bad](#absent)\n"),
+                           ("reference", b"[bad]: <missing.md>\n"),
+                           ("scan", b"# Valid\n")):
+            with self.subTest(case=case):
+                doc.write_bytes(data)
+                self.commit()
+                if case == "scan":
+                    self.tool("gitleaks", 'if test "$1" = version; then echo 8.30.1; else echo private-marker; exit 1; fi')
+                result, report = self.reported("affected", "--base", self.base, "--formal")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(report["evidence"]["valid"])
+                self.assertNotIn("private-marker", result.stdout + json.dumps(report))
+
+    def test_documentation_only_checks_worktree_links_and_scan_scope(self):
+        self.docs_base()
+        doc = self.repo / "README.md"
+        doc.write_text("# Guide\n[link](GLOSSARY.md#terms)\n`[sample](missing)`\n")
+        glossary = self.repo / "GLOSSARY.md"
+        glossary.write_text("# Terms  \n")
+        self.assertNotEqual(self.command("affected").returncode, 0)
+        glossary.write_text("# Terms\n")
+        result, report = self.reported("affected")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(report["evidence"]["valid"])
+        commit = self.commit()
+        glossary.unlink()
+        later = self.commit()
+        result, report = self.reported("affected", "--base", commit, "--formal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(report["evidence"]["valid"])
+        self.git("checkout", "-q", "--detach", commit)
+        # 反向区间无待扫提交，不能把空扫描视为通过。
+        result, report = self.reported("affected", "--base", later, "--formal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(report["evidence"]["valid"])
+
     def test_formal_replays_selection_and_requires_completed_stages(self):
         self.gitleaks("8.30.1")
         base = self.commit()
-        (self.repo / "README.md").touch()
+        (self.repo / "unknown.md").touch()
         self.commit()
         command = ("affected", "--base", base, "--formal")
         result, report = self.reported(*command)
@@ -1794,6 +1942,7 @@ printf'''))
         self.assertIsNone(report['ranking_rows'])
         self.verify(report, 'HEAD')
         self.verify(dict(report, optional_inputs=['RELAYGAUGE_TEST_INTERPOLATE']), 'HEAD', code=1)
+        self.gitleaks('8.30.1')
         (self.repo / 'README.md').touch()
         result, report = self.reported('affected', '--base', 'HEAD', '--preflight')
         self.assertEqual(result.returncode, 0)
@@ -2069,7 +2218,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -2189,10 +2338,11 @@ echo 'go version go1.25.7 linux/amd64' ''')
 *) echo v24.0.0;; esac''')
 
     def test_quick_probes_tools_before_tests_but_not_for_docs(self):
+        self.gitleaks("8.30.1")
         (self.repo / "README.md").touch()
         result, report = self.reported("affected", "--base", self.base, "--preflight")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(set(report["preflight"]), {"python", "git"})
+        self.assertEqual(set(report["preflight"]), {"python", "git", "gitleaks"})
         for flags in ((), ("--preflight",)):
             result, report = self.reported("quick", *flags)
             self.assertNotEqual(result.returncode, 0)

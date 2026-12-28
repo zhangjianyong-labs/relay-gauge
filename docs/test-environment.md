@@ -71,15 +71,26 @@
 
 本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。全仓 `affected` 同样核验故障注入和清理；局部 MySQL 专项不因此变成全仓验收。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。PR 合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查；[直接推送 reg](issue-check.md#直接推送-reg) 由钩子检查实际提交范围，无需基线 CI 报告。
 
-`--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；只有文档等未命中实际检查的改动不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
+`--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；未命中实际检查时不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
 
 `verify-report` 只读本地报告和 Git 对象，无需切到旧提交，不执行报告中的代码或启动回归。除 `--report`、`--commit` 外，按目标补充 `--mode`、`--base`、`--baseline`（流量对照）、`--parallel`、`--shuffle` / `--no-shuffle`、`--require-browser`、`--require-mysql`。未指定条件不代表已覆盖，尤其 `quick` 不能当作 `full`。退出码 `0` 表示报告完整且满足条件，`1` 表示明确不符合，`2` 表示参数、格式、必要字段或本地对象不足以可靠核实。详见[报告契约](test-framework.md#正式证据契约)。
+
+### 纯文档验收
+
+照常运行 `affected --dry-run --base "$BASE"`。只有完整差异符合[普通文档范围](test-framework.md#普通文档范围)时才显示 `documentation_only`，无需手选。使用干净的目标提交、已冻结的祖先基线和仓库外的新报告文件：
+
+```bash
+./scripts/test.sh affected --formal --base "$BASE" --report "$OUT/docs.json"
+./scripts/test.sh verify-report --report "$OUT/docs.json" --commit "$TARGET" --mode affected --base "$BASE"
+```
+
+文档报告必须显式核对 `--base`，只证明这两个版本间的文档检查通过。不能满足业务回归、浏览器、MySQL 或 Go 并行度与洗牌条件。检查失败时按提示核对 `git diff --check`、文档格式、本地链接或[敏感信息扫描](deployment.md#敏感信息检查)，修复后重新冻结版本。
 
 ## 环境预检
 
 各模式选定范围后、编排器自测前自动预检，不提供跳过参数。不确定环境是否齐备时，可给同一命令加 `--preflight`，例如 `./scripts/test.sh full --preflight` 或 `./scripts/test.sh affected --base HEAD --preflight`。这与 `affected --dry-run` 互斥：后者只做选测，不要求业务依赖就绪。除下述显式启用的 CLI 窄测外，预检不运行测试；不初始化数据库或启动工作台，不安装、下载或替换工具，不访问外部服务。预检成功不是验收，下一次执行仍重新探测。
 
-- 先核对入口使用的 `python3`（Python 3.9+、标准库）和编排器自测用的 Git。纯文档改动无需业务工具。安全专项才检查固定版本的 Gitleaks；`quick` 只额外需要 Node 与 Go。
+- 先核对入口使用的 `python3`（Python 3.9+、标准库）和编排器自测用的 Git。纯文档路径和安全专项均需在 `PATH` 中提供 Gitleaks 8.30.1。纯文档无需业务工具；`quick` 只额外需要 Node 与 Go。
 - Node 需要支持 `--test --test-reporter=tap` 和 `node:test`；Go 必须能在本地满足 `go.mod`，预检关闭工具链下载。`race` 另查 `go env CGO_ENABLED` 和 `go env CC` 指定的 C 编译器能否编译。跨版本 `db-traffic` 核对本地 `--baseline` 提交、指定包的窗口和三个校准测试声明及安全解包支持。
 - 需要数据库时按 [MySQL 静态预检](mysql-test-environment.md#静态预检) 排查。常规回归仅 `full` 读取指定的 CLI 和历史程序配置；设置 `RELAYGAUGE_TEST_CODEX` 时，请指向已审核的原生二进制绝对路径。`full` 和 `full --preflight` 都检查版本（≥ 0.179.0），并在建库前自动运行一次[CLI 离线窄测](codex-cli.md#开发复验)。即使包装程序能返回版本，模拟请求失败、超时或退出后残留活进程仍会阻止后续回归。未指定不探测 CLI。
 - 仅 `accept` 和选中浏览器的 `affected` 要求 Playwright；`full` 和 `serve` 不需要。模块可导入不代表通道可用：核对当前 Python 环境的固定版本、配套 Chromium 及系统库。预检以独立临时配置、无头 `channel="chromium"` 打开空白页，禁用外部解析，关闭后检查进程和目录清理，不探测默认 headless shell。

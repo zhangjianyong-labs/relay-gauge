@@ -1,0 +1,470 @@
+"""以真实批量 CLI 和临时 Git 仓库核对模拟 gh 的读写顺序和整批请求量。"""
+
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_delivery_check import ROOT, EXACT, JOBS, HEAD, MERGE, comment, issue, runs
+from test_delivery_transport import DeliveryFixture
+
+
+PARENT = ROOT + '/issues/320'
+CHILD = ROOT + '/issues/322'
+SUB = '/sub_issues?per_page=100'
+BLOCKERS = '/dependencies/blocked_by?per_page=100'
+COMMENTS = '/comments?per_page=100'
+STEPS = ('comment', 'checklist', 'close')
+
+
+class BatchCLITests(DeliveryFixture):
+    def setUp(self):
+        super().setUp()
+        self.prepare_batch()
+        self.data['writes'] = dict.fromkeys(STEPS, 'ok')
+
+    def group(self, children=(322,)):
+        parent = self.data[PARENT]
+        parent['sub_issues_summary']['total'] = len(children)
+        self.pr['body_html'] = '<p>' + ' · '.join(f'Refs #{n}' for n in (320, *children)) + '</p>'
+        for n in children:
+            key = f'{ROOT}/issues/{n}'
+            ticket = dict(parent, number=n, sub_issues_summary={'total': 0})
+            self.data[PARENT + SUB][0].append(ticket)
+            self.data.update({key: ticket, key + BLOCKERS: [[]], key + COMMENTS: [[]]})
+
+    def preview(self, *, timeout=10):
+        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, timeout=timeout)
+        self.assertFalse(self.writes())
+        self.assertIn('1: - [x] 验收', self.stdout)
+        self.approval = self.stdout.strip().split('计划摘要：')[-1]
+        self.assertRegex(self.approval, r'^[0-9a-f]{64}$')
+        self.assertIn(f'请求：逻辑 {len(self.requests())}（', self.stderr)
+        return len(self.requests())
+
+    def apply(self, expected=0, *options, timeout=10):
+        self.run_check(expected, self.prepare_gh(self.data), self.script, self.plan, '--apply', self.approval, '--json',
+                       *options, timeout=timeout)
+        self.assertNotIn(self.approval, self.stdout)
+        self.report = json.loads(self.stdout)
+        self.assertEqual(self.report['result'], 'unverified' if expected else 'passed')
+        self.assertEqual(self.report['stats']['actual'], len(self.requests()))
+        return self.report['stats']
+
+    def writes(self):
+        return (self.root / 'write-order').read_text().splitlines()
+
+    def observe_concurrency(self):
+        # 必须在模拟 gh 锁定夹具文件前记录开始，否则并发请求也会看似串行。
+        gh = self.root / 'gh'
+        shebang, body = gh.read_text().split('\n', 1)
+        gh.write_text(shebang + r"""
+import atexit, sys
+from pathlib import Path
+kind = 'write' if '--method' in sys.argv else 'read'
+def event(action):
+    with Path('events').open('a') as log:
+        print(action, kind, file=log)
+event('start')
+atexit.register(event, 'end')
+""" + body)
+
+    def check_concurrency(self, total):
+        active = {'read': 0, 'write': 0}
+        events = (self.root / 'events').read_text().splitlines()
+        self.assertEqual(len(events), total * 2)
+        for event in events:
+            action, kind = event.split()
+            active[kind] += 1 if action == 'start' else -1
+            self.assertLessEqual(active['read'], 4)
+            if active['write']:
+                self.assertEqual(active, {'read': 0, 'write': 1})
+        self.assertEqual(active, {'read': 0, 'write': 0})
+
+    def test_ten_issues_request_budget(self):
+        children = (322, 323, 324, 326, 327, 328, 329, 330, 331)
+        self.group(children)
+        # 逆序依赖：仅按子单列表顺序写入会过早关闭 #322。
+        self.data[CHILD]['issue_dependencies_summary'] = {'total_blocked_by': 1}
+        self.data[CHILD + BLOCKERS] = [[self.data[ROOT + '/issues/331']]]
+        self.observe_concurrency()
+        start = time.monotonic()
+        init = self.init(timeout=None)
+        initialized = time.monotonic()
+        preview = self.preview(timeout=None)
+        previewed = time.monotonic()
+        apply = self.apply(timeout=None)
+        finished = time.monotonic()
+        phases = apply['phases']
+        total = init['logical'] + preview + apply['logical']
+        print(f'模拟十单：init {init["logical"]} 次/{initialized - start:.6f}s，'
+              f'preview {preview} 次/{previewed - initialized:.6f}s，'
+              f'apply {apply["logical"]} 次/{finished - previewed:.6f}s'
+              f'（含读回 {phases["readback"]["logical"]} 次/{phases["readback"]["total_seconds"]:.6f}s、'
+              f'最终复核 {phases["final"]["logical"]} 次/{phases["final"]["total_seconds"]:.6f}s），'
+              f'共 {total} 次，耗时 {finished - start:.6f}s，执行 GraphQL {apply["graphql"]} 次/'
+              f'{apply["graphql_objects"]} 对象')
+        self.assertLessEqual(total, 100)
+        self.check_concurrency(total)
+        before = self.report['before_parent']
+        self.assertEqual(before['confirmed'], 29)
+        self.assertEqual(self.report['confirmed'], 30)
+        self.assertCountEqual(before['children'], children)
+        log = self.requests()
+        parent_close = max(i for i, request in enumerate(log) if request == 'PATCH close')
+        self.assertEqual(before['stats']['actual'], parent_close)
+        self.assertEqual(init['retries'] + apply['retries'], 0)
+        self.assertGreaterEqual(phases['readback']['graphql'], 30)
+        self.assertGreaterEqual(phases['final']['graphql_objects'], 10)
+        self.assertEqual(apply['graphql'], log.count('POST graphql'))
+        self.assertEqual(apply['graphql_objects'], 12 * apply['graphql'])
+        order = self.writes()
+        closed = [int(line.split()[1]) for line in order if line.startswith('close ')]
+        self.assertCountEqual(closed, [320, *children])
+        self.assertEqual(closed[-1], 320)
+        self.assertLess(closed.index(331), closed.index(322))
+        self.assertEqual(order, [f'{step} {n}' for n in closed for step in STEPS])
+        for i, request in enumerate(log):
+            if request in ('POST comment', 'PATCH checklist', 'PATCH close'):
+                self.assertEqual(log[i + 1], 'POST graphql')
+        final = log[-phases['final']['actual']:]
+        for endpoint in (EXACT, JOBS):
+            self.assertIn('GET ' + endpoint, final)
+
+    def approved(self):
+        self.group()
+        self.init()
+        self.preview()
+
+    def fresh_plan(self):
+        # 同一审批计划的独立故障场景，不能遗留上一轮私有进度。
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.plan = Path(shutil.copy(self.plan, folder.name))
+
+    def interrupt(self, count):
+        # 初始图和扫描后复查通过，在第 count 次实际写入的回读处中断。
+        self.data['graphql'] = {'sequence': ['auto'] * (count + 1) + ['denied']}
+        self.apply(1)
+        self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS[:count]])
+        remote = json.loads((self.root / 'fixtures.json').read_text())
+        del remote['graphql']
+        return remote
+
+    def test_resume_after_each_write(self):
+        self.approved()
+        original, initial = self.plan, self.data
+        expected = [f'{step} {n}' for n in (322, 320) for step in STEPS]
+        for count in range(1, 4):
+            with self.subTest(after=STEPS[count - 1]):
+                self.fresh_plan()
+                self.data = initial.copy()
+                self.data = self.interrupt(count)
+                done = self.writes()
+                if count == 2:
+                    original_approval = self.approval
+                    self.preview()
+                    self.assertEqual(self.approval, original_approval)
+                self.apply()
+                self.assertEqual(done + self.writes(), expected)
+                self.assertEqual(self.report['resumed'], count)
+                self.assertEqual(self.plan.read_bytes(), original.read_bytes())
+        # 全部完成后再执行也要重新验收，不能仅依赖本地记录。
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        stats = self.apply()
+        self.assertFalse(self.writes())
+        self.assertIn('final', stats['phases'])
+        self.assertIn('GET ' + JOBS, self.requests())
+
+    def test_unapplied_write_needs_explicit_confirmation_for_this_attempt(self):
+        self.approved()
+        approval = self.approval
+        self.data['writes']['checklist'] = 'not_applied'
+        self.apply(1)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+        def confirmation():
+            self.preview()
+            self.assertEqual(self.approval, approval)
+            self.assertIn('#322 checklist', self.stdout)
+            return self.stdout.split('未生效确认摘要：')[1].splitlines()[0]
+
+        first = confirmation()
+        self.apply(1, '--confirm-not-applied', first)
+        self.assertEqual(self.writes(), ['checklist 322'])  # 第二次仍未生效，不能沿用本次确认。
+        latest = confirmation()
+        self.assertNotEqual(first, latest)
+        self.data['writes']['checklist'] = 'ok'
+        self.apply(1, '--confirm-not-applied', first)
+        self.assertFalse(self.writes())
+        self.approval = '0' * 64
+        self.apply(1, '--confirm-not-applied', latest)
+        self.assertFalse(self.writes())
+        self.approval = approval
+        self.data['graph_changes'] = [{}, {CHILD: {'comments': 0}, CHILD + COMMENTS: [[]]}]
+        self.apply(1, '--confirm-not-applied', latest)
+        self.assertFalse(self.writes())
+        del self.data['graph_changes']
+        self.apply(0, '--confirm-not-applied', latest)
+        self.assertEqual(self.report['resumed'], 1)
+        self.assertEqual(self.writes(), ['checklist 322', 'close 322', 'comment 320', 'checklist 320', 'close 320'])
+        self.assertNotIn(latest, self.stdout)
+
+    def test_head_mismatch(self):
+        self.approved()
+        self.pr['head']['sha'] = 'c' * 40
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_ci_drift_stops_writes(self):
+        self.approved()
+        for change in (dict(run_attempt=3), dict(conclusion='failure'), dict(id=82), None):
+            with self.subTest(change=change):
+                self.fresh_plan()
+                later = runs(dict(self.run_info, **change)) if change else runs()
+                self.data[EXACT] = {'sequence': [runs(self.run_info), later]}
+                self.apply(1)
+                self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+
+    def test_pr_scope_loss_after_scan_blocks_first_write(self):
+        self.approved()
+        self.data['graph_changes'] = [{}, {ROOT + '/pulls/325': {'body_html': '<p>Refs #320</p>'}}]
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_remote_drift_stops_writes(self):
+        self.approved()
+        note = dict(comment(320), body='补充内容', body_html='<p>补充内容</p>',
+                    user=self.data['user'], updated_at='time')
+        changes = {
+            'actor': {'user': {'login': 'another'}},
+            'assignees': {PARENT: {'assignees': [self.data['user'], {'login': 'another'}]}},
+            'body': {PARENT: {'body': '变更说明\n- [ ] 验收'}},
+            'comment': {PARENT: {'comments': 1}, PARENT + COMMENTS: [[note]]},
+            'dependency': {PARENT: {'issue_dependencies_summary': {'total_blocked_by': 1}},
+                           PARENT + BLOCKERS: [[issue(319)]]},
+        }
+        for label, change in changes.items():
+            with self.subTest(drift=label):
+                self.fresh_plan()
+                self.data['graph_changes'] = [{}, {}, change]
+                self.apply(1)
+                self.assertEqual(self.writes(), ['comment 322'])
+
+    def test_scan_failure_and_changed_operator_block_before_post(self):
+        # 即使两位用户都是负责人，也只能由原账号执行。
+        self.data[PARENT]['assignees'].append({'login': 'another'})
+        self.approved()
+        self.data['graph_changes'] = [{}, {'user': {'login': 'another'}}]
+        self.apply(1)
+        self.assertFalse(self.writes())
+        del self.data['graph_changes']
+        self.script.with_name('check-sensitive.sh').write_text('#!/bin/sh\nexit 1\n')
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_changed_plan_missing_confirmation_or_wrong_approval_blocks_all_writes(self):
+        self.approved()
+        original = self.plan.read_text()
+        for edit in (dict(verified=[]), dict(summary='改写原计划')):
+            plan = json.loads(original)
+            plan['tickets']['320'].update(edit)
+            self.plan.write_text(json.dumps(plan))
+            if not edit.get('verified', True):
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan)
+                self.assertIn('未确认', self.stderr)
+            self.apply(1)
+            self.assertFalse(self.writes())
+        self.plan.write_text(original)
+        self.approval = '0' * 64
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_deleted_comment_after_checklist_write_stops_before_close(self):
+        self.approved()
+        self.data['graph_changes'] = [{}, {}, {}, {CHILD: {'comments': 0}, CHILD + COMMENTS: [[]]}]
+        self.apply(1)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+
+    def test_reopened_dependency_blocks_parent_close(self):
+        self.group()
+        self.data[PARENT]['issue_dependencies_summary'] = {'total_blocked_by': 1}
+        self.data[PARENT + BLOCKERS] = [[self.data[CHILD]]]
+        self.init()
+        self.preview()
+        reopened = dict(self.data[CHILD], state='open', state_reason=None)
+        self.data['graph_changes'] = [{}] * 6 + [{CHILD: {'state': 'open', 'state_reason': None},
+                                                 PARENT + BLOCKERS: [[reopened]]}]
+        self.apply(1)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322', 'close 322', 'comment 320', 'checklist 320'])
+
+    def test_branch_advance_during_pagination_checks_new_tip(self):
+        self.group((322, 323))
+        self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
+        self.data['graph_changes'] = [{}, {ROOT + '/branches/reg': dict(commit=dict(sha=HEAD))}]
+        compare = f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'
+        self.data[compare] = dict(status='ahead', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
+        self.init()
+        self.assertEqual(self.requests().count('GET ' + compare), 1)
+
+    def test_branch_divergence_before_close_blocks_close(self):
+        self.approved()
+        self.data['graph_changes'] = [{}] * 3 + [{ROOT + '/branches/reg': dict(commit=dict(sha=HEAD))}]
+        self.data[f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'] = dict(
+            status='diverged', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha='c' * 40))
+        self.apply(1)
+        self.assertEqual(self.writes(), ['comment 322', 'checklist 322'])
+
+    def test_branch_advance_does_not_replace_valid_original_ci(self):
+        self.approved()
+        self.data['graph_changes'] = [{}] * 3 + [{ROOT + '/branches/reg': dict(commit=dict(sha=HEAD))}]
+        self.data[f'{ROOT}/compare/{MERGE}...{HEAD}?per_page=1'] = dict(
+            status='ahead', base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
+        self.apply()
+        self.assertLess(self.requests().index(f'GET {ROOT}/compare/{MERGE}...{HEAD}?per_page=1'),
+                        self.requests().index('PATCH close'))
+        self.assertEqual(self.writes()[-1], 'close 320')
+
+    def test_resume_rejects_reopened_child_or_deleted_confirmed_comment(self):
+        self.approved()
+        initial = self.data
+        for step in ('comment', 'close'):
+            with self.subTest(step=step):
+                self.fresh_plan()
+                writes = dict.fromkeys(STEPS, 'ok')
+                if step == 'comment':
+                    writes['checklist'] = 'denied'
+                else:
+                    writes['comment'] = {'sequence': ['ok', 'denied']}
+                self.data = dict(initial, writes=writes)
+                self.apply(1)
+                self.assertEqual(self.writes()[-2], f'{step} 322')
+                self.data = json.loads((self.root / 'fixtures.json').read_text())
+                self.data['writes'] = dict.fromkeys(STEPS, 'ok')
+                if step == 'comment':
+                    self.data[CHILD]['comments'] = 0
+                    self.data[CHILD + COMMENTS] = [[]]
+                else:
+                    self.data[CHILD].update(state='open', state_reason=None)
+                self.apply(1)
+                self.assertFalse(self.writes())
+                progress, = self.plan.parent.glob('delivery-progress-*.json')
+                self.assertEqual(progress.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn('实现工单', progress.read_text())
+
+    def test_final_audit_includes_child_closed_before_resume(self):
+        self.approved()
+        self.data = self.interrupt(3)
+        # 子单关闭后恢复：初始、扫描后、父单三次写后读回均正常，最终复核才发现子单评论丢失。
+        self.data['graph_changes'] = [{}] * 5 + [{CHILD: {'comments': 0}, CHILD + COMMENTS: [[]]}]
+        stats = self.apply(1)
+        self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
+        self.assertIn('final', stats['phases'])
+
+    def test_objection_blocks_initialization(self):
+        self.data[PARENT]['comments'] = 1
+        self.data[PARENT + COMMENTS] = [[dict(comment(320), user=self.data['user'], updated_at='time',
+                                              body='撤回验收，仍需复核', body_html='<p>撤回验收，仍需复核</p>')]]
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325')
+        self.assertIn('否定或待办', self.stderr)
+        self.assertFalse(self.plan.exists())
+
+    def test_resume_revalidates_repository_pr_commits_and_trusted_comment(self):
+        self.approved()
+        remote = self.interrupt(1)
+        foreign = dict(self.pr, base=dict(ref='reg', repo=dict(full_name='example/other')))
+        for endpoint, change in ((ROOT + '/pulls/325', foreign),
+                                 (ROOT + '/pulls/325/commits?per_page=100', [[{'sha': 'c' * 40}]])):
+            with self.subTest(endpoint=endpoint):
+                self.data = {**remote, endpoint: change}
+                self.apply(1)
+                self.assertFalse(self.writes())
+        self.data = remote
+        self.data[CHILD + COMMENTS][0][0]['author_association'] = 'NONE'
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_legacy_plan_needs_enough_evidence_and_a_fresh_preview(self):
+        self.approved()
+        plan = json.loads(self.plan.read_text())
+        for key in ('ci', 'commits_digest', 'assignees', 'completed', 'counts'):
+            del plan[key]
+        legacy = json.dumps(plan)
+        del plan['tickets']['322']['comments']
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--apply', self.approval)
+        self.assertIn('重新预览', self.stderr)
+        self.assertFalse(self.writes())
+        self.plan.write_text(legacy)
+        self.apply(1)  # 另一版本计划的确认不能复用。
+        self.assertFalse(self.writes())
+        self.preview()
+        self.apply()
+        self.assertEqual(self.writes()[-1], 'close 320')
+
+    def test_graph_pages_share_two_retries_for_one_group_read(self):
+        self.group((322, 323))
+        self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
+        self.data['graphql'] = {'sequence': ['network', 'network', 'auto', 'network', 'network', 'auto']}
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json',
+                       controlled_time=True)
+        stats = self.check_stats('init')['stats']
+        self.assertEqual((stats['graphql'], stats['graphql_objects'], stats['retries']), (2, 8, 2))
+        self.assertEqual(self.requests().count('POST graphql'), 4)
+        self.assertFalse(self.plan.exists())
+
+    def test_graph_pagination_and_incomplete_or_duplicate_pages(self):
+        self.group((322, 323))
+        self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
+        self.data[CHILD]['issue_dependencies_summary'] = {'total_blocked_by': 2}
+        self.data[CHILD + BLOCKERS] = [[issue(318)], [issue(319)]]
+        self.data[CHILD]['comments'] = 2
+        note = dict(comment(322), body='补充内容', body_html='<p>补充内容</p>',
+                    user=self.data['user'], updated_at='time')
+        self.data[CHILD + COMMENTS] = [[note], [dict(note, id=423)]]
+        stats = self.init()
+        # 三单同读，子单、评论、阻塞各一页续查。
+        self.assertEqual((stats['graphql'], stats['graphql_objects']), (4, 14))
+        self.assertEqual(self.requests().count('POST graphql'), 4)
+        self.preview()
+        for endpoint in (PARENT + SUB, CHILD + BLOCKERS, CHILD + COMMENTS):
+            for failure in ('missing', 'duplicate'):
+                with self.subTest(endpoint=endpoint, failure=failure):
+                    pages = self.data[endpoint]
+                    self.data[endpoint] = pages[:1] * (1 if failure == 'missing' else 2)
+                    self.apply(1)
+                    self.assertFalse(self.writes())
+                    self.data[endpoint] = pages
+
+    def test_final_ci_recheck_detects_new_attempt_after_job_lookup(self):
+        self.init()
+        self.preview()
+        # 初次核验、父单关单前、最终核验首次读取正常；末次查询才发生重跑。
+        later = runs(dict(self.run_info, run_attempt=3))
+        self.data[EXACT] = {'sequence': [runs(self.run_info)] * 3 + [later]}
+        stats = self.apply(1)
+        self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
+        self.assertIn('final', stats['phases'])
+        self.assertEqual(self.requests()[-1], 'GET ' + EXACT)
+
+    def test_cancelled_previous_pr_requires_explicit_supplement_review(self):
+        self.data[ROOT + '/pulls/310'] = dict(self.pr, number=310, merge_commit_sha=HEAD)
+        self.data[f'{ROOT}/compare/{HEAD}...{MERGE}?per_page=1'] = dict(
+            status='ahead', base_commit=dict(sha=HEAD), merge_base_commit=dict(sha=HEAD))
+        self.data[EXACT.replace(MERGE, HEAD)] = runs(dict(self.run_info, id=80, head_sha=HEAD, conclusion='cancelled'))
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325',
+                       '--previous-pr', '310')
+        self.assertIn('取消', self.stderr)
+        self.assertFalse(self.plan.exists())
+        self.assertFalse(self.writes())
+
+
+if __name__ == '__main__':
+    unittest.main()

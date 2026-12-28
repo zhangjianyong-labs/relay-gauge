@@ -23,6 +23,7 @@ import time
 import db_traffic
 import mysql_repeat
 import runner_coordination
+import runner_docs
 import runner_evidence as evidence
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
@@ -64,20 +65,23 @@ def measured_stage(report, name):
         stage["duration_seconds"] = round(time.monotonic() - stage_started, 3)
 
 
-def git_changed_files(base):
-    offline = dict(test_environment(os.environ, "affected"), GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+def git_changed_files(base, head=None):
+    # 不能只看工作区净差异：暂存后还原、改名两端也影响选测。
+    env = test_environment(os.environ, "affected")
 
     def paths(*args):
-        try:
-            return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL,
-                                           env=offline, timeout=10).split("\0")
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("Git 选测超时，请核对本地仓库和 --base") from None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise RuntimeError("无法取得选测范围，请核对 Git、本地仓库和 --base") from None
+        return evidence.git(*args, env=env).split("\0")
 
-    files = set(paths("diff", "--name-only", "--no-renames", "-z", "--end-of-options", base or "HEAD", "--"))
-    files.update(paths("ls-files", "--others", "--exclude-standard", "-z"))
+    diff = ("--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-z",
+            "--end-of-options", base)
+    try:
+        files = set(paths("diff", *diff, "--"))
+        files.update(paths("diff", "--cached", *diff, "--"))
+        if head and head != base:
+            files.update(paths("diff", *diff, head, "--"))
+        files.update(paths("ls-files", "--others", "--exclude-standard", "-z"))
+    except RuntimeError:
+        raise RuntimeError("无法取得选测范围，请核对 Git、本地仓库和 --base") from None
     return sorted(files - {""})
 
 
@@ -957,8 +961,12 @@ def parse_args(argv=None):
     return args
 
 
-def selected_files(paths, source=None):
+def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
+    scheduled = any(selection.get(key) for key in ("go", "node", "tooling", "python_tests", "deploy_local"))
+    if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
+        selection["documentation_only"] = True
+        selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}
 
 
@@ -976,7 +984,13 @@ def select_tests(args, report):
                 raise
         if args.formal and report["base"] == report["commit"]:
             raise RuntimeError("正式 affected 不允许与自身比较")
-        selection = selected_files(git_changed_files(report["base"] or args.base))
+        base = report["base"] or args.base or "HEAD"
+        if args.formal:
+            source = evidence.Snapshot(report["commit"])
+            selection = selected_files(source.changes(base), source, base)
+        else:
+            head = report.get("commit") or ("HEAD" if report["base"] else None)
+            selection = selected_files(git_changed_files(base, head), base=base)
     return selection
 
 
@@ -1108,6 +1122,10 @@ def execute(args, selection, env, report):
                 mysql_repeat.build(run)
             with database(args.mode, env, report, deadline=deadline) as inventory, measured_stage(report, "go_tests"):
                 mysql_repeat.sample(run, inventory, execute_go, timestamp)
+        return
+    if args.mode == "affected" and selection.get("documentation_only"):
+        with measured_stage(report, "documentation_only"), child_scope(report):
+            report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
     with measured_stage(report, "orchestrator_tests"), child_scope(report):
         report["orchestrator_passed"] = run_framework_tests()
