@@ -231,9 +231,23 @@ def mysql_identity():
     return {}
 
 
+def available_memory():
+    # Linux 可回收缓存计入 MemAvailable。若在受限容器中运行，还要考虑本组限额。
+    info = Path("/proc/meminfo").read_text()
+    available = int(re.search(r"^MemAvailable:\s+(\d+) kB", info, re.MULTILINE)[1]) * 1024
+    group = Path("/sys/fs/cgroup")
+    if (group / "memory.max").is_file():
+        maximum = (group / "memory.max").read_text().strip()
+        if maximum != "max":
+            available = min(available, int(maximum) - int((group / "memory.current").read_text()))
+    return available
+
+
 def chromium(root):
     from importlib.metadata import version
 
+    if available_memory() < 1024**3:
+        return dict(reason="浏览器和临时数据库可用内存不足 1 GiB，请延后本任务或减少并发")
     pin = re.search(r"^playwright==(\d+\.\d+\.\d+)$", Path("requirements.txt").read_text(), re.MULTILINE)
     try:
         if not pin or version("playwright") != pin[1]:

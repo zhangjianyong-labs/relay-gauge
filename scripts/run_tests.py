@@ -25,12 +25,14 @@ import mysql_repeat
 import runner_coordination
 import runner_docs
 import runner_evidence as evidence
+import runner_frontend
 import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
-from test_manifest import (DATABASE_TESTS_WITHOUT_SUFFIX, FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
+from test_manifest import (BROWSER_SCENARIOS, DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           classify_go_path, go_packages, verify_python_suites)
+                           browser_scenarios, classify_go_path, framework_cases, go_packages, single_browser,
+                           verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 OPTIONAL = frozenset(OPTIONAL_TESTS)
@@ -104,17 +106,6 @@ def go_companion_test_names(path, snapshot=None):
     return (str(test_file), names) if names else None
 
 
-def node_companion_test(path, snapshot=None):
-    """Return the same-stem Node test file when the source has an unambiguous companion."""
-    source = Path(path)
-    if source.name.endswith(".test.cjs"):
-        candidate = source
-    else:
-        candidate = source.with_name(source.stem + ".test.cjs")
-    exists = candidate.is_file() if snapshot is None else str(candidate) in snapshot
-    return str(candidate) if exists else None
-
-
 # 入口本身没有测试，编译后还要核对对应业务包的实际冒烟用例。
 COMMAND_SMOKE = {
     "./cmd/relaygauge": (TRAFFIC_PACKAGE, "^TestWebSession$"),
@@ -148,11 +139,14 @@ def affected_selection(paths, source=None):
     go_patterns = defaultdict(set)
     race_patterns = defaultdict(set)
     python_tests = set()
+    framework = set()
+    node_suites = {}
+    browser_scenarios = set()
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
         "go_packages": set(), "go_regex": [], "go_test_files": set(),
         "node_files": set(), "node_all": False, "reasons": [], "full": False,
-        "tooling": False, "accept": False,
+        "tooling": False, "accept": False, "framework_tests": [], "gaps": [], "frontend_static": set(),
     }
 
     def reason(message):
@@ -170,43 +164,35 @@ def affected_selection(paths, source=None):
 
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
+        scenarios = runner_frontend.browser_scenarios(path)
+        if scenarios:
+            browser_scenarios.update(scenarios)
+            reason(f"{path} → 浏览器场景 " + "、".join(sorted(scenarios)))
         suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
-        if path in FULL_RUNNER_PATHS or path == ".github/workflows/ci.yml":
-            reason(f"{path} 编排或 CI 改动 → 全部 Python 专项")
-            python_tests.update(PYTHON_SUITES)
-        elif suites:
+        cases = framework_cases(path)
+        if cases:
+            framework.update(cases)
+            reason(f"{path} → 编排器定向自测，含临时仓库选测和真实入口冒烟")
+        if not (cases or suites or scenarios) and path.startswith("scripts/"):
+            module = Path(path).stem.replace("-", "_")
+            suites = {name for name in PYTHON_SUITES if module == Path(name).stem.removeprefix("test_")}
+            if not suites:
+                suites = {name for name in PYTHON_SUITES
+                          if module.startswith(Path(name).stem.removeprefix("test_") + "_")}
+            if suites:
+                reason(f"{path} 未登记依赖 → 扩至同名或同模块 Python 专项")
+                selection["gaps"].append(f"{path} 未登记专项依赖，需确认相关行为覆盖")
+        if suites:
             for suite in sorted(suites):
                 reason(f"{path} → Python 专项 {suite}")
             python_tests.update(suites)
-        elif path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
-            reason(f"{path} 未归类 → 全部 Python 专项")
-            python_tests.update(PYTHON_SUITES)
-        if path == "requirements.txt":
-            selection["accept"] = True
-            reason("requirements.txt → 浏览器验收依赖")
-        if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
-                            "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
-                path.startswith("internal/relaygauge/") and re.search(
-                    r"(http|browser|site_egress|station_egress|overview|route_fixture|local_workspace|app_startup|workspace_auth|codex_routes)", path)):
-            selection["accept"] = True
         if path.startswith(("web/", "browser-extension/")):
-            selection["node"] = True
-            target = node_companion_test(path, source)
-            if target:
-                selection["node_files"].add(target)
-                reason(f"{path} → 同名 Node 测试 {target}")
-            else:
-                selection["node_all"] = True
-                reason(f"{path} 无唯一同名 Node 测试 → 全部前端和扩展 Node 测试")
+            runner_frontend.select_asset(path, source, node_suites, selection, reason, scenarios)
             continue
-        if path in FULL_RUNNER_PATHS:
-            selection["full"] = True
-            selection["go"] = True
+        if (path.startswith("scripts/") and path.endswith((".py", ".sh"))
+                and (path in source if source is not None else Path(path).is_file())):
             selection["tooling"] = True
-            reason("测试编排器改动 → 编排器自测和完整回归")
-        elif path.startswith("scripts/"):
-            selection["tooling"] = True
-            reason("辅助脚本改动 → 编排器自测与改动脚本语法检查")
+            reason("辅助脚本改动 → 改动脚本语法检查")
         if path.startswith("deploy/"):
             selection["deploy_local"] = "deploy/test-deploy-local.sh"
             reason("部署文件改动 → 本机模拟部署与回滚回归")
@@ -219,7 +205,7 @@ def affected_selection(paths, source=None):
                 add_go(command)
                 add_go(package, pattern)
             reason(f"{path} → 编译 Go 入口并运行各业务包冒烟用例")
-            selection.setdefault("gaps", []).append(f"{path} 依赖影响可能跨包，完整回归由 CI 覆盖")
+            selection["gaps"].append(f"{path} 依赖影响可能跨包，完整回归由 CI 覆盖")
             continue
         if path.startswith("cmd/") and path.endswith(".go"):
             command = "./" + str(Path(path).parent)
@@ -236,6 +222,8 @@ def affected_selection(paths, source=None):
             continue
         embedded_catalog = path in {"internal/responses/catalog/models.json", "internal/responses/catalog/astra.json"}
         if not (path.startswith("internal/") and path.endswith(".go") or embedded_catalog):
+            if not (cases or suites or scenarios):
+                selection["gaps"].append(f"{path} 无对应的同名、模块或包测试，行为未验证")
             continue
         package = "./" + str(Path(path).parent)
         domain = classify_go_path(path)
@@ -276,20 +264,10 @@ def affected_selection(paths, source=None):
             add_go(package, race=race)
             reason(f"{path} 无同名测试 → {package} 包测试")
 
-    if selection["full"]:
-        selection["node"] = True
-        selection["node_all"] = True
-        selection["node_files"].clear()
-        selection["go_test_files"].clear()
-        selection["accept"] = True
-        reason("完整回归范围 → 全部 Go 与 Node 测试")
+    selection["browser_scenarios"] = sorted(browser_scenarios)
+    selection["accept"] = bool(browser_scenarios)
     if selection["accept"]:
-        reason("涉及工作台或验收流程 → 本地浏览器、扩展及路线验收")
         add_go(TRAFFIC_PACKAGE, f"^{WORKSPACE}$", mysql=True)
-    if selection["full"]:
-        race_patterns.clear()
-        go_patterns.clear()
-        add_go("./...", mysql=True)
     filters = {package: "" if "" in parts else join_test_regex(parts) for package, parts in sorted(go_patterns.items())}
     selection["go_filters"] = filters
     selection["race_filters"] = {package: "" if "" in parts else join_test_regex(parts)
@@ -298,6 +276,7 @@ def affected_selection(paths, source=None):
     if len(filters) == 1:
         selection["go_regex"] = list(filter(None, filters.values()))
     selection["go_test_files"] = {file for file in selection["go_test_files"] if filters.get("./" + str(Path(file).parent))}
+    selection["framework_tests"] = sorted(framework)
     selection["python_tests"] = sorted(python_tests)
     return selection
 
@@ -848,8 +827,9 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
-                if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") == "accept":
-                    browser = re.fullmatch(r"browser_passed (workspace|route) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
+                if (env.get("RELAYGAUGE_TEST_SESSION") == "accept" and package == TRAFFIC_GO_PACKAGE
+                        and test.partition("/")[0] == WORKSPACE):
+                    browser = re.fullmatch(r"browser_passed ([a-z-]+) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
                     if browser:
                         report["browser"]["scenarios"].append(dict(scenario=browser[1], version=browser[2],
                                                                   playwright_version=browser[3]))
@@ -926,6 +906,10 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
         report["browser"]["status"] = report["accept"]
         if report["accept"] != "pass":
             raise RuntimeError("本地工作台验收未执行或失败")
+        if not evidence.browser_passed(report, selection):
+            report["accept"] = report["browser"]["status"] = "fail"
+            raise RuntimeError("浏览器实际执行不完整或版本不一致")
+        print("浏览器场景通过：" + "、".join(browser_scenarios(selection)))
     if status or not tests:
         raise RuntimeError(f"Go 测试未通过或没有执行用例 ({status})")
     requires_database = args.mode not in ("quick",) and not (args.mode == "affected" and selection and not selection["needs_mysql"])
@@ -986,6 +970,7 @@ def parse_args(argv=None):
     parser = evidence.SafeParser(prog="./scripts/test.sh", allow_abbrev=False,
                                      epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help 或 cli-smoke --help")
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
+    parser.add_argument("--scenario", choices=BROWSER_SCENARIOS, help="accept 仅运行指定浏览器场景")
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
     traffic_mode = parser.add_mutually_exclusive_group()
@@ -1009,6 +994,8 @@ def parse_args(argv=None):
     action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     action.add_argument("--preflight", action="store_true", help="只预检本轮依赖（full 指定 CLI 时含离线窄测），不启动数据库")
     args = parser.parse_args(argv)
+    if args.scenario and args.mode != "accept":
+        parser.error("--scenario 只适用于 accept")
     if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 86400:
         parser.error("--wait-seconds 应为 1 至 86400 秒")
     if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
@@ -1050,15 +1037,21 @@ def parse_args(argv=None):
 
 def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
-    scheduled = any(selection.get(key) for key in ("go", "node", "tooling", "python_tests", "deploy_local"))
+    scheduled = any(selection.get(key) for key in (
+        "go", "node", "tooling", "python_tests", "deploy_local", "framework_tests", "frontend_static"))
     if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
+        selection["gaps"].clear()
         selection["documentation_only"] = True
         selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
+    elif not scheduled:
+        selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}
 
 
 def select_tests(args, report):
     selection = None
+    if args.mode == "accept" and args.scenario:
+        selection = single_browser(args.scenario)
     if args.mode in ("affected", "delivery"):
         verify_python_suites()
     if args.mode == "delivery":
@@ -1088,6 +1081,8 @@ def announce_selection(selection):
     print("affected 测试选择:")
     for reason in selection["reasons"] or ["没有匹配到代码改动"]:
         print(f"  - {reason}")
+    for gap in selection["gaps"]:
+        print(f"  - 覆盖缺口：{gap}")
     print(json.dumps({key: value for key, value in selection.items() if key != "paths"}, ensure_ascii=False, sort_keys=True))
 
 
@@ -1187,6 +1182,8 @@ def main():
     if report["status"] == "fail":
         raise RuntimeError("正式证据无效：" + "；".join(report["evidence"]["reasons"]))
     result = f"执行完成，流量判定：{report['traffic']['verdict']}" if args.mode == 'db-traffic' else '通过'
+    if args.mode == "affected" and selection["gaps"]:
+        result = f"已选检查通过，仍有 {len(selection['gaps'])} 项覆盖缺口"
     print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
@@ -1231,8 +1228,9 @@ def execute(args, selection, env, report):
         with measured_stage(report, "documentation_only"), child_scope(report):
             report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
-    with measured_stage(report, "orchestrator_tests"), child_scope(report):
-        report["orchestrator_passed"] = run_framework_tests()
+    if "orchestrator_tests" in evidence.stages(args.mode, selection):
+        with measured_stage(report, "orchestrator_tests"), child_scope(report):
+            report["orchestrator_passed"] = run_framework_tests((selection or {}).get("framework_tests"))
     if args.mode in ("affected", "delivery"):
         if selection.get("deploy_local"):
             with measured_stage(report, "deploy_local"), child_scope(report):
@@ -1287,6 +1285,9 @@ def execute(args, selection, env, report):
         experiment.run(args, env, report, invoke, frozen, traffic_database())
         return
     plan = runner_preflight.scope(args.mode, selection)
+    if selection and selection.get("frontend_static"):
+        with measured_stage(report, "frontend_static"):
+            report["frontend_static"] = runner_frontend.check_static(selection["frontend_static"])
     if plan["node"]:
         with measured_stage(report, "node_tests"):
             if args.mode == "affected" and selection and not selection.get("node_all"):
@@ -1299,24 +1300,28 @@ def execute(args, selection, env, report):
     if plan["go"]:
         db_mode = args.mode if plan["needs_mysql"] else "quick"
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
-        fault_tests = db_mode in ("full", "disk") or bool(selection and selection["full"])
+        if plan["accept"]:
+            env["RELAYGAUGE_TEST_BROWSER_SCENARIOS"] = ",".join(browser_scenarios(selection))
+        fault_tests = db_mode in ("full", "disk") or bool(selection and selection.get("full"))
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
-    if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"]
+    if args.mode == "affected" and not (plan["node"] or plan["go"] or report.get("checked_scripts")
+                                        or selection.get("frontend_static") or selection["framework_tests"]
                                         or selection["python_tests"] or selection.get("deploy_local")):
-        print("affected 未发现需要执行的代码测试。")
+        raise RuntimeError("affected 没有执行任何定向检查，不能判定通过")
 
 
-def run_framework_tests():
+def run_framework_tests(cases=None):
     """Test the test-selection and safety logic before invoking project tests."""
-    result = captured([sys.executable, "scripts/test_run_tests.py"], test_environment(os.environ, "quick"))
+    result = captured([sys.executable, "-B", "scripts/test_run_tests.py", *(cases or ())],
+                      test_environment(os.environ, "quick"))
     result.check_returncode()
     try:
         passed = json.loads(result.stdout)
     except ValueError:
         raise RuntimeError("编排器自测缺少有效结果") from None
-    verify_self_tests(passed)
+    verify_self_tests(passed, cases)
     return passed
 
 

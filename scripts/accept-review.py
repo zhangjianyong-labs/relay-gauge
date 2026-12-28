@@ -1,6 +1,7 @@
 """在隔离工作台用两个独立登录会话验收评审中心。"""
 import os
 from importlib import import_module
+from importlib.metadata import version
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -98,6 +99,7 @@ with fixture.open_connection(CONFIG) as connection:
             ])
             try:
                 check(browser, records)
+                chromium_version = browser.version
             finally:
                 browser.close()
     finally:
@@ -108,3 +110,5 @@ with fixture.open_connection(CONFIG) as connection:
             DELETE FROM run_groups WHERE run_id IN ({ids});
             DELETE FROM runs WHERE id IN ({ids});
         """)
+
+print("browser_passed review", chromium_version, version("playwright"))

@@ -1,6 +1,7 @@
 """Verify paid-action boundaries against the disposable workbench and a loopback fixture."""
 import os
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -440,5 +441,8 @@ with sync_playwright() as pw:
     restore_settings(page, False, False)
     check_judgment(page, work_id)
     assert len(page.request.get('/api/model-fingerprint/history').json()['runs']) == 11
+    chromium_version = browser.version
     browser.close()
     print('独立模型指纹：工作台真实接口、模拟上游、费用确认、刷新进度、仅重测失败、窄屏及开关不回放通过')
+
+print("browser_passed fingerprint", chromium_version, version("playwright"))
