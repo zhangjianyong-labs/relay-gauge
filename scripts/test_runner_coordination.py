@@ -535,9 +535,10 @@ def child_ids():
         for name in ("runner_coordination.py", "test_runner_coordination.py", "mysql_repeat.py", "test_mysql_repeat.py"):
             source = tree / "scripts" / name
             source.write_text(source.read_text() + "\n")
-            full = self.run_once(tree, "affected")
-            self.assertTrue(full["selection"]["full"])
-            self.assertEqual(full["coordination"]["status"], "busy")
+            mixed = self.run_once(tree, "affected")
+            self.assertFalse(mixed["selection"]["full"])
+            self.assertTrue(mixed["selection"]["framework_tests"])
+            self.assertEqual(mixed["coordination"]["status"], "busy")
             self.git(tree, "restore", str(source))
         preview = self.start(tree, "affected", "--dry-run")
         self.assertEqual(preview.wait(timeout=5), 0)
