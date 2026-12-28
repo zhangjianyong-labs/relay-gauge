@@ -1337,6 +1337,31 @@ Path(sys.argv[2]).touch()
                 self.assertRaisesRegex(RuntimeError, "自测"):
             run_tests.run_framework_tests()
 
+    def test_ci_self_test_results_distinguish_imported_and_inherited_tests(self):
+        expected = ["test_run_tests.ArgumentTests.test_default_and_explicit_parallelism",
+                    "test_runner_coordination.CoordinationTests.test_wait_deadline_includes_lock_registration",
+                    "test_run_tests.DeliverySelectionTests.test_mysql_repeat_preflight_limits_scope_and_arguments"]
+        script = """
+import runpy, sys, unittest
+class First(unittest.TestCase):
+    def test_same(self): pass
+class Second(First): pass
+sys.argv = ["test_run_tests.py", "--ci-results", "First", "Second"]
+runpy.run_path(sys.argv[0], init_globals=dict(First=First, Second=Second), run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=Path(__file__).parent,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = ["test_run_tests.First.test_same", "test_run_tests.Second.test_same"]
+        self.assertEqual(json.loads(result.stdout), dict(started=names, passed=names))
+        failed = subprocess.run([sys.executable, "-B", "-c", script.replace("test_same(self): pass",
+                                "test_same(self): self.skipTest('fixture')")], cwd=Path(__file__).parent,
+                                text=True, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(json.loads(failed.stdout), dict(started=names, passed=[]))
+        plan = test_manifest.ci_plan("quick")
+        self.assertTrue(set(expected) <= set(plan["pending"]["orchestrator_tests"]["cases"]))
+
     def test_framework_rejects_unexpected_skips(self):
         script = '''
 import runpy, sys, unittest
@@ -1375,7 +1400,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.env["PATH"] = str(self.tools)
         scripts = self.repo / "scripts"
         scripts.mkdir()
-        for name in ("test.sh", "run_tests.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
+        for name in ("test.sh", "run_tests.py", "ci_evidence.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
                      "db_traffic_pools.py", "test_db_traffic_pools.py",
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
@@ -1406,6 +1431,286 @@ class Example(unittest.TestCase):
     def command(self, *args):
         return subprocess.run(["./scripts/test.sh", *args], cwd=self.repo, env=self.env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+
+    def ci_environment(self, job, commit):
+        self.env.update(GITHUB_ACTIONS="true", GITHUB_JOB=job, GITHUB_EVENT_NAME="push",
+                        GITHUB_REF="refs/heads/reg", GITHUB_REPOSITORY="example/project",
+                        GITHUB_WORKFLOW_REF="example/project/.github/workflows/ci.yml@refs/heads/reg",
+                        GITHUB_SHA=commit, GITHUB_RUN_ID="81", GITHUB_RUN_ATTEMPT="2")
+
+    def ci_gate(self, *args, needs=None):
+        return subprocess.run([sys.executable, "-I", "-B", "scripts/ci_evidence.py", *args],
+                              cwd=self.repo, env=dict(self.env, CI_NEEDS=json.dumps(needs)), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+
+    def test_ci_scope_is_frozen_and_exemption_requires_same_round_steps(self):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        (self.repo / "README.md").write_text("fixture")
+        commit = self.commit()
+        self.ci_environment("security", commit)
+        result = self.ci_gate("scope")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual((scope["base"], scope["traffic"], scope["race"]), (base, "false", "exempt"))
+        self.git("update-ref", "refs/remotes/origin/main", commit)
+        self.ci_environment("full", commit)
+        needs = self.ci_needs(scope)
+        self.assertEqual(self.ci_gate("require", needs=needs).returncode, 0)
+        for job, field, value in (("security", "stamp", "old"), ("security", "base", commit),
+                                  ("mysql", "traffic_stamp", "old"), ("mysql", "race_stamp", "old"),
+                                  ("mysql", "explain", "failure"), ("mysql", "verify", ""),
+                                  ("mysql", "race", "success"), ("mysql", "traffic", "success"),
+                                  ("quick", "deploy", "skipped"), ("browser_accept", "tests", ""),
+                                  ("mysql", "full_artifact", "11")):
+            with self.subTest(field=field), patch.dict(needs[job]["outputs"], {field: value}):
+                self.assertNotEqual(self.ci_gate("require", needs=needs).returncode, 0)
+        for state in ("cancelled", "failure", "skipped"):
+            with patch.dict(needs["delivery"], result=state):
+                result = self.ci_gate("require", needs=needs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("delivery", result.stdout)
+                self.assertIn(state, result.stdout)
+
+    def ci_needs(self, scope):
+        def job(**outputs):
+            return dict(result="success", outputs=outputs)
+
+        stamp = scope["stamp"].removesuffix(":security")
+        return dict(security=job(**scope, scope="success", scan="success"),
+                    delivery=job(tests="success", artifact="11"),
+                    quick=job(tests="success", deploy="success", artifact="12"),
+                    browser_accept=job(tests="success", artifact="13"),
+                    mysql=job(full="success", faults="success", full_artifact="14",
+                              full_stamp=stamp + ":mysql:full", race_stamp=stamp + ":mysql:race",
+                              traffic_stamp=stamp + ":mysql:traffic", race="skipped", verify="success",
+                              traffic="skipped", explain="success"))
+
+    def ci_tests(self):
+        self.gitleaks("8.30.1")
+        methods = REQUIRED_SELF_TESTS | check_db_traffic.REQUIRED_TRAFFIC_TESTS | check_db_traffic.CONTRACT_TESTS | {
+            "test_weighted_report_binds_workbench_trajectory_only_to_new_fixture",
+            "test_workbench_trajectory_preserves_viewing_and_both_scope_guards"}
+        (self.repo / "scripts/test_run_tests.py").write_text("""
+import json, unittest
+class Base:
+    def test_inherited(self): pass
+class First(Base, unittest.TestCase): pass
+class Second(Base, unittest.TestCase): pass
+""" + "".join(f"setattr(First, {name!r}, lambda self: None)\n" for name in sorted(methods)) + """
+if __name__ == "__main__":
+    names = ["test_run_tests.First." + name for name in unittest.TestLoader().getTestCaseNames(First)]
+    names.append("test_run_tests.Second.test_inherited")
+    print(json.dumps(dict(started=names, passed=names)))
+""")
+
+    def ci_reports(self, *, exempt=False):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.ci_tests()
+        entry = self.repo / "scripts/test_run_tests.py"
+        entry.write_text(entry.read_text().replace('if __name__ == "__main__":', """
+import sys
+if __name__ == "__main__" and "--ci-results" not in sys.argv:
+    from check_mysql_faults import REQUIRED_SELF_TESTS
+    print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
+elif __name__ == "__main__":"""))
+        full = self.mysql_report(docs_only=exempt)
+        commit = full["commit"]
+        self.ci_environment("security", commit)
+        result = self.ci_gate("scope")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual((scope["traffic"], scope["race"]), ("false", "exempt") if exempt else ("true", "required"))
+        needs = self.ci_needs(scope)
+        if not exempt:
+            needs["mysql"]["outputs"].update(traffic="success", race="success", explain="skipped",
+                                             race_artifact="15", traffic_artifact="16")
+        reports = {}
+        for role in ("quick", "delivery"):
+            self.ci_environment(role, commit)
+            result, reports[role] = self.reported(role, "--ci-role", role)
+            self.assertEqual(result.returncode, 0, result.stdout)
+        self.ci_environment("full", commit)
+        full.update(formal=False, evidence=dict(valid=False, reasons=["pending_round"]))
+        del full["orchestrator_passed"]
+        for index, (role, mode, job, parallel) in enumerate((
+                ("full", "full", "mysql", 4), ("accept", "accept", "browser_accept", 8),
+                ("race", "race", "mysql", 4), ("traffic", "db-traffic", "mysql", 8)), 1):
+            if exempt and role in ("race", "traffic"):
+                continue
+            record = reports[role] = deepcopy(full)
+            record.update(mode=mode, parallel=parallel, go_parallel=parallel, run_id=str(index) * 32,
+                          ci=dict(deepcopy(reports["quick"]["ci"]), role=role, mode=mode, job=job, parallel=parallel,
+                                  suite=role if job == "mysql" else None))
+            if role != "full":
+                for key in ("node", "node_files", "node_counts", "node_results", "mysql_faults",
+                            "mysql_fault_cleanup", "mysql_fault_evidence"):
+                    del record[key]
+                del record["preflight"]["node"]
+            if role == "accept":
+                self.add_browser_evidence(record)
+                record["go_started"].remove(run_tests.evidence.GO_PREFIX + "TestFirst")
+                del record["tests"][run_tests.evidence.GO_PREFIX + "TestFirst"]
+            if role == "race":
+                record.update(race_started=record["go_started"])
+                record["preflight"].update(cgo=record["preflight"]["git"], cc=record["preflight"]["git"])
+            phases = ["mysql_lifecycle", "mysql_startup", "db_traffic" if role == "traffic" else "go_tests",
+                      "mysql_cleanup"]
+            if role == "full":
+                phases = ["node_tests", *phases[:2], "mysql_fault_tests", *phases[2:]]
+            self.record_stages(record, phases)
+            record["planned_stages"].remove("orchestrator_tests")
+            for key, field in (("stages", "name"), ("checkpoints", "point")):
+                record[key] = [item for item in record[key] if item[field] != "orchestrator_tests"]
+        if not exempt:
+            self.ci_traffic(reports["traffic"])
+        return needs, reports
+
+    def ci_traffic(self, report):
+        traffic = TrafficTests().sample_report()["traffic"]
+        commit = report["commit"]
+        traffic.update(paired_versions=True, commits=dict.fromkeys("AB", commit), storage=report["mysql_storage"])
+        report.update(baseline=commit, traffic=traffic, go_runs=[])
+        report["preflight"]["baseline"] = dict(report["preflight"]["git"], commit=commit)
+        common = {key: report.pop(key) for key in ("go_packages", "go_parallel", "go_seconds", "go_exit",
+                                                   "shuffle_seeds", "phases", "create_table_seconds")}
+        for key in ("tests", "go_started"):
+            del report[key]
+        def run(build, test):
+            name = run_tests.evidence.GO_PREFIX + test
+            entry = dict(common, test=test, build=build, stages=[dict(report["stages"][0], name="go_tests")],
+                         go_started=[name], tests={name: dict(status="pass", seconds=1, phases=common["phases"])})
+            report["go_runs"].append(entry)
+            report["checkpoints"].insert(-3, dict(report["checkpoints"][0], point="traffic_run"))
+            return entry
+        for arm in "AB":
+            for test in test_manifest.TRAFFIC_CALIBRATIONS:
+                run(arm, test)
+        for window in traffic["windows"]:
+            window["Start"] = "2026-01-01T00:00:00Z"
+            run(window["arm"], test_manifest.TRAFFIC_WINDOW)["window"] = db_traffic.evidence(window, 1)
+        traffic["verdict"] = db_traffic.evaluate(traffic)
+
+    def test_ci_exempt_round_needs_fresh_evidence_after_rerun(self):
+        needs, reports = self.ci_reports(exempt=True)
+        root = self.tools / "evidence"
+        for attempt in ("2", "3"):
+            if attempt == "3":
+                self.env["GITHUB_RUN_ATTEMPT"] = attempt
+                self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
+                for job in ("security", "mysql"):
+                    for key, value in needs[job]["outputs"].items():
+                        if key.endswith("stamp"):
+                            needs[job]["outputs"][key] = value.replace(":81:2:", ":81:3:")
+                self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
+            for index, role in enumerate(("delivery", "quick", "accept", "full"), 11):
+                reports[role]["ci"]["attempt"] = attempt
+                folder = root / str(index)
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            for role in ("race", "traffic"):
+                self.assertIn(role + " 免测", result.stdout)
+            self.assertIn(needs["security"]["outputs"]["base"], result.stdout)
+
+    def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
+        needs, reports = self.ci_reports()
+        root = self.tools / "artifacts"
+        def verify(ok, reason=""):
+            for index, role in enumerate(("delivery", "quick", "accept", "full", "race", "traffic"), 11):
+                folder = root / str(index)
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            self.assertIn(reason, result.stdout)
+            return result.stdout
+
+        summary = verify(True, "已核验")
+        for role in ("quick", "accept", "full", "traffic", "race"):
+            self.assertIn(role + " → delivery", summary)
+        self.assertIn("test_run_tests.Second.test_inherited", summary)
+        with patch.dict(needs["mysql"]["outputs"], full_artifact="15", race_artifact="14"):
+            verify(False, "full")
+        for role, field, value in (("quick", "attempt", "1"), ("full", "repository", "example/other"),
+                                   ("race", "actions_run_id", "80"), ("accept", "pending", {}),
+                                   ("delivery", "workflow", "other"), ("traffic", "suite", "full")):
+            with self.subTest(field=field), patch.dict(reports[role]["ci"], {field: value}):
+                verify(False, role)
+        with patch.dict(reports["delivery"], orchestrator_passed=reports["delivery"]["orchestrator_passed"][:-1]):
+            verify(False, "Second.test_inherited")
+        with patch.dict(reports["quick"]["ci"]["pending"]["orchestrator_tests"], source="full"):
+            verify(False, "quick")
+        ref = reports["accept"]["ci"]["pending"]["orchestrator_tests"]
+        with patch.dict(ref, cases=ref["cases"][:-1] + ref["cases"][:1]):
+            verify(False, "Second.test_inherited")
+        for role, change in (("delivery", dict(orchestrator_count=0)), ("full", dict(race_started=["extra"])),
+                             ("full", dict(mysql_fault_evidence=[])), ("accept", dict(accept="fail")),
+                             ("race", dict(race_started=[])), ("traffic", dict(go_runs=[])),
+                             ("race", dict(mysql_inventory="fail")), ("quick", dict(orchestrator_passed=[])),
+                             ("full", dict(process_cleanup="unverified")), ("accept", dict(mysql_identity="fail"))):
+            with self.subTest(role=role), patch.dict(reports[role], change):
+                verify(False, role)
+
+    def test_ci_delivery_checks_each_start_and_pass_not_just_required_subset(self):
+        self.ci_tests()
+        self.ci_environment("delivery", self.commit())
+        cmd = ("delivery", "--ci-role", "delivery")
+        result, report = self.reported(*cmd)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(report["ci"]["pending"])
+        missing = "test_run_tests.Second.test_inherited"
+        self.assertIn(missing, report["orchestrator_passed"])
+        self.assertEqual(report["orchestrator_started"], report["orchestrator_passed"])
+        self.assertEqual(set(report["python_counts"]), self.github | self.security)
+        entry = self.repo / "scripts/test_run_tests.py"
+        source = entry.read_text()
+        entry.write_text(source.replace("passed=names", "passed=names[:-1]") + "\nif __name__ == '__main__': raise SystemExit(1)\n")
+        self.ci_environment("delivery", self.commit())
+        result, failed = self.reported(*cmd)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(missing, result.stdout)
+        self.assertIn(missing, failed["orchestrator_started"])
+        self.assertNotIn(missing, failed["orchestrator_passed"])
+        for replacement in ("started=names[:-1]", "passed=names[:-1] + names[:1]", "passed=names * 2"):
+            entry.write_text(source.replace(replacement.split("=")[0] + "=names", replacement))
+            self.ci_environment("delivery", self.commit())
+            result, report = self.reported(*cmd)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("编排器自测", result.stdout)
+            self.assertFalse(report["python_counts"])
+
+    def test_ci_quick_is_pending_not_formal_and_still_checks_tools(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        (self.repo / "scripts/test_run_tests.py").write_text("""
+import unittest
+class Fixture(unittest.TestCase):
+    def test_never_executed(self): raise AssertionError
+if __name__ == "__main__": raise SystemExit(1)
+""")
+        commit = self.commit()
+        args = ("quick", "--ci-role", "quick")
+        self.assertNotEqual(self.command(*args, "--report", self.tools / "invalid").returncode, 0)
+        self.ci_environment("quick", commit)
+        result, report = self.reported(*args)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["ci"]["pending"], {"orchestrator_tests": dict(
+            source="delivery", cases=["test_run_tests.Fixture.test_never_executed"])})
+        self.assertNotIn("orchestrator_tests", report["planned_stages"])
+        self.assertNotIn("orchestrator_passed", report)
+        self.assertFalse(report["evidence"]["valid"])
+        self.assertEqual(report["node"], "pass")
+        self.assertEqual(report["tests"][run_tests.evidence.GO_PREFIX + "TestFirst"]["status"], "pass")
+        self.verify(report, commit, code=1)
+        self.verify(dict(report, formal=True, evidence=dict(valid=True, reasons=[])), commit, code=1)
+        self.assertNotEqual(self.command("quick").returncode, 0)
+        (self.tools / "node").unlink()
+        result, report = self.reported(*args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["preflight"]["node"]["status"], "fail")
 
     def test_invalid_arguments_do_not_echo_values(self):
         for args in (("mysql-repeat", "TestFixture", "--count"), ("quick", "--parallel"),
@@ -2405,7 +2710,7 @@ printf'''))
         report["tests"][run_tests.evidence.GO_PREFIX + other] = dict(status="pass", seconds=0)
         self.verify(report, "HEAD", code=1)
 
-    def mysql_report(self, extra=()):
+    def mysql_report(self, extra=(), *, docs_only=False):
         name = "TestLocalWorkspaceMySQL"
         events = [dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
                   dict(Action="run", Test=name), dict(Action="output", Test=name,
@@ -2414,6 +2719,9 @@ printf'''))
             events.extend([dict(Action="run", Test=test), dict(Action="skip", Test=test)])
         self.go_fixture([*events, dict(Action="pass")])
         (self.repo / "requirements.txt").write_text("playwright==1.66.1\n")
+        if docs_only:
+            self.git("update-ref", "refs/remotes/origin/main", self.commit())
+            (self.repo / "README.md").write_text("fixture")
         self.commit()
         result, report = self.reported("quick", "--formal")
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -3647,19 +3955,30 @@ class AffectedSelectionTests(unittest.TestCase):
 class CoverageResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.started = []
         self.passed = []
 
+    def startTest(self, test):
+        self.started.append(test_manifest.self_test_id(test))
+        super().startTest(test)
+
     def addSuccess(self, test):
-        self.passed.append(test.id().rsplit(".", 1)[-1])
+        self.passed.append(test_manifest.self_test_id(test))
         super().addSuccess(test)
 
 
 if __name__ == "__main__":
+    ci_results = sys.argv[1:2] == ["--ci-results"]
+    if ci_results:
+        del sys.argv[1]
     runner = unittest.TextTestRunner(verbosity=2, resultclass=CoverageResult)
     with redirect_stdout(sys.stderr):
         result = unittest.main(testRunner=runner, exit=False).result
+    if ci_results:
+        json.dump(dict(started=result.started, passed=result.passed), sys.stdout)
     if result.skipped:
         sys.exit("编排器自测不允许跳过")
     if not result.wasSuccessful():
         sys.exit(1)
-    json.dump(result.passed, sys.stdout)
+    if not ci_results:
+        json.dump([name.rsplit(".", 1)[-1] for name in result.passed], sys.stdout)

@@ -161,7 +161,7 @@ def heavy_run(mode, selection):
 FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
-    "scripts/runner_evidence.py", "scripts/runner_docs.py",
+    "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
     "scripts/runner_preflight.py",
     "scripts/run_python_suite.py",
     "testdata/db_traffic_views_test.go",
@@ -180,6 +180,12 @@ SELECTOR_SMOKE = {
     "AffectedSelectionTests.test_framework_paths_select_only_targeted_self_tests",
 }
 FRAMEWORK_CASES = {
+    "ci_evidence": ("DeliverySelectionTests.test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt",
+                    "DeliverySelectionTests.test_ci_exempt_round_needs_fresh_evidence_after_rerun",
+                    "DeliverySelectionTests.test_ci_scope_is_frozen_and_exemption_requires_same_round_steps",
+                    "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools",
+                    "DeliverySelectionTests.test_ci_delivery_checks_each_start_and_pass_not_just_required_subset",
+                    "ExecutionPolicyTests.test_ci_self_test_results_distinguish_imported_and_inherited_tests"),
     "runner_frontend": ("DeliverySelectionTests.test_login_style_and_copy_are_checked_without_node_mysql_or_browser",
                         "AffectedSelectionTests.test_browser_coverage_and_full_package_are_not_lost"),
     "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
@@ -299,7 +305,59 @@ def classify_go_path(path):
     return None
 
 
-def race_scope():
+def self_test_id(test):
+    return test.id().replace("__main__.", "test_run_tests.", 1)
+
+
+def self_test_cases():
+    """在执行和汇总各自的干净签出中加载同一入口；只枚举，不运行。"""
+    import unittest
+    import test_run_tests
+
+    def cases(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from cases(item)
+            else:
+                yield self_test_id(item)
+
+    loader = unittest.TestLoader()
+    names = sorted(cases(loader.loadTestsFromModule(test_run_tests)))
+    if loader.errors or not names or len(names) != len(set(names)):
+        raise RuntimeError("编排器自测清单无法加载、为空或重复")
+    return names
+
+
+# job、统一入口模式、Go 并行度。mysql 另核对实际矩阵行。
+CI_ROLES = {
+    "delivery": ("delivery", "delivery", 8),
+    "quick": ("quick", "quick", 8),
+    "accept": ("browser_accept", "accept", 8),
+    "full": ("mysql", "full", 4),
+    "traffic": ("mysql", "db-traffic", 8),
+    "race": ("mysql", "race", 4),
+}
+
+
+def ci_plan(role):
+    job, mode, parallel = CI_ROLES[role]
+    pending = {}
+    if role != "delivery":
+        pending["orchestrator_tests"] = dict(source="delivery", cases=self_test_cases())
+    return dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
+                suite=role if job == "mysql" else None, pending=pending)
+
+
+def traffic_scope(base="refs/remotes/origin/main"):
+    try:
+        comparison = subprocess.run(["git", "diff", "--quiet", base + "...HEAD", "--", *TRAFFIC_PATHS],
+                                    stderr=subprocess.DEVNULL)
+        return "true" if comparison.returncode else "false"
+    except OSError:
+        return "true"
+
+
+def race_scope(base="refs/remotes/origin/main"):
     """仅普通文档和页面样式可以免测，未知范围也执行完整竞态专项。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from runner_docs import DOCUMENTS
@@ -308,7 +366,7 @@ def race_scope():
         # 使用共同祖先以来的净改动。拆开重命名，防止仅看到新文件名。
         diff = subprocess.check_output([
             'git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
-            '--ignore-submodules=none', '--merge-base', 'refs/remotes/origin/main', 'HEAD', '--',
+            '--ignore-submodules=none', '--merge-base', base, 'HEAD', '--',
         ], stderr=subprocess.DEVNULL).decode()
     except (OSError, subprocess.CalledProcessError, UnicodeError):
         return 'unknown'
@@ -330,7 +388,6 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--race-scope']:
         print('race=' + race_scope())
     elif sys.argv[1:] == ['--traffic-scope']:
-        comparison = subprocess.run(['git', 'diff', '--quiet', 'refs/remotes/origin/main...HEAD', '--', *TRAFFIC_PATHS])
-        print('traffic=true' if comparison.returncode else 'traffic=false')
+        print('traffic=' + traffic_scope())
     else:
         sys.exit('usage: test_manifest.py --traffic-scope | --race-scope')

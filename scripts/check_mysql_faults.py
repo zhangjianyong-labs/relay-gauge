@@ -1,5 +1,6 @@
 """核验收割器在清理后生成的真实 MySQL 故障凭证。"""
 
+from collections import Counter
 from enum import IntEnum
 import json
 import signal
@@ -125,6 +126,24 @@ def verify_self_tests(passed, cases=None):
         raise RuntimeError("必要的 MySQL 自测未通过: " + ", ".join(sorted(missing)))
 
 
+def verify_ci_self_tests(report, expected, required=REQUIRED_SELF_TESTS):
+    """CI 的完整清单只接受全名；旧关键项短名必须唯一对应。"""
+    for field in ("orchestrator_started", "orchestrator_passed"):
+        actual = report.get(field)
+        if not isinstance(actual, list) or not all(isinstance(name, str) for name in actual):
+            raise RuntimeError(f"缺少编排器自测结果：{field}")
+        counts = Counter(actual)
+        for name in expected:
+            if counts[name] != 1:
+                raise RuntimeError(f"编排器自测 {field} 缺失或重复：{name}")
+        if len(actual) != len(expected):
+            raise RuntimeError(f"编排器自测 {field} 存在额外用例")
+    methods = Counter(name.rsplit(".", 1)[-1] for name in expected)
+    for name in sorted(required):
+        if methods[name] != 1:
+            raise RuntimeError(f"编排器自测关键项缺失或歧义：{name}")
+
+
 def verify_receipt(receipt, phase, storage):
     guard = phase == "guard"
     if not isinstance(receipt, dict):
@@ -150,12 +169,20 @@ def verify_report(report):
 
 def verify_faults(report):
     verify_self_tests(report.get("orchestrator_passed"))
+    require_stage(report, "orchestrator_tests")
+    verify_injections(report)
+
+
+def require_stage(report, name):
+    statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
+    if statuses != ["pass"]:
+        raise RuntimeError(f"缺少唯一成功阶段: {name}")
+
+
+def verify_injections(report):
+    require_stage(report, "mysql_fault_tests")
     required = ["initialize", "running", "guard"]
     evidence = report.get("mysql_fault_evidence")
-    for name in ("orchestrator_tests", "mysql_fault_tests"):
-        statuses = [stage.get("status") for stage in report.get("stages", []) if stage.get("name") == name]
-        if statuses != ["pass"]:
-            raise RuntimeError(f"缺少唯一成功阶段: {name}")
     if (report.get("status") != "pass" or report.get("cleanup") != "pass"
             or report.get("mysql_fault_cleanup") != "pass"
             or report.get("mysql_faults") != required or not isinstance(evidence, list) or len(evidence) != len(required)):

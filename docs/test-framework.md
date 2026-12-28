@@ -103,12 +103,12 @@
 
 ### 正式证据契约
 
-[运行和核验命令](test-environment.md#正式验收与只读核验)。`scripts/runner_evidence.py` 同时用于正式运行定稿和独立核验，自身改动属于 `FULL_RUNNER_PATHS`。JSON 保留原有字段及 CI 的开发模式，增加以下信息：
+[运行和核验命令](test-environment.md#正式验收与只读核验)。`scripts/runner_evidence.py` 同时用于正式运行定稿和独立核验，自身改动属于 `FULL_RUNNER_PATHS`。[CI 分片](#持续集成)复用实跑核验，单独记录工作流身份和待核验引用。本机正式 JSON 报告记录以下信息。
 
 - `format_version: 2`、`policy_version: affected-2`、`run_id`、UTC 起止时间、`formal`、`mode`、`parallel`、`shuffle`、`shuffle_seeds`（按 Go 包）、`host_os`、`python_version`、`optional_inputs`（仅已启用的选项名称）及 `preflight` 的实际依赖版本。未选 MySQL 不传入或声明数据库选项。插值和排名写入开关仅值为 `1` 时启用；`ranking_rows` 单列合法规模整数（1000–1000000），不记录任意输入值。`commit` 和 `tree` 为完整对象 ID，`base` 是解析后的 affected 比较提交，`baseline` 是跨版本流量对照提交；不适用时为 `null`。
 - `actual_dependencies` 记录 MySQL 与浏览器的实际启动情况，分别以 `true`、`false`、`null` 表示已启动、未启动或无法核实。Chromium 空白页预检也属于启动。正式报告另存相关环境的 `environment_digest` 摘要。[复用和追溯](test-environment.md#复用或追溯报告)保留原件，v1 只能按历史规则核验。
 - `timing` 分列等待、扣除等待后的执行耗时、目标和偏差。`affected` 开发目标 10 秒，正式普通 30 秒、数据库 60 秒，多 Go 包或 Go 与 Node、浏览器、Python 专项、前端静态检查混合时优先按 120 秒比较。超目标仅提示，失败仍按实际结果处理。
-- `worktree` 为初始状态。`checkpoints` 在选测前、取得执行权后、预检和各主要阶段、测试和清理结束及定稿前记录版本、状态与策略。开发为 `observe`，正式为 `enforce`。检查点之间短暂变化又恢复的情况不保证检出。`status` 是运行结果，`evidence.valid` 和 `evidence.reasons` 单列正式证据有效性和失效原因。开发结果不能事后升级。
+- `worktree` 为初始状态。`checkpoints` 在选测前、取得执行权后、预检和各主要阶段、测试和清理结束及定稿前记录版本、状态与策略。本机开发为 `observe`，正式报告和 CI 分片为 `enforce`。检查点之间短暂变化又恢复的情况不保证检出。`status` 是运行结果，`evidence.valid` 和 `evidence.reasons` 单列正式证据有效性和失效原因。开发结果不能事后升级。
 - `selection` 保留 affected 路径、理由和精确范围或 delivery 专项清单；`planned_stages` 给出阶段顺序，`stages` 记实际结果、边界和耗时，`not_run` 列出中途失败未启动的计划及原因。核验从原提交与基线的差异、原树中的同名文件和当前清单重新推导选测；不认可缺项、重复、额外阶段或仅有顶层通过状态。规则或源码布局改变导致不能重建旧计划时，不自动放行。
 - `affected` 命中 `deploy/` 时，`selection.deploy_local` 指定 `deploy/test-deploy-local.sh`。预检 `deploy_tools` 核对 `flock`、支持 `-k` 的 `timeout` 等本机工具，不要求真实服务或数据库客户端。只执行一次 `deploy_local` 阶段，脚本退出成功且输出「本机部署回归通过」才记录顶层 `deploy_local` 路径。核验要求原提交含该脚本、路径一致、阶段唯一且成功；仅部署回归也算实际选测。
 - `orchestrator_passed`、`checked_scripts`、`python_counts`、`node_files` 区分自测、语法检查和实际运行。Node 逐文件执行，`node_results` 记录退出码、非文件占位的 TAP 成功记录数及各项计数；每份文件须非空、无跳过且全部成功，逐文件合计须匹配 `node_counts`。不保存原始 TAP。
@@ -291,9 +291,11 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 - **合并后验收**：Codex 默认[跟踪实际合并提交的 CI](issue-check.md#独立验收合并后-ci)，通过后继续验收和关单。原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。关单还须工单验收和联合检查通过，不以发布或部署为前提。
 - **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
-`Security checks` 先判定累计变更范围并扫描敏感信息。通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行执行。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例，每项限时 75 分钟。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。各入口仍独立生成并核对所需证据。全量与竞态报告分别上传到 `relaygauge-full-<运行编号>`、`relaygauge-race-<运行编号>`。
+`Security checks` 通过 `python3 -I -B scripts/ci_evidence.py scope` 固定本轮 `origin/main` 提交并判定累计变更范围。扫描通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行启动。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例，每项限时 75 分钟。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。
 
-`Full suite with isolated MySQL` 汇总扫描、交付自测和 MySQL 矩阵结果。逐项核对交付自测、全量及真实故障检查、流量执行结果和竞态核验结果。缺少任一分项凭证，或依赖失败、取消或跳过时不放行。快速检查和浏览器验收保留独立的必需状态。并行执行降低墙钟时间，实际耗时取决于可用执行机和最慢任务。
+只有 `Python delivery` 实跑完整编排器自测。各任务通过固定 `--ci-role` 生成分片，用 `stages` 记录实跑，`ci.pending` 记录待核验来源与用例。各自独立检查工具、版本检查点、执行结果和清理。每个实跑任务上传 `relaygauge-<角色>-<运行编号>-<轮次>`，保存 14 天。`run_id` 仍标识局部执行，`ci.actions_run_id` 和 `ci.attempt` 标识工作流运行和轮次。分片不能用于本机正式验收、复用或历史追溯。
+
+`Full suite with isolated MySQL` 先检查全部依赖及必要步骤，按冻结的 main 提交复算两项范围。免测需要本轮 Security 判定、矩阵执行步骤跳过并成功说明，无需空报告。汇总按各上传步骤输出的制品 ID 分别下载，矩阵每行独立输出。按当前提交独立枚举模块、类和方法，含导入与继承用例，核对每项唯一开始和通过、关键子集及每个使用方的直接引用。摘要列出已核验引用、来源制品、实跑清单和免测依据。任务失败、取消、异常跳过、证据缺失、重复、错配或跨轮均不放行。重跑须在新轮次取得全部证据。快速检查和浏览器验收仍各自阻断交付。
 
 `Python delivery` 限时 30 分钟。该任务准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
 
@@ -301,15 +303,15 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 `Quick checks` 在 `./scripts/test.sh quick` 之外单独运行一次 `bash deploy/test-deploy-local.sh`，使用临时目录和模拟命令。其他 CI 任务及编排器自测不重复跑该脚本。本机 `affected` 对所有 `deploy/` 改动合并选测一次，排名或 SQL 改动仍追加原有 `billing` 专项。
 
-`MySQL / full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`MySQL / full` 完成常规回归后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
+`MySQL / full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`MySQL / full` 完成常规回归后用 `python3 -I -B scripts/ci_evidence.py full <报告文件>` 复核真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 
-`Security checks` 用 `python3 -I scripts/test_manifest.py --race-scope` 检查自 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`MySQL / race` 运行 `race --parallel 4 --formal`，核验同一提交的正式报告及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
+`Security checks` 按竞态清单检查自冻结的 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`MySQL / race` 运行 `race --parallel 4 --ci-role race`，核验同一提交的竞态实跑、版本检查点及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
 
 CI 失败先核对任务、日志与用例，定向复现和验证修复。无法定位或怀疑测试相互影响时再扩大范围，保留原失败和修复结果。
 
-`Security checks` 调用 `python3 -I scripts/test_manifest.py --traffic-scope`，从 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`MySQL / traffic` 运行[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
+`Security checks` 按流量清单从冻结的 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`MySQL / traffic` 运行[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
 
-`--baseline HEAD` 分别从同一提交的归档和检出目录构建，覆盖双构建路径。`check_db_traffic.py --smoke` 要求从头完成 10 个有效窗口，缺少执行、计量、业务或清理证据即失败。仅将核验通过的 Markdown 摘要写入任务汇总，不跑正式长窗或本机混合专项，不按降幅设门槛。
+`--baseline HEAD` 分别从同一提交的归档和检出目录构建，覆盖双构建路径。`ci_evidence.py traffic` 复用短窗核验，要求从头完成 10 个有效窗口，缺少执行、计量、业务或清理证据即失败。仅将核验通过的 Markdown 摘要写入任务汇总，不跑正式长窗或本机混合专项，不按降幅设门槛。
 
 [批量交付](issue-check.md#批量交付)与只读联合检查由 `scripts/test_delivery_check.py` 覆盖；`scripts/test_delivery_transport.py` 模拟分页、网络重试和写后回读。`scripts/test_delivery_batch.py` 覆盖十单请求预算、证据变化和中断恢复。所有专项都只使用模拟上游。
 
@@ -317,15 +319,15 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 编排器自测不允许跳过。运行自测时按选中清单核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
 
-`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
+`browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
 `PR source branch is reg` 独立使用 `pull_request_target`，校验来源为同仓库 `reg` 后，按 PR 的基线和源提交查询共同祖先，确认源提交包含基线。不检出或执行 PR 代码。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若来源检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径并修复策略，再编辑 PR 描述触发来源复查，无需重新推送或重跑完整回归。
 
 ### 测试成本与信号
 
-**[CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/507)（2026-12-28 按并行 CI 重新确认，待实施）** 本轮减少重复用例、重复执行和无效测试，不设耗时、降幅、资源用量或删减数量目标。实施前仍按上文现行流程执行。取舍依据见[规划 CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/503)。
+**[CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/507)（编排器自测同轮核验已实施）** 本轮减少重复用例、重复执行和无效测试，不设耗时、降幅、资源用量或删减数量目标。目前 Quick 和 MySQL / full 仍各自执行原范围的 Node 和普通 Go，转交分别由 #529 和 #530 跟进。取舍依据见[规划 CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/503)。
 
-- [确定同一轮 CI 中哪些验证结果可以跨任务使用](https://github.com/zhangjianyong66/relay-gauge/issues/505#issuecomment-8144991873)规定，Security 扫描并判定范围后，各入口继续并行。仅 Python delivery 完整执行一次编排器自测。其他任务独立验证自身环境和执行结果，未核实的引用标为待核验。
+- [确定同一轮 CI 中哪些验证结果可以跨任务使用](https://github.com/zhangjianyong66/relay-gauge/issues/505#issuecomment-8144991873)规定，Security 扫描并判定范围后，各入口继续并行。仅 Python delivery 完整执行一次编排器自测，按全名记录 `orchestrator_started` 和 `orchestrator_passed`。其他任务独立验证自身环境和执行结果，未核实的引用标为待核验。
 - [确定 Quick 与 Full 必须分别提供哪些测试反馈](https://github.com/zhangjianyong66/relay-gauge/issues/504#issuecomment-8144509720)规定，Quick 执行全部 Node、原范围普通 Go 和模拟部署。MySQL / full 可引用 Node 和已证明等价的普通 Go 通过结果，独立执行其余回归。环境有差异或无法证明等价的用例保留原覆盖。
 - 放行前，`Full suite with isolated MySQL` 汇总检查纳入 Quick 结果，按当前提交的应测清单逐项核验 Python delivery、Quick 的实际结果和各入口的引用。仅认可同仓库、同工作流、同提交、同一运行、同一轮次的有效证据。缺项、失败、冲突或无法核实均不得放行。四项必需检查和本机独立入口的覆盖不变。
 

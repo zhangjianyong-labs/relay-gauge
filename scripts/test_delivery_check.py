@@ -1,5 +1,6 @@
 """通过隔离的 gh 和合成 REST 数据验证联合交付与独立 CI 报告。"""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,14 @@ class BatchTests(unittest.TestCase):
 class DeliveryBase(GitHubFixture):
     def setUp(self):
         super().setUp()
+        self.workflow = self.root / "frozen-ci.yml"
+        self.workflow.write_text("  full:\n      - name: Run full suite\n      - name: Verify race (required)\n")
+        git = self.root / "git"
+        git.write_text(f"""#!/bin/bash
+[[ "$*" == "--no-replace-objects cat-file blob {MERGE}:.github/workflows/ci.yml" ]] || exit 1
+printf '%s\\n' "$(<frozen-ci.yml)"
+""")
+        git.chmod(0o700)
         self.pr = dict(number=325, base=dict(repo=dict(full_name=REPO), ref='reg'),
                        merged_at='2026-01-01T00:00:00Z', head=dict(sha=HEAD), body_html='<p>Refs #320</p>',
                        state='closed', merged=True, draft=False, merge_commit_sha=MERGE, commits=1)
@@ -194,6 +203,7 @@ class DeliveryTests(DeliveryBase):
         self.assertEqual(self.independent(1, *options)["decision"], "stop")
 
     def push_repo(self):
+        (self.root / "git").unlink()
         for command in ("git", "bash"):
             (self.root / command).symlink_to(shutil.which(command))
         (self.root / "python3").symlink_to(sys.executable)
@@ -213,7 +223,11 @@ class DeliveryTests(DeliveryBase):
         git("remote", "add", "origin", "git@github.com:example/project.git")
         git("config", "user.name", "Fixture")
         git("config", "user.email", "fixture@example.com")
-        git("commit", "-qm", "base", "--allow-empty")
+        path = self.root / ".github/workflows/ci.yml"
+        path.parent.mkdir(parents=True)
+        shutil.copy(self.workflow, path)
+        git("add", ".github/workflows/ci.yml")
+        git("commit", "-qm", "base")
         self.base = git("rev-parse", "HEAD")
         git("commit", "-qm", "candidate", "--allow-empty")
         self.head = git("rev-parse", "HEAD")
@@ -426,12 +440,12 @@ class DeliveryTests(DeliveryBase):
         gate = workflow.split("- name: Verify race (", 1)[1].split("run: |", 1)[1].split("\n      - ", 1)[0]
         scripts = self.root / "scripts"
         scripts.mkdir()
-        verifier = scripts / "test.sh"
-        verifier.write_text('#!/bin/bash\n'
-                            '[[ "$*" == "verify-report --mode race --parallel 4 --commit $GITHUB_SHA '
-                            '--require-mysql --report $RUNNER_TEMP/relaygauge-race.json" ]] || exit 2\n'
-                            'test -s "$RUNNER_TEMP/relaygauge-race.json"\n')
-        verifier.chmod(0o700)
+        verifier = scripts / "ci_evidence.py"
+        verifier.write_text("""import os, sys
+from pathlib import Path
+report = Path(os.environ["RUNNER_TEMP"]) / "relaygauge-race.json"
+sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "fixture" else 2)
+""")
         summary = self.root / "summary"
         report = self.root / "relaygauge-race.json"
         for scope, outcome, evidence, passed in (
@@ -468,7 +482,65 @@ class DeliveryTests(DeliveryBase):
             self.jobs[2]["steps"] = steps
             self.assertEqual(self.ci(0, "--json")["result"], "passed")
 
+    def test_workflow_fallback_is_bound_to_commit_and_fails_closed(self):
+        (self.root / "git").unlink()
+        key = ROOT + "/contents/.github/workflows/ci.yml?ref=" + MERGE
+        self.data[key] = dict(type="file", path=".github/workflows/ci.yml", encoding="base64",
+                              content=base64.b64encode(self.workflow.read_bytes()).decode())
+        self.ci(0, "--json")
+        self.assertIn("GET " + key, self.requests())
+        for value in ("?", base64.b64encode(b"  full:").decode()):
+            self.data[key]["content"] = value
+            self.assertIn("工作流", "".join(self.ci(2, "--json")["reasons"]))
+
+    def test_round_requires_producer_and_summary_steps_from_frozen_workflow(self):
+        self.workflow.write_bytes((SCRIPT.parents[1] / ".github/workflows/ci.yml").read_bytes())
+        self.ci(2, "--json")  # 即使返回完整旧版四项也不能退回串行规则。
+        def step(name, result="success"):
+            return dict(name=name, status="completed", conclusion=result)
+
+        def install(exempt):
+            self.jobs[0]["steps"] = [step("Select database traffic and race coverage"),
+                                     step("Check all commits pending for main and current files")]
+            upload = "Upload test report"
+            self.jobs[1]["steps"] = [step("Test local deployment with mock commands"), step("Run quick suite"), step(upload)]
+            self.jobs[3]["steps"] = [step("Run browser acceptance suite"), step(upload)]
+            status = "skipped" if exempt else "success"
+            self.jobs[2]["steps"] = [step("Require parallel suites"),
+                                     *(step(f"Download {role} report") for role in ("delivery", "quick", "accept", "full")),
+                                     step("Download traffic report", status), step("Download race report", status),
+                                     step("Verify same-round evidence")]
+            identity = "Record matrix identity"
+            for index, (name, steps) in enumerate((
+                    ("Python delivery", [step("Verify and run all Python delivery suites"), step(upload)]),
+                    ("MySQL / full", [step(identity), step("Run full suite"), step("Require real MySQL fault coverage"), step(upload)]),
+                    ("MySQL / traffic", [step(identity), step("Check paired database traffic smoke report ("
+                                          + ("false)" if exempt else "true)"), status),
+                                         step("Explain traffic exemption", "success" if exempt else "skipped"), step(upload, status)]),
+                    ("MySQL / race", [step(identity), step("Run full race suite", status),
+                                      step("Verify race (exempt)" if exempt else "Verify race (unknown)"), step(upload, status)])), 5):
+                self.jobs.append(dict(self.jobs[0], name=name, steps=steps, id=index))
+            self.data[JOBS] = [dict(total_count=8, jobs=self.jobs)]
+
+        for exempt in (True, False):
+            del self.jobs[4:]
+            install(exempt)
+            self.ci(0, "--json")
+            self.check(0)
+            for job in self.jobs:
+                with self.subTest(job=job["name"], exempt=exempt):
+                    steps = job["steps"]
+                    with patch.dict(job, steps=steps[:-1]):
+                        self.ci(2, "--json")
+            for job, index in ((2, -2), (6, 2), (7, 1)):
+                with patch.dict(self.jobs[job]["steps"][index], conclusion="failure"):
+                    self.ci(2, "--json")
+            with patch.dict(self.jobs[7], run_attempt=1):
+                self.ci(2, "--json")
+
     def test_parallel_ci_requires_same_attempt_and_real_suite_steps(self):
+        self.workflow.write_text("  delivery:\n  mysql:\n  full:\n    needs: [security, delivery, mysql]\n"
+                                 "      - name: Require parallel suites\n")
         def step(name, conclusion="success"):
             return dict(name=name, status="completed", conclusion=conclusion)
 
@@ -504,29 +576,35 @@ class DeliveryTests(DeliveryBase):
         self.assertEqual(check(0, extra)["decision"], "ci_accepted")
         self.check(0)
 
-    def test_parallel_ci_aggregates_failures_and_skips(self):
+    def test_parallel_ci_binds_artifact_ids_and_checks_failures_before_download(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
         self.assertIn("suite: [full, traffic, race]", workflow)
         self.assertIn("fail-fast: false", workflow)
-        self.assertIn("needs: [security, delivery, mysql]", workflow)
-        gate = workflow.split("- name: Require parallel suites", 1)[1].split("run: |", 1)[1].split("\n\n", 1)[0]
-        good = dict(SECURITY_RESULT="success", DELIVERY_RESULT="success", MYSQL_RESULT="success",
-                    DELIVERY_TESTS="success", FULL_TESTS="success", RACE_VERIFIED="success",
-                    TRAFFIC_TESTS="success")
+        self.assertEqual(workflow.count("    needs: security\n"), 4)
+        self.assertIn("needs: [security, delivery, quick, mysql, browser_accept]", workflow)
         self.assertIn("if: env.RUN_SUITE == 'true'\n        run: |\n          sudo apt-get", workflow)
-        for key in good:
-            for result in ("success", "skipped", "failure", "cancelled", ""):
-                with self.subTest(key=key, result=result):
-                    run = subprocess.run(["bash", "-e", "-c", textwrap.dedent(gate)],
-                                         env={**good, "TRAFFIC_SCOPE": "true", key: result}, capture_output=True)
-                    self.assertEqual(run.returncode == 0, result == "success")
-
-        for result in ("skipped", "success", ""):
-            run = subprocess.run(["bash", "-e", "-c", textwrap.dedent(gate)],
-                                 env={**good, "TRAFFIC_SCOPE": "false", "TRAFFIC_TESTS": result}, capture_output=True)
-            self.assertEqual(run.returncode == 0, result == "skipped")
+        self.assertIn("CI_NEEDS: ${{ toJSON(needs) }}", workflow)
+        gate = workflow.split("- name: Require parallel suites", 1)[1]
+        before, downloads = gate.split("uses: actions/download-artifact", 1)
+        self.assertIn("scripts/ci_evidence.py require", before)
+        self.assertIn('scripts/ci_evidence.py round "$RUNNER_TEMP/evidence"', downloads)
+        self.assertEqual(workflow.count("uses: actions/download-artifact"), 6)
+        self.assertEqual(workflow.count("if-no-files-found: error"), 4)
+        self.assertEqual(workflow.count("-${{ github.run_id }}-${{ github.run_attempt }}"), 4)
+        for role in ("delivery", "quick", "accept", "full", "traffic", "race"):
+            self.assertIn(f'--ci-role {role} --report "$RUNNER_TEMP/relaygauge-{role}.json"', workflow)
+            job = "browser_accept" if role == "accept" else role
+            if role in ("full", "traffic", "race"):
+                self.assertIn(f"{role}_artifact: ${{{{ matrix.suite == '{role}' && steps.upload.outputs.artifact-id", workflow)
+                output = f"mysql.outputs.{role}_artifact"
+            else:
+                output = f"{job}.outputs.artifact"
+            expression = "${{ needs." + output + " }}"
+            self.assertIn("artifact-ids: " + expression, gate)
+            self.assertIn("path: ${{ runner.temp }}/evidence/" + expression, gate)
 
     def test_prior_ci_workflow_requires_its_original_successful_steps(self):
+        self.workflow.write_text("      - name: Select database traffic smoke coverage\n  full:\n      - name: Run full suite\n")
         self.jobs[2]["steps"] = [dict(name="Run full suite", status="completed", conclusion="success")]
         self.open_pr()
         self.assertEqual(self.pre_merge(2)["decision"], "stop")
@@ -915,6 +993,9 @@ class DeliveryTests(DeliveryBase):
         self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
         self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = {
             "status": "ahead", "base_commit": {"sha": MERGE}, "merge_base_commit": {"sha": MERGE}}
+        self.data[ROOT + "/contents/.github/workflows/ci.yml?ref=" + HEAD] = dict(
+            type="file", path=".github/workflows/ci.yml", encoding="base64",
+            content=base64.b64encode(self.workflow.read_bytes()).decode())
         successor = dict(self.run_info, id=82, head_sha=HEAD, conclusion="success")
         self.data[EXACT.replace(MERGE, HEAD)] = runs(successor)
         self.data[JOBS.replace("runs/81", "runs/82")] = [

@@ -110,13 +110,25 @@ def verify_attempts(traffic):
 
 
 def verify_stages(report):
+    verify_source_tests(report)
+    verify_replay_stages(report)
+
+
+def verify_source_tests(report):
     passed = report.get('orchestrator_passed')
     try:
         verify_self_tests(passed)
     except RuntimeError as error:
         raise ValueError('编排器自测不完整') from error
+    if (type(report.get('orchestrator_count')) is not int or report['orchestrator_count'] != len(passed)
+            or len(set(passed)) != len(passed) or not required_tests(report['traffic']).issubset(passed)):
+        raise ValueError('编排器自测计数或覆盖不完整')
+    if 'orchestrator_tests' not in [stage['name'] for stage in report['stages']]:
+        raise ValueError('缺少编排器自测阶段')
+
+
+def required_tests(traffic):
     tests = REQUIRED_TRAFFIC_TESTS
-    traffic = report['traffic']
     protocol = traffic['parameters']['protocol']
     if protocol in (3, 4):
         tests = tests | CONTRACT_TESTS
@@ -125,11 +137,12 @@ def verify_stages(report):
     elif protocol == 3 and 'workbench' in traffic['contracts'].values():
         tests = tests | {'test_weighted_report_binds_workbench_trajectory_only_to_new_fixture',
                          'test_workbench_trajectory_preserves_viewing_and_both_scope_guards'}
-    if (type(report.get('orchestrator_count')) is not int or report['orchestrator_count'] != len(passed)
-            or len(set(passed)) != len(passed) or not tests.issubset(passed)):
-        raise ValueError('编排器自测计数或覆盖不完整')
+    return tests
+
+
+def verify_replay_stages(report):
     names = [stage['name'] for stage in report['stages']]
-    required = {'orchestrator', 'orchestrator_tests', 'mysql_lifecycle', 'mysql_startup', 'db_traffic', 'mysql_cleanup'}
+    required = {'orchestrator', 'mysql_lifecycle', 'mysql_startup', 'db_traffic', 'mysql_cleanup'}
     if (report['mode'] != 'db-traffic' or report['status'] != 'pass' or report['cleanup'] != 'pass'
             or not required.issubset(names) or len(names) != len(set(names))
             or any(stage['status'] != 'pass' for stage in report['stages'])):
@@ -182,9 +195,14 @@ def verify_go_runs(runs):
 
 
 def verify_report(report, smoke=False, *, views=False):
+    verify_source_tests(report)
+    verify_replay(report, smoke, views=views)
+
+
+def verify_replay(report, smoke, *, views=False):
     traffic = report['traffic']
     verify_manifest(traffic, report['parallel'], views)
-    verify_stages(report)
+    verify_replay_stages(report)
     verify_batches(traffic, report['mysql_storage'], smoke)
     verify_runs(traffic, report['go_runs'])
     checked = dict(traffic, errors=[])

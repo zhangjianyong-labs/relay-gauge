@@ -1,0 +1,177 @@
+"""只在 reg 推送工作流内使用的同轮证据；不访问网络。"""
+
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runner_evidence as evidence
+import check_db_traffic
+from check_mysql_faults import verify_ci_self_tests
+from test_manifest import CI_ROLES, ci_plan, race_scope, traffic_scope
+from runner_evidence import require
+
+
+def context(job):
+    env = os.environ
+    repository = env.get("GITHUB_REPOSITORY", "")
+    ref = "refs/heads/reg"
+    workflow = ".github/workflows/ci.yml"
+    sha = env.get("GITHUB_SHA", "")
+    run = env.get("GITHUB_RUN_ID", "")
+    attempt = env.get("GITHUB_RUN_ATTEMPT", "")
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_JOB") != job
+            or env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != ref
+            or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
+            or env.get("GITHUB_WORKFLOW_REF") != f"{repository}/{workflow}@{ref}"
+            or not all(re.fullmatch("[1-9][0-9]*", value) for value in (run, attempt))
+            or not re.fullmatch("[a-f0-9]{40}", sha) or evidence.resolve("HEAD") != sha
+            or evidence.revision()["worktree"] != "clean"):
+        raise RuntimeError("无法核实 CI 任务、版本或轮次")
+    return dict(repository=repository, workflow=workflow, sha=sha, actions_run_id=run, attempt=attempt)
+
+
+def begin(args):
+    role = args.ci_role
+    job, mode, parallel = CI_ROLES[role]
+    if (args.mode != mode or args.parallel != parallel or not args.report or args.formal or args.preflight
+            or args.dry_run or args.parallel_verification or args.shuffle or args.scenario or args.checkpoint
+            or args.resume or args.views or args.mixed_only or args.reads or args.pools
+            or (job == "mysql" and os.environ.get("CI_MATRIX_SUITE") != role)
+            or (role == "traffic" and not (args.smoke and args.baseline == "HEAD"))):
+        raise RuntimeError("CI 分工与执行参数不符")
+    return dict(**context(job), **ci_plan(role))
+
+
+def stamp(ctx, task):
+    return (f"{ctx['repository']}/{ctx['workflow']}@refs/heads/reg:{ctx['sha']}:"
+            f"{ctx['actions_run_id']}:{ctx['attempt']}:{task}")
+
+
+def scope(ctx, base):
+    require(re.fullmatch("[0-9a-f]{40}", base), "Security 比较提交无效")
+    return dict(base=base, traffic=traffic_scope(base), race=race_scope(base), stamp=stamp(ctx, "security"))
+
+
+def expected_artifacts(ctx, needs):
+    """先检查实际任务和步骤，再下载；不以制品缺失替代失败原因。"""
+    failures = []
+    for job in ("security", "delivery", "quick", "browser_accept", "mysql"):
+        state = needs.get(job, {}).get("result")
+        if state != "success":
+            reason = state if state in ("cancelled", "skipped", "failure") else "缺失或未知"
+            failures.append(f"{job}: {reason}")
+    mysql = needs.get("mysql", {}).get("outputs", {})
+    for step in ("full", "faults", "traffic", "explain", "race", "verify"):
+        if mysql.get(step) in ("failure", "cancelled"):
+            failures.append(f"MySQL / {step}: {mysql[step]}")
+    require(not failures, "；".join(failures))
+    security = needs["security"]["outputs"]
+    frozen = scope(ctx, security.get("base", ""))
+    require(all(security.get(key) == value for key, value in frozen.items()), "Security 范围、来源或轮次不符")
+    exempt = {"traffic": frozen["traffic"] == "false", "race": frozen["race"] == "exempt"}
+    for job, steps in (("security", ("scope", "scan")), ("quick", ("deploy", "tests")),
+                       ("browser_accept", ("tests",)), ("delivery", ("tests",)), ("mysql", ("faults", "verify"))):
+        for step in steps:
+            require(needs[job]["outputs"].get(step) == "success", f"{job} / {step} 步骤未通过")
+    artifacts = {}
+    for role, (job, _, _) in CI_ROLES.items():
+        if job == "mysql":
+            require(mysql.get(role + "_stamp") == stamp(ctx, "mysql:" + role), f"{role} 矩阵来源或轮次不符")
+            skipped = exempt.get(role, False)
+            require(mysql.get(role) == ("skipped" if skipped else "success"), f"{role} 执行与累计范围不符")
+            if role == "traffic":
+                require(mysql.get("explain") == ("success" if skipped else "skipped"), "traffic 免测说明不符")
+            artifact = mysql.get(role + "_artifact", "")
+            if skipped:
+                require(not artifact, f"{role} 免测与上传结果冲突")
+                continue
+        else:
+            artifact = needs[job]["outputs"].get("artifact", "")
+        require(re.fullmatch("[1-9][0-9]*", artifact) and artifact not in artifacts.values(),
+                f"{role} 制品标识缺失或重复")
+        artifacts[role] = artifact
+    return artifacts
+
+
+def verify_shard(ctx, role, report):
+    expected = dict(**ctx, **ci_plan(role))
+    try:
+        evidence.verify(report, None, ci=expected)
+    except evidence.Rejected as error:
+        raise evidence.Rejected(f"{role}: {error}") from None
+    except evidence.INVALID:
+        raise evidence.Rejected(f"{role}: 分片字段缺失或无法核实") from None
+
+
+def verify_round(ctx, needs, root):
+    artifacts = expected_artifacts(ctx, needs)
+    actual = {}
+    for role, artifact in artifacts.items():
+        folder = root / artifact
+        require(folder.is_dir() and not folder.is_symlink(), f"{role} 缺少指定制品 {artifact}")
+        path = folder / f"relaygauge-{role}.json"
+        require(list(folder.iterdir()) == [path] and path.is_file() and not path.is_symlink(),
+                f"{role} 制品文件缺失、重复或错配")
+        try:
+            report = json.loads(path.read_bytes(), object_pairs_hook=evidence.unique_fields)
+        except (OSError, ValueError):
+            raise evidence.Rejected(f"{role} 制品无法读取或字段重复") from None
+        verify_shard(ctx, role, report)
+        actual[role] = report
+    require({item.name for item in root.iterdir()} == set(artifacts.values()), "存在额外制品")
+    require(len({r["run_id"] for r in actual.values()}) == len(actual), "分片执行标识重复")
+    source = actual["delivery"]
+    cases = sorted(source["orchestrator_passed"])
+    if "traffic" in actual:
+        verify_ci_self_tests(source, cases, check_db_traffic.required_tests(actual["traffic"]["traffic"]))
+    lines = []
+    for role, report in actual.items():
+        lines.append(f"{role} 实跑（制品 {artifacts[role]}，报告 {report['run_id']}）："
+                     + "、".join(report["planned_stages"]))
+        for group, ref in report["ci"]["pending"].items():
+            require(group == "orchestrator_tests" and ref == dict(source="delivery", cases=cases),
+                    f"{role} 未直接引用 delivery 的完整实跑结果")
+            lines.append(f"{role} → delivery：已核验 {group}，逐项见下方唯一实跑清单")
+    for role in ("traffic", "race"):
+        if role not in actual:
+            lines.append(f"{role} 免测：相对 main {needs['security']['outputs']['base']}，"
+                         "Security 判定免测、执行步骤跳过、说明步骤成功")
+    return "\n".join([*lines, "delivery 编排器逐项实跑通过：", *cases])
+
+
+def main():
+    action, *args = sys.argv[1:]
+    if action == "scope":
+        for name, value in scope(context("security"), evidence.resolve("refs/remotes/origin/main")).items():
+            print(f"{name}={value}")
+        return
+    if action in CI_ROLES:
+        job = CI_ROLES[action][0]
+        require(job != "mysql" or os.environ.get("CI_MATRIX_SUITE") == action, "矩阵行不符")
+        report = json.loads(Path(args[0]).read_bytes(), object_pairs_hook=evidence.unique_fields)
+        verify_shard(context(job), action, report)
+        if action == "traffic":
+            print("\n".join(check_db_traffic.markdown(report["traffic"])))
+        print(f"{action} 实跑已核验，编排器引用待同轮汇总")
+        return
+    ctx = context("full")
+    needs = json.loads(os.environ["CI_NEEDS"], object_pairs_hook=evidence.unique_fields)
+    if action == "round":
+        print(verify_round(ctx, needs, Path(args[0])))
+        return
+    if action == "require":
+        expected_artifacts(ctx, needs)
+        return
+    raise ValueError
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (evidence.Rejected, RuntimeError) as error:
+        sys.exit(str(error))
+    except evidence.INVALID:
+        sys.exit("CI 证据缺失或无法核实")
