@@ -695,7 +695,7 @@ func TestStoreMySQL(t *testing.T) {
 			t.Fatalf("run %d = (%q, %q), want (%q, %q)", id, gotStatus, gotMessage, status, message)
 		}
 	}
-	assertStatus(2, "error", restartedMessage)
+	assertStatus(2, "running", "")
 	stationID := int64(1)
 	if _, err := s.saveStation(StationInput{ID: &stationID, Name: "改名", BaseURL: upstream.URL, Model: "gpt-5"}); err != nil {
 		t.Fatal(err)
@@ -963,7 +963,8 @@ func TestStoreMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(newInstance.close)
-	assertStatus(orphanedRun, "error", stoppedMessage)
+	// This legacy fixture never had a stable node ID. Do not infer ownership.
+	assertStatus(orphanedRun, "running", "")
 }
 
 func readTestTarget(t *testing.T, db *sql.DB) databaseTarget {

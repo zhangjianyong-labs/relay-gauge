@@ -58,6 +58,7 @@ type nodeConfig struct {
 	judgments              map[detectionTarget]detectionConclusion
 	quality                codexQualitySettings
 	fingerprint            fingerprintPolicy
+	fingerprintCycle       int64
 	auto                   autoPelicanSettings
 	timeouts               detectionTimeoutSettings
 	defaultModel, proxyURL string
@@ -74,6 +75,7 @@ type nodeGroup struct {
 	stationID                       int64
 	key                             string
 	credential                      [32]byte
+	fingerprintSeal                 []byte // only for the existing evidence identity, never exposed
 	connectionID                    int64
 	remoteID, remoteKeyID, provider string
 	active, stableID                bool

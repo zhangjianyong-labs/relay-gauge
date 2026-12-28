@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
 
@@ -85,6 +84,9 @@ func newFingerprintRunner(client fingerprint.Client, preflight func(fingerprintT
 		if err := target.Validate(); err != nil {
 			return result, err
 		}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		outputs := make([]fingerprint.Output, len(completions))
 		for index, completion := range completions {
 			outputs[index] = fingerprint.Output{Text: completion.Text, ExpectedCount: fingerprintChallenges[index].ExpectedCount}
@@ -110,28 +112,11 @@ func (s *store) validateFingerprintTask(task fingerprintTask) error {
 	if err := validateGPTModel(task.Model); err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
-			return err
-		}
-		if task.ID > 0 {
-			var cancelled, expired bool
-			err := tx.QueryRowContext(ctx, `SELECT c.run_id IS NOT NULL,
-				TIMESTAMPDIFF(MICROSECOND,r.started_at,CURRENT_TIMESTAMP(3)) >= r.total_timeout_ms*1000
-				FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
-				WHERE r.id=? AND r.accepted_instance=? AND r.status='running' FOR UPDATE`, task.ID, s.instanceID).Scan(&cancelled, &expired)
-			if err != nil {
-				return err
-			}
-			if cancelled {
-				return context.Canceled
-			}
-			if expired {
-				return context.DeadlineExceeded
-			}
-		}
-		return nil
-	})
+	ctx := task.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.recheckFingerprintTarget(ctx, nil, task)
 }
 
 func (question fingerprintQuestionRecord) question() fingerprintQuestion {

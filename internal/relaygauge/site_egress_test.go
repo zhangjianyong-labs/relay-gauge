@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/go-sql-driver/mysql"
 
 	"relaygauge/internal/proxysub"
 	"relaygauge/internal/relaytransport"
@@ -179,60 +176,34 @@ func TestSiteEgressFingerprintTargetErrorsMySQL(t *testing.T) {
 		t.Fatal("could not set legacy generation address")
 	}
 	activateTestEndpoints(t, s)
-	admin := rankingTestAdmin(t, db)
-	defer admin.Close()
 	ctx := t.Context()
-	tx, err := admin.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.syncConfig(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
 	task := fingerprintTask{StationID: target.StationID, GroupID: target.GroupID, Model: target.Model, invalid: new(atomic.Bool)}
-	if err := s.loadFingerprintTarget(ctx, tx, 0, &task, &fingerprintRouteSnapshot{}, nil); err != nil || task.Route.endpointID == 0 || task.endpoint.EndpointURL != legacy || task.endpoint.EndpointID == task.Route.endpointID {
+	if err := s.loadFingerprintTarget(ctx, nil, 0, &task, &fingerprintRouteSnapshot{}, nil); err != nil || task.Route.endpointID == 0 || task.endpoint.EndpointURL != legacy || task.endpoint.EndpointID == task.Route.endpointID {
 		t.Fatal("expected a valid selected route and a separate legacy detection endpoint")
 	}
-	// Shadow the binding table only in this session. Both lookups must surface
-	// the SQL error without turning it into evidence against the frozen target.
-	if _, err := tx.ExecContext(ctx, `CREATE TEMPORARY TABLE relay_connections (id BIGINT,station_id BIGINT)`); err != nil {
+	if _, err := db.ExecContext(ctx, "UPDATE station_endpoints SET account_id='changed' WHERE id=?", task.endpoint.EndpointID); err != nil {
 		t.Fatal(err)
 	}
-	checkFailure := func(err error) {
-		t.Helper()
-		var server *mysql.MySQLError
-		if !errors.As(err, &server) || server.Number != 1054 || errors.Is(err, relaytransport.ErrNoRoute) || errors.Is(err, endpointChanged) {
-			t.Error("binding read failure classified as target loss or original SQL error lost")
-		}
+	if err := s.recheckFingerprintTarget(ctx, nil, task); err != nil {
+		t.Fatal("unpublished account change leaked into local authorization")
 	}
-	checkFailure(s.recheckFingerprintTarget(ctx, tx, task))
-	if task.invalid.Load() {
-		t.Error("authorization read failure stopped subsequent rounds")
-	}
-	_, _, err = s.detectionEndpoint(ctx, tx, target.StationID, task.Route, legacy, true)
-	checkFailure(err)
-	if _, err := tx.ExecContext(ctx, `DROP TEMPORARY TABLE relay_connections`); err != nil {
+	if err := s.syncConfig(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
-		t.Fatal("target did not recover after binding reads resumed")
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET account_id='changed' WHERE id=?`, task.endpoint.EndpointID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.recheckFingerprintTarget(ctx, tx, task); !errors.Is(err, endpointChanged) || !task.invalid.Load() {
-		t.Fatal("confirmed legacy binding mismatch must stop subsequent rounds")
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
+	if err := s.recheckFingerprintTarget(ctx, nil, task); !errors.Is(err, endpointChanged) || !task.invalid.Load() {
+		t.Fatal("published legacy binding mismatch must stop subsequent rounds")
 	}
 	task.invalid = new(atomic.Bool)
-	if err := s.configTransaction(ctx, configStations, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET authorized=0 WHERE id=?`, task.Route.endpointID)
-		return err
-	}); err != nil {
+	if _, err := db.ExecContext(ctx, "UPDATE station_endpoints SET authorized=0 WHERE id=?", task.Route.endpointID); err != nil {
 		t.Fatal(err)
 	}
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error { return s.recheckFingerprintTarget(ctx, tx, task) })
-	if !errors.Is(err, relaytransport.ErrNoRoute) || !task.invalid.Load() {
+	if err := s.syncConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recheckFingerprintTarget(ctx, nil, task); !errors.Is(err, relaytransport.ErrNoRoute) || !task.invalid.Load() {
 		t.Fatal("revoked endpoint must stop subsequent rounds")
 	}
 }

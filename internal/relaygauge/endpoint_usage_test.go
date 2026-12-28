@@ -189,7 +189,7 @@ func TestEndpointFingerprintSwitchMySQL(t *testing.T) {
 	const primary = "https://sample.fixture.example/v1"
 	const alternate = "https://sampling.fixture.example/v1"
 	first, second, db := testNodePair(t)
-	if _, err := db.Exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
+	if _, err := db.Exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"model":"gpt-5-mini","version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.syncConfig(t.Context()); err != nil {
@@ -300,7 +300,14 @@ func TestEndpointRetryCredentialRotationMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	fixture := newRequestRetryFixture(t, entry, 1, 2, nil)
 	station := fixture.station(t, "rotate")
-	fixture.record(t, station, "gpt-5")
+	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	setPelicanTestRoutes(t, entry, target)
+	if err := entry.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.enqueueGenerationRuns([]RunTarget{{StationID: station.ID, GroupID: target.GroupID}}, target.Model, -1); err != nil {
+		t.Fatal(err)
+	}
 	fixture.waitRetries(t, 1)
 	for _, key := range []string{"replacement", "fixture"} {
 		if _, err := entry.saveStation(StationInput{ID: &station.ID, Name: station.Name, BaseURL: station.BaseURL, Model: "gpt-5", APIKey: key}); err != nil {

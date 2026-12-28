@@ -67,7 +67,7 @@ func (s *store) endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
 		return validationError("请先完成或结束站点同步任务。")
 	}
 	var busy bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('queued','running')) OR
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM runs r JOIN run_owners o ON o.run_id=r.id WHERE r.status='running') OR
  EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE status IN ('queued','running')) OR
  EXISTS(SELECT 1 FROM codex_relay_requests WHERE status IN ('running','active'))`).Scan(&busy)
 	if err != nil {

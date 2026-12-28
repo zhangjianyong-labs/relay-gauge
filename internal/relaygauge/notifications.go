@@ -12,15 +12,6 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-// Called under the scheduler lock after recording interruptions, before releasing
-// their slots. Finished jobs and historical runs are never replayed at startup.
-func notifyInterruptedRuns(ctx context.Context, tx *sql.Tx, instance string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
-		SELECT 'detection', j.run_id, 'error' FROM generation_jobs j JOIN runs r ON r.id=j.run_id
-		WHERE j.phase IN ('queued','running') AND r.status='error' AND (?='' OR j.instance_id=?)`, instance, instance)
-	return err
-}
-
 type notificationSummary struct {
 	Latest int64 `json:"latest_id"`
 	Unread int64 `json:"unread"`

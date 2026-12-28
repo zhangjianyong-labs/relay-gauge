@@ -363,7 +363,7 @@ func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
 			}
 			checks++
 			if checks == 2 {
-				return peer.cancelFingerprintRun(work, task.ID)
+				return owner.cancelFingerprintRun(work, task.ID)
 			}
 			return nil
 		})
@@ -374,7 +374,7 @@ func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
 	}
 	_, result := fingerprintHistoryAt(t, peer, work, "cancelled")
 	if calls.Load() != 0 || len(result.Questions) != 1 || result.Questions[0].Sent || result.Questions[0].Status != "cancelled" {
-		t.Fatal("peer cancellation committed before send but sampling proceeded")
+		t.Fatal("local cancellation committed before send but sampling proceeded")
 	}
 }
 

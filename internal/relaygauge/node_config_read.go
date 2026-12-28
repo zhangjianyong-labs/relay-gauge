@@ -134,6 +134,7 @@ func (s *store) readStations(ctx context.Context, tx *sql.Tx, c *nodeConfig) err
 				return err
 			}
 			v.credential = credentialVersion(sealed)
+			v.fingerprintSeal = sealed
 		}
 		c.groups[v.ID] = v
 	}
@@ -299,7 +300,7 @@ func (s *store) readRuntimeSettings(ctx context.Context, tx *sql.Tx, c *nodeConf
 	}
 	c.fingerprint = defaultFingerprintPolicy()
 	var raw []byte
-	if err = tx.QueryRowContext(ctx, `SELECT settings FROM model_fingerprint_policy WHERE id=1`).Scan(&raw); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT settings,cycle FROM model_fingerprint_policy WHERE id=1`).Scan(&raw, &c.fingerprintCycle); err != nil {
 		return err
 	}
 	if len(raw) > 0 {

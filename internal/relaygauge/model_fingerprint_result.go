@@ -183,14 +183,18 @@ func (result *fingerprintResult) finalize(task fingerprintTask, runErr error) st
 	if result.PackageVersion == "" {
 		result.PackageVersion = task.Package.Version
 	}
-	result.estimate(task.Price)
 	for index := range result.Questions {
+		question := &result.Questions[index]
+		if question.Status == "in_flight" {
+			question.Status = "send_unknown"
+			result.SendUnknown = true
+		}
 		if index < len(fingerprintChallenges) {
-			question := &result.Questions[index]
 			question.ExpectedCount = fingerprintChallenges[index].ExpectedCount
 			question.MinimumCount = minimumFingerprintNumbers(question.ExpectedCount)
 		}
 	}
+	result.estimate(task.Price)
 	if reason := result.failure(task.Package, runErr); reason != "" {
 		result.Ranking = nil
 		result.RequestedRank, result.RequestedMatch, result.Calibration = 0, "", ""

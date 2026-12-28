@@ -3,15 +3,14 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"log/slog"
 	"sync"
 	"time"
 
 	"relaygauge/internal/openai"
 )
 
-// Keep DB latency off the SSE read path. A quiet stream still publishes its
-// last delta on the next tick. The final write always uses the full snapshot.
+// Coalesce stream updates for local subscribers. Only the terminal write
+// persists metrics, including any usage received at the end of the stream.
 func (s *store) generateWithProgress(ctx context.Context, task runTask) (string, openai.Metrics, error) {
 	var mu sync.Mutex
 	var latest openai.Metrics
@@ -31,14 +30,13 @@ func (s *store) generateWithProgress(ctx context.Context, task runTask) (string,
 				latest = openai.Metrics{}
 				mu.Unlock()
 				if snapshot.StartedAtMS != 0 {
-					if err := s.writeProgress(task.id, snapshot); err != nil {
-						slog.Error("generation.metrics_write_failed", "event", "generation.metrics_write_failed", "run_id", task.id, "error", err.Error())
-						mu.Lock()
-						if latest.StartedAtMS == 0 {
-							latest = snapshot
-						}
-						mu.Unlock()
+					s.queueMu.Lock()
+					if active, ok := s.pendingTasks[task.id]; ok {
+						active.live.Metrics = &snapshot
+						s.pendingTasks[task.id] = active
+						s.signalWorkbench()
 					}
+					s.queueMu.Unlock()
 				}
 			}
 		}
@@ -52,29 +50,6 @@ func (s *store) generateWithProgress(ctx context.Context, task runTask) (string,
 		latest = metrics
 		mu.Unlock()
 	})
-}
-
-func (s *store) writeProgress(id int64, metrics openai.Metrics) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var owned int64
-		err := tx.QueryRowContext(ctx, `SELECT r.id FROM runs r JOIN run_owners o ON o.run_id = r.id
-			WHERE r.id = ? AND r.status = 'running' AND o.instance_id = ? FOR UPDATE`, id, s.instanceID).Scan(&owned)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		return saveGenerationMetrics(ctx, tx, id, metrics)
-	})
-}
-
-func clearGenerationProgress(ctx context.Context, tx *sql.Tx, id int64) error {
-	_, err := tx.ExecContext(ctx, `DELETE metrics, tokens, upstream FROM run_generation_metrics metrics
-		LEFT JOIN run_generation_usage tokens ON tokens.run_id = metrics.run_id
-		LEFT JOIN run_generation_upstream_ids upstream ON upstream.run_id = metrics.run_id
-		WHERE metrics.run_id = ?`, id)
-	return err
 }
 
 func saveGenerationMetrics(ctx context.Context, tx *sql.Tx, id int64, m openai.Metrics) error {

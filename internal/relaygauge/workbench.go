@@ -143,9 +143,9 @@ type historyCursor struct {
 }
 
 const cardColumns = `r.id,r.station_id,rg.group_id,r.station_name,rg.group_name,rg.multiplier,r.model,r.created_at,
- CASE WHEN j.phase='queued' THEN 'queued' WHEN d.timed_out=1 AND r.status='error' THEN 'timeout' ELSE r.status END,
+ CASE WHEN d.timed_out=1 AND r.status='error' THEN 'timeout' ELSE r.status END,
  LEFT(r.error,512),d.judgment,m.started_at_ms,m.last_output_at_ms,m.first_text_ms,m.duration_ms,COALESCE(m.character_count,0),m.output_tokens`
-const cardJoins = ` LEFT JOIN generation_jobs j ON j.run_id=r.id LEFT JOIN run_generation_metrics m ON m.run_id=r.id `
+const cardJoins = ` LEFT JOIN run_generation_metrics m ON m.run_id=r.id `
 
 func scanWorkCard(rows *sql.Rows, extra ...any) (runView, error) {
 	var w runView

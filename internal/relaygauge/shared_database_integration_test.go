@@ -217,9 +217,9 @@ func (f *sharedGenerationFixture) start(t *testing.T, binary, source string) sha
 	return f.startWithConfig(t, binary, dir, source)
 }
 
-func (f *sharedGenerationFixture) startWithConfig(t *testing.T, binary, dir, source string) sharedWorkbench {
+func (f *sharedGenerationFixture) startWithConfig(t *testing.T, binary, dir, source string, extra ...string) sharedWorkbench {
 	t.Helper()
-	process := launchTestWorkbench(t, binary, dir, []string{"HTTP_PROXY=" + f.proxy[source], "NO_PROXY="})
+	process := launchTestWorkbench(t, binary, dir, append([]string{"HTTP_PROXY=" + f.proxy[source], "NO_PROXY="}, extra...))
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +371,10 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 				queuedB
 			)
 			f := newSharedGenerationFixture(t, queuedB+1)
-			a, b := f.start(t, binaries[0], "A"), f.start(t, binaries[1], "B")
+			dirA := writePreflightTestConfig(t, f.config, hex.EncodeToString(f.key))
+			dirB := writePreflightTestConfig(t, f.config, hex.EncodeToString(f.key))
+			a := f.startWithConfig(t, binaries[0], dirA, "A", "RELAYGAUGE_PELICAN_CONCURRENCY=1")
+			b := f.startWithConfig(t, binaries[1], dirB, "B", "RELAYGAUGE_PELICAN_CONCURRENCY=3")
 
 			historical := a.submit(t, historyGroup)
 			f.waitForUpstream(t, historyGroup, "A").result <- http.StatusOK
@@ -394,12 +397,10 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 				}
 			}
 			queuedARun, queuedBRun := a.submit(t, queuedA), b.submit(t, queuedB)
-			for _, bench := range []sharedWorkbench{a, b} {
-				bench.waitForRun(t, queuedARun, "queued")
-				bench.waitForRun(t, queuedBRun, "queued")
-			}
+			a.waitForRun(t, queuedARun, "queued")
+			b.waitForRun(t, queuedBRun, "queued")
 			tc.stop(t, a, aOwner)
-
+			a = f.startWithConfig(t, binaries[0], dirA, "A")
 			requireStopped := func(bench sharedWorkbench, id int64) {
 				t.Helper()
 				failed := bench.waitForRun(t, id, "error")
@@ -413,6 +414,13 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 				requireFailureNotification(t, f.db, id)
 			}
 			b.requirePreview(t, historical)
+			b.waitForRun(t, queuedBRun, "queued")
+			for id, upstream := range bRuns {
+				upstream.result <- http.StatusOK
+				b.waitForRun(t, id, "success")
+				delete(bRuns, id)
+				break
+			}
 			next := f.waitForUpstream(t, queuedB, "B")
 			b.waitForRun(t, queuedBRun, "running")
 			next.result <- http.StatusOK
@@ -423,7 +431,6 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 				b.waitForRun(t, id, "success")
 			}
 
-			a = f.start(t, binaries[0], "A")
 			requireStopped(a, activeARun)
 			requireStopped(a, queuedARun)
 			a.requirePreview(t, historical)
@@ -445,7 +452,8 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 	}
 	t.Run("recover without a surviving writer", func(t *testing.T) {
 		f := newSharedGenerationFixture(t, 1)
-		a := f.start(t, binaries[0], "A")
+		dirA := writePreflightTestConfig(t, f.config, hex.EncodeToString(f.key))
+		a := f.startWithConfig(t, binaries[0], dirA, "A")
 		active := a.submit(t, 0)
 		f.waitForUpstream(t, 0, "A")
 		if err := a.process.Kill(); err != nil {
@@ -457,6 +465,8 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 			t.Fatalf("run %d before a writer returns: status %q, %v", active, status, err)
 		}
 		b := f.start(t, binaries[1], "B")
+		b.waitForRun(t, active, "running")
+		f.startWithConfig(t, binaries[0], dirA, "A")
 		if failed := b.waitForRun(t, active, "error"); failed.Error == nil || *failed.Error != stoppedMessage {
 			t.Fatalf("run %d has incorrect recovery reason: %+v", active, failed)
 		}
@@ -488,7 +498,7 @@ func TestThreeSharedWorkbenchesMySQL(t *testing.T) {
 
 	// Joining a running pair must not take over the original instance's task.
 	c := f.start(t, candidate, "C")
-	if b.submit(t, 0) != first || c.submit(t, 0) != first {
+	if a.submit(t, 0) != first {
 		t.Fatal("duplicate submission did not reuse the original task")
 	}
 	second := b.submit(t, 1)
@@ -497,19 +507,18 @@ func TestThreeSharedWorkbenchesMySQL(t *testing.T) {
 	f.waitForUpstream(t, 2, "C")
 	fourth := a.submit(t, 3)
 	last := f.waitForUpstream(t, 3, "A")
-	queued := b.submit(t, 4)
-	c.waitForRun(t, queued, "queued")
+	fifth := b.submit(t, 4)
+	next := f.waitForUpstream(t, 4, "B")
 	c.stop()
 	a.waitForRun(t, third, "error")
-	next := f.waitForUpstream(t, 4, "B")
 	for _, req := range []sharedGenerationRequest{active, other, last, next} {
 		req.result <- http.StatusOK
 	}
-	for _, id := range []int64{first, second, fourth, queued} {
+	for _, id := range []int64{first, second, fourth, fifth} {
 		b.waitForRun(t, id, "success")
 		a.requirePreview(t, id)
 	}
-	if total, _, peak := f.upstreamCounts(); total != 5 || peak != 4 {
-		t.Fatalf("three processes made %d requests with peak %d, want 5 and 4", total, peak)
+	if total, _, peak := f.upstreamCounts(); total != 5 || peak != 5 {
+		t.Fatalf("three processes made %d requests with peak %d, want 5 and 5", total, peak)
 	}
 }

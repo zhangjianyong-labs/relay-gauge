@@ -120,9 +120,15 @@ func (s *store) workbenchRead(r *http.Request, read workbenchQuery) (any, error)
 		scope = smallRead
 	}
 	return s.shareWorkbenchRead(r, func(ctx context.Context, revision uint64) (any, error) {
-		return pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
+		data, err := pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
 			return s.workbenchSession(ctx, conn, u, revision, read)
 		})
+		if err == nil && u.Path == "/api/workbench/changes" {
+			for key, v := range s.localDetections() {
+				data.(map[string]any)[key] = v
+			}
+		}
+		return data, err
 	})
 }
 
@@ -310,30 +316,17 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 	return nil
 }
 
-// A single statement also fixes the version and the queue at one snapshot.
+// Queue snapshots are local, collected after returning the read connection.
 func workChanges(ctx context.Context, db workbenchReader, revision uint64, config int64) (any, error) {
 	var works, reviews int64
-	var active, demands []byte
+	var demands []byte
 	var notifications notificationSummary
 	err := db.QueryRowContext(ctx, `SELECT works,reviews,latest,unread,judged,
- (SELECT JSON_ARRAYAGG(JSON_OBJECT('id',r.id,'station_id',r.station_id,'station_name',r.station_name,'group_id',rg.group_id,
- 'group_name',rg.group_name,'group_multiplier',rg.multiplier,'model',r.model,'created_at',r.created_at,'status',j.phase,
- 'metrics',IF(m.started_at_ms IS NULL,NULL,JSON_OBJECT('started_at_ms',m.started_at_ms,'last_output_at_ms',m.last_output_at_ms,
- 'first_text_ms',m.first_text_ms,'characters',m.character_count,'output_tokens',m.output_tokens))))
- FROM generation_jobs j JOIN runs r ON r.id=j.run_id JOIN run_groups rg ON rg.run_id=j.run_id
- JOIN station_groups g ON g.id=rg.group_id AND g.station_id=r.station_id
- LEFT JOIN run_generation_metrics m ON m.run_id=j.run_id WHERE j.phase IN ('running','queued') AND `+visibleWorkSQL+`) AS active,
  (SELECT JSON_ARRAYAGG(JSON_OBJECT('station_id',a.station_id,'group_id',a.group_id,'model',a.model,'reasons',d.reasons))
  FROM auto_pelican_targets a LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.run_id IS NULL) AS demands
- FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged, &active, &demands)
+ FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged, &demands)
 	if err != nil {
 		return nil, err
-	}
-	runs := []runView{}
-	if active != nil {
-		if err = json.Unmarshal(active, &runs); err != nil {
-			return nil, err
-		}
 	}
 	var pending []pelicanDemand
 	if demands != nil {
@@ -341,5 +334,5 @@ func workChanges(ctx context.Context, db workbenchReader, revision uint64, confi
 			return nil, err
 		}
 	}
-	return map[string]any{"config": config, "works": works, "reviews": reviews, "runs": runs, "pelican_demands": pending, "revision": revision, "notifications": notifications}, nil
+	return map[string]any{"config": config, "works": works, "reviews": reviews, "pelican_demands": pending, "revision": revision, "notifications": notifications}, nil
 }

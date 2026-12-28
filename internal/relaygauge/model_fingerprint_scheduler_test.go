@@ -55,7 +55,7 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 	}
 
 	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data)
-		VALUES ('gpt-5-mini','{"version":"fixture-price","active":{"input":"3"}}')`); err != nil {
+		VALUES ('gpt-5-mini','{"model":"gpt-5-mini","version":"fixture-price","active":{"input":"3"}}')`); err != nil {
 		t.Fatal(err)
 	}
 	const generationURL = "https://generation.example.test"
@@ -67,17 +67,13 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 		VALUES (?,?,'external','fixture-route','http-external','127.0.0.1',8080,'http://127.0.0.1:8080')`, proxyID, owner.nodeID); err != nil {
 		t.Fatal(err)
 	}
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if err := owner.configureEgress(egressInput{StationID: station.ID, Mode: "fixed", ProxyID: proxyID}); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := owner.syncConfig(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := owner.currentConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Hold dispatch on the real owner and meter only admission, not workers or fixture writes.
 	owner.queueMu.Lock()
 	defer owner.queueMu.Unlock()
@@ -108,7 +104,13 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 		fingerprintPending: make(map[int64]fingerprintTask), schedulerWake: make(chan struct{}, 1),
 		fingerprintPackage: fingerprintPackage{Version: "fixture", Candidates: models[:1], Calibrated: true},
 		fingerprintRunner:  func(context.Context, fingerprintTask) (fingerprintResult, error) { return testFingerprintResult(), nil }}
-	s.config.current.Store(snapshot)
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// A peer change is not part of the accepting node's published policy yet.
+	if _, err := db.ExecContext(t.Context(), `UPDATE model_fingerprint_policy SET enabled=0,cycle=8 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
 	// Reject a stale owner at the final lease check, after all three writes.
 	s.leaseConnectionID++
 	if failed, err := s.startFingerprintBatch(in); err != errStoreUnavailable || len(failed.RunIDs) != 0 || len(s.fingerprintPending) != 0 || len(s.schedulerWake) != 0 {
@@ -144,6 +146,23 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 			t.Fatalf("lost normalized price at index %d", i)
 		}
 	}
+	// Dispatch, authorization and live status must not borrow a connection.
+	task := s.fingerprintPending[batch.RunIDs[0]]
+	task.ctx = t.Context()
+	now := time.Now()
+	task.live.StartedAt = &now
+	task.live.Status = "running"
+	s.fingerprintPending[task.ID] = task
+	if err := s.authorizeFingerprintSend(t.Context(), task, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.authorizeFingerprintSend(t.Context(), task, 2); err == nil {
+		t.Fatal("accepted the next question before the previous one completed")
+	}
+	s.localDetections()
+	if during := config.meter.Drain().Total; during.SQL != 0 || during.Turns != 0 {
+		t.Fatalf("authorization and progress used SQL=%d turns=%d", during.SQL, during.Turns)
+	}
 	var evidence int
 	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM model_fingerprint_runs r
 		JOIN model_fingerprint_evidence e ON e.run_id=r.id JOIN station_group_secrets k ON k.group_id=r.group_id
@@ -158,8 +177,8 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 }
 
 func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
+	t.Setenv("RELAYGAUGE_FINGERPRINT_CONCURRENCY", "1")
 	first, second, db := testNodePair(t)
-	singleFingerprintSlot(t, db)
 	saved, err := first.saveStation(StationInput{Name: "指纹测试站", BaseURL: "https://fingerprint.workbench.test", Groups: []GroupInput{
 		{Name: "第一组", Model: "gpt-5-mini", APIKey: "fixture-key"},
 		{Name: "第二组", Model: "gpt-5-mini", APIKey: "fixture-key"},
@@ -170,6 +189,9 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 	station := saved.(stationView)
 	workID := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "generated-route")
 	otherWorkID := insertReviewableWork(t, db, station.ID, station.Groups[1].ID, "generated-route")
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	first.fingerprintPackage = testFingerprintPackage()
 	second.fingerprintPackage = testFingerprintPackage()
 
@@ -236,32 +258,38 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 		t.Fatal("fingerprint run did not start on its accepting instance")
 	}
 
-	if _, err := second.startFingerprintRun(workID, "fe5a5aa6-9047-4b22-9c30-c340d5710002"); err != errGroupRunActive {
+	owner := first
+	if len(first.localDetections()["fingerprints"].([]fingerprintRunView)) == 0 {
+		owner = second
+	}
+	if _, err := owner.startFingerprintRun(workID, "fe5a5aa6-9047-4b22-9c30-c340d5710002"); err != errGroupRunActive {
 		t.Fatalf("same-group resubmission error = %v, want %v", err, errGroupRunActive)
 	}
-	if _, err := first.startGroupRuns([]RunTarget{{StationID: station.ID, GroupID: station.Groups[0].ID}}); err != errGroupRunActive {
+	if _, err := owner.startGroupRuns([]RunTarget{{StationID: station.ID, GroupID: station.Groups[0].ID}}); err != errGroupRunActive {
 		t.Fatalf("manual generation conflict = %v, want %v", err, errGroupRunActive)
 	}
-	checkAutomaticDemandWaitsForFingerprint(t, first, station.ID, station.Groups[0].ID)
-	expiring, err := second.startFingerprintRun(otherWorkID, "fe5a5aa6-9047-4b22-9c30-c340d5710005")
+
+	expiring, err := owner.startFingerprintRun(otherWorkID, "fe5a5aa6-9047-4b22-9c30-c340d5710005")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.startGroupRuns([]RunTarget{{StationID: station.ID, GroupID: station.Groups[1].ID}}); err != errGroupRunActive {
+	if _, err := owner.startGroupRuns([]RunTarget{{StationID: station.ID, GroupID: station.Groups[1].ID}}); err != errGroupRunActive {
 		t.Fatalf("queued fingerprint did not block manual submission: %v", err)
 	}
-	if _, err := db.ExecContext(t.Context(), `UPDATE model_fingerprint_runs SET created_at=CURRENT_TIMESTAMP(3)-INTERVAL 6 MINUTE WHERE id=?`, expiring); err != nil {
-		t.Fatal(err)
-	}
-	second.wakeScheduler()
+	owner.queueMu.Lock()
+	queued := owner.fingerprintPending[expiring]
+	queued.live.CreatedAt = time.Now().Add(-6 * time.Minute)
+	owner.fingerprintPending[expiring] = queued
+	owner.queueMu.Unlock()
+	owner.wakeScheduler()
 	waitFingerprintStatus(t, db, expiring, "error")
-	secondID, err := second.startFingerprintRun(otherWorkID, "fe5a5aa6-9047-4b22-9c30-c340d5710003")
+	secondID, err := owner.startFingerprintRun(otherWorkID, "fe5a5aa6-9047-4b22-9c30-c340d5710003")
 	if err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case got := <-started:
-		t.Fatalf("run %d started while run %d occupied the global fingerprint slot", got, runID)
+		t.Fatalf("run %d started while run %d occupied the local fingerprint slot", got, runID)
 	case <-time.After(150 * time.Millisecond):
 	}
 
@@ -284,7 +312,7 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 		t.Fatalf("peak fingerprint executions = %d, want 1", gotPeak)
 	}
 
-	newRunID, err := first.startFingerprintRun(workID, "fe5a5aa6-9047-4b22-9c30-c340d5710004")
+	newRunID, err := owner.startFingerprintRun(workID, "fe5a5aa6-9047-4b22-9c30-c340d5710004")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,8 +329,8 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 }
 
 func TestGenerationModelFingerprintCancellationSharedMySQL(t *testing.T) {
+	t.Setenv("RELAYGAUGE_FINGERPRINT_CONCURRENCY", "1")
 	owner, peer, db := testNodePair(t)
-	singleFingerprintSlot(t, db)
 	saved, err := owner.saveStation(StationInput{Name: "指纹取消测试站", BaseURL: "https://fingerprint-cancel.workbench.test", Groups: []GroupInput{
 		{Name: "运行组", Model: "gpt-5-mini", APIKey: "fixture-key"},
 		{Name: "排队组", Model: "gpt-5-mini", APIKey: "fixture-key"},
@@ -336,7 +364,7 @@ func TestGenerationModelFingerprintCancellationSharedMySQL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("fingerprint run did not start")
 	}
-	queuedID, err := peer.startFingerprintRun(queuedWork, "fe5a5aa6-9047-4b22-9c30-c340d5710011")
+	queuedID, err := owner.startFingerprintRun(queuedWork, "fe5a5aa6-9047-4b22-9c30-c340d5710011")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +372,10 @@ func TestGenerationModelFingerprintCancellationSharedMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, queuedID, "error")
-	if err := peer.cancelFingerprintRun(runningWork, runningID); err != nil {
+	if err := peer.cancelFingerprintRun(runningWork, runningID); err != sql.ErrNoRows {
+		t.Fatal("peer cancellation accepted")
+	}
+	if err := owner.cancelFingerprintRun(runningWork, runningID); err != nil {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, runningID, "error")
@@ -390,7 +421,7 @@ func TestGenerationModelFingerprintStoppedInstanceIsNotReplayedMySQL(t *testing.
 	owner.close()
 	waitFingerprintStatus(t, db, runID, "error")
 	var message string
-	if err := db.QueryRowContext(t.Context(), `SELECT error FROM model_fingerprint_runs WHERE id=?`, runID).Scan(&message); err != nil {
+	if err := db.QueryRowContext(t.Context(), `SELECT error FROM model_fingerprint_runs WHERE id=? AND finished_at IS NOT NULL`, runID).Scan(&message); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(message, "是否已发出未知") || !strings.Contains(message, "不会重放") {
@@ -441,56 +472,25 @@ func TestGenerationFingerprintIndependentSlotsMySQL(t *testing.T) {
 			t.Fatal("manual slots did not fill")
 		}
 	}
-	auto := targets[workerCount]
-	target := detectionTarget{auto.StationID, auto.GroupID, "gpt-5-mini"}
-	setPelicanTestRoutes(t, owner, target)
-	autoSettingsAPI(t, owner, combinedPelicanFields)
-	if err := owner.pelicanChannelSelected(target); err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
 	const submission = "fe5a5aa6-9047-4b22-9c30-c340d5710006"
-	for _, work := range []int64{works[0], works[workerCount]} {
-		if _, err := peer.startFingerprintRun(work, submission); err != errGroupRunActive {
-			t.Fatalf("generation did not exclude fingerprint: %v", err)
-		}
+	owner.fingerprintPackage, owner.fingerprintRunner = peer.fingerprintPackage, peer.fingerprintRunner
+	if _, err := owner.startFingerprintRun(works[0], submission); err != errGroupRunActive {
+		t.Fatalf("same group occupied: %v", err)
 	}
-	id, err := peer.startFingerprintRun(works[workerCount+1], submission)
+	if _, err := owner.startGroupRuns(targets[workerCount : workerCount+1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.startFingerprintRun(works[workerCount], submission); err != errGroupRunActive {
+		t.Fatalf("queued group occupied: %v", err)
+	}
+	id, err := owner.startFingerprintRun(works[workerCount+1], submission)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, id, "success")
-	state, err := peer.state()
-	if err != nil || len(state.(benchmarkState).PelicanDemands) != 1 || len(started) != 0 {
-		t.Fatalf("full generation slots should preserve one demand: %v", err)
+	if len(started) != 0 {
+		t.Fatal("extra pelican started")
 	}
-	if _, err := peer.startDetectionRun(detectionTarget{auto.StationID, auto.GroupID, "gpt-5-mini"}); err != nil {
-		t.Fatalf("pending demand prevented manual detection: %v", err)
-	}
-}
-
-func checkAutomaticDemandWaitsForFingerprint(t *testing.T, owner *store, stationID, groupID int64) {
-	t.Helper()
-	target := detectionTarget{stationID, groupID, "gpt-5-mini"}
-	setPelicanTestRoutes(t, owner, target)
-	autoSettingsAPI(t, owner, combinedPelicanFields)
-	if err := owner.pelicanChannelSelected(target); err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
-	state, err := owner.state()
-	if err != nil {
-		t.Fatal(err)
-	}
-	demands := state.(benchmarkState).PelicanDemands
-	if len(demands) != 1 || demands[0].GroupID != groupID {
-		t.Fatal("expected one waiting demand during fingerprint sampling")
-	}
-	autoSettingsAPI(t, owner, `,"auto_pelican_enabled":false`)
 }
 
 func insertReviewableWork(t *testing.T, db *sql.DB, stationID, groupID int64, egress string) int64 {

@@ -18,7 +18,7 @@
 
 改动事务边界、`FOR UPDATE` 查询或写入路径时，找出可能并发操作同一批记录的入口，包括其他实例和后台任务。按事务列出已持有的锁、接下来要申请的锁和释放时点，检查是否存在相反的加锁顺序。多表查询要核对实际访问路径，不能只看 `JOIN` 的书写顺序。
 
-例如，[检测入队](internal/relaygauge/groups.go)与[发送前复核](internal/relaygauge/detection_route.go)都应先锁站点、再锁分组，否则两个实例可能各持一把锁等待对方。发现顺序冲突时，优先统一顺序，不用增加重试或延长超时掩盖互等。用[双实例并发提交同一分组](internal/relaygauge/generation_concurrency_test.go)这类定向测试核对请求能完成、重复提交复用同一任务；单次未复现死锁不能替代锁顺序审查。
+例如，[检测入队](internal/relaygauge/groups.go)在本节点队列锁内提交基础记录，终态事务结束后再释放本地占位。事务中反向获取队列锁可能与入队互等。[发送前复核](internal/relaygauge/detection_route.go)只读本节点已发布的配置和当前出口。用[双节点检测](internal/relaygauge/detection_executor_test.go)核对本机重复提交、同组互斥和跨节点独立执行。单次未复现死锁不能替代锁顺序审查。
 
 ## 异步状态与配置写入
 

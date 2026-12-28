@@ -317,6 +317,12 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		h.feishuSettings(w, r, nil)
 	case "/api/notifications/browser":
 		h.browserNotifications(w, r)
+	case "/api/workbench/detections":
+		if h.workspace == nil {
+			writeError(w, 503, "检测状态暂不可用。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, h.workspace.localDetections(), nil)
 	case "/api/workbench/events":
 		h.workbenchEvents(w, r)
 	case "/api/workbench/changes", "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary", "/api/workbench/history", "/api/workbench/review":
@@ -1064,6 +1070,19 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
+		if raw, ok := strings.CutSuffix(runPath, "/cancel"); hasPrefix && ok && h.workspace != nil {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 || len(data) != 0 {
+				writeError(w, 400, "检测编号无效。")
+				return
+			}
+			if err = h.workspace.cancelGeneration(id); errors.Is(err, sql.ErrNoRows) {
+				writeError(w, 404, "本节点无可取消的任务。")
+				return
+			}
+			writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+			return
+		}
 		id, hasSuffix := strings.CutSuffix(runPath, "/judgment")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {
 			h.saveJudgment(w, id, data)

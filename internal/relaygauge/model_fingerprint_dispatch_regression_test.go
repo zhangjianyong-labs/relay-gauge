@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -336,7 +335,10 @@ func TestFingerprintPeerCancelsAllSlotsMySQL(t *testing.T) {
 		}
 	}
 	wait(started, "start")
-	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID}); err != nil {
+	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID}); err == nil {
+		t.Fatal("remote cancel accepted")
+	}
+	if err := owner.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID}); err != nil {
 		t.Fatal(err)
 	}
 	wait(cancelled, "cancel")
@@ -374,30 +376,4 @@ func TestFingerprintMidnightDeadlineMySQL(t *testing.T) {
 		}
 	}
 	t.Fatal("resume did not wake automatic recovery")
-}
-
-func TestFingerprintAdmissionDayMySQL(t *testing.T) {
-	one, _, _, now := startFingerprintMismatchFixture(t, 1)
-	midnight := now.Add(4 * time.Hour)
-	setPelicanTestClock(t, midnight, one)
-	undo := errors.New("rollback synthetic queue")
-	err := one.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var id int64
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM model_fingerprint_runs WHERE accepted_instance=? LIMIT 1 FOR UPDATE`, one.instanceID).Scan(&id); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='queued',created_at=CURRENT_TIMESTAMP(3),started_at=NULL WHERE id=?`, id); err != nil {
-			return err
-		}
-		if err := one.startFingerprintOnDay(ctx, tx, id, midnight.UnixMilli()-1); !errors.Is(err, errFingerprintDayChanged) {
-			return errors.New("stale admission started against yesterday's quota")
-		}
-		if err := one.startFingerprintOnDay(ctx, tx, id, midnight.UnixMilli()); err != nil {
-			return err
-		}
-		return undo
-	})
-	if !errors.Is(err, undo) {
-		t.Fatal(err)
-	}
 }

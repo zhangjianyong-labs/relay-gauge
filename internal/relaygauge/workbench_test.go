@@ -319,10 +319,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 	exec(`INSERT INTO generation_jobs(group_id,run_id,instance_id,phase) VALUES(?,10,?,'running')`, other, s.instanceID)
 	exec(`INSERT INTO run_generation_metrics(run_id,started_at_ms,character_count,failure_kind) VALUES(10,1,32,'')`)
 	get("/api/workbench/changes", 200, &after)
-	if len(after.Runs) != 1 || after.Runs[0].ID != 10 || after.Runs[0].Metrics == nil || after.Runs[0].Metrics.Characters != 32 {
-		t.Fatal("missing progress")
+	if len(after.Runs) != 0 {
+		t.Fatal("legacy queue metrics leaked into local progress")
 	}
-
 	measure("progress", 10000, changes)
 	exec(`INSERT INTO runs(id,station_id,station_name,base_url,model,created_at,status,html)
  WITH RECURSIVE n AS (SELECT 11 AS i UNION ALL SELECT i+1 FROM n WHERE i<310)

@@ -179,12 +179,13 @@ func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 	}
 	oldID := start(a, sessionA, left)
 	old := waitForUpstream()
-	conflict := callWeb(b, startRequest(left, "gpt-5-mini"), sessionB)
+	conflict := callWeb(a, startRequest(left, "gpt-5-mini"), sessionA)
 	requireStatus(conflict, http.StatusConflict)
 	if !bytes.Contains(conflict.Body.Bytes(), []byte(`"code":"group_run_active"`)) {
 		t.Fatalf("missing busy code: %s", conflict.Body)
 	}
 	requireStatus(callWeb(b, judgeRequest(oldID, "pass"), sessionB), http.StatusNotFound)
+	configClient(t, second)(syncURL, "{}", 200)
 	rightID := start(b, sessionB, right)
 	waitForUpstream().result <- http.StatusOK
 	old.result <- http.StatusOK

@@ -47,7 +47,7 @@ func generate(ctx context.Context, task runTask, progress func(openai.Metrics)) 
 		transport = routeObservation
 	}
 	var completion openai.Completion
-	capture := &detectionRequestIDTransport{next: transport, expectedHeader: task.requestIDHeader, groupKey: task.apiKey}
+	capture := &detectionRequestIDTransport{task: &task, next: transport, expectedHeader: task.requestIDHeader, groupKey: task.apiKey}
 	if task.totalTimeout > 0 && task.idleTimeout > 0 {
 		completion, err = openai.StreamWithLimits(ctx, task.baseURL, task.model, task.apiKey, fixedPrompt, capture, progress, task.totalTimeout, task.idleTimeout)
 	} else {

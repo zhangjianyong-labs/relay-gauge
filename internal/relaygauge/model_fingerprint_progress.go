@@ -201,25 +201,12 @@ func (task fingerprintTask) target() detectionTarget {
 	return detectionTarget{task.StationID, task.GroupID, task.Model}
 }
 func registerFingerprintEvidence(ctx context.Context, tx *sql.Tx, task fingerprintTask) error {
-	p, cycle, _, err := readFingerprintPolicy(ctx, tx)
-	if err != nil {
-		return err
-	}
-	var hash string
-	if !p.Enabled {
-		cycle = -1
-	} else if task.Package.supports(task.Model) {
-		hash, err = fingerprintIdentity(ctx, tx, task.target(), task.Package.Version)
-		if err != nil {
-			return err
-		}
-	}
-	data, err := json.Marshal(fingerprintDecision{Triggers: task.triggers, ConfidencePercent: p.ConfidencePercent})
+	data, err := json.Marshal(fingerprintDecision{Triggers: task.triggers, ConfidencePercent: task.confidence})
 	if err != nil {
 		return err
 	}
 	auto := len(task.triggers) > 0
-	_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_evidence(run_id,cycle,identity_hash,automatic,ordinary,decision) VALUES (?,?,?,?,?,?)`, task.ID, cycle, hash, auto, auto && task.triggers[0] != fpRecovery && task.triggers[0] != fpReview, string(data))
+	_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_evidence(run_id,cycle,identity_hash,automatic,ordinary,decision) VALUES (?,?,?,?,?,?)`, task.ID, task.cycle, task.evidenceIdentity, auto, auto && task.triggers[0] != fpRecovery && task.triggers[0] != fpReview, string(data))
 	return err
 }
 

@@ -33,9 +33,9 @@ const (
 	leaseProbeAttempts = 3
 	leaseProbeTimeout  = 3 * time.Second
 	// Legacy API keys only admit printable ASCII, so the marker cannot match one.
-	encryptedKey       = "[已加密]"
-	keyVersion         = 1
-	restartedMessage   = "服务重启时任务尚未完成。"
+	encryptedKey = "[已加密]"
+	keyVersion   = 1
+
 	stoppedMessage     = "执行实例已停止"
 	instanceLockPrefix = "relaygauge:instance:"
 )
@@ -127,6 +127,10 @@ type benchmarkState struct {
 }
 
 type runTask struct {
+	live            runView
+	ctx             context.Context
+	cancel          context.CancelFunc
+	finishing       bool
 	endpoint        endpointHistory
 	credential      [32]byte
 	automatic       bool
@@ -182,6 +186,8 @@ type store struct {
 	cancel                context.CancelFunc
 
 	queueMu                  sync.Mutex
+	pelicanSlots             int
+	fingerprintSlots         int
 	schedulerWake            chan struct{}
 	autoWake                 chan struct{}
 	reminderWake             chan struct{}
@@ -269,6 +275,21 @@ func (s *store) acquireLock(ctx context.Context, name string, waitSeconds int) e
 }
 
 func (s *store) startWithConfig(ctx context.Context, database, dir string) error {
+	for name, limit := range map[string]*int{
+		"RELAYGAUGE_PELICAN_CONCURRENCY":     &s.pelicanSlots,
+		"RELAYGAUGE_FINGERPRINT_CONCURRENCY": &s.fingerprintSlots,
+	} {
+		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || n > 32 {
+				return errors.New(name + " 须为 1–32 的整数。")
+			}
+			*limit = n
+		}
+	}
+	if s.pelicanSlots == 0 {
+		s.pelicanSlots = workerCount
+	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
@@ -299,6 +320,9 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	if err == nil && s.nodeID != "" {
 		if err = s.checkNodeAvailable(ctx); err == nil {
 			err = s.recoverCodexRequests(ctx)
+			if err == nil {
+				err = s.recoverDetections(ctx, true)
+			}
 		}
 	}
 	if err == nil {
@@ -350,9 +374,8 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.group.Add(4)
 	go s.scheduleProbes()
 	go s.scheduleGenerations()
-	s.group.Go(func() { runBackground(s.ctx, s.autoWake, s.autoPelicanTick) })
+
 	s.group.Go(func() { runBackground(s.ctx, s.reminderWake, s.reminderTick) })
-	s.group.Go(func() { runBackground(s.ctx, nil, s.instanceTick) })
 	go s.scheduleProxySubscriptions()
 	go s.watchLease()
 	return nil
@@ -987,43 +1010,7 @@ func (s *store) initialize(ctx context.Context) error {
 		if err := migratePelicanSettings(ctx, tx); err != nil {
 			return err
 		}
-		// Legacy runs have no owner. For newer runs, the session lock is the
-		// proof that their original worker can still commit a result.
-		interrupted, err := tx.ExecContext(ctx, `UPDATE runs LEFT JOIN run_owners ON run_owners.run_id = runs.id
-			SET runs.status = 'error', runs.html = NULL,
-				runs.error = IF(run_owners.run_id IS NULL, ?, ?)
-			WHERE runs.status = 'running' AND (run_owners.run_id IS NULL
-				OR IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), run_owners.instance_id)) = 1)`,
-			restartedMessage, stoppedMessage, instanceLockPrefix)
-		if err != nil {
-			return err
-		}
-		if n, err := interrupted.RowsAffected(); err != nil {
-			return err
-		} else if n > 0 {
-			if _, err := tx.ExecContext(ctx, worksChanged); err != nil {
-				return err
-			}
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE run_generation_metrics m JOIN runs r ON r.id = m.run_id
-			JOIN run_owners o ON o.run_id = r.id
-			SET m.duration_ms = GREATEST(0, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) - m.started_at_ms),
-				m.failure_kind = 'cancelled'
-			WHERE r.status = 'error' AND r.error IN (?, ?) AND m.duration_ms IS NULL
-				AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), o.instance_id)) = 1`,
-			restartedMessage, stoppedMessage, instanceLockPrefix)
-		if err != nil {
-			return err
-		}
-		if err := finishInterruptedPelicanRuns(ctx, tx, ""); err != nil {
-			return err
-		}
-		if err := notifyInterruptedRuns(ctx, tx, ""); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE generation_jobs JOIN runs ON runs.id = generation_jobs.run_id
-			SET phase = 'finished' WHERE phase <> 'finished' AND runs.status <> 'running'`)
-		return err
+		return nil
 	})
 }
 
@@ -1124,6 +1111,14 @@ func (s *store) state() (any, error) {
 
 		return loadRunDetails(ctx, tx, &state, 0)
 	})
+	s.queueMu.Lock()
+	for i, run := range state.Runs {
+		if task, ok := s.pendingTasks[run.ID]; ok && run.Status == "running" {
+			state.Runs[i].Metrics = task.live.Metrics
+			state.Runs[i].Status = task.live.Status
+		}
+	}
+	s.queueMu.Unlock()
 	state.DetectionConclusions = detectionConclusions(state.Runs)
 	return state, err
 }
@@ -1227,13 +1222,11 @@ func (s *store) loadWorkbenchConfig(ctx context.Context, db workbenchReader, sta
 func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id int64) error {
 	query := `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
 			run_groups.group_name, run_groups.multiplier, runs.model, runs.created_at,
-			CASE WHEN generation_jobs.phase = 'queued' THEN 'queued'
-				WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
+			CASE WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
 			ELSE runs.status END, runs.error, run_detection.judgment, demand.reasons,
 			m.started_at_ms, m.last_output_at_ms, m.first_text_ms, m.duration_ms,
 			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json, ep.snapshot, COALESCE(ep.proxy_node_id,'')
 			FROM runs JOIN run_groups ON runs.id = run_groups.run_id
-			LEFT JOIN generation_jobs ON generation_jobs.run_id = runs.id
 			LEFT JOIN pelican_demand_details demand ON demand.run_id = runs.id
 			LEFT JOIN run_detection ON run_detection.run_id = runs.id
 			LEFT JOIN run_generation_metrics m ON m.run_id = runs.id
@@ -1323,56 +1316,25 @@ func (s *store) startRuns(stationIDs []int64) ([]int64, error) {
 	if len(stationIDs) == 0 {
 		return nil, validationError("请选择至少一个有效站点。")
 	}
-	ids := make([]int64, 0, len(stationIDs))
-	arguments := make([]any, 0, len(stationIDs))
-	seen := make(map[int64]bool, len(stationIDs))
+	c, err := s.currentConfig()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int64]bool{}
+	targets := make([]RunTarget, 0, len(stationIDs))
 	for _, id := range stationIDs {
 		if id <= 0 {
 			return nil, validationError("请选择至少一个有效站点。")
 		}
-		if !seen[id] {
-			ids = append(ids, id)
-			arguments = append(arguments, id)
-			seen[id] = true
+		if seen[id] {
+			continue
 		}
-	}
-
-	targets := make([]RunTarget, 0, len(ids))
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		placeholders := strings.Repeat("?,", len(arguments)-1) + "?"
-		rows, err := tx.QueryContext(ctx, `SELECT station_id, id FROM station_groups
-			WHERE active = 1 AND station_id IN (`+placeholders+`) ORDER BY station_id, position, id`, arguments...)
-		if err != nil {
-			return err
+		seen[id] = true
+		groups := c.stations[id].Groups
+		if len(groups) == 0 {
+			return nil, validationError("指定站点不存在。")
 		}
-		firstGroups := make(map[int64]int64, len(ids))
-		for rows.Next() {
-			var stationID, groupID int64
-			if err := rows.Scan(&stationID, &groupID); err != nil {
-				rows.Close()
-				return err
-			}
-			if _, exists := firstGroups[stationID]; !exists {
-				firstGroups[stationID] = groupID
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(firstGroups) != len(ids) {
-			return validationError("指定站点不存在。")
-		}
-		for _, id := range ids {
-			targets = append(targets, RunTarget{StationID: id, GroupID: firstGroups[id]})
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		targets = append(targets, RunTarget{StationID: id, GroupID: groups[0].ID})
 	}
 	return s.startGroupRuns(targets)
 }
@@ -1383,13 +1345,22 @@ func (s *store) completeRun(task runTask) {
 	}
 	var html string
 	var metrics openai.Metrics
-	runCtx, release := s.watchEndpoint(s.ctx, task.endpoint.EndpointID)
+	defer func() {
+		task.cancel()
+		s.queueMu.Lock()
+		delete(s.pendingTasks, task.id)
+		s.queueMu.Unlock()
+		s.signalWorkbench()
+		s.wakeScheduler()
+	}()
+	runCtx, release := s.watchEndpoint(task.ctx, task.endpoint.EndpointID)
 	defer release()
-	err := s.checkDetectionTarget(runCtx, task.endpoint, task.relay)
+	err := runCtx.Err()
 	if err == nil {
-		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			return s.recheckPelican(ctx, tx, task)
-		})
+		err = s.checkDetectionTarget(runCtx, task.endpoint, task.relay)
+	}
+	if err == nil {
+		err = s.recheckPelican(runCtx, nil, task)
 	}
 	if err != nil {
 		if !errors.Is(err, errRelayGroupUnavailable) {
@@ -1397,13 +1368,23 @@ func (s *store) completeRun(task runTask) {
 		}
 	} else {
 		html, metrics, err = s.generateWithProgress(runCtx, task)
-		for retry := 0; err != nil && retry < task.autoRetries && s.ctx.Err() == nil; retry++ {
+		for retry := 0; err != nil && retry < task.autoRetries && runCtx.Err() == nil; retry++ {
 			if s.checkDetectionTarget(runCtx, task.endpoint, task.relay) != nil || !s.prepareAutoPelicanRetry(task) {
 				break
 			}
 			html, metrics, err = s.generateWithProgress(runCtx, task)
 		}
 	}
+	s.queueMu.Lock()
+	if active, ok := s.pendingTasks[task.id]; ok {
+		active.finishing = true
+		s.pendingTasks[task.id] = active
+		if task.ctx.Err() != nil {
+			err = errors.New("鹈鹕检测已取消。")
+			metrics.FailureKind = "cancelled"
+		}
+	}
+	s.queueMu.Unlock()
 	status := "success"
 	var output, message any = html, nil
 	if err != nil {
@@ -1446,9 +1427,6 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 		status = "error"
 	}
 	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
 		result, err := tx.ExecContext(ctx, `UPDATE runs JOIN run_owners ON run_owners.run_id = runs.id
 			SET runs.status = ?, runs.error = ?, runs.html = ?
 			WHERE runs.id = ? AND runs.status = 'running' AND run_owners.instance_id = ?`,
@@ -1479,11 +1457,8 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 				return err
 			}
 		}
-		if err := s.finishDetection(ctx, tx, task, outcome); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "UPDATE generation_jobs SET phase = 'finished' WHERE run_id = ?", id)
-		return err
+
+		return nil
 	})
 	if err == nil {
 		s.wakeScheduler()
@@ -1667,12 +1642,7 @@ func (s *store) close() {
 		}
 		if s.conn != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
-			err := inTransaction(ctx, s.conn, func(ctx context.Context, tx *sql.Tx) error {
-				if err := lockGenerationScheduler(ctx, tx); err != nil {
-					return err
-				}
-				return failInstanceRuns(ctx, tx, s.instanceID)
-			})
+			err := s.recoverDetections(ctx, false)
 			if err != nil {
 				slog.Error("generation.interruption_write_failed", "event", "generation.interruption_write_failed", "error", err.Error())
 			}

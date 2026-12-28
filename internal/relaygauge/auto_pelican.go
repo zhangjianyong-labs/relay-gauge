@@ -162,25 +162,16 @@ func countAutoPelicanRequest(ctx context.Context, tx *sql.Tx, target detectionTa
 }
 
 func (s *store) prepareAutoPelicanRetry(task runTask) bool {
-	var allowed bool
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, `SELECT a.enabled AND NOT EXISTS (
-			SELECT 1 FROM relay_group_bindings WHERE group_id = ? AND unavailable = 1)
-			FROM auto_pelican_settings a WHERE a.id = 1 FOR UPDATE`, task.groupID).Scan(&allowed); err != nil || !allowed {
-			return err
-		}
-		var generation uint64
-		if err := tx.QueryRowContext(ctx, "SELECT generation FROM auto_pelican_generations WHERE id = 1 FOR UPDATE").Scan(&generation); err != nil {
-			return err
-		}
-		if generation != task.autoGeneration {
-			allowed = false
-			return nil
-		}
-		if err := s.recheckPelican(ctx, tx, task); err != nil {
-			return err
-		}
-		return clearGenerationProgress(ctx, tx, task.id)
-	})
-	return err == nil && allowed && s.ctx.Err() == nil
+	if s.recheckPelican(task.ctx, nil, task) != nil {
+		return false
+	}
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	active, ok := s.pendingTasks[task.id]
+	if !ok || active.finishing || task.ctx.Err() != nil {
+		return false
+	}
+	active.live.Metrics = nil
+	s.pendingTasks[task.id] = active
+	return true
 }

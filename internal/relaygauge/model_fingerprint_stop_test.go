@@ -22,7 +22,7 @@ func startFingerprintFixture(t *testing.T, runner fingerprintRunner) (*store, *s
 	}
 	station := saved.(stationView)
 	work := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "direct")
-	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"price-v1","active":{"input":"1","output":"5"}}')`); err != nil {
+	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"model":"gpt-5-mini","version":"price-v1","active":{"input":"1","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.syncConfig(t.Context()); err != nil {
@@ -76,11 +76,11 @@ func TestGenerationFingerprintCancelBeforeScoreCommitMySQL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runner did not start")
 	}
-	if err := peer.cancelFingerprintRun(work, id); err != nil {
+	if err := owner.cancelFingerprintRun(work, id); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
-	_, result := fingerprintHistoryAt(t, owner, work, "cancelled")
+	_, result := fingerprintHistoryAt(t, peer, work, "cancelled")
 	if len(result.Ranking) != 0 || result.RequestedRank != 0 || result.RequestedMatch != "" || result.Calibration != "" {
 		t.Fatal("late score exposed a ranking or requested-model explanation")
 	}
@@ -113,7 +113,7 @@ func TestGenerationFingerprintBufferedSSECancelMySQL(t *testing.T) {
 		fmt.Fprint(writer, `data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":0},"output_tokens":30}}}`+"\n\n")
 	}))
 	defer upstream.Close()
-	_, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+	owner, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
 		target := fingerprintSampleTarget{BaseURL: upstream.URL, Model: task.Model, APIKey: task.APIKey, Cost: fingerprintCostSnapshot(task.Price), Authorize: task.authorize}
 		target.Transport = roundTripperFunc(func(request *http.Request) (*http.Response, error) {
 			response, err := upstream.Client().Transport.RoundTrip(request)
@@ -129,7 +129,7 @@ func TestGenerationFingerprintBufferedSSECancelMySQL(t *testing.T) {
 		return result, ctx.Err()
 	})
 	waitFingerprintRequest(t, received)
-	if err := peer.cancelFingerprintRun(work, id); err != nil {
+	if err := owner.cancelFingerprintRun(work, id); err != nil {
 		t.Fatal(err)
 	}
 	_, result := fingerprintHistoryAt(t, peer, work, "cancelled")
@@ -140,7 +140,7 @@ func TestGenerationFingerprintBufferedSSECancelMySQL(t *testing.T) {
 
 func TestGenerationFingerprintLateUsageMySQL(t *testing.T) {
 	progress := make(chan func(fingerprintResult), 1)
-	_, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+	owner, peer, work, id := startFingerprintFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
 		questions := testFingerprintResult().Questions[:2]
 		questions[1] = fingerprintQuestion{Number: 2, Sent: true, Status: "cancelled"}
 		task.progress(fingerprintResult{Questions: questions})
@@ -154,32 +154,16 @@ func TestGenerationFingerprintLateUsageMySQL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no progress")
 	}
-	if err := peer.cancelFingerprintRun(work, id); err != nil {
+	if err := owner.cancelFingerprintRun(work, id); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := fingerprintHistoryAt(t, peer, work, "cancelled")
 	late := testFingerprintResult()
 	late.Questions = late.Questions[1:2]
 	late.Questions[0].Number = 2
-	report(fingerprintResult{Questions: []fingerprintQuestion{{Number: 2, InputTokens: late.Questions[0].InputTokens}}})
-	report(fingerprintResult{Questions: []fingerprintQuestion{{Number: 2, OutputTokens: late.Questions[0].OutputTokens}}})
-	_, incomplete := fingerprintHistoryAt(t, peer, work, "cancelled")
-	if incomplete.EstimateUSD != nil || incomplete.Questions[1].EstimateUSD != nil || incomplete.Questions[1].CostReason != "cache_usage_missing" {
-		t.Fatal("late input and output cannot imply zero cached tokens")
-	}
-	report(fingerprintResult{Questions: []fingerprintQuestion{{Number: 2, CachedTokens: late.Questions[0].CachedTokens}}})
-	_, complete := fingerprintHistoryAt(t, peer, work, "cancelled")
-	if valueOrEmpty(complete.EstimateUSD) != "0.001" {
-		t.Fatal("late cached tokens did not complete the estimate")
-	}
-	report(late)
 	report(late)
 	after, result := fingerprintHistoryAt(t, peer, work, "cancelled")
-	if !after.FinishedAt.Equal(*before.FinishedAt) || len(result.Ranking) != 0 || len(result.Questions) != 2 || result.EstimateUSD == nil || *result.EstimateUSD != "0.001" {
-		t.Fatal("late usage lost, counted twice or changed cancellation")
-	}
-	second := result.Questions[1]
-	if second.Status != "cancelled" || second.Completed || second.Parsed != 0 || second.OutputTokens == nil || *second.OutputTokens != 30 {
-		t.Fatal("late report must only supplement the second question's usage")
+	if !after.FinishedAt.Equal(*before.FinishedAt) || len(result.Questions) != 2 || result.Questions[0].EstimateUSD == nil || result.Questions[1].EstimateUSD != nil || result.EstimateUSD != nil {
+		t.Fatal("terminal cost changed after late progress")
 	}
 }

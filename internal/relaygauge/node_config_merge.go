@@ -80,6 +80,7 @@ func (c *nodeConfig) merge(scope configScope, b, a *nodeConfig) error {
 		mergeField(&m, &c.auto, b.auto, a.auto)
 		mergeField(&m, &c.quality, b.quality, a.quality)
 		mergeField(&m, &c.fingerprint, b.fingerprint, a.fingerprint)
+		mergeField(&m, &c.fingerprintCycle, b.fingerprintCycle, a.fingerprintCycle)
 		mergeField(&m, &c.defaultModel, b.defaultModel, a.defaultModel)
 		mergeField(&m, &c.reminders, b.reminders, a.reminders)
 		mergeField(&m, &c.feishu, b.feishu, a.feishu)

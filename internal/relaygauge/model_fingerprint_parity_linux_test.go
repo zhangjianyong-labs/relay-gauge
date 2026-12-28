@@ -179,7 +179,7 @@ func queueParitySamples(upstream *fingerprintUpstream) {
 	}
 }
 
-func (relay *parityRelay) duringScore(t *testing.T, peer *store, work, id int64, dir, mode string) {
+func (relay *parityRelay) duringScore(t *testing.T, owner, peer *store, work, id int64, dir, mode string) {
 	t.Helper()
 	var pid int
 	for deadline := time.Now().Add(8 * time.Second); pid <= 1; time.Sleep(10 * time.Millisecond) {
@@ -196,7 +196,7 @@ func (relay *parityRelay) duringScore(t *testing.T, peer *store, work, id int64,
 	want := "error"
 	if mode == "cancel" {
 		want = "cancelled"
-		if err := peer.cancelFingerprintRun(work, id); err != nil {
+		if err := owner.cancelFingerprintRun(work, id); err != nil {
 			t.Fatal(err)
 		}
 	} else if err := os.WriteFile(dir+".release", nil, 0600); err != nil {
@@ -274,7 +274,7 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			case err != nil:
 				t.Fatal(err)
 			case fault:
-				relay.duringScore(t, peer, work, id, dir, mode)
+				relay.duringScore(t, owner, peer, work, id, dir, mode)
 			case mode == "healthy":
 				relay.send(t)
 				run, result := fingerprintHistoryAt(t, peer, work, "success")

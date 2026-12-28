@@ -50,23 +50,21 @@ func TestGroupGenerationConcurrencyMySQL(t *testing.T) {
 		id  int64
 		err error
 	}
-	const requestsPerBench = 4
+	const requests = 8
 	start := make(chan struct{})
-	results := make(chan submission, requestsPerBench*len(benches))
+	results := make(chan submission, requests)
 	var submitters sync.WaitGroup
-	for _, bench := range benches {
-		for range requestsPerBench {
-			submitters.Go(func() {
-				<-start
-				data, err := bench.request(t.Context(), http.MethodPost, "/api/runs", f.targets(sharedGroup), http.StatusAccepted)
-				if err != nil {
-					results <- submission{err: err}
-					return
-				}
-				id, err := acceptedGenerationID(data)
-				results <- submission{id: id, err: err}
-			})
-		}
+	for range requests {
+		submitters.Go(func() {
+			<-start
+			data, err := a.request(t.Context(), http.MethodPost, "/api/runs", f.targets(sharedGroup), http.StatusAccepted)
+			if err != nil {
+				results <- submission{err: err}
+				return
+			}
+			id, err := acceptedGenerationID(data)
+			results <- submission{id: id, err: err}
+		})
 	}
 	close(start)
 	submitters.Wait()
@@ -84,12 +82,10 @@ func TestGroupGenerationConcurrencyMySQL(t *testing.T) {
 	requireCount(1)
 	first := f.waitForUpstream(t, sharedGroup, "")
 	currentOwner := f.ownerOf(t, runID)
-	requireSharedRun(runID, "running")
-	for _, bench := range benches {
-		requireSameID(bench.submit(t, sharedGroup), runID)
-	}
+	a.waitForRun(t, runID, "running")
+	requireSameID(a.submit(t, sharedGroup), runID)
 	legacyTargets := map[string][]int64{"station_ids": {f.station.ID}}
-	legacyResponse := b.call(t, http.MethodPost, "/api/runs", legacyTargets, http.StatusAccepted)
+	legacyResponse := a.call(t, http.MethodPost, "/api/runs", legacyTargets, http.StatusAccepted)
 	legacyID, err := acceptedGenerationID(legacyResponse)
 	if err != nil {
 		t.Fatal(err)
@@ -126,11 +122,11 @@ func TestGroupGenerationConcurrencyMySQL(t *testing.T) {
 
 	running := make([]sharedGenerationRequest, 0, workerCount)
 	for i := range workerCount {
-		bench := benches[i%len(benches)]
+		bench := a
 		group := firstBlockedGroup + i
 		id := bench.submit(t, group)
 		running = append(running, f.waitForUpstream(t, group, bench.source))
-		requireSharedRun(id, "running")
+		a.waitForRun(t, id, "running")
 	}
 	type queuedRun struct {
 		id    int64
@@ -139,22 +135,22 @@ func TestGroupGenerationConcurrencyMySQL(t *testing.T) {
 	}
 	var queued []queuedRun
 	for i := range 3 {
-		bench, other := benches[i%len(benches)], benches[(i+1)%len(benches)]
+		bench := a
 		group := firstQueuedGroup + i
 		id := bench.submit(t, group)
 		if i > 0 && id <= queued[i-1].id {
 			t.Fatalf("accepted queue order is %d before %d", queued[i-1].id, id)
 		}
-		requireSameID(other.submit(t, group), id)
+		requireSameID(bench.submit(t, group), id)
 		queued = append(queued, queuedRun{id: id, group: group, bench: bench})
 	}
 	for _, entry := range queued {
-		requireSharedRun(entry.id, "queued")
+		a.waitForRun(t, entry.id, "queued")
 	}
 	if total, active, peak := f.upstreamCounts(); total != 3+workerCount || active != workerCount || peak != workerCount {
 		t.Fatalf("with pending runs, upstream had %d total, %d active, %d peak", total, active, peak)
 	}
-	data := b.call(t, http.MethodPost, "/api/runs", f.targets(unusedGroup, queued[0].group), http.StatusConflict)
+	data := a.call(t, http.MethodPost, "/api/runs", f.targets(unusedGroup, queued[0].group), http.StatusConflict)
 	var conflict struct{ Code, Error string }
 	if err := json.Unmarshal(data, &conflict); err != nil || conflict.Code != "group_run_active" || conflict.Error == "" {
 		t.Fatalf("expected an atomic multi-target conflict, got %s (%v)", data, err)
@@ -164,9 +160,9 @@ func TestGroupGenerationConcurrencyMySQL(t *testing.T) {
 	for i, entry := range queued {
 		running[i].result <- http.StatusOK
 		request := f.waitForUpstream(t, entry.group, entry.bench.source)
-		requireSharedRun(entry.id, "running")
+		a.waitForRun(t, entry.id, "running")
 		for _, waiting := range queued[i+1:] {
-			requireSharedRun(waiting.id, "queued")
+			a.waitForRun(t, waiting.id, "queued")
 		}
 		running[i] = request
 	}

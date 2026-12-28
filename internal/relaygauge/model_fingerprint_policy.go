@@ -44,7 +44,7 @@ func (p fingerprintPolicy) validate() error {
 	case p.ReservePercent < 0 || p.ReservePercent > 100:
 		return validationError("预留比例须为 0～100%。")
 	case p.Concurrency < 1 || p.Concurrency > 4:
-		return validationError("指纹检测全局并发须为 1～4。")
+		return validationError("指纹检测默认并发须为 1～4。")
 	}
 	return nil
 }
