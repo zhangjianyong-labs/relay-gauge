@@ -1,0 +1,241 @@
+package relaygauge
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestAutomaticDetectionLocalUsage(t *testing.T) {
+	now := time.Date(2026, 1, 1, 15, 56, 0, 0, time.UTC)
+	rules := detectionRules{validity: 120, cooldown: 15, threshold: 200}
+	var a, b detectionUsage
+	for _, node := range []*detectionUsage{&a, &b} {
+		if !slices.Equal(node.observe(rules, now, true), []string{"first"}) {
+			t.Fatal("missing first selection")
+		}
+		node.completed(now, 0)
+		for range 100 {
+			if len(node.observe(rules, now.Add(20*time.Minute), false)) != 0 {
+				t.Fatal("shared progress")
+			}
+		}
+	}
+	for range 99 {
+		if len(a.observe(rules, now.Add(21*time.Minute), false)) != 0 {
+			t.Fatal("early count")
+		}
+	}
+	if !slices.Equal(a.observe(rules, now.Add(21*time.Minute), false), []string{"count"}) {
+		t.Fatal("unique success 200")
+	}
+	covered := a.successes
+	for range 200 {
+		a.observe(rules, now.Add(22*time.Minute), false)
+	}
+	a.completed(now.Add(23*time.Minute), covered)
+	if len(a.observe(rules, now.Add(37*time.Minute), true)) != 0 || !slices.Equal(a.observe(rules, now.Add(38*time.Minute), true), []string{"count"}) {
+		t.Fatal("lost increments during run or wrong cooldown")
+	}
+	for range 100 {
+		b.observe(rules, now.Add(22*time.Minute), false)
+	}
+	if !slices.Equal(b.observe(rules, now.Add(120*time.Minute), true), []string{"expired", "count"}) {
+		t.Fatal("combined reasons or peer count lost")
+	}
+}
+
+func TestAutomaticDetectionBothMySQL(t *testing.T) {
+	one, two, db := testNodePair(t)
+	first := time.Date(2026, 1, 1, 15, 50, 0, 0, time.UTC)
+	clock := func(delta time.Duration) {
+		setPelicanTestClock(t, first.Add(delta), one, two)
+		one.wakeScheduler()
+		two.wakeScheduler()
+	}
+	clock(0)
+	var calls atomic.Int32
+	target := pelicanTestTarget(t, one, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		writeGenerationStream(w, "<html><svg>fixture</svg></html>")
+	})
+	starts := make(chan int64, 10)
+	for _, n := range []*store{one, two} {
+		n.queueMu.Lock()
+		n.fingerprintCatalogMu.Lock()
+		n.fingerprintPackage = fingerprintPackage{Version: "synthetic", Candidates: []string{"gpt-5", "gpt-5.4"}, Calibrated: true}
+		n.fingerprintRunner = func(_ context.Context, t fingerprintTask) (fingerprintResult, error) {
+			starts <- t.ID
+			return syntheticFingerprint(true), nil
+		}
+		n.fingerprintCatalogMu.Unlock()
+		n.queueMu.Unlock()
+	}
+	autoSettingsAPI(t, one, `,"auto_pelican_enabled":true,"auto_pelican_pending_limit":false`)
+	fpToggle(t, one, true)
+	if err := two.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(n *store, count int, reason string) {
+		t.Helper()
+		select {
+		case id := <-starts:
+			waitFingerprintStatus(t, db, id, "success")
+			var got, owner string
+			if err := db.QueryRow("SELECT initiator,accepted_instance FROM model_fingerprint_runs WHERE id=?", id).Scan(&got, &owner); err != nil || got != reason || owner != n.instanceID {
+				t.Fatalf("unexpected fingerprint: %s, %v", got, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing fingerprint")
+		}
+		w := waitPelicanWorks(t, n, count, "success")
+		if calls.Load() != int32(count) || !slices.Equal(w.PelicanReasons, []string{reason}) {
+			t.Fatalf("wrong pelican count/reason: %d %v", calls.Load(), w.PelicanReasons)
+		}
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+			live := n.localDetections()
+			if len(live["runs"].([]runView))+len(live["fingerprints"].([]fingerprintRunView)) == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("task did not finish")
+			}
+		}
+	}
+	for i, n := range []*store{one, two} {
+		if code := pelicanBusinessRequest(n, target, true, func() int { return 400 }); code != 400 {
+			t.Fatal(code)
+		}
+		wait(n, i+1, "first")
+	}
+	clock(20 * time.Minute)
+	for i, n := range []*store{one, two, one, two} {
+		for j := range 100 {
+			r := fingerprintBusiness(i*100+j, target, true)
+			r.Status, r.FinishedAt = "success", time.Now()
+			for range 2 {
+				if err := n.recordCodexRequest(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if i < 2 {
+			if len(starts) > 0 || calls.Load() != 2 {
+				t.Fatal("duplicate or cross-node count")
+			}
+		} else {
+			wait(n, i+1, "count")
+		}
+	}
+}
+
+func TestAutomaticDetectionRestartMySQL(t *testing.T) {
+	starts := make(chan fingerprintTask, 4)
+	runner := func(_ context.Context, task fingerprintTask) (fingerprintResult, error) {
+		starts <- task
+		return syntheticFingerprint(true), nil
+	}
+	one, two, db, target := fingerprintAutoFixture(t, runner)
+	now := time.Date(2026, 1, 1, 13, 0, 0, 0, time.UTC)
+	fpToggle(t, one, true)
+	if err := two.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sample := func(n *store, minute int, reason string) {
+		t.Helper()
+		setPelicanTestClock(t, now.Add(time.Duration(minute)*time.Minute), n)
+		reviewBusinessRequest(t, n, target, 400)
+		select {
+		case task := <-starts:
+			if task.live.Source != reason {
+				t.Fatalf("got %s instead of %s", task.live.Source, reason)
+			}
+			waitFingerprintStatus(t, db, task.ID, "success")
+		case <-time.After(4 * time.Second):
+			t.Fatalf("missing %s", reason)
+		}
+	}
+	sample(one, 0, "first")
+	sample(two, 90, "first")
+	pkg := one.fingerprintCatalog()
+	one.close()
+	restarted, err := startTestStoreOnNode(t, db, readTestTarget(t, db), bytes.Repeat([]byte{73}, 32), "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.close)
+	restarted.queueMu.Lock()
+	restarted.fingerprintPackage, restarted.fingerprintRunner = pkg, runner
+	restarted.queueMu.Unlock()
+	setPelicanTestClock(t, now.Add(119*time.Minute), restarted)
+	reviewBusinessRequest(t, restarted, target, 400)
+	sample(restarted, 120, "expired")
+}
+
+func TestAutomaticDetectionObservationCostMySQL(t *testing.T) {
+	one, _, db, target := fingerprintAutoFixture(t, nil)
+	autoSettingsAPI(t, one, combinedPelicanFields)
+	fpToggle(t, one, true)
+	reader, meter := meteredFingerprintReader(t, one, db)
+	meter.Drain()
+	for i := range 100 {
+		r := fingerprintBusiness(i, target, true)
+		r.Status, r.FinishedAt = "success", time.Now()
+		reader.observeCodexSuccess(r)
+	}
+	if got := meter.Drain().Total; got.SQL != 0 || got.Turns != 0 {
+		t.Fatalf("ordinary counting used the database: %+v", got)
+	}
+	if view := fpOverview(t, reader); len(view.Targets) != 1 || view.Targets[0].Successes != 100 {
+		t.Fatal("missing local successful requests")
+	}
+	fpToggle(t, one, false)
+	reader.config.current.Store(one.config.current.Load())
+	reader.observeCodexSuccess(countBusinessRecord("disabled", target))
+	if view := fpOverview(t, reader); view.Targets[0].Successes != 100 {
+		t.Fatal("counted a success while disabled")
+	}
+}
+
+func TestAutomaticDetectionLocalReview(t *testing.T) {
+	s := &store{ctx: t.Context()}
+	policy := defaultFingerprintPolicy()
+	policy.Enabled = true
+	c := &nodeConfig{fingerprint: policy, fingerprintCycle: 1}
+	task := fingerprintTask{StationID: 1, GroupID: 2, Model: "gpt-5", cycle: 1}
+	task.evidenceIdentity = c.fingerprintIdentity(task.target(), "")
+	var mismatch fingerprintDecision
+	mismatch.Verdict, mismatch.Mismatches, mismatch.SinceMS = "mismatch", 1, time.Now().UnixMilli()
+	c.fpProgress = map[detectionTarget]fingerprintProgress{task.target(): {fingerprintEvidence: mismatch.fingerprintEvidence}}
+	s.config.current.Store(c)
+	s.observeFingerprintDecision(task, mismatch)
+	var local fingerprintProgress
+	s.localFingerprintProgress(task.target(), &local)
+	due := local.NextMS
+	if due == 0 {
+		t.Fatal("no review for suspected mismatch")
+	}
+	s.observeFingerprintDecision(task, fingerprintDecision{Verdict: "uncertain"})
+	local.NextMS = 0
+	s.localFingerprintProgress(task.target(), &local)
+	if local.NextMS != due {
+		t.Fatal("inconclusive manual result cancelled the pending review")
+	}
+	var peer fingerprintProgress
+	peer.NextMS = due
+	other := &store{ctx: t.Context()}
+	other.config.current.Store(c)
+	other.localFingerprintProgress(task.target(), &peer)
+	if peer.NextMS != 0 {
+		t.Fatal("shared history advertised another node's pending review")
+	}
+	s.observeFingerprintDecision(task, fingerprintDecision{Verdict: "match"})
+	s.localFingerprintProgress(task.target(), &local)
+	if local.NextMS != 0 {
+		t.Fatal("conclusive match did not cancel pending review")
+	}
+}

@@ -170,7 +170,7 @@ function createModelFingerprint() {
     const blocked = !library?.enabled ? "特征库未就绪或已停用。" : count > 100 ? "一次最多 100 个目标。" : "";
     fp("cost").textContent = [
       `${count} 个目标 × ${rounds} 轮，最多 ${count * rounds * 3} 次额外请求。费用未知，失败或取消仍可能计费。`,
-      "手动不占自动额度。自动指纹检测开启时，有效结果可能触发关闭，影响选路。",
+      "自动指纹检测开启时，有效结果可能触发关闭，影响选路。",
       blocked,
     ].filter(Boolean).join(" ");
     fp("submit").textContent = busy ? "正在提交…" : confirmed ? "核对费用并确认" : "开始检测";
@@ -682,10 +682,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       ["validity_minutes", "有效期（分钟）", 5, 1440], ["success_threshold", "成功请求数（次）", 1, 1000000],
       ["cooldown_minutes", "数量冷却（分钟）", 1, 1440], ["review_minutes", "复核间隔（分钟）", 1, 1440],
     ]],
-    ["额度与并发", [
-      ["daily_limit", "每日全局（轮）", 1, 100000], ["target_limit", "每日单组合（轮）", 1, 100000],
-      ["reserve_percent", "复核预留（%）", 0, 100], ["concurrency", "全局并发", 1, 4],
-    ]],
+    ["本机并发", [["concurrency", "并发轮数", 1, 4]]],
     ["连续判定", [
       ["confidence_percent", "置信度阈值（%）", 80, 100], ["mismatch_threshold", "连续异常（次）", 2, 5],
       ["window_hours", "证据窗口（小时）", 1, 168],
@@ -696,7 +693,6 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
   // The shared confirmation must also work when the fingerprint page is hidden.
   document.body.append(dialog);
   let editing;
-  const ordinaryLimit = p => Math.floor(p.daily_limit * (100 - p.reserve_percent) / 100);
   const suspect = t => !t.avoiding && t.mismatches > 0;
   const waiting = t => !t.avoiding && (suspect(t) ? t.next_ms > 0 : t.waiting_ms > 0);
   let read, timelineRead, snapshot, channels, recovery, focusTarget, selectedKey, approval, writing;
@@ -779,9 +775,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     preview();
   }
 
-  function budget(p) {
-    return `每日全局最多 ${p.daily_limit} 轮（${p.daily_limit * 3} 次额外请求），其中普通最多 ${ordinaryLimit(p)} 轮；单组合最多 ${p.target_limit} 轮。每轮最多 3 次请求，开始即扣额度，业务失败、检测失败或取消仍可能计费。`;
-  }
+  const costNotice = "自动检测无每日轮数上限。每轮最多 3 次额外请求，业务失败、检测失败或取消仍可能计费。";
 
   function preview() {
     const old = editing.policy;
@@ -795,7 +789,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       }
     }
     if (p.cooldown_minutes > p.validity_minutes) error ||= "数量冷却不能超过有效期。";
-    fp("budget-preview").textContent = error || budget(p);
+    fp("budget-preview").textContent = error || costNotice;
     const dirty = Boolean(error) || Object.keys(p).some(name => p[name] !== old[name]);
     fp("saved").textContent = (old.enabled ? "已开启" : "已关闭") + (dirty ? " · 有未保存修改" : "");
     fp("save").disabled = Boolean(error) || !dirty;
@@ -816,7 +810,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
       notes.push("清零未完成的连续异常计数。");
     }
     if (p.window_hours !== old.window_hours) notes.push("按新窗口检查未完成证据，不追溯重算。");
-    notes.push("保留历史、普通成功请求进度和今日已用额度。", budget(p));
+    notes.push("保留历史和本机成功请求进度。", costNotice);
     confirmChange("保存指纹设置", notes, change);
   }
 
@@ -862,9 +856,6 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     else if (!t.supported) reasons.push("未收录或校准不可用");
     if (t.avoiding) return [...reasons, "已关闭，需在模型路由中手动恢复。"].join(" · ");
     if (!t.available) reasons.push("目标不可用或已移出路由");
-    if (snapshot.used >= p.daily_limit) reasons.push("全局每日额度耗尽");
-    if (t.target_used >= p.target_limit) reasons.push("单组合每日额度耗尽");
-    if (!t.reason && !t.avoiding && !suspect(t) && snapshot.ordinary >= ordinaryLimit(p)) reasons.push("普通额度已用完");
     if (t.backoff_ms > Date.now()) reasons.push(`技术退避至 ${dateLabel(t.backoff_ms)}`);
     if (t.reason) reasons.push(t.reason);
     if (suspect(t)) {
@@ -911,7 +902,7 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
     const more = element("details", "fp-target-more");
     more.open = recovery;
     more.append(element("summary", "", "判定依据与检测计划"), element("p", "", progress(t)),
-      element("p", "field-note", `最近有效检测 ${dateLabel(t.last_valid_ms) || "无"} · 成功请求 ${t.successes}/${p.success_threshold} · 今日自动 ${t.target_used}/${p.target_limit} 轮`));
+      element("p", "field-note", `本机最近有效检测 ${dateLabel(t.last_valid_ms) || "无"} · 成功请求 ${t.successes}/${p.success_threshold} · 今日自动 ${t.target_used} 轮`));
     const preference = channels?.get(key(t))?.preference;
     if (preference) more.append(element("p", "", preference));
     more.append(element("p", "", `下次检测：${schedule(t)}`));
@@ -1079,11 +1070,11 @@ function createFingerprintPolicyView({ fp, api, get, key, groupName, button, mes
   }
 
   function render() {
-    const { policy: p, targets, used, ordinary, requests, estimate_usd, unknown_costs, quality_policy } = snapshot;
+    const { policy: p, targets, used, ordinary, requests, estimate_usd, unknown_costs } = snapshot;
     fp("policy-title").textContent = `自动检测${p.enabled ? "已开启" : "已关闭"} · ${p.all_clients ? "全部中转业务" : "仅 Codex CLI"}`;
     const counts = recovery ? ["避让中", "疑似降智"] : ["待测", "疑似降智", "避让中"];
-    const metrics = [["今日自动轮数", `${used}/${p.daily_limit}`], ["全局剩余", `${Math.max(0, p.daily_limit - used)} 轮`],
-      ["普通已用 / 上限", `${ordinary}/${ordinaryLimit(p)}`], ...counts.map(name => [name, targets.filter(states.get(name)).length])];
+    const metrics = [["今日自动轮数", used], ["普通轮数", ordinary],
+      ...counts.map(name => [name, targets.filter(states.get(name)).length])];
     fp("metrics").replaceChildren(...metrics.map(([label, value]) => {
       const cell = element("div");
       cell.append(element("span", "field-note", label), element("strong", "", value));

@@ -13,7 +13,8 @@ import (
 )
 
 type fingerprintManagementTarget struct {
-	fpState
+	detectionTarget
+	fingerprintProgress
 	LastResult     json.RawMessage `json:"last_result,omitempty"`
 	LastStatus     string          `json:"last_status,omitempty"`
 	LastSource     string          `json:"last_source,omitempty"`
@@ -179,9 +180,6 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 			row.TargetUsed = counts[t]
 			row.Version = "" // The internal configuration identity must not leave the store.
 			row.Supported = pkg.supports(t.Model)
-			if row.WaitingMS > 0 && q.Ordinary >= p.ordinaryLimit() {
-				row.Reason = "普通额度已用完，剩余额度预留给复核和恢复"
-			}
 			view.Targets = append(view.Targets, row)
 		}
 		slices.SortFunc(view.Targets, func(a, b fingerprintManagementTarget) int {
@@ -189,14 +187,9 @@ func (s *store) fingerprintOverview() (fingerprintManagement, error) {
 		})
 		return nil
 	})
-	// The local scheduler holds queueMu. Read it after releasing the connection.
-	if scheduler, ok := any(s).(interface {
-		localFingerprintProgress(detectionTarget, *fingerprintProgress)
-	}); ok && err == nil {
-		for i := range view.Targets {
-			row := &view.Targets[i]
-			scheduler.localFingerprintProgress(row.detectionTarget, &row.fingerprintProgress)
-		}
+	for i := range view.Targets {
+		row := &view.Targets[i]
+		s.localFingerprintProgress(row.detectionTarget, &row.fingerprintProgress)
 	}
 	return view, err
 }

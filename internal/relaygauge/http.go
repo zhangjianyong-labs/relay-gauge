@@ -754,7 +754,6 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			name, message string
 			value, set    *bool
 		}{
-			{"auto_pelican_pass_slowdown", "请指定连续过关降频开关。", &auto.PassSlowdown, &auto.passSlowdownSet},
 			{"auto_pelican_pending_limit", "请指定待评审限制开关。", &auto.PendingLimit, &auto.pendingLimitSet},
 			{"auto_pelican_enabled", "请指定自动鹈鹕测试开关。", &auto.Enabled, &auto.enabledSet},
 		} {
@@ -802,7 +801,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		}
 		if raw, ok := data["expected_auto_pelican"]; ok {
 			names := []string{"auto_pelican_enabled", "auto_pelican_validity_minutes", "auto_pelican_cooldown_minutes",
-				"auto_pelican_pass_slowdown", "auto_pelican_pending_limit", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
+				"auto_pelican_pending_limit", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
 			var fields map[string]json.RawMessage
 			if expectedFields == 3 || json.Unmarshal(raw, &fields) != nil || len(fields) != len(names) || json.Unmarshal(raw, &auto.expected) != nil {
 				writeError(w, http.StatusBadRequest, "自动鹈鹕设置快照无效。")

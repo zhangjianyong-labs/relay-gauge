@@ -3,7 +3,6 @@ package relaygauge
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,6 +59,7 @@ type relaySyncCooldown struct {
 
 type relaySyncJob struct {
 	only             int64
+	pauseWhenIdle    bool
 	accessChanged    bool
 	finishedStations map[int64]relayStationSyncStatus
 	RetryStationID   int64
@@ -222,18 +222,20 @@ func (s *relayService) startRelaySync(input relaySyncStart) (map[string]any, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.syncInitErr != nil {
-		return nil, s.syncInitErr
+	old := s.syncJob
+	if old != nil {
+		old.mu.Lock()
+		defer old.mu.Unlock()
+	}
+	if err := s.syncStateError(); err != nil {
+		return nil, err
 	}
 	if s.db != nil {
 		if _, err := s.db.currentConfig(); err != nil {
 			return nil, err
 		}
 	}
-	if s.syncJob != nil {
-		old := s.syncJob
-		old.mu.Lock()
-		defer old.mu.Unlock()
+	if old != nil {
 		old.expireBrowserWork(time.Now())
 		if old.Status == "error" && len(old.active) > 0 {
 			return nil, validationError("请等待本节点仍在执行的站点结束。")
@@ -242,33 +244,9 @@ func (s *relayService) startRelaySync(input relaySyncStart) (map[string]any, err
 			if old.Status != "paused" || old.browserAbandoned[input.Owner] || input.ResumeStation && old.ID != input.JobID {
 				return nil, validationError("更新批次或页面已变化，请刷新后重试。")
 			}
-			var only int64
-			if input.ResumeStation {
-				old.active = slices.DeleteFunc(old.active, func(a relaySyncStation) bool {
-					w := old.browser[a.ConnectionID]
-					if w == nil || !w.expired {
-						return false
-					}
-					old.pending = append(old.pending, w.connection)
-					delete(old.browser, a.ConnectionID)
-					return true
-				})
-				for _, c := range old.pending {
-					if c.StationID == input.StationID {
-						only = c.ID
-					}
-				}
-				if only == 0 || len(old.active) > 0 {
-					return nil, validationError("站点不在暂停队列中或仍有任务运行。")
-				}
-				if input.ForceFull {
-					if err := s.resetProgress(only); err != nil {
-						return nil, err
-					}
-				}
+			if err := s.resumeRelaySync(old, input); err != nil {
+				return nil, err
 			}
-			old.resumeBrowserWork(input)
-			old.only = only
 			s.startQueuedRelaySync(old)
 		}
 		if input.StationID == 0 && old.Status == "running" || input.ResumeStation {
@@ -298,7 +276,7 @@ func (s *relayService) startRelaySync(input relaySyncStart) (map[string]any, err
 			}
 		}
 	}
-	if err := s.db.transaction(func(ctx context.Context, tx *sql.Tx) error { return s.saveBatch(ctx, tx, job) }); err != nil {
+	if err := s.batchTransaction(s.db.ctx, job, nil); err != nil {
 		return nil, err
 	}
 	s.syncJob = job
@@ -315,8 +293,8 @@ func (s *relayService) relaySyncStatus(id string) (map[string]any, error) {
 	s.mu.Lock()
 	job := s.syncJob
 	s.mu.Unlock()
-	if s.syncInitErr != nil {
-		return nil, s.syncInitErr
+	if err := s.syncStateError(); err != nil {
+		return nil, err
 	}
 	state := map[string]any{"status": "idle", "processed": 0, "total": 0, "active_stations": []relaySyncStation{}, "results": []relaySyncResult{}}
 	if id != "" && (job == nil || id != job.ID) {
@@ -336,7 +314,13 @@ func (s *relayService) relaySyncStatus(id string) (map[string]any, error) {
 // The caller holds job.mu. Both kinds of work take a slot in active.
 func (s *relayService) startQueuedRelaySync(job *relaySyncJob) {
 	job.expireBrowserWork(job.now())
-	if job.Status != "running" {
+	if job.Status != "running" || s.batchUnverified.Load() {
+		return
+	}
+	if job.pauseWhenIdle {
+		if len(job.active) == 0 {
+			job.Status = "paused"
+		}
 		return
 	}
 	limit := s.syncLimit
@@ -376,12 +360,35 @@ func (s *relayService) startQueuedRelaySync(job *relaySyncJob) {
 	}
 }
 
-// Replace the previous result only when the entire station finishes under job.mu.
-func (s *relayService) finishRelaySyncStation(job *relaySyncJob, connectionID int64, results []relaySyncResult) {
-	s.commitRelaySyncStation(job, connectionID, results, false)
+// Build the replacement result under job.mu without advancing the live
+// batch. A browser can resubmit the finish while its page lease is valid.
+func (s *relayService) commitRelaySyncStation(job *relaySyncJob, connectionID int64, results []relaySyncResult, clearManaged bool) error {
+	if err := s.syncStateError(); err != nil {
+		return err
+	}
+	if s.db == nil {
+		s.finishRelaySyncStation(job, connectionID, results)
+		return nil
+	}
+	next := &relaySyncJob{
+		ID: job.ID, Total: job.Total, Processed: job.Processed, RetryStationID: job.RetryStationID,
+		Results: job.Results, active: slices.Clone(job.active), pending: job.pending,
+		accessChanged: job.accessChanged, clock: job.clock,
+	}
+	// Only replacement of an earlier retry edits the existing result prefix.
+	if next.RetryStationID != 0 {
+		next.Results = slices.Clone(job.Results)
+	}
+	s.finishRelaySyncStation(next, connectionID, results)
+	if err := s.persistStationFinish(next, connectionID, clearManaged); err != nil {
+		return err
+	}
+	job.Results, job.active, job.Processed = next.Results, next.active, next.Processed
+	job.RetryStationID, job.UpdatedAt, job.accessChanged = next.RetryStationID, next.UpdatedAt, next.accessChanged
+	return nil
 }
 
-func (s *relayService) commitRelaySyncStation(job *relaySyncJob, connectionID int64, results []relaySyncResult, clearManaged bool) {
+func (s *relayService) finishRelaySyncStation(job *relaySyncJob, connectionID int64, results []relaySyncResult) {
 	for _, active := range job.active {
 		if active.ConnectionID != connectionID {
 			continue
@@ -417,12 +424,16 @@ func (s *relayService) commitRelaySyncStation(job *relaySyncJob, connectionID in
 
 	job.active = slices.DeleteFunc(job.active, func(station relaySyncStation) bool { return station.ConnectionID == connectionID })
 	job.UpdatedAt = job.now()
-	if s.db != nil {
-		if err := s.persistStationFinish(job, connectionID, clearManaged); err != nil {
-			job.Status = "error"
-			job.Results = append(job.Results, relaySyncResult{Kind: "station", Status: "failed", Message: "同步断点写入结果待核实，请核对后继续。"})
-			return
-		}
+}
+
+// A server-side worker has no page to resubmit its result. Leave the
+// checkpoint resumable instead of counting a station that did not commit.
+func (s *relayService) finishWorkerStation(job *relaySyncJob, c relayConnection, results []relaySyncResult, clearManaged bool) {
+	if err := s.commitRelaySyncStation(job, c.ID, results, clearManaged); err != nil {
+		job.active = slices.DeleteFunc(job.active, func(a relaySyncStation) bool { return a.ConnectionID == c.ID })
+		c.Session, c.EndpointApproval = nil, nil
+		job.pending = append(job.pending, c)
+		job.pauseWhenIdle = true
 	}
 	s.startQueuedRelaySync(job)
 }
@@ -438,7 +449,7 @@ func (s *relayService) runRelaySyncStation(job *relaySyncJob, connection relayCo
 		}
 		job.mu.Lock()
 		defer job.mu.Unlock()
-		s.commitRelaySyncStation(job, connection.ID, results, clearManaged)
+		s.finishWorkerStation(job, connection, results, clearManaged)
 	}
 	stationResult := func(status, message string) relaySyncResult {
 		result := relaySyncResult{StationName: connection.Name, Kind: "station", Status: status, Message: message, Detail: message}
@@ -540,6 +551,10 @@ func (s *relayService) syncRelayConnectionContext(ctx context.Context, job *rela
 	if err != nil {
 		return nil, err
 	}
+	// One protocol call may send multiple requests (e.g. groups and rates).
+	ctx = relayprotocol.WithRequestPacing(ctx, func(context.Context, string) error {
+		return s.checkSyncConnection(connection)
+	})
 	refresh := func() error {
 		if err := protocol.Refresh(ctx, &session); err != nil {
 			return err

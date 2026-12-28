@@ -52,6 +52,7 @@ type fingerprintTask struct {
 	stopReason       string
 	endpoint         endpointHistory
 	triggers         []string
+	covered          int64
 	cycle            int64
 	confidence       int
 	Package          fingerprintPackage
@@ -216,7 +217,7 @@ func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID in
 
 func (s *store) freezeFingerprintTarget(c *nodeConfig, task, pinned *fingerprintTask) error {
 	automatic := len(task.triggers) > 0
-	if automatic && !c.fingerprint.Enabled {
+	if automatic && (!c.fingerprint.Enabled || pinned != nil && pinned.cycle != c.fingerprintCycle) {
 		return context.Canceled
 	}
 	p, err := s.planDetection(c, task.StationID, task.GroupID, task.Model, automatic)
@@ -661,10 +662,8 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 		}
 		return next.finishFingerprintDecision(ctx, tx, task, report, reason, &decision)
 	})
-	if observer, ok := any(s).(interface {
-		observeFingerprintDecision(fingerprintTask, fingerprintDecision)
-	}); ok && err == nil && decision.Verdict != "" {
-		observer.observeFingerprintDecision(task, decision)
+	if err == nil && decision.Verdict != "" {
+		s.observeFingerprintDecision(task, decision)
 	}
 	return err
 }

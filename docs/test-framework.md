@@ -288,7 +288,7 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 - **功能 PR → `reg`**：完整 CI 在更新 `reg` 后触发，连续推送可能取消旧运行。正式验收前和合并前按[集成基线检查](issue-check.md#集成基线检查)核对冻结版本。已有授权、目标及版本相符、PR 可合并且本机验收满足时，旧基线 CI 成功、排队、运行中或成功查询无记录均可合入；明确失败或无法核实则暂停。合并资格不等于 CI 成功，红基线修复须单次人工确认。
 - **直接推送 `reg`**：按[直接推送保护](issue-check.md#直接推送-reg)核对快进关系和敏感信息，无需上一轮 CI 通过。
-- **合并后验收**：Codex 默认[跟踪实际合并提交的 CI](issue-check.md#独立验收合并后-ci)，通过后继续验收和关单。原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。关单还须工单验收和联合检查通过，不以发布或部署为前提。
+- **合并后验收**：Codex 默认[跟踪实际合并提交的 CI](issue-check.md#独立验收合并后-ci)，通过后按[分阶段关单约定](agents/issue-tracker.md#从规格到交付)验收。原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。子单可在集成验收后关闭，父单还须核实发布和本地部署。
 - **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
 `Security checks` 通过 `python3 -I -B scripts/ci_evidence.py scope` 固定本轮 `origin/main` 提交并判定累计变更范围。扫描通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行启动。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例，每项限时 75 分钟。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。

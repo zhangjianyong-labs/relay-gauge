@@ -369,17 +369,16 @@ func TestFingerprintResultFinalizesRequestedModelExplanation(t *testing.T) {
 }
 
 func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
-	owner, peer, db, target := fingerprintAutoFixture(t, nil)
+	owner, peer, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	})
 	identity := func(node *store) string {
 		t.Helper()
-		var hash string
-		if err := node.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			var err error
-			hash, err = fingerprintIdentity(ctx, tx, target, node.fingerprintCatalog().Version)
-			return err
-		}); err != nil || hash == "" {
-			t.Fatal("missing fingerprint identity")
+		c, err := node.currentConfig()
+		if err != nil {
+			t.Fatal(err)
 		}
+		hash := c.fingerprintIdentity(target, node.fingerprintCatalog().Version)
 		return hash
 	}
 	primary := identity(owner)
@@ -390,18 +389,19 @@ func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
 	if legacy == primary {
 		t.Fatal("independent generation target did not change identity")
 	}
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO model_fingerprint_progress(station_id,group_id,model,state_json,avoiding,affecting_run_id,due_ms)
-		VALUES (?,?,?,JSON_OBJECT('version',?,'last_valid_ms',42),0,0,0)`, target.StationID, target.GroupID, target.Model, legacy); err != nil {
-		t.Fatal(err)
-	}
+	fpToggle(t, owner, true)
+	configClient(t, peer)(syncURL, "{}", 200)
+	fingerprintManualSampler(t, peer, peer, db, target)(1, 1)
 	activateTestEndpoints(t, owner)
+	configClient(t, peer)(syncURL, "{}", 200)
 	if identity(peer) != legacy {
 		t.Fatal("pending legacy generation target lost its evidence")
 	}
 	if _, err := db.ExecContext(t.Context(), `UPDATE station_endpoints SET status='failed_catalog' WHERE station_id=? AND legacy_generation`, target.StationID); err != nil {
 		t.Fatal(err)
 	}
-	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 42 {
+	configClient(t, peer)(syncURL, "{}", 200)
+	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].Mismatches != 1 {
 		t.Fatal("failed verification must preserve legacy detection evidence")
 	}
 	configClient(t, owner)(syncURL, "{}", 200)
@@ -413,10 +413,10 @@ func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
 	if err := owner.modifyEndpoint(t.Context(), endpointAction{Action: "delete", StationID: target.StationID, ID: old.ID, Version: old.Version}); err != nil {
 		t.Fatal(err)
 	}
-	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 0 {
+	configClient(t, peer)(syncURL, "{}", 200)
+	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].Mismatches != 0 {
 		t.Fatal("discarded generation target still contributes evidence")
 	}
-	configClient(t, peer)(syncURL, "{}", 200)
 	if err := selectUsageEndpoint(peer, target.StationID, "https://alternate.fixture.example/v1"); err != nil {
 		t.Fatal(err)
 	}

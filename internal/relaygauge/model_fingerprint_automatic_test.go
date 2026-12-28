@@ -184,90 +184,6 @@ func TestFingerprintOverviewProgressMySQL(t *testing.T) {
 	}
 }
 
-func TestFingerprintAutomaticSharedMySQL(t *testing.T) {
-	var calls atomic.Int32
-	started := make(chan int64, 8)
-	one, two, db, target := fingerprintAutoFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
-		n := calls.Add(1)
-		started <- task.ID
-		return syntheticFingerprint(n > 2), nil
-	})
-	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
-	clock := func(at time.Time) { setPelicanTestClock(t, at, one, two); one.wakeScheduler(); two.wakeScheduler() }
-	clock(now)
-	selected := func(id int, cli bool) {
-		t.Helper()
-		if err := one.recordCodexRequest(fingerprintBusiness(id, target, cli)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	selected(1, true)
-	if fpOverview(t, two).Policy.Enabled {
-		t.Fatal("enabled by default")
-	}
-	fpToggle(t, two, true)
-	selected(2, false)
-	if v := fpOverview(t, two); v.Used != 0 || len(v.Targets) != 1 || v.Targets[0].WaitingMS != 0 {
-		t.Fatal("history scan or other client created a demand")
-	}
-	selected(3, true)
-	wait := func(source string) {
-		t.Helper()
-		select {
-		case id := <-started:
-			waitFingerprintStatus(t, db, id, "success")
-			var got string
-			if err := db.QueryRowContext(t.Context(), `SELECT initiator FROM model_fingerprint_runs WHERE id=?`, id).Scan(&got); err != nil || got != source {
-				t.Fatalf("source=%s want %s, %v", got, source, err)
-			}
-		case <-time.After(6 * time.Second):
-			t.Fatalf("missing %s", source)
-		}
-	}
-	wait(fpFirst)
-	record := fingerprintBusiness(3, target, true)
-	record.FinishedAt = time.Now()
-	record.Status = "success"
-	for _, node := range []*store{one, two} {
-		if err := node.recordCodexRequest(record); err != nil {
-			t.Fatal(err)
-		}
-	}
-	v := fpOverview(t, two)
-	if v.Targets[0].Successes != 1 || v.Targets[0].Mismatches != 1 || v.Used != 1 || v.Ordinary != 1 || v.Requests != 3 {
-		t.Fatal("deduplication, usage or first mismatch")
-	}
-	clock(now.Add(5 * time.Minute))
-	wait(fpReview)
-	v = fpOverview(t, one)
-	row := v.Targets[0]
-	if !row.Avoiding || row.PlanLimit != 4 || v.Used != 2 || v.Ordinary != 1 {
-		t.Fatal("review did not activate avoidance")
-	}
-	previous := row.AffectingRunID
-	fpToggle(t, two, false)
-	if !fpOverview(t, one).Targets[0].Avoiding {
-		t.Fatal("turning off forgot restriction")
-	}
-	fpToggle(t, one, true)
-	clock(now.Add(35 * time.Minute))
-	wait(fpRecovery)
-	v = fpOverview(t, two)
-	if row := v.Targets[0]; !row.Avoiding || row.Matches != 1 || row.PlanUsed != 1 || row.AffectingRunID != previous {
-		t.Fatal("first match removed avoidance")
-	}
-	clock(now.Add(40 * time.Minute))
-	wait(fpRecovery)
-	v = fpOverview(t, two)
-	if v.Targets[0].Avoiding || v.Used != 4 || v.Ordinary != 1 || calls.Load() != 4 {
-		t.Fatal("wrong recovery or duplicate execution")
-	}
-	clock(now.Add(5 * time.Hour))
-	if v := fpOverview(t, one); v.Used != 0 || v.Targets[0].PlanUsed != 2 {
-		t.Fatal("day reset lost plan or budget")
-	}
-}
-
 func TestFingerprintOffStopsNextQuestionMySQL(t *testing.T) {
 	started, release := make(chan int64, 1), make(chan struct{})
 	var sent atomic.Int32
@@ -301,8 +217,10 @@ func TestFingerprintOffStopsNextQuestionMySQL(t *testing.T) {
 	case <-time.After(6 * time.Second):
 		t.Fatal("first question missing")
 	}
+	configClient(t, two)(syncURL, "{}", 200)
 	fpToggle(t, two, false)
 	fpToggle(t, two, true)
+	configClient(t, one)(syncURL, "{}", 200)
 	close(release)
 	waitFingerprintStatus(t, db, id, "error")
 	v := fpOverview(t, two)
@@ -316,7 +234,7 @@ func TestFingerprintOffStopsNextQuestionMySQL(t *testing.T) {
 	}
 }
 
-func TestFingerprintDailyReserveAndLimitMySQL(t *testing.T) {
+func TestFingerprintUnrestrictedRoundsMySQL(t *testing.T) {
 	starts := make(chan int64, 32)
 	one, two, db, target := fingerprintAutoFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
 		starts <- task.ID
@@ -329,12 +247,13 @@ func TestFingerprintDailyReserveAndLimitMySQL(t *testing.T) {
 	p.ValidityMinutes = 5
 	p.CooldownMinutes = 1
 	p.Enabled = true
-	p.TargetLimit = 25
+
 	p.AllClients = true
 	if err := one.saveFingerprintPolicy(p, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 24; i++ {
+	configClient(t, two)(syncURL, "{}", 200)
+	for i := range 31 {
 		clock(start.Add(time.Duration(i) * 5 * time.Minute))
 		if err := two.recordCodexRequest(fingerprintBusiness(i, target, false)); err != nil {
 			t.Fatal(err)
@@ -346,62 +265,18 @@ func TestFingerprintDailyReserveAndLimitMySQL(t *testing.T) {
 			t.Fatalf("did not start round %d", i+1)
 		}
 	}
-	clock(start.Add(120 * time.Minute))
-	if err := two.recordCodexRequest(fingerprintBusiness(25, target, false)); err != nil {
-		t.Fatal(err)
-	}
-	one.fingerprintTick()
-	two.fingerprintTick()
-	v := fpOverview(t, one)
-	if v.Used != 24 || v.Ordinary != 24 || v.Targets[0].WaitingMS == 0 || v.Requests != 72 {
-		t.Fatal("ordinary starts exceeded reserve or lost demand")
-	}
-	// A review is independent of traffic and may consume the reserved capacity.
-	arm := func() {
-		t.Helper()
-		err := one.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			if err := lockGenerationScheduler(ctx, tx); err != nil {
-				return err
-			}
-			state, err := lockFingerprintProgress(ctx, tx, target)
-			if err != nil {
-				return err
-			}
-			state.Mismatches = 1
-			state.SinceMS = start.UnixMilli()
-			state.NextMS = start.Add(120 * time.Minute).UnixMilli()
-			state.WaitingMS = 0
-			return saveFingerprintProgress(ctx, tx, target, state)
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		one.fingerprintTick()
-	}
-	arm()
-	select {
-	case id := <-starts:
-		waitFingerprintStatus(t, db, id, "success")
-	case <-time.After(5 * time.Second):
-		t.Fatal("reservation unavailable")
-	}
-	arm()
-	if v = fpOverview(t, two); v.Used != 25 || v.Ordinary != 24 || v.Targets[0].TargetUsed != 25 {
-		t.Fatal("per-target quota ignored")
+
+	v := fpOverview(t, two)
+	if v.Used != 31 || v.Ordinary != 31 || v.Targets[0].TargetUsed != 31 || v.Requests != 93 {
+		t.Fatalf("missing round or charge statistics: %d, %d, %d", v.Used, v.Ordinary, v.Requests)
 	}
 	clock(start.Add(3 * time.Hour))
-	select {
-	case id := <-starts:
-		waitFingerprintStatus(t, db, id, "success")
-	case <-time.After(5 * time.Second):
-		t.Fatal("new day failed to resume review")
-	}
-	if v = fpOverview(t, one); v.Used != 1 || v.Ordinary != 0 || v.Targets[0].TargetUsed != 1 {
-		t.Fatal("wrong natural day usage")
+	if v = fpOverview(t, two); v.Used != 0 || v.Targets[0].WaitingMS != 0 || len(starts) > 0 {
+		t.Fatal("midnight scheduled another round")
 	}
 }
 
-func TestFingerprintSharedSlotsMySQL(t *testing.T) {
+func TestFingerprintLocalSlotsMySQL(t *testing.T) {
 	started := make(chan int64, 4)
 	release := make(chan struct{})
 	one, two, db, first := fingerprintAutoFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
@@ -423,7 +298,7 @@ func TestFingerprintSharedSlotsMySQL(t *testing.T) {
 		targets = append(targets, target)
 	}
 	setPelicanTestRoutes(t, one, targets...)
-	fpToggle(t, two, true)
+	fpToggle(t, one, true)
 	for i, target := range targets {
 		if err := one.recordCodexRequest(fingerprintBusiness(i, target, true)); err != nil {
 			t.Fatal(err)
@@ -442,12 +317,12 @@ func TestFingerprintSharedSlotsMySQL(t *testing.T) {
 	a, b := wait(), wait()
 	one.fingerprintTick()
 	two.fingerprintTick()
-	if a == b || fpOverview(t, two).Used != 2 {
-		t.Fatal("global slots or budget not shared")
+	if a == b || len(started) > 0 || fpOverview(t, two).Used != 0 {
+		t.Fatal("local slots exceeded or unfinished work counted")
 	}
 	release <- struct{}{}
 	c := wait()
-	if c == a || c == b || fpOverview(t, one).Used != 3 {
+	if c == a || c == b || fpOverview(t, one).Used != 1 {
 		t.Fatal("third job did not use released slot")
 	}
 	release <- struct{}{}
@@ -470,5 +345,24 @@ func fingerprintManualSampler(t *testing.T, one, two *store, db *sql.DB, target 
 		}
 		waitFingerprintStatus(t, db, accepted.RunIDs[rounds-1], "success")
 		return fpOverview(t, two).Targets[0]
+	}
+}
+
+func TestFingerprintReviewClearedWithEvidenceMySQL(t *testing.T) {
+	owner, _, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	})
+	fpToggle(t, owner, true)
+	view := fingerprintManualSampler(t, owner, owner, db, target)(1, 1)
+	if view.Mismatches != 1 || view.NextMS == 0 {
+		t.Fatal("missing suspected mismatch or its review")
+	}
+	p := fpOverview(t, owner).Policy
+	p.MismatchThreshold++
+	if err := owner.saveFingerprintPolicy(p, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if after := fpOverview(t, owner).Targets[0]; after.Mismatches != 0 || after.NextMS != 0 {
+		t.Fatal("policy reset left stale evidence or its review scheduled")
 	}
 }

@@ -57,7 +57,7 @@ func (s *relayService) runAccessSync(j *relaySyncJob, c relayConnection) {
 	}
 	j.accessChanged = true
 	if r.until == 0 {
-		s.finishRelaySyncStation(j, c.ID, r.results)
+		s.finishWorkerStation(j, r.conn, r.results, false)
 		return
 	}
 
@@ -135,7 +135,9 @@ func (r *accessRun) execute() error {
 	if err != nil || r.until > 0 {
 		return err
 	}
-	err = r.sync(r.db.pacePersonal(ctx, current.PanelURL))
+	err = r.sync(r.db.pacePersonalChecked(ctx, current.PanelURL, func() error {
+		return r.checkSyncConnection(r.conn)
+	}))
 	var cooldown *accessCooldown
 	if errors.As(err, &cooldown) {
 		r.until = cooldown.until

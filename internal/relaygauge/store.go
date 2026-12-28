@@ -133,6 +133,7 @@ type runTask struct {
 	finishing       bool
 	endpoint        endpointHistory
 	credential      [32]byte
+	covered         int64
 	automatic       bool
 	id              int64
 	stationID       int64
@@ -195,6 +196,7 @@ type store struct {
 	rankingWake              chan struct{}
 	daily                    dailyRuntime
 	proxyWake                chan struct{}
+	detections               detectionActivity
 	pendingTasks             map[int64]runTask
 	fingerprintCleanup       func()
 	fingerprintPackage       fingerprintPackage
@@ -361,6 +363,10 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 		return err
 	}
 	if err := s.syncConfig(ctx); err != nil {
+		s.close()
+		return err
+	}
+	if err := s.restoreDetectionTimes(ctx); err != nil {
 		s.close()
 		return err
 	}
@@ -771,10 +777,6 @@ func (s *store) initialize(ctx context.Context) error {
    state_json JSON NOT NULL, avoiding BOOLEAN NOT NULL, affecting_run_id BIGINT NOT NULL,
    due_ms BIGINT NOT NULL, UNIQUE KEY fingerprint_target(station_id,group_id,model_key),KEY fingerprint_due(due_ms)
   ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_requests (
-   request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, cycle BIGINT NOT NULL, counted BOOLEAN NOT NULL DEFAULT 0,
-   FOREIGN KEY (request_id) REFERENCES codex_relay_requests(id) ON DELETE CASCADE
-  ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_evidence (
    run_id BIGINT PRIMARY KEY, cycle BIGINT NOT NULL, identity_hash CHAR(64) CHARACTER SET ascii NOT NULL,
    started_day BIGINT, successes BIGINT NOT NULL DEFAULT 0, automatic BOOLEAN NOT NULL, ordinary BOOLEAN NOT NULL,
@@ -1100,15 +1102,10 @@ func (s *store) state() (any, error) {
 		if err := s.loadWorkbenchConfig(ctx, tx, &state, nil); err != nil {
 			return err
 		}
-		var err error
-		state.PelicanDemands, err = s.pendingPelicanDemands(ctx, tx, false)
-		if err != nil {
-			return err
-		}
-
 		return loadRunDetails(ctx, tx, &state, 0)
 	})
 	s.queueMu.Lock()
+	state.PelicanDemands = s.pendingPelicanDemands()
 	for i, run := range state.Runs {
 		if task, ok := s.pendingTasks[run.ID]; ok && run.Status == "running" {
 			state.Runs[i].Metrics = task.live.Metrics
@@ -1220,10 +1217,12 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 	query := `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
 			run_groups.group_name, run_groups.multiplier, runs.model, runs.created_at,
 			CASE WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
-			ELSE runs.status END, runs.error, run_detection.judgment, demand.reasons,
+			ELSE runs.status END, runs.error, run_detection.judgment, COALESCE(triggers.reasons,demand.reasons,IF(tr.reason IS NULL,NULL,JSON_ARRAY(tr.reason))),
 			m.started_at_ms, m.last_output_at_ms, m.first_text_ms, m.duration_ms,
 			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json, ep.snapshot, COALESCE(ep.proxy_node_id,'')
 			FROM runs JOIN run_groups ON runs.id = run_groups.run_id
+			LEFT JOIN notification_trigger_sets triggers ON triggers.run_id=runs.id
+			LEFT JOIN notification_triggers tr ON tr.run_id=runs.id
 			LEFT JOIN pelican_demand_details demand ON demand.run_id = runs.id
 			LEFT JOIN run_detection ON run_detection.run_id = runs.id
 			LEFT JOIN run_generation_metrics m ON m.run_id = runs.id
@@ -1341,10 +1340,14 @@ func (s *store) completeRun(task runTask) {
 		defer s.setProbeDemand(task, false)
 	}
 	var html string
+	var err error
 	var metrics openai.Metrics
 	defer func() {
 		task.cancel()
 		s.queueMu.Lock()
+		if task.automatic && metrics.FailureKind != "cancelled" && (err != nil || metrics.FailureKind == "save_failed") {
+			s.detections.progress(task.detectionKey()).failed(s.detections.now())
+		}
 		delete(s.pendingTasks, task.id)
 		s.queueMu.Unlock()
 		s.signalWorkbench()
@@ -1352,7 +1355,7 @@ func (s *store) completeRun(task runTask) {
 	}()
 	runCtx, release := s.watchEndpoint(task.ctx, task.endpoint.EndpointID)
 	defer release()
-	err := runCtx.Err()
+	err = runCtx.Err()
 	if err == nil {
 		err = s.checkDetectionTarget(runCtx, task.endpoint, task.relay)
 	}
@@ -1451,11 +1454,23 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 		if err := recordNotification(ctx, notice, err); err != nil {
 			return err
 		}
+		if err := savePelicanTriggers(ctx, tx, id, task.live.PelicanReasons); err != nil {
+			return err
+		}
 		generated = outcome == "success"
 		return nil
 	})
 	if err == nil {
 		if generated {
+			if task.groupID > 0 {
+				s.queueMu.Lock()
+				k := task.detectionKey()
+				u := s.detections.progress(k)
+				u.completed(s.detections.now(), task.covered)
+				u.lastWork = task.id
+				delete(s.detections.waiting, k)
+				s.queueMu.Unlock()
+			}
 			s.scheduleReviewReminder(task)
 		}
 		s.wakeScheduler()

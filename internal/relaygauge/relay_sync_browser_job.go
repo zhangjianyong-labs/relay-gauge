@@ -156,27 +156,105 @@ func (job *relaySyncJob) abandonBrowserOwner(owner string) {
 	job.browserAbandoned[owner] = true
 }
 
-func (job *relaySyncJob) resumeBrowserWork(input relaySyncStart) {
-	job.only = 0
-	job.Status = "running"
-	job.browserParallel, job.browserOwner = input.BrowserParallel, input.Owner
-	var requeued []relayConnection
-	keptBrowser := false
-	job.active = slices.DeleteFunc(job.active, func(station relaySyncStation) bool {
-		work := job.browser[station.ConnectionID]
-		if work == nil {
+// Only manual continuation re-reads membership. Never adopt newly imported
+// stations, restore page ownership or carry approval across a revision change.
+func (s *relayService) resumeRelaySync(job *relaySyncJob, input relaySyncStart) error {
+	// Prepare the entire selection before changing any lease or queue entry.
+	selected := make(map[int64]relayConnection)
+	var only int64
+	selectStation := func(c relayConnection) {
+		if input.ResumeStation {
+			if c.StationID != input.StationID {
+				return
+			}
+			only = c.ID
+		}
+		selected[c.ID] = c
+	}
+	for _, a := range job.active {
+		if w := job.browser[a.ConnectionID]; w != nil && w.expired {
+			selectStation(w.connection)
+		} else if input.ResumeStation {
+			return validationError("站点不在暂停队列中或仍有任务运行。")
+		}
+	}
+	for _, c := range job.pending {
+		selectStation(c)
+	}
+	if input.ResumeStation && only == 0 {
+		return validationError("站点不在暂停队列中或仍有任务运行。")
+	}
+	if s.db != nil {
+		if err := s.refreshPausedConnections(selected); err != nil {
+			return err
+		}
+	}
+	if input.ForceFull {
+		if err := s.resetProgress(only); err != nil {
+			return err
+		}
+	}
+	// Retain an unchanged browser slot in place, including its cooldown.
+	// Changed transports go through normal dispatch with a fresh task.
+	kept := false
+	var requeue []relayConnection
+	job.active = slices.DeleteFunc(job.active, func(a relaySyncStation) bool {
+		w := job.browser[a.ConnectionID]
+		if w == nil || !w.expired {
 			return false
 		}
-		if !job.browserParallel && keptBrowser {
-			requeued = append(requeued, work.connection)
-			delete(job.browser, station.ConnectionID)
-			return true
+		c := w.connection
+		if current, ok := selected[a.ConnectionID]; ok {
+			c = current
 		}
-		keptBrowser = true
-		job.startBrowserWork(work, relaySyncBrowserLease)
-		return false
+		unchanged := !c.Personal && c.Revision == w.connection.Revision && c.Name == w.connection.Name && c.BaseURL == w.connection.BaseURL
+		if only == 0 && (input.BrowserParallel || !kept) && unchanged {
+			job.startBrowserWork(w, relaySyncBrowserLease)
+			kept = true
+			return false
+		}
+		delete(job.browser, a.ConnectionID)
+		requeue = append(requeue, c)
+		return true
 	})
-	job.pending = slices.Insert(job.pending, 0, requeued...)
+	for i, c := range job.pending {
+		if current, ok := selected[c.ID]; ok {
+			job.pending[i] = current
+		}
+	}
+	job.pending = slices.Insert(job.pending, 0, requeue...)
+	job.pauseWhenIdle = false
+	job.only, job.Status = only, "running"
+	job.browserParallel, job.browserOwner = input.BrowserParallel, input.Owner
+	return nil
+}
+
+func (s *relayService) refreshPausedConnections(selected map[int64]relayConnection) error {
+	connections, err := s.db.listRelaySyncConnections()
+	if err != nil {
+		return err
+	}
+	current := make(map[int64]relayConnection, len(connections))
+	for _, c := range connections {
+		current[c.ID] = c
+	}
+	for id, old := range selected {
+		// An unbound first import has no entry in the station list. The
+		// worker checks its original revision before using a personal session.
+		if old.StationID == 0 {
+			continue
+		}
+		c := current[id]
+		if c.StationID != old.StationID || c.Provider != old.Provider || c.PanelURL != old.PanelURL || c.AccountID != old.AccountID {
+			return relayConnectionChanged
+		}
+		if err := s.checkSyncConnection(c); err != nil {
+			return err
+		}
+		c.ResumeAt, c.Recoveries = old.ResumeAt, old.Recoveries
+		selected[id] = c
+	}
+	return nil
 }
 
 func validRelaySyncOwner(owner string) bool {
@@ -288,7 +366,7 @@ func (s *relayService) claimBrowserSync(input relaySyncBrowserClaim) (map[string
 
 func (s *relayService) validateBrowserSyncTask(jobID, owner string, connectionID int64, groupName ...string) error {
 	return s.changeBrowserSyncJob(jobID, owner, func(job *relaySyncJob) error {
-		if _, err := job.validateBrowserTask(owner, connectionID); err != nil {
+		if _, err := s.validateBrowserTask(job, owner, connectionID); err != nil {
 			return err
 		}
 		if len(groupName) > 0 {
@@ -299,11 +377,16 @@ func (s *relayService) validateBrowserSyncTask(jobID, owner string, connectionID
 	})
 }
 
-func (job *relaySyncJob) validateBrowserTask(owner string, connectionID int64) (*relaySyncBrowserWork, error) {
+func (s *relayService) validateBrowserTask(job *relaySyncJob, owner string, connectionID int64) (*relaySyncBrowserWork, error) {
 	job.expireBrowserWork(job.now())
 	work := job.browser[connectionID]
 	if job.Status != "running" || work == nil || work.expired || work.owner != owner {
 		return nil, validationError("浏览器更新任务已暂停或由其他页面处理，请刷新更新状态。")
+	}
+	if s.db != nil {
+		if err := s.checkSyncConnection(work.connection); err != nil {
+			return nil, err
+		}
 	}
 	return work, nil
 }
@@ -330,7 +413,7 @@ func (s *relayService) finishBrowserSync(input relaySyncBrowserFinish) (map[stri
 			result = job.viewLocked()
 			return nil
 		}
-		work, err := job.validateBrowserTask(input.Owner, input.ConnectionID)
+		work, err := s.validateBrowserTask(job, input.Owner, input.ConnectionID)
 		if err != nil {
 			return err
 		}
@@ -342,16 +425,22 @@ func (s *relayService) finishBrowserSync(input relaySyncBrowserFinish) (map[stri
 				return err
 			}
 		}
+		normalizeBrowserResults(work.task, input.Results)
+		if err := s.commitRelaySyncStation(job, input.ConnectionID, input.Results, false); err != nil {
+			if err == errBatchUnverified {
+				return err
+			}
+			return validationError("同步结果未保存，请在当前页面重试。")
+		}
 		if work.timer != nil {
 			work.timer.Stop()
 		}
-		normalizeBrowserResults(work.task, input.Results)
 		if job.browserDone == nil {
 			job.browserDone = make(map[int64]string)
 		}
 		job.browserDone[input.ConnectionID] = input.Owner
 		delete(job.browser, input.ConnectionID)
-		s.finishRelaySyncStation(job, input.ConnectionID, input.Results)
+		s.startQueuedRelaySync(job)
 		result = job.viewLocked()
 		return nil
 	})

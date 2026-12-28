@@ -5,8 +5,8 @@ import (
 	"database/sql"
 )
 
-func fingerprintUsage(ctx context.Context, tx *sql.Tx, now int64) (fingerprintQuota, map[detectionTarget]int, error) {
-	var q fingerprintQuota
+func fingerprintUsage(ctx context.Context, tx *sql.Tx, now int64) (fingerprintRounds, map[detectionTarget]int, error) {
+	var q fingerprintRounds
 	counts := map[detectionTarget]int{}
 	rows, err := tx.QueryContext(ctx, `SELECT r.station_id,r.group_id,r.model,COUNT(*),SUM(e.ordinary) FROM model_fingerprint_evidence e JOIN model_fingerprint_runs r ON r.id=e.run_id WHERE e.started_day=? AND e.automatic GROUP BY r.station_id,r.group_id,r.model`, fingerprintDay(now))
 	if err != nil {

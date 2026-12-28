@@ -215,7 +215,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     node_name: "node-a", node_id_short: "01234567", proxy_url: "",
     detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 },
     auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
-    auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
+    auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3,
     auto_pelican_pending_limit: true,
   };
   const workspaceSaves = [];
@@ -583,9 +583,9 @@ test("combined checks share a base threshold and cap cooldown at the current val
   assert.equal(cooldown.value, "5");
 });
 
-test("combined checks save and restore each review switch independently", async () => {
+test("combined checks save and restore pending limit independently", async () => {
   const page = await generationPage();
-  const slowdown = page.node("auto-pelican-pass-slowdown");
+  assert.doesNotMatch(indexSource, /auto-pelican-pass-slowdown|连续过关降频/);
   const limit = page.node("auto-pelican-pending-limit");
   const open = async () => {
     page.node("detection-timeout-open").click();
@@ -598,22 +598,14 @@ test("combined checks save and restore each review switch independently", async 
   };
   await open();
   assert.match(indexSource, /<div id="auto-pelican-review-fields">/);
-  assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, true);
-  slowdown.checked = false;
-  const first = await save();
-  assert.equal(first.auto_pelican_pass_slowdown, false);
-  assert.equal(first.auto_pelican_pending_limit, undefined);
-  assert.equal(first.auto_pelican_enabled, undefined);
   limit.checked = false;
   const second = await save();
   assert.equal(second.auto_pelican_pending_limit, false);
   assert.equal(second.auto_pelican_pass_slowdown, undefined);
   page.node("detection-timeout-close").click();
-  page.workspaceSettings.auto_pelican_pass_slowdown = true;
   page.workspaceSettings.auto_pelican_pending_limit = false;
   await open();
-  assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, false);
 });
 
@@ -2213,17 +2205,232 @@ test("指纹通知链接和铃铛直达避让与恢复，预算汇总不限定�
   assert.deepEqual(read, ["/api/notifications/1/read", "/api/notifications/2/read"]);
 });
 
+const confirmation = document => document.body.querySelectorAll("dialog").find(dialog => dialog.open);
+const actionButton = (dialog, label) => dialog.querySelectorAll("button").find(button => button.textContent === label);
+
+test("工作台确认：取消不继续，只有明确激活指定操作才返回确认", async () => {
+  const { context, document } = await generationPage();
+  const options = {
+    title: "切换分组？", description: "新请求将使用新分组。", confirmText: "切换分组", cancelText: "继续编辑",
+    facts: [["目标", "备用组"]], warnings: ["可能改变费用。"], items: ["模型甲", "模型乙"],
+  };
+  const first = context.confirmAction(options);
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /切换分组？/);
+  assert.match(dialog.textContent, /新请求将使用新分组/);
+  assert.equal(dialog.querySelector("dd").textContent, "备用组");
+  assert.match(dialog.getAttribute("aria-describedby"), /confirm-warnings/);
+  assert.match(dialog.textContent, /可能改变费用/);
+  assert.deepEqual(dialog.querySelectorAll("li").map(item => item.textContent), ["模型甲", "模型乙"]);
+  actionButton(dialog, "继续编辑").click();
+  assert.equal(await first, false);
+  const next = context.confirmAction(options);
+  actionButton(confirmation(document), "切换分组").click();
+  assert.equal(await next, true);
+  assert.equal(confirmation(document), undefined);
+});
+
+test("工作台确认：并发请求直接取消，上下文撤销或旧按钮连击都不能批准下一次操作", async () => {
+  const { context, document } = await generationPage();
+  const controller = new AbortController();
+  const first = { title: "移除甲？", description: "甲将停用。", confirmText: "移除甲", signal: controller.signal };
+  const second = { title: "移除乙？", description: "乙将停用。", confirmText: "移除乙" };
+  const pending = context.confirmAction(first);
+  const old = actionButton(confirmation(document), "移除甲");
+  const concurrent = context.confirmAction(second);
+  assert.equal(document.body.querySelectorAll("dialog").filter(dialog => dialog.open).length, 1);
+  assert.equal(await concurrent, false);
+  controller.abort();
+  assert.equal(await pending, false);
+  assert.equal(await context.confirmAction(first), false);
+  const current = context.confirmAction(second);
+  old.click();
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /移除乙？/);
+  dialog.close();
+  assert.equal(await current, false);
+});
+
+test("工作台确认：离开页面撤销未决操作，返回后不能沿用旧确认", async () => {
+  const { context, window, document } = await generationPage();
+  const pending = context.confirmAction({ title: "暂停同步？", description: "本批次将暂停。", confirmText: "暂停同步" });
+  const button = actionButton(confirmation(document), "暂停同步");
+  window.dispatchEvent(new Event("pagehide"));
+  button.click();
+  assert.equal(await pending, false);
+  assert.equal(confirmation(document), undefined);
+});
+
+test("飞书机器人移除：保留订阅和取消前的输入，关闭设置使确认失效，重复确认只发送一次移除", async () => {
+  const { context, document, node } = await generationPage();
+  const posts = [];
+  const removed = deferred();
+  context.fetch = async (path, options) => {
+    if (options.body) {
+      posts.push([path, JSON.parse(options.body)]);
+      return removed.promise;
+    }
+    return Response.json({ configured: true, version: "fixture-version", signed: true, last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  const outer = node("notification-settings-dialog");
+  const remove = node("feishu-remove");
+  function openSettings() {
+    outer.showModal();
+    node("notification-settings").click();
+    return settle();
+  }
+  await openSettings();
+  node("feishu-webhook").value = "fixture-address";
+  node("feishu-secret").value = "fixture-signature";
+  remove.click();
+  remove.click();
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /订阅偏好.*保留/);
+  assert.doesNotMatch(dialog.textContent, /fixture-/);
+  actionButton(dialog, "取消").click();
+  await settle();
+  assert.equal(node("feishu-webhook").value, "fixture-address");
+  assert.equal(node("feishu-secret").value, "fixture-signature");
+  assert.equal(remove.disabled, false);
+  remove.click();
+  const stale = actionButton(confirmation(document), "移除机器人");
+  outer.close();
+  await openSettings();
+  stale.click();
+  await settle();
+  assert.deepEqual(posts, []);
+  remove.click();
+  const confirm = actionButton(confirmation(document), "移除机器人");
+  confirm.click();
+  confirm.click();
+  await settle();
+  remove.click();
+  assert.equal(confirmation(document), undefined);
+  assert.deepEqual(posts, [["/api/notifications/feishu", { webhook: "", version: "fixture-version" }]]);
+  removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
+  await settle();
+  assert.equal(remove.disabled, true);
+  assert.match(node("feishu-message").textContent, /已移除/);
+});
+
+test("飞书机器人移除：写入期间重开设置，旧响应不回写或抢焦点，写完再读最新配置", async () => {
+  const { context, document, node } = await generationPage();
+  const removed = deferred();
+  const fresh = deferred();
+  const requests = [];
+  context.fetch = async (path, options) => {
+    requests.push(options.method || "GET");
+    if (options.body) return removed.promise;
+    if (requests.length > 1) return fresh.promise;
+    return Response.json({ configured: true, signed: true, version: "first", last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  const outer = node("notification-settings-dialog");
+  const remove = node("feishu-remove");
+  const message = node("feishu-message");
+  outer.showModal();
+  node("notification-settings").click();
+  await settle();
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  outer.close();
+  outer.showModal();
+  node("notification-settings").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "POST"]);
+  removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
+  await settle();
+  assert.doesNotMatch(message.textContent, /已移除/);
+  assert.equal(document.activeElement, document.body);
+  assert.equal(node("feishu-save").disabled, true);
+  assert.deepEqual(requests, ["GET", "POST", "GET"]);
+  fresh.resolve(Response.json({ configured: true, signed: false, version: "new", last_result: "" }));
+  await settle();
+  assert.equal(message.textContent, "");
+  assert.equal(remove.disabled, false);
+  assert.equal(node("feishu-clear-label").hidden, true);
+});
+
+test("飞书机器人移除：冲突后重读并重新确认，断线后只核对状态不重试", async () => {
+  const { context, document, node } = await generationPage();
+  const requests = [];
+  let version = "before";
+  context.fetch = async (path, options) => {
+    if (!options.body) {
+      requests.push("GET");
+      return Response.json({ configured: Boolean(version), signed: version === "before", version, last_result: "" });
+    }
+    requests.push(JSON.parse(options.body).version);
+    if (version === "before") {
+      version = "after";
+      return Response.json({ error: "飞书机器人配置已变化，请刷新后重新确认。" }, { status: 409 });
+    }
+    version = undefined;
+    throw new TypeError("Failed to fetch");
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
+  node("notification-settings").click();
+  await settle();
+  const remove = node("feishu-remove");
+  const message = node("feishu-message");
+  node("feishu-webhook").value = "fixture-draft";
+  node("feishu-clear").checked = true;
+  node("feishu-robot").dispatchEvent(new Event("input"));
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "before", "GET"]);
+  assert.match(message.textContent, /配置已变化.*重新确认/);
+  assert.equal(node("feishu-webhook").value, "fixture-draft");
+  assert.equal(node("feishu-secret").disabled, false);
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "before", "GET", "after", "GET"]);
+  assert.equal(remove.disabled, true);
+  assert.match(message.textContent, /未配置/);
+});
+
+test("飞书机器人移除：冲突后本节点仍是旧版本，提示同步配置而不沿用旧确认", async () => {
+  const { context, document, node } = await generationPage();
+  const requests = [];
+  context.fetch = async (path, options) => {
+    requests.push([path, options.method || "GET"]);
+    if (options.body) return Response.json({ error: "配置已变化" }, { status: 409 });
+    return Response.json({ configured: true, signed: true, version: "stale", last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
+  node("notification-settings").click();
+  await settle();
+  const remove = node("feishu-remove");
+  remove.click();
+  const dialog = confirmation(document);
+  actionButton(dialog, "移除机器人").click();
+  await settle();
+  assert.match(node("feishu-message").textContent, /同步配置/);
+  assert.match(dialog.textContent, /其他节点.*同步/);
+  assert.equal(remove.disabled, true);
+  assert.equal(node("feishu-test").disabled, true);
+  assert.equal(node("feishu-save").disabled, true);
+  assert.deepEqual(requests, ["GET", "POST", "GET"].map(method => ["/api/notifications/feishu", method]));
+});
+
 test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
   const { node, context } = await generationPage();
   const posts = [];
   context.fetch = async (path, options) => {
     if (options.body) posts.push([path, JSON.parse(options.body)]);
-    return Response.json({ configured: posts.length > 0, signed: posts.length > 0,
+    return Response.json({ configured: posts.length > 0, signed: posts.length > 0, version: posts.length ? "saved" : undefined,
       origin: "https://workspace.example.test", last_ms: posts.length === 2 ? Date.now() : 0,
       last_result: posts.length === 2 ? "测试失败：连接飞书超时。" : "" });
   };
   assert.match(indexSource, /src="\/feishu.js"/);
   vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
   node("notification-settings").click();
   await settle();
   assert.equal(node("feishu-test").disabled, true);
@@ -3625,7 +3832,7 @@ function fpOverview() {
     avoiding: true, paused: false, successes: 25, plan_limit: 4, plan_used: 2, target_used: 3, next_ms: 1735693200000 };
   return {
     policy: { revision: 3, enabled: true, all_clients: false, validity_minutes: 120, success_threshold: 200,
-      cooldown_minutes: 15, review_minutes: 5, daily_limit: 30, target_limit: 12, reserve_percent: 20, concurrency: 2,
+      cooldown_minutes: 15, review_minutes: 5, concurrency: 2,
       confidence_percent: 90, mismatch_threshold: 2, window_hours: 24 },
     used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1, quality_policy: "strict", paused_models: [],
     targets: [target, { ...target, group_id: secondary.id, model: secondary.model, avoiding: false, affecting_run_id: 0,
@@ -3682,7 +3889,7 @@ test("自动检测：保存鹈鹕开关不提交指纹和时限草稿，撤销�
     auto_pelican_enabled: true, proxy_url: "", total_timeout_ms: 600000, idle_timeout_ms: 120000,
     expected_auto_pelican: {
       auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
-      auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
+      auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3,
       auto_pelican_pending_limit: true,
     },
   } }]);
@@ -3848,7 +4055,7 @@ test("自动检测：鹈鹕保存结果不确定时不能拿旧状态继续编�
 
 test("自动检测：无效开关或缺少判定参数不能当成关闭或可保存配置", async () => {
   const view = fpOverview();
-  delete view.policy.daily_limit;
+  delete view.policy.success_threshold;
   const { node, fp, workspaceSettings } = await fpManagementPage(view);
   workspaceSettings.auto_pelican_enabled = 0;
   fp("settings").click();
@@ -3981,7 +4188,7 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   change(fp("rounds"), "3");
   fp("auto").click();
   await settle();
-  assert.match(fp("metrics").textContent, /8\/30.*剩余22 轮.*6\/24.*待测1.*疑似降智1.*避让中1/);
+  assert.match(fp("metrics").textContent, /今日自动轮数8.*普通轮数6.*待测1.*疑似降智1.*避让中1/);
   assert.match(fp("expense").textContent, /23 次.*0\.01234000 USD.*未知费用 1/);
   assert.doesNotMatch(fp("expense").textContent, /重置|账单/);
   assert.match(fp("routing").textContent, /关闭.*手动恢复/);
@@ -3998,8 +4205,9 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   };
   change(fp("enabled"), true);
   change(fp("clients"), "all");
+  assert.doesNotMatch(fp("fields").textContent, /每日全局|每日单组合|预留/);
   for (const [field, invalid, valid] of [["cooldown-minutes", "121", "15"], ["confidence-percent", "79", "95"],
-    ["reserve-percent", "", "25"], ["concurrency", "5", "4"]]) {
+    ["concurrency", "5", "4"]]) {
     edit(field, invalid);
     assert.equal(fp("save").disabled, true);
     edit(field, valid);
@@ -4007,7 +4215,7 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   }
   fp("save").click();
   assert.match(fp("approval-detail").textContent, /不解除已有关闭/);
-  assert.match(fp("approval-detail").textContent, /全部符合条件.*清零.*90 次额外请求.*普通最多 22 轮/);
+  assert.match(fp("approval-detail").textContent, /全部符合条件.*清零.*无每日轮数上限.*3 次额外请求/);
   change(fp("ack"), true);
   fp("dismiss").click();
   assert.match(fp("saved").textContent, /已关闭.*未保存/);
@@ -4019,7 +4227,7 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   fp("apply").click();
   await settle();
   assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, policy: { ...view.policy, enabled: true, all_clients: true,
-    confidence_percent: 95, reserve_percent: 25, concurrency: 4 } } }]);
+    confidence_percent: 95, concurrency: 4 } } }]);
   assert.match(fp("saved").textContent, /已开启/);
   assert.doesNotMatch(fp("saved").textContent, /未保存/);
   assert.equal(node("auto-pelican-enabled").checked, true);

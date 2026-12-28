@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 // Admission and station completion are the only changes to batch membership.
 // The durable set is unordered: it grants no lease, slot or permission to run.
 type relayBatchCheckpoint struct {
+	Stamp            string `json:",omitempty"`
 	ID               string
 	Total, Processed int
 	RetryStationID   int64
@@ -19,11 +21,82 @@ type relayBatchCheckpoint struct {
 	Remaining        []int64
 }
 
-func (s *relayService) saveBatch(ctx context.Context, tx *sql.Tx, j *relaySyncJob) error {
+const errBatchUnverified = validationError("本节点同步断点待核实，请重启本节点后查看恢复结果。")
+
+func (s *relayService) syncStateError() error {
+	if s.batchUnverified.Load() {
+		return errBatchUnverified
+	}
+	return s.syncInitErr
+}
+
+// The job lock (or service lock for admission) serializes checkpoint writes.
+// Even resetting a queued station can leave the batch ID and members unchanged.
+// Only a lost COMMIT acknowledgement warrants a current read of this write.
+func (s *relayService) batchTransaction(parent context.Context, job *relaySyncJob, change func(context.Context, *sql.Tx) error) error {
+	stamp := rand.Text()
+	ready := false
+	err := s.db.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+		if change != nil {
+			if err := change(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if err := s.saveBatch(ctx, tx, job, stamp); err != nil {
+			return err
+		}
+		ready = job.ID != "" && s.db.nodeID != ""
+		return nil
+	})
+	if err == nil || !ready {
+		return err
+	}
+	saved, check := s.readBatchStamp()
+	if check != nil {
+		// Without a reliable read, no later station or admission may overwrite
+		// the evidence. Startup restores both the batch and its history.
+		s.batchUnverified.Store(true)
+		return errBatchUnverified
+	}
+	if saved == stamp {
+		return nil
+	}
+	return err
+}
+
+// Read on a separate, verified session: the writer must never confirm its
+// own uncommitted row. FOR SHARE waits for the original transaction to end.
+func (s *relayService) readBatchStamp() (string, error) {
+	ctx, cancel := context.WithTimeout(s.db.ctx, storeTimeout)
+	defer cancel()
+	conn, err := s.db.db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if err := s.db.checkWorkbenchSession(ctx, conn, nil); err != nil {
+		return "", err
+	}
+	var data []byte
+	err = conn.QueryRowContext(ctx, "SELECT state FROM relay_node_sync_batch WHERE node_id=? FOR SHARE", s.db.nodeID).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var saved struct{ Stamp string }
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return "", err
+	}
+	return saved.Stamp, nil
+}
+
+func (s *relayService) saveBatch(ctx context.Context, tx *sql.Tx, j *relaySyncJob, stamp string) error {
 	if j.ID == "" || s.db.nodeID == "" {
 		return nil
 	}
-	b := relayBatchCheckpoint{ID: j.ID, Total: j.Total, Processed: j.Processed, RetryStationID: j.RetryStationID, UpdatedAt: j.UpdatedAt, Results: j.Results}
+	b := relayBatchCheckpoint{Stamp: stamp, ID: j.ID, Total: j.Total, Processed: j.Processed, RetryStationID: j.RetryStationID, UpdatedAt: j.UpdatedAt, Results: j.Results}
 	for _, a := range j.active {
 		b.Remaining = append(b.Remaining, a.ConnectionID)
 	}

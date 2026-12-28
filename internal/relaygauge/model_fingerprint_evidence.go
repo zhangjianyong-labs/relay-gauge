@@ -73,7 +73,7 @@ func (d *fingerprintDecision) classify(p fingerprintPolicy, model string, r fing
 
 // A review consumes its one scheduled attempt at start. Only another valid
 // mismatch can schedule a further review, never an inconclusive answer.
-func (s *fingerprintProgress) apply(p fingerprintPolicy, now, id int64, source, verdict string) string {
+func (s *fingerprintProgress) apply(p fingerprintPolicy, now, id int64, verdict string) string {
 	s.expire(p, now)
 	s.LastRunID, s.LastVerdict = id, verdict
 	if verdict == "match" || verdict == "mismatch" {
@@ -97,23 +97,4 @@ func (s *fingerprintProgress) apply(p fingerprintPolicy, now, id int64, source, 
 		s.resetEvidence()
 	}
 	return ""
-}
-func (s fingerprintProgress) due() int64 {
-	if s.Avoiding {
-		return 0
-	}
-	if s.Mismatches > 0 {
-		return s.NextMS
-	}
-	return s.WaitingMS
-}
-func (s *fingerprintProgress) reasons(p fingerprintPolicy, now int64) []string {
-	s.expire(p, now)
-	if !p.Enabled || s.due() == 0 || s.due() > now {
-		return nil
-	}
-	if s.Mismatches > 0 {
-		return []string{fpReview}
-	}
-	return s.pending(p, now)
 }
