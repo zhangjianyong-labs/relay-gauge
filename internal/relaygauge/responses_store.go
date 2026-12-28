@@ -410,17 +410,6 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses WHERE model=?`, model); err != nil {
 			return err
 		}
-		retained := make(map[int64]bool, len(groupIDs))
-		for _, groupID := range groupIDs {
-			retained[groupID] = true
-		}
-		for _, groupID := range previous {
-			if !retained[groupID] {
-				if _, err := tx.ExecContext(ctx, "DELETE FROM codex_model_route_health WHERE model = ? AND group_id = ?", model, groupID); err != nil {
-					return err
-				}
-			}
-		}
 		return invalidateProbeDemand(ctx, tx, previous, groupIDs)
 	})
 	if err == nil {
@@ -589,90 +578,17 @@ func (s *store) availableCodexRouteModels(ctx context.Context, tx *sql.Tx, chann
 	return models, nil
 }
 
-func (s *store) codexRouteHealthObserver(model string, groupID int64) func(responses.HealthResult) {
-	return func(result responses.HealthResult) {
-		failure := result.Outcome == "error" && (result.Kind == "connect" || result.Kind == "timeout" || result.Kind == "upstream_idle_timeout" || result.Kind == "upstream_timeout" || result.Kind == "http" && (result.HTTPStatus == 408 || result.HTTPStatus == 429 || result.HTTPStatus >= 500) || result.Kind == "format" || result.Kind == "stream")
-		s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			now := time.Now().UTC()
-			var routeData []byte
-			if err := tx.QueryRowContext(ctx, "SELECT routes_json FROM codex_model_routes WHERE id=1").Scan(&routeData); err != nil {
-				return err
-			}
-			configuredChannels, err := loadCodexRouteChannels(ctx, tx, routeData)
-			if err != nil || !slices.Contains(configuredChannels[model], groupID) {
-				if err != nil {
-					return err
-				}
-				return nil
-			}
-			if !failure && result.Outcome == "success" {
-				_, err := tx.ExecContext(ctx, `INSERT INTO codex_model_route_health (model, group_id, updated_at)
-					VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE failure_count=0, window_started_at=NULL,
-					frozen_at=IF(frozen_until IS NOT NULL AND frozen_until <= VALUES(updated_at), NULL, frozen_at),
-					frozen_until=IF(frozen_until IS NOT NULL AND frozen_until <= VALUES(updated_at), NULL, frozen_until),
-					freeze_reason=IF(frozen_until IS NOT NULL AND frozen_until <= VALUES(updated_at), NULL, freeze_reason),
-					updated_at=VALUES(updated_at)`, model, groupID, now)
-				return err
-			}
-			if !failure {
-				return nil
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO codex_model_route_health (model, group_id, updated_at)
-				VALUES (?, ?, ?)`, model, groupID, now); err != nil {
-				return err
-			}
-			var count int
-			var window sql.NullTime
-			var dbFrozenUntil sql.NullTime
-			if err := tx.QueryRowContext(ctx, `SELECT failure_count, window_started_at, frozen_until FROM codex_model_route_health
-				WHERE model=? AND group_id=? FOR UPDATE`, model, groupID).Scan(&count, &window, &dbFrozenUntil); errors.Is(err, sql.ErrNoRows) {
-				return nil
-			} else if err != nil {
-				return err
-			}
-			if dbFrozenUntil.Valid && dbFrozenUntil.Time.After(now) {
-				return nil
-			}
-			if !window.Valid || now.Sub(window.Time) >= time.Minute {
-				count = 0
-				window.Time, window.Valid = now, true
-			}
-			count++
-			var frozenUntil any
-			var frozenAt any
-			reason := result.Kind
-			if count >= 3 {
-				frozenAt = now
-				frozenUntil = now.Add(5 * time.Minute)
-				count = 0
-				window.Valid = false
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO codex_model_route_health
-				(model, group_id, failure_count, window_started_at, frozen_at, frozen_until, freeze_reason, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-				ON DUPLICATE KEY UPDATE failure_count=VALUES(failure_count), window_started_at=VALUES(window_started_at),
-				frozen_at=COALESCE(VALUES(frozen_at), frozen_at), frozen_until=COALESCE(VALUES(frozen_until), frozen_until),
-				freeze_reason=COALESCE(VALUES(freeze_reason), freeze_reason), updated_at=VALUES(updated_at)`,
-				model, groupID, count, nullableTime(window), frozenAt, frozenUntil, reason, now)
-			return err
-		})
-	}
-}
-
-func nullableTime(value sql.NullTime) any {
-	if !value.Valid {
-		return nil
-	}
-	return value.Time
-}
-
 func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, error) {
 	var upstream responses.Upstream
+	c, err := s.currentConfig()
+	if err != nil {
+		return upstream, err
+	}
 	var outcome error
 	var pausedRunID int64
 	var alert responsesRouteGroup
 	var alertKind string
-	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+	err = s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		// The authentication, route and group credentials come from one snapshot.
 		// The open stream retains them after the database transaction ends.
 		tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -796,10 +712,6 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			AccountIDHash: hex.EncodeToString(connectionIdentity), RemoteGroupID: remoteID, RemoteKeyID: remoteKeyID,
 			QuoteCapturedAt: capturedAt,
 		}
-		c, err := s.currentConfig()
-		if err != nil {
-			return err
-		}
 		c.captureRequestPrice(&upstream.CostSnapshot, model, groupID)
 		upstream.RequestIDHeader = billingRequestIDHeader(provider)
 		selected, ok := access[groupID]
@@ -822,8 +734,8 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 				return responses.ErrUnavailable
 			}
 			upstream.BaseURL = snap.baseURL
-			upstream.BeforeSend = s.checkRelaySend(upstream.StationID, groupID, model, snap, selected.credential)
 		}
+		upstream.BeforeSend = s.checkRelaySend(upstream.StationID, groupID, model, snap, selected.credential)
 		upstream.Transport, err = stationNodeTransportSnapshot(snap.node, true)
 		if snap.auto {
 			trip := &routeTrip{rt: upstream.Transport}
@@ -833,7 +745,9 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		if err != nil {
 			return err
 		}
-		upstream.Health = s.codexRouteHealthObserver(model, groupID)
+		if c.groups[groupID].credential == selected.credential {
+			upstream.Health = s.codexRouteHealthObserver(c, model, groupID)
+		}
 		return nil
 	})
 	if err != nil {

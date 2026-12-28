@@ -183,7 +183,7 @@ func (s *store) syncConfig(parent context.Context) error {
 		next.revision = previous.revision + 1
 		next.catalogRevision = previous.catalogRevision + 1
 	}
-	s.config.current.Store(next)
+	s.publishRouteConfig(previous, next)
 	s.wakePrices()
 	if previous != nil {
 		s.retireEndpoints(previous, next)
@@ -261,7 +261,7 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 	if !reflect.DeepEqual(current.stations, next.stations) {
 		next.catalogRevision++
 	}
-	s.config.current.Store(&next)
+	s.publishRouteConfig(current, &next)
 	s.retireEndpoints(current, &next)
 	s.signalWorkbench()
 	return nil

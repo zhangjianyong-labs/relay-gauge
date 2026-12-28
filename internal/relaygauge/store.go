@@ -148,6 +148,7 @@ type runTask struct {
 
 type store struct {
 	config            configPublisher
+	health            codexHealth
 	endpointTasks     endpointTaskSet
 	workbench         workbenchMonitor
 	leaseConnectionID int64
@@ -540,18 +541,6 @@ func (s *store) initialize(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS codex_quality_pauses (
 			model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
 			source_id BIGINT NOT NULL
-		) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS codex_model_route_health (
-			model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-			group_id BIGINT NOT NULL,
-			failure_count INT UNSIGNED NOT NULL DEFAULT 0,
-			window_started_at DATETIME(6) NULL,
-			frozen_at DATETIME(6) NULL,
-			frozen_until DATETIME(6) NULL,
-			freeze_reason VARCHAR(64) NULL,
-			updated_at DATETIME(6) NOT NULL,
-			PRIMARY KEY (model, group_id),
-			KEY codex_model_route_health_frozen (frozen_until)
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS codex_relay_requests (
 			id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,

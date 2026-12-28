@@ -1,0 +1,114 @@
+package relaygauge
+
+import (
+	"bytes"
+	"slices"
+	"sync"
+	"time"
+
+	"relaygauge/internal/responses"
+)
+
+type channelKey struct {
+	model   string
+	groupID int64
+}
+
+type codexHealth struct {
+	mu       sync.Mutex
+	channels map[channelKey]*channelHealth
+}
+
+type channelHealth struct {
+	previous, latest time.Time
+	until            time.Time
+	reason           string
+}
+
+// Publish under the health lock so a new selection cannot inherit a removed
+// channel's observer, even when the same group is immediately added back.
+func (s *store) publishRouteConfig(previous, next *nodeConfig) {
+	h := &s.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for key := range h.channels {
+		a, b := previous.groups[key.groupID], next.groups[key.groupID]
+		if !slices.Contains(next.channels[key.model], key.groupID) ||
+			a.stationID != b.stationID || a.connectionID != b.connectionID ||
+			a.remoteID != b.remoteID || a.remoteKeyID != b.remoteKeyID ||
+			a.credential != b.credential || !bytes.Equal(a.identity, b.identity) {
+			delete(h.channels, key)
+		}
+	}
+	s.config.current.Store(next)
+}
+
+func (s *store) codexRouteFreeze(model string, groupID int64) (time.Time, string) {
+	h := &s.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.channels[channelKey{model, groupID}].freeze(time.Now())
+}
+
+func (h *channelHealth) freeze(now time.Time) (time.Time, string) {
+	if h != nil && h.until.After(now) {
+		return h.until, h.reason
+	}
+	return time.Time{}, ""
+}
+
+func (s *store) codexRouteHealthObserver(c *nodeConfig, model string, groupID int64) func(responses.HealthResult) {
+	h := &s.health
+	key := channelKey{model, groupID}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if current, err := s.currentConfig(); err != nil || c != current || !slices.Contains(c.channels[model], groupID) {
+		return nil
+	}
+	if h.channels == nil {
+		h.channels = make(map[channelKey]*channelHealth)
+	}
+	state := h.channels[key]
+	if state == nil {
+		state = new(channelHealth)
+		h.channels[key] = state
+	}
+	return func(result responses.HealthResult) {
+		h.mu.Lock()
+		frozen := h.channels[key] == state && state.observe(time.Now(), result)
+		h.mu.Unlock()
+		if frozen {
+			s.signalWorkbench()
+		}
+	}
+}
+
+func (h *channelHealth) observe(now time.Time, result responses.HealthResult) bool {
+	if h.until.After(now) {
+		return false
+	}
+	if result.Outcome == "success" {
+		*h = channelHealth{}
+		return false
+	}
+	if result.Outcome != "error" {
+		return false
+	}
+	switch result.Kind {
+	case "connect", "timeout", "upstream_idle_timeout", "upstream_timeout", "format", "stream":
+	case "http":
+		if result.HTTPStatus != 408 && result.HTTPStatus != 429 && result.HTTPStatus < 500 {
+			return false
+		}
+	default:
+		return false
+	}
+	// Only the two latest failures can contribute to the next threshold.
+	// Keep the newer one even when the older one falls out of the window.
+	if h.previous.IsZero() || now.Sub(h.previous) >= time.Minute {
+		h.previous, h.latest = h.latest, now
+		return false
+	}
+	*h = channelHealth{until: now.Add(5 * time.Minute), reason: result.Kind}
+	return true
+}

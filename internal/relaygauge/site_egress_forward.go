@@ -14,6 +14,16 @@ import (
 // only abort that attempt, never substitute another credential or destination.
 func (s *store) checkRelaySend(station, group int64, model string, snap egressSnapshot, credential [sha256.Size]byte) func(context.Context) error {
 	return func(ctx context.Context) error {
+		if _, err := s.currentConfig(); err != nil {
+			return err
+		}
+		if until, _ := s.codexRouteFreeze(model, group); !until.IsZero() {
+			return responses.ErrUnavailable
+		}
+		if snap.endpointID == 0 {
+			// Legacy routes have no endpoint to recheck.
+			return nil
+		}
 		if err := s.checkEndpointTarget(ctx, snap.baseURL); err != nil {
 			if snap.auto && ctx.Err() == nil && resolutionFailed(err) {
 				// No HTTP attempt was made: the proxy's trip observer will not run.

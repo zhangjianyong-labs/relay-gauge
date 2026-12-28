@@ -40,16 +40,6 @@ func saveCodexRoutePassingWork(t *testing.T, s *store, db *sql.DB, groupID int64
 	}
 }
 
-func resetCodexRouteHealth(t *testing.T, db *sql.DB, model string, groupIDs ...int64) {
-	t.Helper()
-	for _, groupID := range groupIDs {
-		if _, err := db.ExecContext(t.Context(),
-			"DELETE FROM codex_model_route_health WHERE model = ? AND group_id = ?", model, groupID); err != nil {
-			t.Fatalf("reset route health for %s/%d: %v", model, groupID, err)
-		}
-	}
-}
-
 func TestCodexRouteReviewAndAvailabilityMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
 	s, db := openRelayTestStore(t)
@@ -215,7 +205,8 @@ func TestCodexRouteCredentials(t *testing.T) {
 
 func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
+	db := newTestDatabase(t)
+	s, meter := meteredRequestStore(t, db)
 	const model = "gpt-6.3-astra"
 	first := saveCodexFixtureGroup(t, s, "ordered-first", model)
 	second := saveCodexFixtureGroup(t, s, "ordered-second", model)
@@ -236,44 +227,48 @@ func TestCodexOrderedChannelsSkipFrozenPrimary(t *testing.T) {
 	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"channels"`) {
 		t.Fatalf("ordered route response = %d %s", resp.Code, resp.Body)
 	}
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO codex_model_route_health
-		(model, group_id, failure_count, frozen_at, frozen_until, freeze_reason, updated_at)
-		VALUES (?, ?, 0, UTC_TIMESTAMP(6), DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE), 'connect', UTC_TIMESTAMP(6))`, model, first); err != nil {
-		t.Fatal(err)
-	}
 	upstream, err := s.responsesUpstream(key, model)
-	if err != nil || upstream.GroupID != second || upstream.RoutePosition != 2 || !upstream.RouteSwitched {
-		t.Fatalf("ordered selection = group %d position %d switched %t error %v", upstream.GroupID, upstream.RoutePosition, upstream.RouteSwitched, err)
-	}
-	if _, err := db.ExecContext(t.Context(), "DELETE FROM codex_model_route_health WHERE model=? AND group_id=?", model, first); err != nil {
-		t.Fatal(err)
-	}
-	upstream, err = s.responsesUpstream(key, model)
 	if err != nil || upstream.GroupID != first || upstream.Health == nil {
 		t.Fatalf("primary selection before health failures = group %d, callback %v, error %v", upstream.GroupID, upstream.Health != nil, err)
 	}
+	meter.Drain()
 	for range 3 {
 		upstream.Health(responses.HealthResult{Outcome: "error", Kind: "connect"})
 	}
-	var frozenUntil sql.NullTime
-	if err := db.QueryRowContext(t.Context(), "SELECT frozen_until FROM codex_model_route_health WHERE model=? AND group_id=?", model, first).Scan(&frozenUntil); err != nil || !frozenUntil.Valid {
-		t.Fatalf("health threshold did not freeze primary: valid=%v error=%v", frozenUntil.Valid, err)
-	}
 	// A successful request clears the rolling counter but cannot shorten an active cooldown.
 	upstream.Health(responses.HealthResult{Outcome: "success"})
-	var stillFrozen sql.NullTime
-	if err := db.QueryRowContext(t.Context(), "SELECT frozen_until FROM codex_model_route_health WHERE model=? AND group_id=?", model, first).Scan(&stillFrozen); err != nil || !stillFrozen.Valid {
-		t.Fatalf("success cleared active cooldown: valid=%v error=%v", stillFrozen.Valid, err)
+	if until, reason := s.codexRouteFreeze(model, first); until.IsZero() || reason != "connect" {
+		t.Fatal("late success cleared the primary cooldown")
+	}
+	if upstream.BeforeSend == nil || !errors.Is(upstream.BeforeSend(t.Context()), responses.ErrUnavailable) {
+		t.Fatal("a channel frozen after selection must be rejected before sending")
+	}
+	if got := meter.Drain().Total; got.SQL != 0 || got.Received != 0 || got.Sent != 0 {
+		t.Fatalf("health observations used MySQL: SQL=%d received=%d sent=%d", got.SQL, got.Received, got.Sent)
+	}
+	backup, err := s.responsesUpstream(key, model)
+	if err != nil || backup.GroupID != second || backup.RoutePosition != 2 || !backup.RouteSwitched {
+		t.Fatalf("ordered selection = group %d position %d switched %t error %v", backup.GroupID, backup.RoutePosition, backup.RouteSwitched, err)
+	}
+	if err := s.saveCodexModelChannels(model, []int64{second, first}); err != nil {
+		t.Fatal(err)
+	}
+	if until, _ := s.codexRouteFreeze(model, first); until.IsZero() {
+		t.Fatal("reordering cleared the primary cooldown")
 	}
 	if err := s.saveCodexModelChannels(model, []int64{second}); err != nil {
 		t.Fatal(err)
 	}
-	var healthRows int
-	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM codex_model_route_health WHERE model=? AND group_id=?", model, first).Scan(&healthRows); err != nil || healthRows != 0 {
-		t.Fatalf("deleted channel health remained: rows=%d error=%v", healthRows, err)
+	if err := s.saveCodexModelChannels(model, []int64{first, second}); err != nil {
+		t.Fatal(err)
 	}
-	upstream.Health(responses.HealthResult{Outcome: "error", Kind: "connect"})
-	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM codex_model_route_health WHERE model=? AND group_id=?", model, first).Scan(&healthRows); err != nil || healthRows != 0 {
-		t.Fatalf("in-flight callback recreated deleted channel health: rows=%d error=%v", healthRows, err)
+	if current, err := s.responsesUpstream(key, model); err != nil || current.GroupID != first || current.Health == nil {
+		t.Fatalf("re-added channel should start healthy: group=%d error=%v", current.GroupID, err)
+	}
+	for range 3 {
+		upstream.Health(responses.HealthResult{Outcome: "error", Kind: "connect"})
+	}
+	if current, err := s.responsesUpstream(key, model); err != nil || current.GroupID != first {
+		t.Fatalf("late failures affected a re-added channel: group=%d error=%v", current.GroupID, err)
 	}
 }
