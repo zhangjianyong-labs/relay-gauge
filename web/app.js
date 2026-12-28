@@ -102,7 +102,7 @@ function element(tagName, className, content) {
   return node;
 }
 
-function confirmationBody(title, description, facts, warnings, items) {
+function confirmationBody({ title, description, facts = [], warnings = [], items = [] }) {
   const heading = element("h2", "", title);
   heading.id = "confirm-title";
   const summary = element("p", "", description);
@@ -141,10 +141,8 @@ window.addEventListener("keydown", event => {
   }
 }, true);
 
-function confirmAction({
-  title, description, confirmText, cancelText = "取消", risk = "normal",
-  facts = [], warnings = [], items = [], signal,
-}) {
+function confirmAction(options) {
+  const { confirmText, cancelText = "取消", risk = "normal", signal } = options;
   if (confirmationPending || signal?.aborted) return Promise.resolve(false);
   const [symbol, label] = {
     normal: ["ⓘ", "普通操作"],
@@ -153,7 +151,7 @@ function confirmAction({
   }[risk];
   const dialog = element("dialog", "modal action-confirm");
   dialog.setAttribute("aria-labelledby", "confirm-title");
-  dialog.setAttribute("aria-describedby", "confirm-level confirm-summary" + (warnings.length ? " confirm-warnings" : ""));
+  dialog.setAttribute("aria-describedby", "confirm-level confirm-summary" + (options.warnings?.length ? " confirm-warnings" : ""));
   dialog.setAttribute("aria-modal", "true");
   dialog.dataset.risk = risk;
 
@@ -166,7 +164,7 @@ function confirmAction({
   const close = element("button", "button button-quiet button-small", "关闭");
   header.append(level, close);
 
-  const body = confirmationBody(title, description, facts, warnings, items);
+  const body = confirmationBody(options);
   const actions = element("div", "modal-actions");
   const cancel = element("button", "button button-outline", cancelText);
   const confirm = element("button", "button button-primary", confirmText);

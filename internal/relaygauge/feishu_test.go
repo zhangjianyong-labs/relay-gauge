@@ -21,6 +21,7 @@ const (
 )
 
 type robotResult struct {
+	Version    string `json:"version"`
 	Configured bool   `json:"configured"`
 	Signed     bool   `json:"signed"`
 	Origin     string `json:"origin"`
@@ -86,8 +87,10 @@ func TestFeishuTestSendMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	admin := robotAdmin(t, entry)
 	admin(robotPath+"/test", `{}`, 400)
-	admin(robotPath, robotConfig, 200)
-	admin(robotPath+"/test", `{}`, 200)
+	configured := admin(robotPath, robotConfig, 200)
+	if tested := admin(robotPath+"/test", `{}`, 200); tested.Version == "" || tested.Version != configured.Version {
+		t.Fatal("test delivery must not change the robot configuration version")
+	}
 	if saved := admin(robotPath, "", 200); saved.LastMS <= 0 || !strings.Contains(saved.LastResult, "成功") {
 		t.Fatal("latest successful test not visible")
 	}
@@ -186,10 +189,45 @@ func TestFeishuSettingsMySQL(t *testing.T) {
 	if saved := other(robotPath, "", 200); !saved.Configured || !saved.Signed || saved.Origin != "https://workspace.example.test" {
 		t.Fatal("expected shared masked settings and the authenticated workbench origin")
 	}
-	if changed := other(robotPath, `{"secret":""}`, 200); changed.Signed || !changed.Configured {
+	changed := other(robotPath, `{"secret":""}`, 200)
+	if changed.Signed || !changed.Configured {
 		t.Fatal("clearing signature must keep the webhook")
 	}
-	if admin(robotPath, `{"webhook":""}`, 200).Configured {
+	if admin(robotPath, changed.removal(), 200).Configured {
 		t.Fatal("removing the webhook must clear the robot")
 	}
+}
+
+func (r robotResult) removal() string {
+	body, _ := json.Marshal(map[string]string{"webhook": "", "version": r.Version})
+	return string(body)
+}
+
+func TestFeishuRemovalMySQL(t *testing.T) {
+	first, second, _ := testNodePair(t)
+	admin, other := robotAdmin(t, first), robotAdmin(t, second)
+	admin(robotPath, robotConfig, 200)
+	pending := admin(robotPath, "", 200)
+	if pending.Version == "" {
+		t.Fatal("configured robot must expose a removal version")
+	}
+	replacement := other(robotPath, `{"secret":""}`, 200)
+
+	admin(robotPath, `{"webhook":""}`, 409)
+	admin(robotPath, pending.removal(), 409)
+	current := admin(robotPath, "", 200)
+	if !current.Configured || current.Signed || current.Version == "" || current.Version != replacement.Version {
+		t.Fatal("stale removal must preserve the replacement robot")
+	}
+	other(robotPath, current.removal(), 200)
+	other(robotPath, robotConfig, 200)
+	admin(robotPath, pending.removal(), 409)
+	rebuilt := admin(robotPath, "", 200)
+	if !rebuilt.Configured || !rebuilt.Signed || rebuilt.Version == pending.Version {
+		t.Fatal("recreating identical settings must invalidate the original confirmation")
+	}
+	if removed := admin(robotPath, rebuilt.removal(), 200); removed.Configured || removed.Version != "" {
+		t.Fatal("fresh confirmation must remove the robot and its version")
+	}
+	admin(robotPath, rebuilt.removal(), 409)
 }

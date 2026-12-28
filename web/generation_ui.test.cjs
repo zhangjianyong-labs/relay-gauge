@@ -2225,11 +2225,18 @@ const actionButton = (dialog, label) => dialog.querySelectorAll("button").find(b
 
 test("工作台确认：取消不继续，只有明确激活指定操作才返回确认", async () => {
   const { context, document } = await generationPage();
-  const options = { title: "切换分组？", description: "新请求将使用新分组。", confirmText: "切换分组", cancelText: "继续编辑" };
+  const options = {
+    title: "切换分组？", description: "新请求将使用新分组。", confirmText: "切换分组", cancelText: "继续编辑",
+    facts: [["目标", "备用组"]], warnings: ["可能改变费用。"], items: ["模型甲", "模型乙"],
+  };
   const first = context.confirmAction(options);
   const dialog = confirmation(document);
   assert.match(dialog.textContent, /切换分组？/);
   assert.match(dialog.textContent, /新请求将使用新分组/);
+  assert.equal(dialog.querySelector("dd").textContent, "备用组");
+  assert.match(dialog.getAttribute("aria-describedby"), /confirm-warnings/);
+  assert.match(dialog.textContent, /可能改变费用/);
+  assert.deepEqual(dialog.querySelectorAll("li").map(item => item.textContent), ["模型甲", "模型乙"]);
   actionButton(dialog, "继续编辑").click();
   assert.equal(await first, false);
   const next = context.confirmAction(options);
@@ -2278,7 +2285,7 @@ test("飞书机器人移除：保留订阅和取消前的输入，关闭设置�
       posts.push([path, JSON.parse(options.body)]);
       return removed.promise;
     }
-    return Response.json({ configured: true, signed: true, last_result: "" });
+    return Response.json({ configured: true, version: "fixture-version", signed: true, last_result: "" });
   };
   vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
   const outer = node("notification-settings-dialog");
@@ -2315,11 +2322,91 @@ test("飞书机器人移除：保留订阅和取消前的输入，关闭设置�
   await settle();
   remove.click();
   assert.equal(confirmation(document), undefined);
-  assert.deepEqual(posts, [["/api/notifications/feishu", { webhook: "" }]]);
+  assert.deepEqual(posts, [["/api/notifications/feishu", { webhook: "", version: "fixture-version" }]]);
   removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
   await settle();
   assert.equal(remove.disabled, true);
   assert.match(node("feishu-message").textContent, /已移除/);
+});
+
+test("飞书机器人移除：写入期间重开设置，旧响应不回写或抢焦点，写完再读最新配置", async () => {
+  const { context, document, node } = await generationPage();
+  const removed = deferred();
+  const fresh = deferred();
+  const requests = [];
+  context.fetch = async (path, options) => {
+    requests.push(options.method || "GET");
+    if (options.body) return removed.promise;
+    if (requests.length > 1) return fresh.promise;
+    return Response.json({ configured: true, signed: true, version: "first", last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  const outer = node("notification-settings-dialog");
+  const remove = node("feishu-remove");
+  const message = node("feishu-message");
+  outer.showModal();
+  node("notification-settings").click();
+  await settle();
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  outer.close();
+  outer.showModal();
+  node("notification-settings").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "POST"]);
+  removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
+  await settle();
+  assert.doesNotMatch(message.textContent, /已移除/);
+  assert.equal(document.activeElement, document.body);
+  assert.equal(node("feishu-save").disabled, true);
+  assert.deepEqual(requests, ["GET", "POST", "GET"]);
+  fresh.resolve(Response.json({ configured: true, signed: false, version: "new", last_result: "" }));
+  await settle();
+  assert.equal(message.textContent, "");
+  assert.equal(remove.disabled, false);
+  assert.equal(node("feishu-clear-label").hidden, true);
+});
+
+test("飞书机器人移除：冲突后重读并重新确认，断线后只核对状态不重试", async () => {
+  const { context, document, node } = await generationPage();
+  const requests = [];
+  let version = "before";
+  context.fetch = async (path, options) => {
+    if (!options.body) {
+      requests.push("GET");
+      return Response.json({ configured: Boolean(version), signed: version === "before", version, last_result: "" });
+    }
+    requests.push(JSON.parse(options.body).version);
+    if (version === "before") {
+      version = "after";
+      return Response.json({ error: "飞书机器人配置已变化，请刷新后重新确认。" }, { status: 409 });
+    }
+    version = undefined;
+    throw new TypeError("Failed to fetch");
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
+  node("notification-settings").click();
+  await settle();
+  const remove = node("feishu-remove");
+  const message = node("feishu-message");
+  node("feishu-webhook").value = "fixture-draft";
+  node("feishu-clear").checked = true;
+  node("feishu-robot").dispatchEvent(new Event("input"));
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "before", "GET"]);
+  assert.match(message.textContent, /配置已变化.*重新确认/);
+  assert.equal(node("feishu-webhook").value, "fixture-draft");
+  assert.equal(node("feishu-secret").disabled, false);
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "before", "GET", "after", "GET"]);
+  assert.equal(remove.disabled, true);
+  assert.match(message.textContent, /未配置/);
 });
 
 test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
@@ -2327,12 +2414,13 @@ test("飞书机器人配置不回填凭据，测试只使用已保存的地址�
   const posts = [];
   context.fetch = async (path, options) => {
     if (options.body) posts.push([path, JSON.parse(options.body)]);
-    return Response.json({ configured: posts.length > 0, signed: posts.length > 0,
+    return Response.json({ configured: posts.length > 0, signed: posts.length > 0, version: posts.length ? "saved" : undefined,
       origin: "https://workspace.example.test", last_ms: posts.length === 2 ? Date.now() : 0,
       last_result: posts.length === 2 ? "测试失败：连接飞书超时。" : "" });
   };
   assert.match(indexSource, /src="\/feishu.js"/);
   vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
   node("notification-settings").click();
   await settle();
   assert.equal(node("feishu-test").disabled, true);

@@ -36,7 +36,10 @@ def check_confirmation(page):
     def robot(route):
         if route.request.method == "POST":
             writes.append(route.request.post_data_json)
-        route.fulfill(json={"configured": not writes, "signed": not writes, "last_result": ""})
+        status = {"configured": not writes, "signed": not writes, "last_result": ""}
+        if not writes:
+            status["version"] = "fixture-version"
+        route.fulfill(json=status)
 
     page.route("**/api/notifications/feishu", robot)
     page.locator("#notification-bell").click()
@@ -97,7 +100,7 @@ def check_confirmation(page):
     expect(confirm).to_be_focused()
     page.keyboard.press("Enter")
     expect(page.locator("#feishu-message")).to_contain_text("已移除")
-    assert writes == [{"webhook": ""}]
+    assert writes == [{"webhook": "", "version": "fixture-version"}]
     expect(webhook).to_be_focused()
     settings.locator("[data-close]").click()
 
