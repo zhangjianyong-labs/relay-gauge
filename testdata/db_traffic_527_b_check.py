@@ -20,14 +20,15 @@ class Adapter(unittest.TestCase):
             failures = [line for line in result.stdout.splitlines() if 'db_traffic_527_b' in line and '.go:' in line]
             self.assertEqual(result.returncode, 0, failures)
             self.assertTrue('--- PASS: TestRouteBOffline ' in result.stdout)
-            for case in ('backlog', 'labels', 'pages'):
+            for case in ('backlog', 'labels', 'pages', 'budget'):
                 self.assertTrue(f'--- PASS: TestRouteBOffline/{case} ' in result.stdout, case)
             fixture = (cwd / 'db_traffic_527_test.go').read_text()
             self.assertIn('func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")', fixture)
 
     def test_frozen_sources(self):
         identity = replay.identity('B')
-        self.assertEqual(identity['base'], '523824a7986e024c5341a98c05e330918f25cec1')
+        self.assertEqual(identity['base'], 'f4f1eeb9b6086e6e39fb079d2f085be87badc9a8')
+        self.assertEqual(identity['workload'], '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0')
         self.assertNotEqual(identity['adapter'], replay.identity('A')['adapter'])
         with tempfile.TemporaryDirectory() as root:
             source = replay.db.extract(Path(root), identity['base'], 'B')
@@ -38,12 +39,14 @@ def candidate(scene):
     r = report(scene)
     r.update(replay.identity('B'), arm='B')
     w = r['window']
+    w['SetupReviews'] = [24, 24]
     w['DailyDue'] = [START + 8*3600000 + 1800000]*2  # 北京时间 16:00 起算
     w['RequestEvents'] = [[len(w['WarmTrace'])//2, (len(w['WarmTrace'])+w['Matched'])//2] for _ in range(2)]
     if scene == 'workspace':
         page = w['Page']
         page['Local'] = [
             dict(Node=node, Ready=10+i, Revision=10+i, Requests=0, Reviews=24*(1-i), Subscribed=True,
+                 Independent=True, LiveRevision=0, PeriodRevision=0, Prices=i,
                  Authorized=page['Opened']-10, Cursor=7, Latest=7, Judged=24, InitialQuotes=4*i,
                  Rates=[dict(At=t, AsOf=t, RPM=0, TPM=0) for t in page['Beats'][i]],
                  Desktop=[dict(At=t, After=7, Cursor=7) for t in page['Quotes'][i]])
@@ -51,7 +54,17 @@ def candidate(scene):
     for key in ('Warmup', 'Work'):
         w[key]['RouteWrite'] = dict(w[key]['Workspace'])
     for item in w['Trace'] + w['WarmTrace']:
-        item.update(SelectedAt=item['CheckAt'], RouteWriteNS=0, PrepareNS=500000, Prepares=1, Backups=0, BackupNS=0)
+        item.update(SelectedAt=item['CheckAt'], RouteWriteNS=0, PrepareNS=500000, Prepares=1, Backups=0, BackupNS=0,
+                    Position=item['Group'], Switched=item['Group'] > 1, UnavailableCalls=0)
+    periods = {}
+    for row in w['Rounds']:
+        key = row['Node'], row['Station']
+        if not row['Emergency']:
+            periods[key] = row['Started'] + 300000
+        row.update(Reserved=dict(preset='', minutes=0, screen=0, formal=0, catalog=0) if row['Emergency']
+                   else dict(preset='balanced', minutes=5, screen=40, formal=6, catalog=180),
+                   EmergencyReserved=18 if row['Emergency'] else 0, RegularUntil=periods[key],
+                   ScreenUsed=40, FormalUsed=6, CatalogUsed=54, EmergencyUsed=18 if row['Emergency'] else 0)
     n = w['Matched']//2
     for i, node in enumerate(w['Nodes']):
         scans = w['Scans'][i]
@@ -60,9 +73,12 @@ def candidate(scene):
         stopped = scene in ('quiet', 'workspace')
         deadlines = [r['Started'] for r in turns if not r['Emergency']]
         deadlines += [r['Next'] for r in w['Final'] if r['Node'] == i]
+        completions = {r['Committed']+1 for r in turns}
+        scans.extend(dict(At=t, Done=t+1) for t in completions)
+        scans.sort(key=lambda row: row['At'])
         for row in scans:
             at = row['At']
-            dirty = any(r['Started'] == at and r['Emergency'] for r in turns)
+            dirty = at in completions or any(r['Started'] == at and r['Emergency'] for r in turns)
             swept = stopped or dirty or at in deadlines
             row.update(Hourly=False, HourDue=0, Dirty=dirty, Failed=False, Swept=swept,
                        Next=0 if stopped else min(t for t in deadlines if t > at),
@@ -72,7 +88,7 @@ def candidate(scene):
         node['Rows'] = []
         for label, detail, kind, business, sql, affected in (
             ('request', 'accept', 'write', 'requests', n, n),
-            ('request', 'finish', 'write', 'requests', n, n),
+            ('route_record', 'finish', 'write', 'requests', n, n),
             ('request', '', 'control', 'transaction', n*2, 0),
             (stage, 'choice', 'write', 'proxy', changed, 2*changed),
             (stage, 'barrier', 'read', 'unattributed', changed, 0),
@@ -106,6 +122,13 @@ class Window(unittest.TestCase):
         balance(w)
         self.assertEqual(replay.validate(r)['sql'], 0)
 
+    def test_setup_review_not_a_selection_gate(self):
+        r = candidate('quiet')
+        for counts in ([24, 0], [23, 25], [24, 24.0]):
+            r['window']['SetupReviews'] = counts
+            with self.subTest(counts=counts), self.assertRaisesRegex(ValueError, '评审'):
+                replay.validate(r)
+
     def test_node_events(self):
         for scene in ('workspace', 'fault', 'relay'):
             r = candidate(scene)
@@ -133,6 +156,10 @@ class Window(unittest.TestCase):
             lambda a, b: b.update(Ready=a['Ready']),
             lambda a, b: a.update(Requests=1),
             lambda a, b: b.update(Reviews=24),
+            lambda a, b: a.update(Independent=False),
+            lambda a, b: a.update(PeriodRevision=1),
+            lambda a, b: b.update(LiveRevision=None),
+            lambda a, b: b.update(Prices=False),
             lambda a, b: b.update(InitialQuotes=0),
             lambda a, b: b.update(Judged=0),
             lambda a, b: a['Rates'].pop(),
@@ -158,6 +185,13 @@ class Window(unittest.TestCase):
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, '日统计'):
                 replay.adapter('B').check(w)
 
+    def test_position_and_terminal_rejection(self):
+        for change in (dict(Position=1), dict(Switched=False), dict(UnavailableCalls=1)):
+            r = candidate('fault')
+            r['window']['Trace'][6].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, '选路'):
+                replay.validate(r)
+
     def test_prepare_and_rebuild(self):
         r = candidate('relay')
         row = r['window']['Trace'][0]
@@ -169,6 +203,23 @@ class Window(unittest.TestCase):
                 r['window']['Trace'][0] = dict(row, **change)
                 replay.validate(r)
 
+    def test_round_accounting(self):
+        for scene, change in (
+            ('idle', dict(CatalogUsed=180)), ('idle', dict(RegularUntil=START)),
+            ('idle', dict(FormalUsed=5)), ('idle', dict(ScreenUsed=39)),
+            ('idle', dict(EmergencyReserved=False)), ('idle', dict(EmergencyUsed=1)),
+            ('fault', dict(EmergencyReserved=30)), ('fault', dict(EmergencyUsed=0)),
+            ('fault', dict(CatalogUsed=72)), ('fault', dict(RegularUntil=START+302020)),
+        ):
+            r = candidate(scene)
+            r['window']['Rounds'][1].update(change)
+            with self.subTest(scene=scene, change=change), self.assertRaisesRegex(ValueError, '预算'):
+                replay.validate(r)
+        r = candidate('idle')
+        r['window']['Rounds'][6]['Reserved']['catalog'] = 54
+        with self.assertRaisesRegex(ValueError, '预算'):
+            replay.validate(r)
+
     def test_scheduler_cleanup(self):
         for change in (dict(Pruned=[1, 2, 3, 3]), dict(Pruned=None), dict(Swept=False), dict(Failed=True)):
             r = candidate('idle')
@@ -179,6 +230,20 @@ class Window(unittest.TestCase):
             r = candidate('quiet')
             r['window']['Scans'][1][-1].update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
+                replay.validate(r)
+
+    def test_idle_deadlines_and_completion_wakes(self):
+        for mutation in ('missing', 'delayed', 'deadline'):
+            r = candidate('idle')
+            scans = r['window']['Scans'][0]
+            row = next(s for s in scans if s['Dirty'])
+            if mutation == 'missing':
+                scans.remove(row)
+            elif mutation == 'delayed':
+                row.update(At=row['At']+1001, Done=row['Done']+1001)
+            else:
+                row['Next'] += 1
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 replay.validate(r)
 
     def test_bindings(self):
@@ -209,6 +274,18 @@ class Window(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 replay.validate(r)
             rows[index] = old
+
+    def test_mixed_finish_counts_once_as_route_history(self):
+        r = candidate('fault')
+        w = r['window']
+        result = replay.validate(r)
+        self.assertEqual(result['stages']['route_record']['SQL'], w['Matched'])
+        self.assertEqual(result['foreground'], sum(row['Received'] for node in w['Nodes'] for row in node['Rows']
+                                                   if row['Detail'] == 'finish' or row['Stage'] == 'observe'))
+        for node in w['Nodes']:
+            next(row for row in node['Rows'] if row['Detail'] == 'finish')['Stage'] = 'request'
+        with self.assertRaises(ValueError):
+            replay.validate(r)
 
     def test_connection_bytes_not_business(self):
         r = candidate('workspace')

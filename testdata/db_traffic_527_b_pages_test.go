@@ -16,13 +16,14 @@ import (
 )
 
 type localPage struct {
-	Node                               string
-	Ready, Revision, Requests, Reviews uint64
-	Subscribed                         bool
-	Authorized, Cursor, Latest, Judged int64
-	InitialQuotes                      int
-	Rates                              []rateRead
-	Desktop                            []desktopRead
+	Node                                 string
+	Ready, Revision, Requests, Reviews   uint64
+	LiveRevision, PeriodRevision, Prices uint64
+	Subscribed, Independent              bool
+	Authorized, Cursor, Latest, Judged   int64
+	InitialQuotes                        int
+	Rates                                []rateRead
+	Desktop                              []desktopRead
 }
 
 type rateRead struct{ At, AsOf, RPM, TPM int64 }
@@ -85,14 +86,17 @@ func (p *routePages) loadPages() {
 			if !w.validRead(name, data, i) {
 				w.t.Fatal("missing home history")
 			}
+			var home struct {
+				Revision *uint64 `json:"request_revision"`
+			}
+			routeCheck(w.t, json.Unmarshal(data, &home))
+			if home.Revision == nil {
+				w.t.Fatal("missing home request revision")
+			}
 			if name == "/api/codex/overview/live" {
-				var live struct {
-					Revision *uint64 `json:"request_revision"`
-				}
-				routeCheck(w.t, json.Unmarshal(data, &live))
-				if live.Revision == nil || *live.Revision != 0 {
-					w.t.Fatal("unexpected home request revision")
-				}
+				node.LiveRevision = *home.Revision
+			} else {
+				node.PeriodRevision = *home.Revision
 			}
 		}
 	}
@@ -102,17 +106,18 @@ func (p *routePages) recordChanges(i int) {
 	const path = "/api/workbench/changes"
 	data := p.get(i, path, false)
 	var changes struct {
-		Revision, Requests, Reviews *uint64
-		Notifications               *notificationSummary
-		Fingerprints                []fingerprintRunView
+		Revision, Requests, Reviews, Prices *uint64
+		Notifications                       *notificationSummary
+		Fingerprints                        []fingerprintRunView
 	}
 	routeCheck(p.w.t, json.Unmarshal(data, &changes))
 	node := &p.Local[i]
-	if !p.w.validRead(path, data, i) || changes.Revision == nil || changes.Requests == nil || changes.Reviews == nil ||
+	if !p.w.validRead(path, data, i) || changes.Revision == nil || changes.Requests == nil || changes.Reviews == nil || changes.Prices == nil ||
 		changes.Notifications == nil || changes.Notifications.Latest != node.Cursor || changes.Notifications.Judged != node.Judged ||
 		changes.Fingerprints == nil || len(changes.Fingerprints) != 0 {
 		p.w.t.Fatal("missing local page versions")
 	}
+	node.Prices = *changes.Prices
 	node.Revision, node.Requests, node.Reviews = *changes.Revision, *changes.Requests, *changes.Reviews
 	p.versions[i] = data
 }
@@ -133,12 +138,16 @@ func (p *routePages) pollHome(i int) {
 
 func (p *routePages) desktopCursor(i int, path string) int64 {
 	var result struct {
-		Cursor *int64
-		Items  []desktopEvent
-		More   *bool
+		Independent bool
+		Cursor      *int64
+		Items       []desktopEvent
+		More        *bool
 	}
 	routeCheck(p.w.t, json.Unmarshal(p.get(i, path, false), &result))
-	if result.Cursor == nil || *result.Cursor < 0 || result.Items == nil || len(result.Items) != 0 || result.More == nil || *result.More {
+	if path == desktopPath {
+		p.Local[i].Independent = result.Independent
+	}
+	if result.Independent != (path == desktopPath) || result.Cursor == nil || *result.Cursor < 0 || result.Items == nil || len(result.Items) != 0 || result.More == nil || *result.More {
 		p.w.t.Fatal("unexpected desktop delivery")
 	}
 	return *result.Cursor

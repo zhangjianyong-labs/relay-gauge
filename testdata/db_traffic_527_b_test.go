@@ -4,14 +4,18 @@ package relaygauge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"relaygauge/internal/dbtraffic"
+	"relaygauge/internal/proxysub"
 	"relaygauge/internal/responses"
 	"relaygauge/internal/routeprobe"
 	"relaygauge/internal/testupstream"
@@ -21,6 +25,7 @@ import (
 func TestRouteBOffline(t *testing.T) {
 	t.Run("labels", checkRouteLabels)
 	t.Run("pages", checkPageHandlers)
+	t.Run("budget", checkProbeBudget)
 	t.Run("backlog", func(t *testing.T) {
 		w := &trafficWorkload{}
 		a, b := &store{}, &store{}
@@ -50,12 +55,20 @@ func TestRouteBOffline(t *testing.T) {
 		},
 	})
 	routeCheck(t, err)
-	for _, rejected := range []int{0, 1, 2} {
+	for _, test := range []struct {
+		rejected   int
+		finalCheck bool
+		notified   int64
+	}{{0, false, 0}, {1, false, 0}, {2, false, 2}, {0, true, 1}} {
+		rejected := test.rejected
+		var notified int64
 		item := routeRequest{model: trafficModel}
 		var sends, prepares, backups, checks, finishes int
 		candidate := func(id int64) responses.Upstream {
 			return responses.Upstream{
 				EndpointSnapshot: responses.EndpointSnapshot{SelectionVersion: id},
+				RoutePosition:    int(id), RouteSwitched: id > 1,
+				NotifyUnavailable: func() error { notified = id; return nil },
 				Transport: &routeTrip{rt: relayTestTransport(func(*http.Request) (*http.Response, error) {
 					t.Fatal("unwrapped transport")
 					return nil, nil
@@ -71,6 +84,9 @@ func TestRouteBOffline(t *testing.T) {
 				},
 				BeforeSend: func(context.Context) error {
 					checks++
+					if test.finalCheck {
+						return responses.ErrUnavailable
+					}
 					time.Sleep(time.Millisecond)
 					return nil
 				},
@@ -112,6 +128,12 @@ func TestRouteBOffline(t *testing.T) {
 				item.noteSelection(t, record)
 			case responses.FinishAfterRoute:
 				finishes++
+				if test.finalCheck {
+					if record.Status != "error" || record.RetryAttempt != 0 {
+						t.Fatal("unexpected rejection")
+					}
+					return nil
+				}
 				if !record.Accepted() || record.ID != item.id || record.Status != "success" ||
 					record.RetryAttempt != 1 || record.RetryGroup != "" || record.CodexCLI ||
 					record.InputTokens == nil || *record.InputTokens != 128 || record.OutputTokens == nil ||
@@ -126,6 +148,15 @@ func TestRouteBOffline(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		p.ServeHTTP(httptest.NewRecorder(), req)
+		if notified != test.notified || item.UnavailableCalls != min(1, int(notified)) {
+			t.Fatal("unexpected terminal rejection callback")
+		}
+		if test.finalCheck {
+			if prepares != 1 || checks != 1 || backups != 0 || sends != 0 || finishes != 1 {
+				t.Fatal("unexpected retry on final check")
+			}
+			continue
+		}
 		want := min(rejected, 1)
 		if backups != want || prepares != 1+want || sends != min(1, 2-rejected) || checks != sends || finishes != sends || (item.selected.ID != "") != (sends == 1) {
 			t.Fatal("unexpected attempt sequence")
@@ -135,6 +166,13 @@ func TestRouteBOffline(t *testing.T) {
 			t.Fatal("incomplete route timing")
 		}
 	}
+}
+
+// 调用栈归因按方法名识别请求写入；用同名方法承载字面量，不连接数据库。
+type routeLabelProbe struct{}
+
+func (*routeLabelProbe) recordCodexRequest(ctx context.Context, query string) dbtraffic.Label {
+	return dbtraffic.RouteLabelForTest(ctx, query)
 }
 
 // 直接对导出产品中的完整 SQL 字面量执行计量分类；不执行语句。
@@ -160,7 +198,10 @@ func checkRouteLabels(t *testing.T) {
 		if !found || !closed || strings.Contains(tail, anchor) {
 			t.Fatalf("missing or ambiguous SQL for %s", test.detail)
 		}
-		label := dbtraffic.RouteLabelForTest(t.Context(), test.prefix+suffix)
+		label := (&routeLabelProbe{}).recordCodexRequest(t.Context(), test.prefix+suffix)
+		if test.detail == "finish" && label.Stage != "route_record" || test.detail == "accept" && label.Stage != "request" {
+			t.Errorf("unexpected history stage for %s", test.detail)
+		}
 		if label.Detail != test.detail || label.Kind != test.kind || label.Business != test.business {
 			t.Errorf("unexpected SQL label for %s", test.detail)
 		}
@@ -168,9 +209,11 @@ func checkRouteLabels(t *testing.T) {
 }
 
 type routeTiming struct {
-	SelectedAt          int64
-	Prepares, Backups   int
-	PrepareNS, BackupNS int64
+	Position, UnavailableCalls int
+	Switched                   bool
+	SelectedAt                 int64
+	Prepares, Backups          int
+	PrepareNS, BackupNS        int64
 }
 
 // Prepare 内的两次本地复核、地址检查和至多一次备用重建属于选路；
@@ -180,10 +223,15 @@ func timedRoute(start time.Time, up responses.Upstream, bind func(responses.Upst
 	wrap := func(candidate responses.Upstream) (responses.Upstream, error) {
 		trip, ok := candidate.Transport.(*routeTrip)
 		prepare, before := candidate.Prepare, candidate.BeforeSend
-		if !ok || prepare == nil || before == nil {
+		notify := candidate.NotifyUnavailable
+		if !ok || prepare == nil || before == nil || notify == nil {
 			return responses.Upstream{}, responses.ErrUnavailable
 		}
 		trip.rt = bind(candidate)
+		candidate.NotifyUnavailable = func() error {
+			item.UnavailableCalls++
+			return notify()
+		}
 		candidate.Prepare = func(ctx context.Context) error {
 			item = ctx.Value(routeKey{}).(*routeRequest)
 			item.Prepares++
@@ -226,12 +274,14 @@ func (item *routeRequest) noteSelection(t *testing.T, record responses.RequestRe
 		t.Error("unexpected selection")
 	}
 	item.SelectedAt = time.Now().UnixMilli()
+	item.Position, item.Switched = record.RoutePosition, record.RouteSwitched
 	item.selected = record
 }
 
 func (item *routeRequest) checkSelection(t *testing.T, up responses.Upstream) {
 	r := item.selected
 	if item.SelectedAt == 0 || r.ID == "" || r.ID != item.id || r.Model != item.model || r.StationID != up.StationID || r.GroupID != up.GroupID ||
+		r.RoutePosition != up.RoutePosition || r.RouteSwitched != up.RouteSwitched ||
 		r.EndpointSnapshot != up.EndpointSnapshot || r.EndpointURL != up.BaseURL || r.ProxyNodeID != up.ProxyNodeID || r.SelectionVersion != item.Selection {
 		t.Error("selection differs from send")
 	}
@@ -242,10 +292,45 @@ func checkCutoverReady(w *trafficWorkload) {
 	target := w.nodes[0].workspace.target
 	var marked bool
 	routeCheck(w.t, w.check.QueryRowContext(w.t.Context(),
-		"SELECT database_id=? FROM independent_node_cutover WHERE id=1", target.DatabaseID).Scan(&marked))
+		`SELECT database_id=? AND NOT EXISTS(SELECT 1 FROM independent_cutover_epoch)
+         AND NOT EXISTS(SELECT 1 FROM independent_legacy_activity)
+         FROM independent_node_cutover WHERE id=1`, target.DatabaseID).Scan(&marked))
 	for _, h := range w.nodes {
 		if !marked || h.workspace.target != target || h.workspace.localMigrationBusy() || h.relay.localSyncBusy() {
 			w.t.Fatal("cutover identity or local drain not confirmed")
+		}
+	}
+}
+
+// 评审不再是产品选路前提。独立核对初判修订和两节点实际配置，不能靠中转成功推断。
+func checkSetup(w *trafficWorkload, r *routeWindow) {
+	var reviewed int
+	routeCheck(w.t, w.check.QueryRowContext(w.t.Context(), `SELECT COUNT(*) FROM run_detection d
+        JOIN run_judgment_revisions j ON j.run_id=d.run_id WHERE d.judgment='pass' AND j.revision=1`).Scan(&reviewed))
+	if reviewed != 24 {
+		w.t.Fatal("unexpected initial judgments")
+	}
+	for i, h := range w.nodes {
+		settings, err := h.workspace.codexRelaySettings()
+		routeCheck(w.t, err)
+		if len(settings.Groups) != 12 || len(settings.RouteChannels) != 2 {
+			w.t.Fatal("unexpected relay groups or models")
+		}
+		for _, model := range []string{trafficModel, trafficSlow} {
+			var ids []int64
+			for _, g := range settings.Groups {
+				ids = append(ids, g.ID)
+				if g.Judgments[model] == "pass" {
+					r.SetupReviews[i]++
+				}
+			}
+			slices.Sort(ids)
+			if !slices.Equal(ids, settings.RouteChannels[model]) {
+				w.t.Fatal("unexpected relay order")
+			}
+		}
+		if r.SetupReviews[i] != reviewed {
+			w.t.Fatal("unsynchronized judgments")
 		}
 	}
 }
@@ -291,6 +376,19 @@ func liveRoute(w *trafficWorkload, s *store, id int64) siteEgress {
 		w.t.Fatal("missing or pending route")
 	}
 	return site.clone()
+}
+
+type routeBudget struct {
+	Reserved                                           routeprobe.Budget
+	EmergencyReserved                                  int
+	RegularUntil                                       int64
+	ScreenUsed, FormalUsed, CatalogUsed, EmergencyUsed int
+}
+
+// 在 finishJoint 后、释放调度锁前读取；不能用发送量反推预留数。
+func settledBudget(e *siteEgress, j *probeJob) routeBudget {
+	return routeBudget{Reserved: j.regular, EmergencyReserved: j.limit, RegularUntil: e.RegularUntil,
+		ScreenUsed: e.ScreenUsed, FormalUsed: e.FormalUsed, CatalogUsed: e.CatalogUsed, EmergencyUsed: len(e.EmergencyUsage)}
 }
 
 func publishedRoute(e *siteEgress) publication {
@@ -437,5 +535,74 @@ func checkArm(w *trafficWorkload, r *routeWindow, opening bool) {
 		if !ready {
 			w.t.Fatal("inactive or busy scheduler")
 		}
+	}
+}
+
+// 单站内存样本：真实候选生成、清理、预留、发送与结算，不走定时器或持久化。
+func checkProbeBudget(t *testing.T) {
+	s := &store{ctx: t.Context(), endpointCheck: func(context.Context, string) error { return nil }}
+	p := &s.probes
+	p.init()
+	p.transport = func(*proxysub.Node) http.RoundTripper {
+		return relayTestTransport(func(*http.Request) (*http.Response, error) {
+			const data = `{"data":[{"id":"gpt-5.5"},{"id":"gpt-6.2-astra"}]}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
+		})
+	}
+	c := &nodeConfig{phase: "active", groups: map[int64]nodeGroup{}, nodes: map[string]*proxysub.Node{},
+		endpoints: map[int64][]stationEndpoint{}, channels: map[string][]int64{trafficModel: {1, 2, 3}, trafficSlow: {1, 2, 3}}}
+	var st stationView
+	for id := int64(1); id <= 3; id++ {
+		g := groupView{ID: id}
+		st.Groups = append(st.Groups, g)
+		c.groups[id] = nodeGroup{groupView: g, stationID: 1, active: true, key: "fixture"}
+	}
+	c.stations = map[int64]stationView{1: st}
+	for id := int64(1); id <= 2; id++ {
+		c.endpoints[1] = append(c.endpoints[1], stationEndpoint{ID: id, StationID: 1, Enabled: true, Authorized: true, Verified: true, ProbeAllowed: true,
+			BaseURL: fmt.Sprintf("https://site%d.fixture.example/v1", id)})
+	}
+	for i := range 200 {
+		key := fmt.Sprintf("p%03d", i)
+		c.nodes[key] = &proxysub.Node{ID: key, Name: key}
+	}
+	s.config.current.Store(c)
+	site := &localEgress{inputs: s.probeInputs(c, 1)}
+	p.sites = map[int64]*localEgress{1: site}
+	e := &site.siteEgress
+	e.StationID, e.Mode, e.Current, e.EndpointID = 1, "auto", routeprobe.Direct, 1
+	now := time.Now()
+	e.resetJoint(site.inputs, now)
+	e.History = []routeprobe.Event{{At: now.UnixMilli()}, {At: now.Add(-30 * 24 * time.Hour).UnixMilli()}}
+	j, next := s.planProbe(e, site.inputs, nil, now)
+	if j == nil || next.UnixMilli() != now.Add(5*time.Minute).UnixMilli() || len(p.pruned) != 1 || p.pruned[0] != 1 || len(e.History) != 1 || e.History[0].At != now.UnixMilli() {
+		t.Fatal("unexpected first deadline or cleanup")
+	}
+	run := func(j *probeJob) routeBudget {
+		j.ctx = t.Context()
+		p.jobs[1] = j
+		result := p.measure(j)
+		delete(p.jobs, 1)
+		s.finishJoint(e, j, site.inputs, result, time.Now())
+		if !result.complete || !publishedRoute(e).Published {
+			t.Fatal("incomplete offline round")
+		}
+		return settledBudget(e, j)
+	}
+	got := run(j)
+	want := routeBudget{Reserved: routeprobe.Budget{Preset: "balanced", Minutes: 5, Screen: 40, Formal: 6, Catalog: 180},
+		RegularUntil: next.UnixMilli(), ScreenUsed: 40, FormalUsed: 6, CatalogUsed: 54}
+	if got != want || j.samples.headers.Load() != 120 || j.samples.catalogs.Load() != 54 || e.Coverage.Candidates != 402 {
+		t.Fatal("unexpected regular budget")
+	}
+	e.ContrastKey = e.CurrentKey()
+	urgent, _ := s.planProbe(e, site.inputs, nil, time.Now())
+	if urgent == nil {
+		t.Fatal("missing contrast")
+	}
+	want.Reserved = routeprobe.Budget{}
+	want.EmergencyReserved, want.EmergencyUsed = 18, 18
+	if run(urgent) != want || urgent.samples.headers.Load() != 0 || urgent.samples.catalogs.Load() != 18 {
+		t.Fatal("unexpected emergency budget")
 	}
 }

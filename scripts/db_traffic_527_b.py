@@ -5,9 +5,9 @@ from pathlib import Path
 from db_traffic_527_common import millis, patch
 from db_traffic_routes import db, require
 
-# 开发绑定：截至 #525 合流（含 #516、#518、#520、#526），不是最终产品。
+# 开发绑定：截至 #525 首页双摘要合流（含 #520、#521、#526），不是最终产品。
 # 由集成方同时更新产品提交、原始负载摘要，复核测点和断言后再开放采集。
-BASE = '523824a7986e024c5341a98c05e330918f25cec1'
+BASE = 'f4f1eeb9b6086e6e39fb079d2f085be87badc9a8'
 WORKLOAD = '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0'
 FIXTURE = Path('testdata/db_traffic_527_b_test.go')
 PAGES = Path('testdata/db_traffic_527_b_pages_test.go')
@@ -30,7 +30,8 @@ def adapt(source):
     # 未冻结全量产品前只允许离线构建，避免提前产出貌似正式的报告。
     patch(shared, ('func TestRouteTrafficMySQL(t *testing.T) {',
                    'func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")'),
-          ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64; RequestEvents [2][2]uint64'),
+          ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64; RequestEvents [2][2]uint64; SetupReviews [2]int'),
+          ('setupRoutes(w, plan)', 'setupRoutes(w, plan)\n checkSetup(w, &r)'),
           ('r.WarmStart = time.Now()', 'checkDaily(w, &r)\n r.WarmStart = time.Now()'),
           ('type routeScan struct {', 'type routeScan struct {\n Pruned []int64; Swept, Failed bool'))
     patch(package / 'db_traffic_workload_test.go', ('deferPrices(work, db)', ''),
@@ -105,6 +106,7 @@ def adapt_requests(fixture):
           ('item.Calls++', 'item.checkSelection(w.t,up); item.Calls++'),
           ('WHERE r.finished_at IS NOT NULL', """WHERE r.finished_at IS NOT NULL AND r.finish_id IS NOT NULL AND NOT r.interrupted
             AND r.retry_attempt=1 AND r.retry_group IS NULL AND NOT r.codex_cli
+            AND r.route_position=r.group_id AND r.auto_switched=(r.route_position>1)
             AND (r.status<>'success' OR (r.input_tokens=128 AND r.output_tokens=16 AND r.total_tokens=144))"""),
           ('var station, group, endpoint int64', 'var station, group, endpoint, selection int64'),
           ('&base, &proxy)', '&base, &proxy, &selection)'),
@@ -117,11 +119,12 @@ def adapt_probes(package):
     require(marker, '缺少探测快照边界')
     rounds.write_text(text)
     patch(rounds, ('"context"\n\t"database/sql"\n\t"encoding/json"', ''),
-          ('Node: log.node,', 'publication:j.publication, Node: log.node,'))
+          ('type routeRound struct {', 'type routeRound struct {\n routeBudget'),
+          ('Node: log.node,', 'publication:j.publication, routeBudget:j.accounting, Node: log.node,'))
     patch(package / 'site_probe.go', ('res, err := rt.RoundTrip(req)',
                                      'j.samples.sent(key!=""); res, err := rt.RoundTrip(req)'))
     patch(package / 'site_probe_scheduler.go',
-          ('type probeJob struct {', 'type probeJob struct {\n samples routeSendCounts; publication publication'),
+          ('type probeJob struct {', 'type probeJob struct {\n samples routeSendCounts; publication publication; accounting routeBudget'),
           ('type probeScheduler struct {', '''type probeScheduler struct {
            routeLog *routeLog
            scans []routeScan
@@ -138,14 +141,14 @@ def adapt_probes(package):
           ('e.Prune(now)', 'e.Prune(now); s.probes.pruned=append(s.probes.pruned,e.StationID)'),
           ('s.finishProbe(j, result, time.Now())', 's.routeFinish(j, result, time.Now())'),
           ('s.finishJoint(e, j, site.inputs, result, now)',
-           's.finishJoint(e, j, site.inputs, result, now); j.publication=publishedRoute(e)'))
+           's.finishJoint(e, j, site.inputs, result, now); j.publication=publishedRoute(e); j.accounting=settledBudget(e,j)'))
 
 
 def adapt_labels(meter):
     # 只把实际建连时必需的三个固定语句归连接；仍逐池与 Connect 次数核对。
     patch(meter / 'meter.go',
           ('func classify(', '''func RouteLabelForTest(ctx context.Context, query string) Label {
-              return classify(ctx, query)
+              return routeLabels(classify(ctx, query))
           }
           func classify('''),
           ('verb, _, _ := strings.Cut(query, " ")', '''
@@ -158,7 +161,9 @@ def adapt_labels(meter):
         return Label{Business:"connection", Kind:"read", Detail:"identity"}
     }
     verb, _, _ := strings.Cut(query, " ")'''))
+    # 终态 UPDATE 混写线路历史，和 A 一样整条归 R，不按字段摊分。
     patch(meter / 'routes.go',
+          ('if label.Detail == "routeSnapshot"', 'if label.Detail == "finish" || label.Detail == "routeSnapshot"'),
           ('case "responsesUpstream":', '''case "workbenchRead","workbenchSession":
                 label.Stage="workspace"
                 if label.Business=="stations" || label.Business=="proxy" {label.Stage="page_route"}
@@ -187,6 +192,7 @@ def check(w):
     if due <= warm:
         due += day
     require(end < min(midnight + day, due) and db.same_record(w['DailyDue'], [due, due]), '日统计期限或自然日异常')
+    require(db.same_record(w.get('SetupReviews'), [24, 24]), '建场评审与双节点配置不符')
     # 本机首次终态推进 requests，失败和断连也在内，不以双节点合计代替。
     before = Counter(item['Node'] for item in w['WarmTrace'])
     after = before + Counter(item['Node'] for item in w['Trace'])
@@ -196,6 +202,9 @@ def check(w):
         check_pages(w, warm, millis(w['Start']), end)
     for trace in (w['Trace'], w['WarmTrace']):
         for item in trace:
+            # 合成组按新库 ID 依次保存。故障发生在实际发送后，不是选路终拒。
+            require(db.same_record([item.get(k) for k in ('Position', 'Switched', 'UnavailableCalls')],
+                                   [item['Group'], item['Group'] > 1, 0]), '选路顺序、切组或终拒回调不符')
             count, backups = item['Prepares'], item['Backups']
             prepare, backup = item['PrepareNS'], item['BackupNS']
             require(all(db.nonnegative(v) for v in (count, backups, prepare, backup))
@@ -207,24 +216,37 @@ def check(w):
     require(len(w['Scans']) == 2, '缺少调度节点')
     for i, node in enumerate(w['Nodes']):
         rounds = [r for r in w['Rounds'] if r['Node'] == i]
-        check_scans(w, w['Scans'][i], rounds)
         changes = Counter()
         previous = {}
         for row in rounds:
             old = previous.get(row['Station'])
             previous[row['Station']] = row
+            check_budget(row, old)
             if old is None:
                 continue
             changed = (row['Endpoint'], row['Proxy']) != (old['Endpoint'], old['Proxy'])
             require(row['Selection'] == old['Selection'] + changed, '组合切换与选择版本不符')
             if changed:
                 changes['observe' if row['Emergency'] else 'publish'] += 1
+        check_scans(w, w['Scans'][i], rounds)
         n = w['Matched']//2
         waits = w['WaitNS'][i]
         require(set(waits) <= {'main', 'work', 'ranking'} and not waits.get('ranking')
                 and len(waits.get('main', [])) == 2*n and len(waits.get('work', [])) == sum(changes.values()),
                 '请求借用或切换写锁等待次数异常')
         check_sql(node['Rows'] or [], n, changes)
+
+
+def check_budget(row, old):
+    # 冻结夹具已核发送量和覆盖；另核每一轮实际预留、返还和账期。
+    emergency = row['Emergency']
+    reserved = (dict(preset='', minutes=0, screen=0, formal=0, catalog=0) if emergency else
+                dict(preset='balanced', minutes=5, screen=40, formal=6, catalog=180))
+    extra = 18 if emergency else 0
+    until = old['RegularUntil'] if emergency else row['Started'] + 300000
+    fields = ('Reserved', 'EmergencyReserved', 'RegularUntil', 'ScreenUsed', 'FormalUsed', 'CatalogUsed', 'EmergencyUsed')
+    require(db.same_record([row.get(k) for k in fields], [reserved, extra, until, 40, 6, 54, extra]),
+            '探测预算预留、账期或结算不符')
 
 
 def check_pages(w, warm, start, end):
@@ -234,6 +256,8 @@ def check_pages(w, warm, start, end):
     for i, node in enumerate(local):
         # 只有建场节点提交过 24 次评审；另一节点同步配置不继承评审事件和核价时钟。
         require(node['Node'] == ('node-a', 'node-b')[i] and node['Subscribed'] is True
+                and node.get('Independent') is True and db.nonnegative(node.get('Prices'))
+                and db.same_record([node.get('LiveRevision'), node.get('PeriodRevision')], [node['Requests']]*2)
                 and all(db.nonnegative(node[k]) for k in ('Authorized', 'Cursor', 'Ready', 'Revision', 'Latest'))
                 and w['StoppedAt'] <= node['Authorized'] <= page['Opened']
                 and node['Cursor'] == node['Latest'] == local[0]['Cursor']
@@ -265,6 +289,10 @@ def check_scans(w, scans, rounds):
             '调度未覆盖窗口')
     stopped = w['Plan']['Scenario'] in ('quiet', 'workspace')
     launches = set()
+    wakes = []
+    periods = {r['Station']: r['RegularUntil'] for r in rounds if r['Seq'] == 1}
+    started = sorted((r for r in rounds if r['Seq'] > 1), key=lambda r: r['Started'], reverse=True)
+    busy_until = 0
     for i, row in enumerate(scans):
         at, due = row['At'], row['Next']
         swept = row['Swept']
@@ -274,10 +302,20 @@ def check_scans(w, scans, rounds):
                 and type(swept) is bool and type(row['Dirty']) is bool, '本地调度证据异常')
         # 只有实际扫描才清理十分钟流量记录，并依次清理全部自动站点的历史。
         require((not row['Dirty'] or swept) and (not stopped or (swept and not due))
-                and row['Pruned'] == ([1, 2, 3, 4] if swept and not stopped else None),
+                and db.same_record(row['Pruned'], [1, 2, 3, 4] if swept and not stopped else None),
                 '调度清理与实际站点不符')
         if swept and not stopped:
             launches.add(at)
+            if row['Dirty']:
+                wakes.append(row)
+        if w['Plan']['Scenario'] == 'idle':
+            # 并发轮次可能临时从下一期限计算中排除；空闲稳定时必须取四站最早期限。
+            while started and started[-1]['Started'] <= at:
+                turn = started.pop()
+                periods[turn['Station']] = turn['RegularUntil']
+                busy_until = max(busy_until, turn['Committed']+1000)
+            require(due == min(periods.values()) or
+                    (at <= busy_until and (not due or due in periods.values())), '空闲调度期限不符')
         if i:
             last = scans[i-1]
             deadline = min(last['At']+30000, last['Next'] or last['At']+30000)
@@ -285,13 +323,18 @@ def check_scans(w, scans, rounds):
             require(swept == (row['Dirty'] or at >= last['Next']) and (swept or due == last['Next']),
                     '提前扫描或跳过到期清理')
     require(not scans[-1]['Next'] or scans[-1]['Next'] > end, '关窗前仍有调度到期')
-    require(all(r['Started'] in launches for r in rounds if r['Seq'] > 1), '轮次缺少到期调度和本地清理')
+    for r in rounds:
+        if r['Seq'] > 1:
+            require(r['Started'] in launches, '轮次缺少到期调度和本地清理')
+            # 完成后删除任务再 invalidate；多次唤醒可合并，取锁前已记 At。
+            require(any(wake['At'] <= r['Committed']+1000 and wake['Done'] >= r['Committed'] for wake in wakes),
+                    '轮次提交后缺少本地清理唤醒')
 
 
 def check_sql(rows, requests, changes):
     expected = Counter()
     expected['request', 'accept', 'write', 'requests'] = requests
-    expected['request', 'finish', 'write', 'requests'] = requests
+    expected['route_record', 'finish', 'write', 'requests'] = requests
     expected['request', '', 'control', 'transaction'] = 2*requests
     for stage, n in changes.items():
         expected[stage, 'choice', 'write', 'proxy'] = n
