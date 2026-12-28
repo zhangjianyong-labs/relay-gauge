@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"relaygauge/internal/gptmodel"
@@ -386,17 +387,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	textSettings := map[string]json.RawMessage{}
-	if len(input.Text) > 0 {
-		_ = json.Unmarshal(input.Text, &textSettings)
-	}
-	capabilityRequested := input.Reasoning.Effort != nil && *input.Reasoning.Effort != ""
-	if rawVerbosity := textSettings["verbosity"]; len(rawVerbosity) > 0 && string(rawVerbosity) != "null" {
-		capabilityRequested = true
-	}
-	if chat {
-		capabilityRequested = input.ReasoningEffort != nil
-	}
 	entry.Model = input.Model
 	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
 	upstream, err := p.lookup(key, input.Model)
@@ -542,7 +532,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relayError(w, http.StatusBadGateway, "upstream_error", "无法读取上游响应。")
 		return
 	}
-	defer response.Body.Close()
 	bodyReader := io.Reader(&upstreamActivityReader{Reader: response.Body, activity: idleWatch.reset})
 	var observedBody *observedResponseBody
 	if track {
@@ -552,27 +541,56 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	contentType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		// Cancellation stops the HTTP transport. Also close a streaming body
+		// that may be waiting independently of the request context.
+		closeBody := sync.OnceFunc(func() { _ = response.Body.Close() })
+		defer closeBody()
+		stopRead := func() {
+			cancel()
+			closeBody()
+		}
 		healthKind, healthStatus = "http", response.StatusCode
 		status := response.StatusCode
 		code, message := "upstream_error", "上游请求失败。"
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		if capabilityRequested && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		candidate := status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+		rejected := chat && candidate && input.ReasoningEffort != nil
+		// Only Responses validation failures need a sample before the client error.
+		classify := !chat && candidate && contentType != "text/event-stream"
+		if classify {
+			upstreamError := sampleErrorResponse(bodyReader, stopRead, contentType, &entry)
+			param := jsonString(jsonObject(upstreamError)["param"])
+			switch param {
+			case "reasoning.effort":
+				rejected = input.Reasoning.Effort != nil && *input.Reasoning.Effort != ""
+			case "text.verbosity":
+				rejected = jsonString(jsonObject(input.Text)["verbosity"]) != ""
+			default:
+				rejected = rejectedImageDetail(param, body)
+			}
+		}
+		if rejected {
 			code, message = "upstream_capability_rejected", "上游拒绝了请求中的模型能力字段。请核对该渠道支持的推理强度、verbosity、上下文和工具能力。"
 		}
 		relayError(w, status, code, message)
 		if track {
-			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
+			_ = writer.Flush()
+			if !classify {
+				sampleErrorResponse(bodyReader, stopRead, contentType, &entry)
+			}
 		}
 		reason = fmt.Sprintf("上游返回 HTTP %d。", response.StatusCode)
 		return
 	}
+	defer response.Body.Close()
 	if contentType != accept {
 		healthKind = "format"
 		relayError(w, http.StatusBadGateway, "upstream_error", "上游响应格式与请求不符。")
 		if track {
-			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
+			_ = writer.Flush()
+			sampleErrorResponse(bodyReader, cancel, contentType, &entry)
 		}
 		reason = "上游响应格式与请求不符。"
 		return

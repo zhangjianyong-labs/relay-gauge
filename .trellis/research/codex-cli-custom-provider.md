@@ -2,11 +2,27 @@
 
 ## 当前结论
 
+- **2026-12-27 已实现，隔离验证**：对精确的 `client_version=0.180.0`，默认 `stable` 和显式 `experimental` 按固定目录为 14 个已登记 GPT 文本模型提供各自的思考强度（Reasoning Effort）、默认值、代理配置、指令与配套工具、原图精度和详细程度。只补充已有可见路由。`gpt-6.3-astra` 七档、`gpt-6.2-sol` 六档，均默认 `low`。客户端决定如何解释显式配置；中转不替用户调整强度，也不在上游明确拒绝能力字段时降档或重放。见[开发规格](https://github.com/zhangjianyong66/relay-gauge/issues/449)、[决策依据](https://github.com/zhangjianyong66/relay-gauge/issues/446#issuecomment-8122190419)和[目录实现](../../internal/responses/model_capabilities.go)。
+- **版本和回退**：以上版本的试验档只把 Astra 工具输出限制从 10000 提高到 20000 tokens。`compatible` 保留旧精简目录；旧版、缺失或未审核版本不继承这次新增能力，`0.179.0` 的 Astra 试验档仍只有两档强度，保留原试验组合中的 20000-token 限额等字段，但不再发送未列出的 Persistent 专属指令和预算。本轮只对照了旧版 HTTP 目录，没有复跑旧版 CLI。两个官方目录的字节相同不能证明运行时相同。见[接入说明](../../docs/codex-cli.md)、[目录与工具验收](../../docs/astra-capability-baseline.md)及[规划与早期证据](https://github.com/zhangjianyong66/relay-gauge/issues/443)。
 - **2026-12-22 已确认**：RelayGauge 的 Responses 模型目录按 Codex CLI `rust-v0.179.0` 内置目录为精确 slug 提供 `context_window` 与 `max_context_window`。未登记模型或自定义别名不得保存为 Codex 路由；历史路由遇到缺少元数据的模型时，`GET /v1/models` 返回明确错误，不推断窗口值。
-- **2026-12-22 已实现**：`gpt-6.3-astra` 返回 Codex CLI 目录值 `272000`/`872000`。目录不提供 `auto_compact_token_limit`，Codex CLI 按工作上下文窗口的 90% 推导自动压缩阈值。
+- **2026-12-22 已实现**：`gpt-6.3-astra` 返回 Codex CLI 目录值 `272000`/`872000`。目录不提供 `auto_compact_token_limit`，Codex CLI 按工作上下文窗口的 90% 推导自动压缩阈值。`0.180.0` 的本地覆盖键是 `model_auto_compact_token_limit`，服务端的诊断值不包含这项覆盖。
 - **2026-12-24 已核实**：Codex CLI `rust-v0.179.0` 将 `request_max_retries` 与 `stream_max_retries` 分别定义为 HTTP 请求重试和断流后的流重连。Responses 请求中的 `turn_id` 可供 RelayGauge 关联相同轮次的相同输入，但源码没有把它定义为服务端幂等键。端到端用例中恢复后只启动一个子代理的结论仅适用于已测版本、任务和断线时序，不构成通用的仅执行一次保证。
 
-## 结论范围
+## 思考强度（Reasoning Effort）对照依据
+
+2026-12-27，Codex CLI `0.180.0` 隔离模拟对照：按变更前两档目录构造的 Astra 只列 `medium`、`high`，选择 `xhigh`、`max` 时请求均为 `high`；Sol 空列表仍可发送显式 `xhigh`、`max`。两者仅补齐列表与官方默认值时，Ultra 请求为 `max`，再补 `multi_agent_reasoning_effort=xhigh` 后为 `xhigh`。Astra 补齐后 Persistent 请求为 `disabled`。这验证的是请求字段，不是实际推理预算或多代理执行结果。依据：[固定目录](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/models-manager/models.json)、[会话强度调整](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/model_catalog_settings.rs)、[发送前映射](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs)。
+
+已定位旧用例差异：临时夹具改写默认值却沿用旧响应长度时，目录正文未送达。修复后的夹具核对本轮 CLI 缓存，并分别检查中转入站与模拟上游。不能以目录 GET 次数或模型请求成功证明客户端采用了预期档位。见[能力基线更正](../../docs/astra-capability-baseline.md#基线范围)及[复核 Codex 默认强度与高级档位的实际请求差异](https://github.com/zhangjianyong66/relay-gauge/issues/444#issuecomment-8121648202)。
+
+### 高级模式与回退（2026-12-27，真实 CLI 与模拟上游）
+
+Codex CLI `0.180.0` 读取服务实际目录后，[11 个声明 Ultra 的已登记模型](../../internal/relaygauge/ultra_catalog_test.go)在各自的 V2 配置下都出现主动委派提示，其中 6 个发 `xhigh`、5 个发 `max`。早期拆字段对照中，Astra/Sol 只补强度与映射即可发 `xhigh`，但默认 V1 没有该提示；启用 V2 也会改变非 Ultra 轮次的工具与委派提示。Astra 的 Persistent 请求值 `disabled` 不反映是否携带专属指令和预算，两者能独立于代码工具模式提供。见[字段、执行和副作用对照](https://github.com/zhangjianyong66/relay-gauge/issues/445#issuecomment-8122009960)。
+
+[Persistent 对照](../../internal/relaygauge/persistent_catalog_test.go)中，Astra 使用专属持续指令、时钟与预算提示（86400 秒，刷新间隔 43200 秒），不构成实际运行时长或费用承诺。`compatible` 是目录回退，不是客户端功能禁用。两模型在空列表下显式选 Persistent 仍出现内置持续指令和时钟；Sol 改为官方非空列表后，同一显式值因不受支持而由 CLI 调整为 `low`。检查新会话的生效配置和实际请求，不能仅检查目录或将客户端归一化误判为网关降档。
+
+[工具对照](../../internal/relaygauge/tool_catalog_test.go)中，除 `gpt-5.5` 外的 13 个模型使用 `code_mode_only`，分别验证 `exec` 内的命令与独立文件编辑。不能用隐藏工具仍能直接执行来证明已向模型声明。核对[截断](../../internal/relaygauge/astra_truncation_test.go)时，应区分外层 `exec` 限额、嵌套命令自己的限额和历史裁剪；只调整目录可能看不到差异。上述检查不代表已部署或已验证真实上游能力。
+
+## 早期协议核实的范围
 
 协议核实对象是 Codex CLI 稳定版 `0.175.0`，发布于 2026-12-09。固定源码 tag `rust-v0.175.0`，提交 `e238de1bcd1053af0d24da373a37391f5dd4df63`。结论针对通过自定义 `model_provider` 使用 HTTP Responses API 的普通对话和本地工具调用。
 

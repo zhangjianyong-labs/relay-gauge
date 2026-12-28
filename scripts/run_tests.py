@@ -214,7 +214,8 @@ def affected_selection(paths, source=None):
                     selection["go_regex"] = []
                     reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
             continue
-        domain = classify_go_path(path) if path.endswith(".go") else None
+        embedded_catalog = path in {"internal/responses/catalog/models.json", "internal/responses/catalog/astra.json"}
+        domain = classify_go_path(path) if path.endswith(".go") or embedded_catalog else None
         if domain and domain["kind"] == "go_package":
             selection["go"] = True
             selection["needs_mysql"] |= bool(domain.get("mysql"))

@@ -1,27 +1,38 @@
 package responses
 
 import (
+	"maps"
 	"reflect"
 	"testing"
 )
 
 func TestAstraCatalogFieldsAreScopedToAuditedClientVersions(t *testing.T) {
-	for _, version := range []string{"0.179.0", "0.180.0"} {
-		entry, ok := modelCatalogEntry("gpt-6.3-astra", 0, version, profileExperimental)
-		if !ok {
-			t.Fatalf("modelCatalogEntry(%q) missing", version)
+	// Preserve the legacy experiment except messages for an unlisted mode.
+	const version = "0.179.0"
+	entry, ok := modelCatalogEntry("gpt-6.3-astra", 0, version, profileExperimental)
+	if !ok {
+		t.Fatalf("modelCatalogEntry(%q) missing", version)
+	}
+	for key, want := range astra.Fields {
+		if key == "truncation_policy" {
+			continue // The service profile overrides the pinned CLI catalog value.
 		}
-		for key, want := range astra.Fields {
-			if key == "truncation_policy" {
-				continue // The service profile overrides the pinned CLI catalog value.
+		if key == "model_messages" {
+			messages := maps.Clone(want.(map[string]any))
+			for _, field := range []string{"persistent_instructions", "persistent_turn_budget"} {
+				if _, ok := messages[field]; !ok {
+					t.Fatalf("legacy snapshot lost %s", field)
+				}
+				delete(messages, field)
 			}
-			if got := entry[key]; !reflect.DeepEqual(got, want) {
-				t.Errorf("version %s field %q = %#v, want %#v", version, key, got, want)
-			}
+			want = messages
 		}
-		if entry["base_instructions"] != astra.Fields["base_instructions"] {
-			t.Errorf("version %s did not receive the audited base instructions", version)
+		if got := entry[key]; !reflect.DeepEqual(got, want) {
+			t.Errorf("version %s changed audited field %q", version, key)
 		}
+	}
+	if entry["base_instructions"] != astra.Fields["base_instructions"] {
+		t.Errorf("version %s did not receive the audited base instructions", version)
 	}
 
 	for _, version := range []string{"", "0.178.0", "0.181.0", "unknown"} {
@@ -40,19 +51,22 @@ func TestAstraCatalogFieldsAreScopedToAuditedClientVersions(t *testing.T) {
 
 func TestAstraCapabilityProfiles(t *testing.T) {
 	stable, _ := modelCatalogEntry("gpt-6.3-astra", 0, "0.180.0", profileStable)
-	if stable["default_reasoning_level"] != "high" || stable["default_verbosity"] != "medium" {
-		t.Fatalf("stable defaults = %#v, want high reasoning and medium verbosity", stable)
+	if stable["default_reasoning_level"] != "low" {
+		t.Fatalf("stable default reasoning = %v, want low", stable["default_reasoning_level"])
 	}
-	if _, ok := stable["tool_mode"]; ok {
-		t.Fatal("stable profile exposed experimental tool metadata")
+	if stable["default_verbosity"] != "low" {
+		t.Fatalf("stable default verbosity = %v, want low", stable["default_verbosity"])
+	}
+	if stable["tool_mode"] != "code_mode_only" {
+		t.Fatal("stable profile omitted reviewed code mode")
 	}
 	experimental, _ := modelCatalogEntry("gpt-6.3-astra", 0, "0.180.0", profileExperimental)
-	if _, ok := experimental["tool_mode"]; !ok {
+	if experimental["tool_mode"] != "code_mode_only" {
 		t.Fatal("experimental profile omitted audited tool metadata")
 	}
 	compatible, _ := modelCatalogEntry("gpt-6.3-astra", 0, "0.180.0", profileCompatible)
 	if compatible["support_verbosity"] != false || len(compatible["supported_reasoning_levels"].([]any)) != 0 {
-		t.Fatalf("compatibility profile exposed Astra capabilities: %#v", compatible)
+		t.Error("compatibility profile exposed verbosity or reasoning levels")
 	}
 }
 

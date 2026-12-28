@@ -90,23 +90,41 @@ curl --silent --show-error --no-buffer http://127.0.0.1:8769/v1/chat/completions
 
 ## 配置 GPT-6.3-Astra 的推理强度
 
-工作台保存并启用对应路由后，可在 `config.toml` 顶层（第一个表头之前）设置以下两项，替换已有同名配置。保留上文 provider 配置中的 `model_catalog_url`，让本机 HTTP 入口显式加载工作台目录。
+先保存对应路由，保留上文 provider 的 `model_catalog_url`。以下三项放在 `config.toml` 顶层（第一个表头之前），替换已有同名配置。只想用模型默认值时，省略后两项，切换模型时也检查是否留有显式设置。
 
 ```toml
 model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 model_verbosity = "medium"
-
-# 避免工具结果不明时自动重放 Responses 请求。
-request_max_retries = 0
-stream_max_retries = 0
 ```
 
-RelayGauge 仅为固定 Codex CLI 官方模型目录中的精确模型 slug 提供模型能力元数据。配置示例将请求和流重试设为 0，避免工具调用在结果不明时被客户端自动重放。使用客户端默认重试设置时，含工具定义的 Responses 流会缓冲至完整成功终态后再交给客户端。客户端仍可能重连，但超时、断流或上游失败不会把半截工具调用交给客户端执行。Codex CLI 分别配置请求阶段重试和流重连，示例同时关闭两者；具体端到端验收可单独保留流重连并关闭请求阶段重试。RelayGauge 对 `client_metadata.x-codex-turn-metadata.turn_id` 的使用仅用于关联同轮、同模型和同输入的重试，不是 Codex 或上游定义的幂等键，也不保证工具副作用只执行一次。Astra 档位由服务端进程环境变量 `RELAYGAUGE_CODEX_CAPABILITY_PROFILE` 选择，`stable` 为默认值，声明已验证的 high reasoning 与 medium verbosity；`experimental` 仅在 CLI 版本为已审核目录版本时提供完整工具和上下文字段；`compatible` 不声明 Astra 专属能力，适合旧版 CLI 或能力未验证的渠道。未知值按 `stable` 处理。本地手动启动服务时可在启动命令前设置变量；systemd 服务可用对应用户/系统范围的 drop-in 增加 `Environment=RELAYGAUGE_CODEX_CAPABILITY_PROFILE=experimental`（或 `compatible`），再重启服务。切换档位会影响新目录请求，不会改写已发出的请求。未知模型和自定义别名不能保存为 Codex 路由；若历史配置中出现未登记模型，`GET /v1/models` 会返回明确的目录元数据错误。模型目录提供该模型的 `context_window` 和 `max_context_window`，供 Codex CLI 识别工作上下文和可配置上限；不把其他 API 文档中的最大上下文值直接当作 Codex 工作窗口。`gpt-6.3-astra` 的目录值为 272000 和 872000。未配置 `auto_compact_token_limit` 时，CLI 默认按工作窗口的 90% 自动压缩，Astra 默认阈值为 244800 tokens；显式配置会覆盖此值。RelayGauge 的 `responses.context_capabilities` 诊断记录窗口值、推导默认阈值及其客户端侧来源，但无法观察 CLI 本地覆盖值。工具输出截断独立于上下文窗口，稳定/兼容档向 CLI 提供 10000-token 上限，实验档对已审核的 Astra CLI 版本提供 20000-token 上限。CLI 执行实际裁剪，RelayGauge 不能恢复裁剪前的工具内容。
+在 CLI `0.180.0` 读取新版稳定目录后，`gpt-6.3-astra` 有 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent` 七档；`gpt-6.2-sol` 有前六档。两者默认强度和回答详细程度都是 `low`，上例显式选择则发 `high` 和 `medium`。**详细程度不决定思考强度**。其他模型的候选、默认值及工具差异见[逐模型对照](astra-capability-baseline.md#逐模型对照)。
 
-稳定档提供 `medium` 和 `high` reasoning，默认 high；verbosity 默认 medium。发布时先保持 `stable` 默认档；`experimental` 仅为明确指定的服务进程启用，需先通过合成端到端矩阵。出现能力拒绝、截断/压缩证据丢失、重试重复副作用或失败分类异常时，先将服务环境变量恢复为 `stable`（兼容旧版 CLI 时使用 `compatible`）并重启服务，再让客户端重新读取目录；不要重放状态不明的工具请求。实际部署的分阶段观察、指标定义和退出门槛见 [Astra 质量矩阵与发布门槛](astra-capability-baseline.md#质量矩阵与发布门槛)。兼容档不提示客户端启用这些 Astra 能力。客户端发出的 `reasoning.effort` 和 `text.verbosity` 均按原请求透传；中转不静默降档。上游以 HTTP 400 或 422 拒绝能力字段时，RelayGauge 返回 `upstream_capability_rejected`。未提供 `auto_compact_token_limit` 时，Codex CLI 按模型上下文窗口的 90% 推导自动压缩阈值。
+- **Ultra**：这两个模型均实发 `xhigh`。V2 下 Ultra 提示主动委派，普通强度则提示仅按明确要求委派。提示不保证执行，也不限制权限；普通 High 也可能有协作工具。子代理和工具结果回传会产生额外中转请求，逐笔记录用量和估算费用，可能增加成本。
+- **Persistent**：仅 `gpt-6.3-astra` 列出。请求值为 `disabled`，仍有持续指令、时钟和预算提示；86400 秒预算与 43200 秒刷新间隔不是运行时长或费用上限。若换到 `gpt-6.2-sol` 仍显式选 Persistent，该 CLI 在六档目录下会改发 `low`，不是中转降档。
 
-重启客户端后可用 `codex debug models` 查看当前目录，使用 `codex debug models --bundled` 对照 CLI 内置目录。在工作台的请求详情中核对实际发送的思考强度。目录列出的选项和请求成功状态都不能证明某个上游实际使用了对应的推理预算。固定目录快照、合成端到端复现和失败归因见 [GPT-6.3-Astra 能力基线与诊断](astra-capability-baseline.md)。
+### 选择目录能力档位
+
+服务端进程环境变量 `RELAYGAUGE_CODEX_CAPABILITY_PROFILE` 控制后续 `GET /v1/models` 的能力声明，不创建路由、授权工具或改写客户端配置。只为可见的精确模型名补充元数据；未知模型和别名不能保存为 Codex 路由，缺少元数据的历史路由会触发明确的目录错误。
+
+| 档位 | 目录行为 |
+| --- | --- |
+| `stable`（默认，含空值和未知配置） | 单个 `client_version=0.180.0` 时按模型提供已审核的强度、代理、模板与配套工具、原图精度和详细程度。工具输出限额 10000 tokens。 |
+| `experimental`（显式） | 对 `0.180.0` 仅把 `gpt-6.3-astra` 工具限额提高到 20000 tokens。对 `0.179.0` 仅移除该模型两档列表未提供的 Persistent 专属指令和预算，保留其余原实验字段和 20000 限额，不继承新版目录。 |
+| `compatible` | 原精简目录：保留窗口、10000 限额和空强度列表，不提供新版专属能力。**空列表不是禁用开关**。 |
+
+`0.179.0` 稳定档、缺失、重复或未审核的客户端版本仍使用旧基础字段：`gpt-6.3-astra` 仅 `medium`、`high`，默认 `high`，详细程度默认 `medium`，其余 13 个模型强度列表为空。未审核版本即使选实验档也不升级。不要伪造版本来开启新能力；本轮没有复跑旧版 CLI。
+
+### 排障、恢复目录和退出高级模式
+
+1. **确认客户端读到了什么**：重启客户端并新建会话，查看 `codex debug models` 或本轮模型缓存中的模型名、候选顺序、默认值、映射和工具模式。`codex debug models --bundled` 只作内置目录对照。仅看到目录请求或对话成功不能证明新目录生效。
+2. **核对发了什么**：在工作台按请求编号查看实际思考强度。先排查本地显式设置、强度映射和不支持值的客户端调整。中转透传 `reasoning.effort` 与 `text.verbosity`；Responses 上游返回 HTTP 400/422 时，只有结构化 `error.param` 明确指向请求中的 `reasoning.effort`、`text.verbosity` 或输入图片精度 `detail`，才返回 `upstream_capability_rejected`。普通输入错误、无法判定或采样超时、达到上限（100 毫秒、64 KiB）时返回 `upstream_error`。保留状态码，不转发错误正文，不换档重试。不要导出完整请求、提示、响应或认证信息。
+3. **恢复目录**：试验项异常从 `experimental` 退 `stable`；新版稳定能力异常再退 `compatible`。要精确恢复原来的两档稳定行为，需恢复已知稳定构建，不能用精简档代替。按部署方式调整进程变量（例如 systemd 对应服务的 drop-in），重启相应服务后让客户端重新取目录、开启新会话，再核对字段、工具和请求；重新启用时反向逐档验证。不假定在途或已有会话立即变化。
+4. **退出高级模式**：另行清除显式强度或选普通 `high`，移除 `--enable multi_agent_v2` 等强制设置，再按需用 `--no-subagents` 关闭子代理。强制 V2 可优先于关闭子代理选项。实测 Astra 精简档显式 Persistent 仍发 `disabled` 并带内置持续提示与时钟，Ultra 仍发 `medium`，强制 V2 时仍可出现主动委派提示。用新会话确认持续提示和主动委派消失，若要求关闭子代理还要核对协作工具已移除。
+
+**重试与副作用**：如需关闭请求重试和断流重连，在已有 `[model_providers.relaygauge]` 表内分别设 `request_max_retries = 0` 和 `stream_max_retries = 0`。含顶层工具定义的 Responses 流会缓冲至完整成功终态，避免失败流暴露半截调用。客户端重连是新请求；`turn_id` 只用于关联同轮同模型同输入的尝试，不保证幂等。不要重放结果不明的工具请求。回退不能撤销已发请求、费用或文件修改，也不能恢复已裁剪的内容。
+
+**窗口与截断**：`gpt-6.3-astra` 的 `context_window` / `max_context_window` 为 272000 / 872000。CLI 按工作窗口的 90% 推导默认压缩阈值（244800 tokens），本地 `model_auto_compact_token_limit` 可覆盖；目录不下发 `auto_compact_token_limit`。`responses.context_capabilities` 记录的是推导值，不是实际覆盖值。工具截断另计，嵌套命令可能更早被裁剪。候选或请求参数不证明真实上游的推理预算、视觉效果或工具策略。见[质量矩阵与发布门槛](astra-capability-baseline.md#质量矩阵与发布门槛)。
 
 ## 路由行为与旧配置迁移
 
@@ -193,16 +211,19 @@ Responses 请求体按原始 JSON 转发，保留客户端扩展字段；查询�
 
 ## 开发复验
 
-指定 `RELAYGAUGE_TEST_CODEX` 时，`full`（含 `--preflight`）在检查版本后、编排器自测和建库前自动运行一次 CLI 窄测，无需另跑。只排查客户端、夹具或后代进程时，可单独运行 `RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh cli-smoke`。它只执行 `TestAstraCLI/offline_features` 和 `TestAstraCLI/high`，检查离线开关及一次本机模拟请求，禁用 Go 测试缓存和在线依赖下载。独立窄测不建库、不出正式报告。预检结果见 `preflight.codex.smoke`，通过后 `full` 仍运行完整 CLI 用例。
+指定 `RELAYGAUGE_TEST_CODEX` 时，`full`（含 `--preflight`）在检查版本后、编排器自测和建库前自动运行一次 CLI 窄测，无需另跑。只排查客户端、夹具或后代进程时，可单独运行 `RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh cli-smoke`。它只执行 `TestAstraCLI/offline_features` 和 `TestAstraCLI/high`，检查离线开关及一次合成两档目录下的本机模拟请求，不验收新版目录，禁用 Go 测试缓存和在线依赖下载。独立窄测不建库、不出正式报告。预检结果见 `preflight.codex.smoke`，通过后 `full` 仍运行完整 CLI 用例。
 
 Go 测试限时 2 分钟，包含构建的整条命令限时 3 分钟。先回收后代，再清理本次私有临时目录。必须逐项取得唯一的启动和通过记录；跳过、失败、超时或发现活后代均不通过，即使残留已回收。
 
 在仓库根目录，以普通用户为本次 `full` 指定本机 Codex 可执行文件的绝对路径。`full` 使用[私有临时 MySQL](mysql-test-environment.md)，无需提供数据库连接或创建常驻账号。真实的是客户端，模型请求走本机模拟上游，不使用日常工作台或真实模型凭据。
 
 ```bash
+unset RELAYGAUGE_LIVE_PRICE_TEST
 RELAYGAUGE_TEST_CODEX=/path/to/codex ./scripts/test.sh full
 ```
 
 测试使用临时用户目录。若 `codex` 是包装脚本，请改指向实际二进制；`--version` 正常不能证明模拟请求结束后程序能退出。仅在测试夹具内禁用 `plugins`、`shell_snapshot` 并禁止 Git 协议传输。模拟模型接口并不能隔离客户端后台任务：单请求对照中，插件会触发 Git 远端探测，Shell 快照会启动 Bash，两者都可能在客户端退出后仍存活。`TestAstraCLI/offline_features` 核对两项开关实际关闭，不改变日常客户端配置。
+
+要验收新版目录，使用真实 `0.180.0` 并核对 `TestAstraCLI/profile_round_trip` 等[专项用例](astra-capability-baseline.md#复现命令)确实执行。其他版本不会注册这些子例。
 
 核对 `TestResponsesCodexCLI` 和 `TestResponsesCodexHTTPSCatalogAndRouting` 的 HTTPS 模型目录、流式输出、工具回传、鉴权和改绑，以及 `TestAstraCLI`、`TestAstraRetriesDisabled` 和 `TestAstraToolStreamRecoveryDoesNotRepeatSideEffect` 的工具、并发、压缩与重试断言。未指定程序时这五项跳过，不能据 `full` 通过认定真实 CLI 已验证。浏览器另跑 `./scripts/test.sh accept`。[协议与验收记录](../.trellis/research/codex-cli-custom-provider.md)
