@@ -52,6 +52,7 @@ type fingerprintTask struct {
 	stopReason       string
 	endpoint         endpointHistory
 	triggers         []string
+	covered          int64
 	cycle            int64
 	confidence       int
 	Package          fingerprintPackage
@@ -216,7 +217,7 @@ func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID in
 
 func (s *store) freezeFingerprintTarget(c *nodeConfig, task, pinned *fingerprintTask) error {
 	automatic := len(task.triggers) > 0
-	if automatic && !c.fingerprint.Enabled {
+	if automatic && (!c.fingerprint.Enabled || pinned != nil && pinned.cycle != c.fingerprintCycle) {
 		return context.Canceled
 	}
 	p, err := s.planDetection(c, task.StationID, task.GroupID, task.Model, automatic)
@@ -239,17 +240,22 @@ func (s *store) freezeFingerprintTarget(c *nodeConfig, task, pinned *fingerprint
 	if !c.fingerprint.Enabled {
 		task.cycle = -1
 	} else if task.Package.supports(task.Model) {
-		// Keep the byte layout of fingerprintTargetBytesSQL for old evidence.
-		base := p.station.BaseURL
-		if p.station.GenerationBaseURL != "" && (p.route.endpointID == 0 || slices.ContainsFunc(c.endpoints[task.StationID], stationEndpoint.keepsLegacyDetection)) {
-			base = p.station.GenerationBaseURL
-		}
-		h := sha256.New()
-		h.Write([]byte(task.Package.Version + "\x00" + base + "\x00"))
-		h.Write(p.group.fingerprintSeal)
-		task.evidenceIdentity = hex.EncodeToString(h.Sum(nil))
+		task.evidenceIdentity = c.fingerprintIdentity(task.target(), task.Package.Version)
 	}
 	return nil
+}
+
+// Match the identity of older evidence without reading the credential again.
+func (c *nodeConfig) fingerprintIdentity(t detectionTarget, version string) string {
+	station := c.stations[t.StationID]
+	base := station.BaseURL
+	if station.GenerationBaseURL != "" && (c.phase != "active" && c.phase != "frozen" || slices.ContainsFunc(c.endpoints[t.StationID], stationEndpoint.keepsLegacyDetection)) {
+		base = station.GenerationBaseURL
+	}
+	h := sha256.New()
+	h.Write([]byte(version + "\x00" + base + "\x00"))
+	h.Write(c.groups[t.GroupID].fingerprintSeal)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (s *store) recheckFingerprintTarget(ctx context.Context, _ *sql.Tx, task fingerprintTask) error {
@@ -641,7 +647,8 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 	if err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	var decision fingerprintDecision
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,started_at=FROM_UNIXTIME(?/1000),finished_at=CURRENT_TIMESTAMP(3)
  WHERE id=? AND status='queued' AND accepted_instance=?`, status, reason, payload, task.live.StartedAt.UnixMilli(), task.ID, s.instanceID)
 		if err != nil {
@@ -653,6 +660,10 @@ func (s *store) saveFingerprintReport(task fingerprintTask, reason string, repor
 		if _, err = tx.ExecContext(ctx, "UPDATE model_fingerprint_evidence SET started_day=? WHERE run_id=?", fingerprintDay(task.live.StartedAt.UnixMilli()), task.ID); err != nil {
 			return err
 		}
-		return finishFingerprintDecision(ctx, tx, task.ID, report, reason != "", reason == fingerprintCancelledReason)
+		return finishFingerprintDecision(ctx, tx, task.ID, report, reason != "", reason == fingerprintCancelledReason, &decision)
 	})
+	if err == nil {
+		s.observeFingerprintDecision(task, decision)
+	}
+	return err
 }

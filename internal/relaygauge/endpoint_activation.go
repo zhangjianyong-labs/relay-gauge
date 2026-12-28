@@ -22,7 +22,7 @@ func (in endpointMigrationInput) requiresDrain() bool {
 // lock across its transaction. No local observation proves a global write stop.
 func (s *store) localMigrationBusy() bool {
 	s.queueMu.Lock()
-	queued := len(s.pendingTasks)+len(s.fingerprintPending) > 0
+	queued := len(s.detections.waiting)+len(s.pendingTasks)+len(s.fingerprintPending) > 0
 	s.queueMu.Unlock()
 	s.probes.mu.Lock()
 	probing := len(s.probes.jobs) > 0

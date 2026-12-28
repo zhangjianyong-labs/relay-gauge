@@ -73,6 +73,8 @@ func TestRunResultRequiresOwnerAndRunningStatusMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRun("error", sql.NullString{String: stoppedMessage, Valid: true})
+	// The peer started before the station existed. Only an explicit sync
+	// makes it eligible to retry against this target.
 	if err := other.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
 	}

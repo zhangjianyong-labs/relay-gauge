@@ -22,9 +22,11 @@ func (s *store) wakeScheduler() {
 func (s *store) scheduleGenerations() {
 	defer s.group.Done()
 	for {
+		review := s.submitDetections()
 		for s.dispatchNextGeneration() {
 		}
 		next, _ := s.fingerprintTick()
+		next = earlier(next, review)
 		var deadline <-chan time.Time
 		var timer *time.Timer
 		if !next.IsZero() {
@@ -119,7 +121,9 @@ func (s *store) fingerprintTick() (time.Time, error) {
 		busy[task.GroupID] = true
 		capacity--
 		task.ctx, task.cancel = context.WithTimeout(s.ctx, task.Total)
-		task.live.StartedAt = &now
+		task.covered = s.detections.progress(detectionKey{task.target(), true}).successes
+		started := s.detections.now().UTC()
+		task.live.StartedAt = &started
 		task.live.Status = "running"
 		s.fingerprintPending[task.ID] = task
 		s.group.Go(func() { s.executeFingerprint(task) })
@@ -148,6 +152,7 @@ func (s *store) dispatchNextGeneration() bool {
 	if next.id == 0 || running >= s.pelicanSlots {
 		return false
 	}
+	next.covered = s.detections.progress(next.detectionKey()).successes
 	next.live.Status = "running"
 	s.pendingTasks[next.id] = next
 	s.group.Go(func() { s.completeRun(next) })
@@ -184,5 +189,5 @@ func (s *store) localDetections() map[string]any {
 	for _, id := range slices.Sorted(maps.Keys(s.fingerprintPending)) {
 		fps = append(fps, s.fingerprintPending[id].live)
 	}
-	return map[string]any{"runs": runs, "fingerprints": fps}
+	return map[string]any{"runs": runs, "fingerprints": fps, "pelican_demands": s.pendingPelicanDemands()}
 }

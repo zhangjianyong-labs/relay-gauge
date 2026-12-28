@@ -677,6 +677,22 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	if err != nil {
 		return nil, err
 	}
+	var reasons []string
+	if automaticID == localPelicanDemand {
+		k := detectionKey{detectionTarget{targets[0].StationID, targets[0].GroupID, detectionModel}, false}
+		d, ok := s.detections.waiting[k]
+		if !ok {
+			return nil, nil
+		}
+		if c.auto.Enabled && c.auto.Generation == d.generation && s.checkFingerprintOccupancy(k.GroupID, "") != nil {
+			return nil, errGroupRunActive
+		}
+		delete(s.detections.waiting, k)
+		if !c.auto.Enabled || c.auto.Generation != d.generation {
+			return nil, nil
+		}
+		reasons = d.reasons
+	}
 	var autoRetries int
 	if automaticID != 0 {
 		if !c.auto.Enabled {
@@ -768,7 +784,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			}
 			runIDs = append(runIDs, runID)
 			tasks = append(tasks, runTask{
-				live: runView{ID: runID, StationID: group.stationID, StationName: p.station.Name, GroupID: &group.ID, GroupName: group.Name, Multiplier: multiplier, Model: model, CreatedAt: createdAt, Status: "queued"},
+				live: runView{PelicanReasons: reasons, ID: runID, StationID: group.stationID, StationName: p.station.Name, GroupID: &group.ID, GroupName: group.Name, Multiplier: multiplier, Model: model, CreatedAt: createdAt, Status: "queued"},
 				id:   runID, stationID: group.stationID, groupID: group.ID, baseURL: p.base, model: model,
 				apiKey: group.key, relay: p.safe, endpoint: endpoint, requestIDHeader: billingRequestIDHeader(group.provider),
 				route: snap, owner: s, credential: group.credential, automatic: automaticID != 0,

@@ -73,15 +73,8 @@ func (scenario recoveryScenario) tick(t *testing.T, minute int) {
 	t.Helper()
 	now := scenario.start.Add(time.Duration(minute) * time.Minute)
 	setPelicanTestClock(t, now, scenario.first, scenario.second)
-	results := make(chan error, 2)
-	for _, entry := range []*store{scenario.first, scenario.second} {
-		go func() { results <- entry.processAutoPelican() }()
-	}
-	for range 2 {
-		if err := <-results; err != nil {
-			t.Fatal(err)
-		}
-	}
+	scenario.first.wakeScheduler()
+	scenario.second.wakeScheduler()
 }
 
 func (scenario recoveryScenario) expect(t *testing.T, state string, remaining, due int) {
@@ -127,9 +120,7 @@ func TestPelicanRecoveryDueAtClaimMySQL(t *testing.T) {
 	scenario.expect(t, "waiting", 3, 30)
 	setPelicanTestClock(t, scenario.start.Add(30*time.Minute), scenario.second)
 	resume()
-	if err := scenario.second.drainAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
+	scenario.second.wakeScheduler()
 	work := waitPelicanWorks(t, scenario.first, 2, "error")
 	scenario.expect(t, "backoff", 2, 35)
 	if attempts.Load() != 2 || !slices.Equal(work.PelicanReasons, []string{"count", "recovery"}) {

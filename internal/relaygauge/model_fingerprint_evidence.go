@@ -158,11 +158,9 @@ func (s *fingerprintProgress) apply(p fingerprintPolicy, now, id int64, source, 
 			s.scheduleRegular(now)
 		}
 	case "error":
-		if source == fpRecovery || source == fpFirst || source == fpExpired || source == fpReview || source == fpCount {
+		if source == fpRecovery {
 			s.failed(now)
-			if source == fpRecovery {
-				s.NextMS = s.BackoffMS
-			}
+			s.NextMS = s.BackoffMS
 		}
 	}
 	if s.Avoiding && s.PlanUsed >= s.PlanLimit {
@@ -195,5 +193,5 @@ func (s *fingerprintProgress) reasons(p fingerprintPolicy, now int64) []string {
 	if s.Mismatches > 0 {
 		return []string{fpReview}
 	}
-	return s.pending(p, now)
+	return nil
 }
