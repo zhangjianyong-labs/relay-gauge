@@ -26,7 +26,7 @@
 | 复现完整回归或按要求执行 | `./scripts/test.sh full` | Node 和 Go，含 MySQL 集成测试；`full` 不含浏览器验收 |
 | 磁盘持久化专项 | `./scripts/test.sh disk` | 与 `full` 相同的 Node/Go 集合，强制私有磁盘临时 MySQL；仅在需要验证落盘语义或介质对照时运行 |
 | 并发竞态专项 | `./scripts/test.sh race` | `internal/relaygauge` 整包启用 Go Race Detector，并使用私有临时 MySQL；不替代全仓回归 |
-| [浏览器单场景](#浏览器自动验收) | `./scripts/test.sh accept --scenario review` | 仅运行评审同步，不代表完整验收 |
+| [浏览器单场景](#浏览器自动验收) | `./scripts/test.sh accept --scenario review` | 仅运行评审与确认弹窗场景，不代表完整验收 |
 | 单独运行浏览器验收 | `./scripts/test.sh accept` | 自动运行整套本机浏览器场景，结束后清理。双窗口 SSE 默认核对一轮开始、进度和结束事件及节点切换。只有显式设置 `RELAYGAUGE_TEST_SSE_TIMINGS=1` 时才追加延迟采样和判断，共 20 轮 |
 | 手动检查或调试 | `./scripts/test.sh serve` | 保持临时工作台运行，手动打开页面，不算自动验收通过 |
 
@@ -119,7 +119,7 @@
 
 ## 浏览器自动验收
 
-`affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 依次运行全部七个场景。只验收评审同步时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。
+`affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 依次运行全部七个场景。只验收评审与确认弹窗时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。
 
 ```bash
 ./scripts/test.sh accept --scenario review --formal --report "$OUT/review.json"
@@ -132,7 +132,7 @@
 
 `accept` 中的 `scripts/accept-desktop.py` 从临时工作台下载正式扩展 ZIP，使用独立 Chromium 配置和合成事件，模拟通知权限、桌面接收、点击与失败。检查订阅筛选、前台抑制、后台和页面关闭后提醒、异常定位、登录返回评审及撤权。真实系统弹窗和送达须另行授权人工检查，不属于自动验收结果。
 
-`accept-review.py` 用两个登录会话检查评审同步。`TestLocalWorkspaceMySQL/QualityOverride` 单独运行 `accept-quality-override.py`，复用正式扩展与模拟桌面，在双入口验证机器人和补提醒设置、暂停通知、放行及恢复额度。该子测试的模型和飞书请求都由 Go 测试传输层本地响应，不要在日常工作台运行该脚本。核对报告时须看到该子测试通过，不能只看父测试；详见[自动鹈鹕验收清单](pelican-acceptance.md)。
+`accept-review.py` 用两个登录会话检查评审同步，还用浏览器内模拟的机器人设置接口检查移除确认，并覆盖键盘、嵌套、辅助技术语义和窄屏长内容。`TestLocalWorkspaceMySQL/QualityOverride` 单独运行 `accept-quality-override.py`，复用正式扩展与模拟桌面，在双入口验证机器人和补提醒设置、暂停通知、放行及恢复额度。该子测试的模型和飞书请求都由 Go 测试传输层本地响应，不要在日常工作台运行该脚本。核对报告时须看到该子测试通过，不能只看父测试；详见[自动鹈鹕验收清单](pelican-acceptance.md)。
 
 ## 手动调试
 

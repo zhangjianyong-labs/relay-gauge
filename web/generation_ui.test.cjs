@@ -2220,6 +2220,108 @@ test("指纹通知链接和铃铛直达避让与恢复，预算汇总不限定�
   assert.deepEqual(read, ["/api/notifications/1/read", "/api/notifications/2/read"]);
 });
 
+const confirmation = document => document.body.querySelectorAll("dialog").find(dialog => dialog.open);
+const actionButton = (dialog, label) => dialog.querySelectorAll("button").find(button => button.textContent === label);
+
+test("工作台确认：取消不继续，只有明确激活指定操作才返回确认", async () => {
+  const { context, document } = await generationPage();
+  const options = { title: "切换分组？", description: "新请求将使用新分组。", confirmText: "切换分组", cancelText: "继续编辑" };
+  const first = context.confirmAction(options);
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /切换分组？/);
+  assert.match(dialog.textContent, /新请求将使用新分组/);
+  actionButton(dialog, "继续编辑").click();
+  assert.equal(await first, false);
+  const next = context.confirmAction(options);
+  actionButton(confirmation(document), "切换分组").click();
+  assert.equal(await next, true);
+  assert.equal(confirmation(document), undefined);
+});
+
+test("工作台确认：并发请求直接取消，上下文撤销或旧按钮连击都不能批准下一次操作", async () => {
+  const { context, document } = await generationPage();
+  const controller = new AbortController();
+  const first = { title: "移除甲？", description: "甲将停用。", confirmText: "移除甲", signal: controller.signal };
+  const second = { title: "移除乙？", description: "乙将停用。", confirmText: "移除乙" };
+  const pending = context.confirmAction(first);
+  const old = actionButton(confirmation(document), "移除甲");
+  const concurrent = context.confirmAction(second);
+  assert.equal(document.body.querySelectorAll("dialog").filter(dialog => dialog.open).length, 1);
+  assert.equal(await concurrent, false);
+  controller.abort();
+  assert.equal(await pending, false);
+  assert.equal(await context.confirmAction(first), false);
+  const current = context.confirmAction(second);
+  old.click();
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /移除乙？/);
+  dialog.close();
+  assert.equal(await current, false);
+});
+
+test("工作台确认：离开页面撤销未决操作，返回后不能沿用旧确认", async () => {
+  const { context, window, document } = await generationPage();
+  const pending = context.confirmAction({ title: "暂停同步？", description: "本批次将暂停。", confirmText: "暂停同步" });
+  const button = actionButton(confirmation(document), "暂停同步");
+  window.dispatchEvent(new Event("pagehide"));
+  button.click();
+  assert.equal(await pending, false);
+  assert.equal(confirmation(document), undefined);
+});
+
+test("飞书机器人移除：保留订阅和取消前的输入，关闭设置使确认失效，重复确认只发送一次移除", async () => {
+  const { context, document, node } = await generationPage();
+  const posts = [];
+  const removed = deferred();
+  context.fetch = async (path, options) => {
+    if (options.body) {
+      posts.push([path, JSON.parse(options.body)]);
+      return removed.promise;
+    }
+    return Response.json({ configured: true, signed: true, last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  const outer = node("notification-settings-dialog");
+  const remove = node("feishu-remove");
+  function openSettings() {
+    outer.showModal();
+    node("notification-settings").click();
+    return settle();
+  }
+  await openSettings();
+  node("feishu-webhook").value = "fixture-address";
+  node("feishu-secret").value = "fixture-signature";
+  remove.click();
+  remove.click();
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /订阅偏好.*保留/);
+  assert.doesNotMatch(dialog.textContent, /fixture-/);
+  actionButton(dialog, "取消").click();
+  await settle();
+  assert.equal(node("feishu-webhook").value, "fixture-address");
+  assert.equal(node("feishu-secret").value, "fixture-signature");
+  assert.equal(remove.disabled, false);
+  remove.click();
+  const stale = actionButton(confirmation(document), "移除机器人");
+  outer.close();
+  await openSettings();
+  stale.click();
+  await settle();
+  assert.deepEqual(posts, []);
+  remove.click();
+  const confirm = actionButton(confirmation(document), "移除机器人");
+  confirm.click();
+  confirm.click();
+  await settle();
+  remove.click();
+  assert.equal(confirmation(document), undefined);
+  assert.deepEqual(posts, [["/api/notifications/feishu", { webhook: "" }]]);
+  removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
+  await settle();
+  assert.equal(remove.disabled, true);
+  assert.match(node("feishu-message").textContent, /已移除/);
+});
+
 test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
   const { node, context } = await generationPage();
   const posts = [];

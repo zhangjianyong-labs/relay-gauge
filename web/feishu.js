@@ -2,6 +2,7 @@
 
 {
   const endpoint = "/api/notifications/feishu";
+  const dialog = byId("notification-settings-dialog");
   const form = byId("feishu-robot");
   const webhook = byId("feishu-webhook");
   const secret = byId("feishu-secret");
@@ -11,6 +12,7 @@
   const remove = byId("feishu-remove");
   const save = byId("feishu-save");
   let settings;
+  let removal;
   let busy = false;
 
   function resetInputs() {
@@ -30,6 +32,7 @@
 
   async function load(path, data, success = "") {
     if (busy) return;
+    removal?.abort();
     busy = true;
     updateControls();
     message.classList.remove("is-error");
@@ -60,7 +63,11 @@
     resetInputs();
     void load(endpoint);
   });
-  byId("notification-settings-dialog").addEventListener("close", resetInputs);
+  dialog.addEventListener("close", () => {
+    if (dialog.open) return;
+    removal?.abort();
+    resetInputs();
+  });
   form.addEventListener("input", updateControls);
   form.addEventListener("submit", event => {
     event.preventDefault();
@@ -70,9 +77,21 @@
     void load(endpoint, data, "机器人设置已保存。");
   });
   test.addEventListener("click", () => void load(endpoint + "/test", {}));
-  remove.addEventListener("click", () => {
-    if (window.confirm("移除飞书机器人地址和签名密钥？订阅偏好将保留。")) {
-      void load(endpoint, { webhook: "" }, "已移除机器人。");
+  remove.addEventListener("click", async () => {
+    if (removal || remove.disabled || !dialog.open) return;
+    removal = new AbortController();
+    const { signal } = removal;
+    const confirmed = await confirmAction({
+      title: "移除飞书机器人？",
+      description: "将删除已保存的机器人地址和签名密钥，停止向飞书群发送通知。订阅偏好仍会保留。",
+      confirmText: "移除机器人", risk: "danger", signal,
+    });
+    removal = null;
+    if (confirmed && !signal.aborted && dialog.open && !remove.disabled) {
+      await load(endpoint, { webhook: "" }, "已移除机器人。");
+      if (dialog.open && document.activeElement === document.body) {
+        (remove.disabled ? webhook : remove).focus();
+      }
     }
   });
 }

@@ -102,6 +102,122 @@ function element(tagName, className, content) {
   return node;
 }
 
+function confirmationBody(title, description, facts, warnings, items) {
+  const heading = element("h2", "", title);
+  heading.id = "confirm-title";
+  const summary = element("p", "", description);
+  summary.id = "confirm-summary";
+  const body = element("div", "confirm-body");
+  body.append(heading, summary);
+  if (facts.length) {
+    const fields = element("dl");
+    for (const [name, value] of facts) fields.append(element("dt", "", name), element("dd", "", value));
+    body.append(fields);
+  }
+  if (warnings.length) {
+    const notes = element("div", "relay-stack");
+    notes.id = "confirm-warnings";
+    for (const text of warnings) notes.append(element("p", "", text));
+    body.append(notes);
+  }
+  if (items.length) {
+    const list = element("ol");
+    for (const item of items) list.append(element("li", "", item));
+    body.append(list);
+  }
+  return body;
+}
+
+// 不排队或共享结果。每次创建独立节点，直到原生 close 事件再释放本次确认。
+let confirmationPending = false;
+// 按住 Enter 打开或按住 Esc 退出时，焦点已切换；不让同一次长按穿透到下一层。
+let confirmationKey;
+window.addEventListener("keydown", event => {
+  if (!event.repeat) confirmationKey = null;
+  if (confirmationPending && ["Enter", " ", "Escape"].includes(event.key)) confirmationKey = event.key;
+  if (event.repeat && event.key === confirmationKey) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+
+function confirmAction({
+  title, description, confirmText, cancelText = "取消", risk = "normal",
+  facts = [], warnings = [], items = [], signal,
+}) {
+  if (confirmationPending || signal?.aborted) return Promise.resolve(false);
+  const [symbol, label] = {
+    normal: ["ⓘ", "普通操作"],
+    warning: ["⚠︎", "警告"],
+    danger: ["⛔︎", "危险操作"],
+  }[risk];
+  const dialog = element("dialog", "modal action-confirm");
+  dialog.setAttribute("aria-labelledby", "confirm-title");
+  dialog.setAttribute("aria-describedby", "confirm-level confirm-summary" + (warnings.length ? " confirm-warnings" : ""));
+  dialog.setAttribute("aria-modal", "true");
+  dialog.dataset.risk = risk;
+
+  const header = element("div", "modal-header");
+  const level = element("strong", "confirm-level");
+  level.id = "confirm-level";
+  const icon = element("span", "", symbol);
+  icon.setAttribute("aria-hidden", "true");
+  level.append(icon, element("span", "", label));
+  const close = element("button", "button button-quiet button-small", "关闭");
+  header.append(level, close);
+
+  const body = confirmationBody(title, description, facts, warnings, items);
+  const actions = element("div", "modal-actions");
+  const cancel = element("button", "button button-outline", cancelText);
+  const confirm = element("button", "button button-primary", confirmText);
+  close.type = cancel.type = confirm.type = "button";
+  cancel.autofocus = true;
+  actions.append(cancel, confirm);
+  dialog.append(header, body, actions);
+  document.body.append(dialog);
+
+  return new Promise(resolve => {
+    let confirmed = false;
+    const dismiss = () => {
+      confirmed = false;
+      dialog.close();
+    };
+    close.addEventListener("click", dismiss);
+    cancel.addEventListener("click", dismiss);
+    dialog.addEventListener("click", event => {
+      if (event.target !== dialog) return;
+      const bounds = dialog.getBoundingClientRect();
+      if (event.clientX < bounds.left || event.clientX > bounds.right ||
+          event.clientY < bounds.top || event.clientY > bounds.bottom) dismiss();
+    });
+    dialog.addEventListener("keydown", event => {
+      if (event.key === "Escape") event.stopPropagation();
+      if (event.key !== "Tab") return;
+      const [first, last] = event.shiftKey ? [confirm, close] : [close, confirm];
+      if (event.target === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+    confirm.addEventListener("click", () => {
+      if (!dialog.open) return;
+      confirmed = true;
+      dialog.close();
+    });
+    dialog.addEventListener("close", () => {
+      window.removeEventListener("pagehide", dismiss);
+      signal?.removeEventListener("abort", dismiss);
+      dialog.remove();
+      confirmationPending = false;
+      resolve(confirmed && !signal?.aborted);
+    }, { once: true });
+    window.addEventListener("pagehide", dismiss);
+    signal?.addEventListener("abort", dismiss);
+    confirmationPending = true;
+    dialog.showModal();
+  });
+}
+
 async function request(path, data, { signal, method, refresh = false } = {}) {
   const options = data === undefined ? {} : {
     method: "POST",
