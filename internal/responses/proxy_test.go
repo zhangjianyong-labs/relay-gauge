@@ -50,7 +50,8 @@ func TestResponsesStreaming(t *testing.T) {
 		if r.URL.Path != "/v1/responses" || r.URL.Query().Get("api-version") != "2026-01-01" ||
 			r.Header.Get("Authorization") != "Bearer group-key" || r.Header.Get("Cookie") != "" ||
 			r.Header.Get("X-Api-Key") != "" || r.Header.Get("X-Hop-Test") != "" ||
-			r.Header.Get("Originator") != "codex_exec" || r.Header.Get("X-Codex-Test") != "preserved" {
+			r.Header.Get("Originator") != "codex_exec" || r.UserAgent() != "codex_exec/fixture (client)" ||
+			r.Header.Get("X-Codex-Test") != "preserved" {
 			t.Error("unexpected upstream destination or headers")
 		}
 		body, _ := io.ReadAll(r.Body)
@@ -88,6 +89,7 @@ func TestResponsesStreaming(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer cli-key")
 	req.Header.Set("Cookie", "secret=fixture")
 	req.Header.Set("Originator", "codex_exec")
+	req.Header.Set("User-Agent", "codex_exec/fixture (client)")
 	req.Header.Set("X-Codex-Test", "preserved")
 	req.Header.Set("X-Api-Key", "client-secret")
 	req.Header.Set("Connection", "X-Hop-Test")

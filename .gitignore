@@ -51,6 +51,7 @@ credentials.json
 /debug-output/
 /backups/
 sensitive-patterns.json
+reviewed-detector-match.json
 .gitleaks.local.toml
 gitleaks-report.*
 /sensitive-reports/

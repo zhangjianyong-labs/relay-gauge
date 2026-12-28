@@ -86,6 +86,12 @@ HTTP 响应应返回成功状态和 `Content-Type: text/event-stream`。事件�
 
 RelayGauge 的 Responses 中转保留原始请求体、查询参数和安全的非鉴权请求头，仍由服务端覆盖上游 Authorization、Content-Type 和 Accept，并排除 Cookie、Host、转发身份头及逐跳头。鹈鹕检测使用 Responses 消息数组、流式配置及动态请求 ID，模拟 CLI 请求形态；它不伪造 CLI 安装元数据、会话环境或本地工具能力。该仿真不代表 Codex CLI 完整协议兼容，也不覆盖 WebSocket、远端压缩或独立搜索端点。
 
+2026-12-28 复核。用本机 CLI 0.180.0 在 `TestAstraCLI/high` 临时比对入口和模拟上游，业务请求的 `User-Agent` 与 `Originator` 均原样保留。此前 `df7d5ac` 验证了检测消息结构，仍要求独立的来源标识。截至 `a141271`，鹈鹕生成和[模型指纹采样](../../internal/relaygauge/fingerprint_sampling.go)共用的[检测客户端](../../internal/openai/completion.go)都发送 `relaygauge-pelican/1`。
+
+本次按[流式检测约定](../spec/guides/relay-detection.md#responses-流式检测2026-12-13-用户确认)对齐本地 `codex exec` 实测的 UA 产品及版本、来源和两项排除头。单次请求的客户端、会话和线程编号共用新 UUIDv7，窗口编号追加 `:0`。不复制平台后缀、轮次元数据或实验能力。模拟上游回归见 `TestDetectionRequestsUseCodexExecHeaders`。
+
+启用自动检测后，同一站点、分组和模型的业务请求与检测可能并行发出（`TestPelicanFirstUseParallelMySQL`）。排查时按同一来源的编号比对上游日志、中转详情的「上游请求编号」和鹈鹕作品详情的「上游请求 ID」。只凭时间和模型无法判定业务请求头被改写。
+
 本地 CLI 动态字段快照仅作兼容性参照，不应成为固定验收值。对应透传和请求结构由 `internal/responses/proxy_test.go` 与 `internal/openai/client_test.go` 覆盖。
 
 本次对照固定 New API tag `v1.0.0-rc.52`，提交 `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`。New API 在 `/v1` 路由对请求应用 `TokenAuth`，将 `POST /responses` 注册到通用 relay；Responses 的流式处理器扫描并传递 SSE 内容，在 `response.completed` 或 `response.done` 后完成流状态，并要求终态。其适配器在没有 Authorization override 时用 `Bearer <上游渠道 API Key>` 构造上游 Authorization。RelayGauge 可参考这条认证、模型路由、上游转发与流式终止路径。

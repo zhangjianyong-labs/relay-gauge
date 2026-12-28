@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / '.gitleaks.toml'
 # Only the exact reviewed line, file and rule are exempt, never an entire fixture.
 REVIEWED = ROOT / 'scripts/reviewed-lines.json'
-BLOCKED = ('*.env', 'sensitive-patterns.json', '.gitleaks.local.toml',
+DETECTOR = 'internal/dubiaspackage/builtin/shared_detector.bin'
+DETECTOR_SHA256 = '3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82'
+BLOCKED = ('*.env', 'sensitive-patterns.json', 'reviewed-detector-match.json', '.gitleaks.local.toml',
            '.env', '.env.*', '.netrc', 'mysql.json', 'credentials.json', 'master-key',
            'access-password', 'database-password', 'node-id', 'id_rsa', 'id_ed25519',
            '*.pem', '*.p12', '*.pfx', '*.key', '*.db', '*.sqlite*', '*.dump', '*.sql.gz',
@@ -31,9 +33,29 @@ def private_rules():
         name = os.fsdecode(git('config', '--get', 'relaygauge.sensitivePatterns')).rstrip('\n')
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:
-            return []  # Public checkout, no private list configured.
+            return [], None  # Public checkout, no private list configured.
         raise
-    return [rule.lower().encode() for rule in read_private_settings(Path(name))]
+    path = Path(name)
+    rules = [rule.lower().encode() for rule in read_private_settings(path)]
+    try:
+        review = read_private_settings(path.with_name('reviewed-detector-match.json'))
+    except FileNotFoundError:
+        return rules, None
+    if len(review) != 1 or not re.fullmatch('[a-f0-9]{64}', review[0]):
+        raise ValueError('invalid detector review')
+    return rules, review[0]
+
+
+def reviewed_detector_match(name, data, normalized, pattern, review):
+    # Only a single numeric JSON fragment in the pinned public detector.
+    # Keep the literal and its review digest outside the repository.
+    if not review or name != DETECTOR or not re.fullmatch(rb':\d+', pattern):
+        return False
+    digest = hashlib.sha256(data).digest()
+    return (digest.hex() == DETECTOR_SHA256 and
+            hashlib.sha256(digest + pattern).hexdigest() == review and
+            normalized.count(pattern) == 1 and
+            pattern in data[4:4 + int.from_bytes(data[:4], 'little')])
 
 
 def read_private_settings(path):
@@ -147,7 +169,7 @@ def run_gitleaks(folder, files):
         yield name, line, rule
 
 
-def scan(entries, rules):
+def scan(entries, rules, review):
     issues = set()
     hidden = set()
     with tempfile.TemporaryDirectory(prefix='sensitive-') as tmp:
@@ -166,7 +188,7 @@ def scan(entries, rules):
                         hidden.add(name)
                         issues.add((name, 0, f'private-{i}'))
                     at = normalized.find(pattern)
-                    if at >= 0:
+                    if at >= 0 and not reviewed_detector_match(name, data, normalized, pattern, review):
                         issues.add((name, 1 + normalized.count(b'\n', 0, at), f'private-{i}'))
             key = f'{len(files)}.txt'
             files[key] = name
@@ -207,7 +229,7 @@ def main():
         raise ValueError('missing public rules')
     if subprocess.check_output(['gitleaks', 'version'], stderr=subprocess.DEVNULL).strip() != b'8.30.1':
         raise ValueError('wrong version')
-    rules = private_rules()
+    rules, review = private_rules()
     if args.mode == 'staged':
         entries = changed_blobs(['diff', '--cached'], set())
     elif args.mode == 'working':
@@ -218,7 +240,7 @@ def main():
         entries = snapshot(args.path)
     else:
         entries = commit_range(args.base, args.head)
-    if scan(entries, rules):
+    if scan(entries, rules, review):
         return 1
     print('敏感信息检查通过（公共规则' + (' + 私有规则' if rules else '') + '）。')
     return 0
