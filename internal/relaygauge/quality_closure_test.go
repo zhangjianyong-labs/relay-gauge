@@ -5,12 +5,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"relaygauge/internal/responses"
 )
 
 func TestQualityClosureMySQL(t *testing.T) {
@@ -38,7 +42,7 @@ func TestQualityClosureMySQL(t *testing.T) {
 			t.Fatalf("catalog available=%v: %v", !want, err)
 		}
 		_, err = s.responsesUpstream(key, qualityModel)
-		if (err == nil) != want {
+		if want && err != nil || !want && !errors.Is(err, responses.ErrQualityUnavailable) {
 			t.Fatalf("selection: %v", err)
 		}
 	}
@@ -80,6 +84,18 @@ func TestQualityClosureMySQL(t *testing.T) {
 		}
 	}
 	old := ch.Closures[0]
+	if err := a.deleteResponsesRoute(qualityModel); err != nil {
+		t.Fatal(err)
+	}
+	syncNode(b)
+	requireCodexRoutes(t, b, map[string]int64{})
+	if err := a.saveCodexModelRoute(qualityModel, group); err != nil {
+		t.Fatal(err)
+	}
+	available(a, false)
+	syncNode(b)
+	requireCodexRoutes(t, b, map[string]int64{qualityModel: group})
+	available(b, false)
 	restoreChannel(t, a, target, old, 200)
 	available(a, true)
 	available(b, false)
@@ -172,17 +188,87 @@ func TestQualityClosureFingerprintMySQL(t *testing.T) {
 	restoreChannel(t, a, target, closures[1], 200)
 	check(a, 1)
 	syncNode(c)
-	check(c, 2)
+	if got := check(c, 2); !slices.Contains(got, old) || !slices.Contains(got, closures[0]) {
+		t.Fatal("manual closure sync replaced the local fingerprint revision")
+	}
 	d := openQualityNode(t, db, "node-d")
 	check(d, 1)
 	restoreChannel(t, a, target, closures[0], 200)
 	syncNode(c)
-	check(c, 1)
+	if check(c, 1)[0] != old {
+		t.Fatal("manual restore sync replaced the local fingerprint revision")
+	}
 	c.close()
 	check(openQualityNode(t, db, "node-b"), 0)
 	sample(6, 2)
 	check(a, 1)
 	check(openQualityNode(t, db, "node-f"), 1)
+}
+
+func TestQualityClosureSyncDetectionCountsMySQL(t *testing.T) {
+	mockRecoveryGeneration(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeGenerationStream(w, "<html><svg>fixture</svg></html>")
+	})
+	var mismatch atomic.Bool
+	a, b, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(!mismatch.Load()), nil
+	})
+	setCountThreshold(t, a, 3)
+	fpToggle(t, a, true)
+	client := configClient(t, b)
+	client(syncURL, "{}", 200)
+
+	// Complete both first-use checks without counting a success.
+	start := time.Date(2026, 1, 2, 8, 0, 0, 0, time.UTC)
+	setPelicanTestClock(t, start, b)
+	reviewBusinessRequest(t, b, target, 400)
+	waitDetectionDrain(t, b)
+	work := waitPelicanWorks(t, b, 1, "success")
+	setPelicanTestClock(t, start.Add(20*time.Minute), b)
+	reviewBusinessRequest(t, b, target, 200)
+
+	mismatch.Store(true)
+	if !fingerprintManualSampler(t, a, a, db, target)(1, 2).Avoiding {
+		t.Fatal("missing peer fingerprint closure")
+	}
+	if err := a.saveDetectionJudgment(work.ID, "fail"); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(judgment string, selected int64) []qualityClosure {
+		t.Helper()
+		targets := fpOverview(t, b).Targets
+		if len(targets) != 1 {
+			t.Fatalf("expected one fingerprint target, got %d", len(targets))
+		}
+		fp := targets[0]
+		if fp.Judgment != judgment || fp.Avoiding || fp.Successes != 1 {
+			t.Fatalf("judgment=%q want %q, avoiding=%t successes=%d", fp.Judgment, judgment, fp.Avoiding, fp.Successes)
+		}
+		routes, err := b.listResponsesRoutes()
+		if err != nil || len(routes) != 1 || len(routes[0].Channels) != 1 || routes[0].SelectedGroupID != selected {
+			t.Fatalf("expected group %d: %v", selected, err)
+		}
+		return routes[0].Channels[0].Closures
+	}
+	check("", target.GroupID)
+	client(syncURL, "{}", 200)
+	closed := check("fail", 0)
+	if len(closed) != 1 || closed[0].Reason != "manual" || closed[0].RunID != work.ID {
+		t.Fatal("expected only the peer manual closure")
+	}
+	restoreChannel(t, a, target, closed[0], 200)
+	client(syncURL, "{}", 200)
+	check("fail", target.GroupID)
+
+	// The next two successes must reach the local pelican threshold exactly.
+	reviewBusinessRequest(t, b, target, 200)
+	waitDetectionDrain(t, b)
+	waitPelicanWorks(t, b, 1, "success")
+	reviewBusinessRequest(t, b, target, 200)
+	if got := waitPelicanWorks(t, b, 2, "success"); !slices.Equal(got.PelicanReasons, []string{"count"}) {
+		t.Fatalf("third success triggered %v instead of count", got.PelicanReasons)
+	}
 }
 
 func TestQualityClosureUpgradeMySQL(t *testing.T) {
