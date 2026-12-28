@@ -79,12 +79,30 @@ type detectionActivity struct {
 }
 
 type detectionDemand struct {
-	requestID  string
-	selected   bool
-	reasons    []string
-	at         time.Time
-	generation uint64
-	until      time.Time
+	requestID    string
+	selected     bool
+	reasons      []string
+	at           time.Time
+	generation   uint64
+	submissionID string
+	retries      int
+	fingerprintReview
+}
+
+// Bind a review to the effective mismatch. An inconclusive manual round
+// changes LastRunID but must leave this review intact.
+type fingerprintReview struct {
+	runID int64
+	until time.Time
+}
+
+func (r fingerprintReview) current(c *nodeConfig, t detectionTarget, now time.Time) bool {
+	if r.until.IsZero() {
+		return true
+	}
+	state := c.fpProgress[t]
+	state.expire(c.fingerprint, now.UnixMilli())
+	return r.runID > 0 && now.Before(r.until) && !state.Avoiding && state.Mismatches > 0 && state.EffectiveRunID == r.runID
 }
 
 func (d detectionDemand) current(c *nodeConfig, k detectionKey, now time.Time) bool {
@@ -92,13 +110,7 @@ func (d detectionDemand) current(c *nodeConfig, k detectionKey, now time.Time) b
 		if !c.fingerprint.Enabled || d.generation != uint64(c.fingerprintCycle) {
 			return false
 		}
-		if d.until.IsZero() {
-			return true
-		}
-		// A threshold change can clear a suspicion without changing the enable cycle.
-		state := c.fpProgress[k.detectionTarget]
-		state.expire(c.fingerprint, now.UnixMilli())
-		return !state.Avoiding && state.Mismatches > 0 && now.Before(d.until)
+		return d.fingerprintReview.current(c, k.detectionTarget, now)
 	}
 	return c.auto.Enabled && c.auto.Generation == d.generation
 }
@@ -192,8 +204,8 @@ func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules
 	s.wakeScheduler()
 }
 
-// Wakeups come from an eligible use or a slot release, never from ordinary
-// expiry. A different task occupying the group leaves this demand intact.
+// Wakeups come from an eligible use, a review deadline or a slot release,
+// never from ordinary expiry. A different task occupying the group leaves this demand intact.
 func (s *store) submitDetections() time.Time {
 	s.queueMu.Lock()
 	var next time.Time
@@ -273,7 +285,7 @@ func (s *store) submitFingerprintDemand(k detectionKey) (err error) {
 	if err != nil {
 		return err
 	}
-	task := fingerprintTask{StationID: k.StationID, GroupID: k.GroupID, Model: k.Model, triggers: d.reasons}
+	task := fingerprintTask{StationID: k.StationID, GroupID: k.GroupID, Model: k.Model, triggers: d.reasons, review: d.fingerprintReview}
 	task.Package, task.runner = s.localFingerprintRelease(active)
 	if task.runner == nil {
 		return errFingerprintDisabled
@@ -281,31 +293,87 @@ func (s *store) submitFingerprintDemand(k detectionKey) (err error) {
 	if err := s.freezeFingerprintTarget(c, &task, nil); err != nil {
 		return err
 	}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		return s.insertFingerprintRun(ctx, tx, &task, fingerprintRouteSnapshot{}, rand.Text(), d.reasons[0])
-	}); err != nil {
-		return err
+	if d.submissionID == "" {
+		d.submissionID = rand.Text()
 	}
-	s.enqueueFingerprintLocked(task)
-	return nil
+	var written bool
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.insertFingerprintRun(ctx, tx, &task, fingerprintRouteSnapshot{}, d.submissionID, d.reasons[0]); err != nil {
+			return err
+		}
+		written = true
+		return nil
+	})
+	if err != nil && !d.until.IsZero() {
+		if written {
+			committed, checkErr := s.verifyReviewAdmission(d.submissionID, task)
+			if checkErr != nil {
+				return checkErr
+			}
+			if committed {
+				err = nil
+			}
+		}
+		// Only a known rollback can rearm a review. No upstream work
+		// has started. Recompute the scheduler deadline even when idle.
+		if err != nil && d.retries < 3 {
+			d.at = s.detections.now().Add(time.Second << d.retries)
+			d.retries++
+			if d.current(c, k, d.at) {
+				s.detections.waiting[k] = d
+				s.wakeScheduler()
+			}
+		}
+	}
+	if err == nil {
+		s.enqueueFingerprintLocked(task)
+	}
+	return err
+}
+
+// Lock by unique submission alone to wait out COMMIT. A different owner or
+// missing evidence must not look like a missing submission (safe to retry).
+func (s *store) verifyReviewAdmission(submission string, task fingerprintTask) (bool, error) {
+	if s.nodeID == "" || s.instanceID == "" {
+		return false, errStoreUnavailable
+	}
+	var committed bool
+	err := s.fingerprintTransaction(storeTimeout, func(ctx context.Context, tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT r.id=? AND r.accepted_instance=?
+ AND BINARY JSON_EXTRACT(r.sampling_egress_json,'$.instance_id')=BINARY JSON_QUOTE(?)
+ AND r.station_id=? AND r.group_id=? AND BINARY r.model=? AND BINARY r.package_version=?
+ AND r.initiator=? AND r.status='queued' AND r.started_at IS NULL AND r.finished_at IS NULL
+ AND e.cycle=? AND BINARY e.identity_hash=? AND e.automatic AND NOT e.ordinary
+ FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_evidence e ON e.run_id=r.id
+ WHERE r.submission_id=? FOR SHARE`, task.ID, s.instanceID, s.nodeID, task.StationID, task.GroupID,
+			task.Model, task.Package.Version, fpReview, task.cycle, task.evidenceIdentity, submission).Scan(&committed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err == nil && !committed {
+			return validationError("模型指纹复核提交记录不符。")
+		}
+		return err
+	})
+	return committed, err
 }
 
 // Only a committed valid round covers successes present when execution began.
 // A suspected mismatch schedules one review, including when business is idle.
-func (s *store) observeFingerprintDecision(task fingerprintTask, d fingerprintDecision) {
+func (s *store) observeFingerprintDecision(w fingerprintWrite) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	c, err := s.currentConfig()
-	if err != nil || !c.fingerprint.Enabled || task.cycle != c.fingerprintCycle || task.evidenceIdentity != c.fingerprintIdentity(task.target(), s.fingerprintPackage.Version) {
+	if err != nil || !c.fingerprint.Enabled || w.cycle != c.fingerprintCycle || w.identity != c.fingerprintIdentity(w.target, s.fingerprintPackage.Version) {
 		return
 	}
-	k := detectionKey{task.target(), true}
+	k := detectionKey{w.target, true}
 	u := s.detections.progress(k)
-	now := s.detections.now()
+	d, now := w.decision, w.at
 	switch d.Verdict {
 	case "match", "mismatch", "uncertain":
-		u.identity = task.evidenceIdentity
-		u.completed(now, task.covered)
+		u.identity = w.identity
+		u.completed(now, w.covered)
 		// A review is consumed when admitted. An inconclusive manual round
 		// must leave a still-pending review at its original deadline.
 		if d.Verdict == "uncertain" && !s.detections.waiting[k].until.IsZero() {
@@ -319,11 +387,12 @@ func (s *store) observeFingerprintDecision(task fingerprintTask, d fingerprintDe
 				until = time.UnixMilli(d.SinceMS).Add(time.Duration(c.fingerprint.WindowHours) * time.Hour)
 			}
 			if due.Before(until) {
-				s.detections.waiting[k] = detectionDemand{reasons: []string{fpReview}, at: due, generation: uint64(task.cycle), until: until}
+				s.detections.waiting[k] = detectionDemand{reasons: []string{fpReview}, at: due, generation: uint64(w.cycle),
+					fingerprintReview: fingerprintReview{runID: w.runID, until: until}}
 			}
 		}
 	case "error":
-		if len(task.triggers) > 0 {
+		if len(d.Triggers) > 0 {
 			u.failed(now)
 		}
 	}
