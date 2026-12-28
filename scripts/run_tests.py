@@ -966,7 +966,9 @@ def parse_args(argv=None):
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
-    parser.add_argument("--formal", action="store_true", help="正式验收，要求干净版本和新报告")
+    parser.add_argument("--formal", action="store_true", help="正式验收，要求干净版本和正式报告")
+    parser.add_argument("--reuse-report", type=Path, help="仅正式 affected，核验并复用已有报告，失败时不自动重跑")
+    parser.add_argument("--no-new-risk", action="store_true", help="确认已复核无新增风险，仅与 --reuse-report 合用")
     parser.add_argument("--wait-seconds", type=int, help="重型回归冲突时限时等待，默认立即失败")
     parser.add_argument("--parallel-verification", action="store_true", help="仅用于并发隔离与清理验证，必须记录报告")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
@@ -994,7 +996,12 @@ def parse_args(argv=None):
         parser.error("断点目录必须是已有目录下的新目录")
     if args.resume and not (args.resume / 'manifest.json').is_file():
         parser.error("未找到流量断点清单")
-    if args.formal and (not args.report or args.preflight or args.dry_run or args.smoke or args.resume or args.mode == "serve"):
+    if args.reuse_report or args.no_new_risk:
+        if (not args.reuse_report or not args.no_new_risk or not args.formal or args.mode != "affected"
+                or args.report or args.wait_seconds is not None):
+            parser.error("复用需正式 affected 和无新增风险确认，不能同时写新报告或排队")
+    if args.formal and (not (args.report or args.reuse_report) or args.preflight or args.dry_run
+                        or args.smoke or args.resume or args.mode == "serve"):
         parser.error("正式验收要求 --report 新文件，不能仅预检、预览、冒烟、续跑或手动调试")
     if args.formal and args.mode == "affected" and not args.base:
         parser.error("正式 affected 必须提供 --base")
@@ -1051,6 +1058,19 @@ def announce_selection(selection):
     print(json.dumps({key: value for key, value in selection.items() if key != "paths"}, ensure_ascii=False, sort_keys=True))
 
 
+def prepare(args, report):
+    evidence.checkpoint(report, "before_selection")
+    selection = report["selection"] = select_tests(args, report)
+    plan = runner_preflight.scope(args.mode, selection)
+    env = test_environment(os.environ, args.mode if plan['needs_mysql'] else 'quick')
+    if args.mode == 'mysql-repeat':
+        env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
+    report.update(optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env))
+    if plan['needs_mysql']:
+        report['mysql_environment'] = evidence.mysql_environment(env)
+    return selection, plan, env
+
+
 def main():
     if sys.argv[1:2] == ["cli-smoke"]:
         return cli_smoke(sys.argv[2:])
@@ -1058,7 +1078,8 @@ def main():
         sys.exit(evidence.review(sys.argv[2:], selected_files))
     args = parse_args()
     started = time.monotonic()
-    report = dict(format_version=1, run_id=secrets.token_hex(16), started_at=timestamp(), formal=args.formal,
+    report = dict(format_version=evidence.FORMAT_VERSION, policy_version=evidence.POLICY_VERSION,
+                  run_id=secrets.token_hex(16), started_at=timestamp(), formal=args.formal,
                   evidence=dict(valid=False, reasons=[] if args.formal else ["development"]), checkpoints=[],
                   mode=args.mode, parallel=args.parallel, shuffle=args.shuffle, base=None, baseline=None,
                   python_counts={}, checked_scripts=[], stages=[], planned_stages=[], preflight={},
@@ -1071,16 +1092,11 @@ def main():
     if args.dry_run:
         announce_selection(select_tests(args, report))
         return
+    if getattr(args, "reuse_report", None):
+        _, _, env = prepare(args, report)
+        return evidence.reuse(args, report, env, selected_files)
     try:
-        evidence.checkpoint(report, "before_selection")
-        selection = report["selection"] = select_tests(args, report)
-        plan = runner_preflight.scope(args.mode, selection)
-        env = test_environment(os.environ, args.mode if plan['needs_mysql'] else 'quick')
-        if args.mode == 'mysql-repeat':
-            env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
-        report.update(optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env))
-        if plan['needs_mysql']:
-            report['mysql_environment'] = evidence.mysql_environment(env)
+        selection, plan, env = prepare(args, report)
         selected = plan['accept']
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
         report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight)
@@ -1090,6 +1106,8 @@ def main():
             with measured_stage(report, "orchestrator"):
                 with measured_stage(report, "preflight"):
                     runner_preflight.check(args, selection, env, report, run_cli_smoke)
+                    if args.formal:
+                        report["environment_digest"] = evidence.environment_digest(report, env)
                     report["baseline"] = report["preflight"].get("baseline", {}).get("commit")
                 if args.preflight:
                     report["status"] = "preflight_only"
@@ -1124,6 +1142,12 @@ def main():
                   f'({stage["started_at"]} – {stage["finished_at"]})')
         print(f'  end_to_end: {report["status"]}, {report["end_to_end_seconds"]:.3f}s '
               f'({report["started_at"]} – {report["finished_at"]})')
+        timing = report["timing"]
+        if timing["target_seconds"] is not None:
+            print(f"  等待 {timing['wait_seconds']:.3f}s，执行 {timing['execution_seconds']:.3f}s，"
+                  f"目标 {timing['target_seconds']}s，偏差 {timing['delta_seconds']:+.3f}s")
+            if timing["delta_seconds"] > 0:
+                print("验证超出耗时目标，请结合阶段耗时排查，执行结果单独判定。")
         if args.report:
             with args.report.open("x") as stream:
                 json.dump(report, stream, indent=2, sort_keys=True)
