@@ -220,6 +220,7 @@ func TestResponsesCodexCLI(t *testing.T) {
 				if _, err := db.Exec(`INSERT INTO official_model_prices(model,data) VALUES (?,?)`, model, price); err != nil {
 					t.Fatal(err)
 				}
+				configClient(t, store)(syncURL, "{}", 200)
 			}
 			var catalogs atomic.Int32
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

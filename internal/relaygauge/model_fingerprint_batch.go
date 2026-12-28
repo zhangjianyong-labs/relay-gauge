@@ -270,7 +270,6 @@ func (s *store) fingerprintBatchTargets(ctx context.Context, tx *sql.Tx, selecti
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT g.id,g.station_id,COALESCE(gs.base_url,s.base_url),k.ciphertext,
 		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR gs.base_url IS NOT NULL,
-		IF(b.group_id IS NULL,g.multiplier,q.multiplier),COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
 		IF(?,SHA2(CONCAT(?,`+fingerprintTargetBytesSQL+`),256),''),m.models_json,
 		EXISTS(SELECT 1 FROM generation_jobs WHERE group_id=g.id AND phase IN ('queued','running')) OR
 		EXISTS(SELECT 1 FROM auto_pelican_targets WHERE group_id=g.id AND run_id IS NULL)
@@ -280,11 +279,9 @@ func (s *store) fingerprintBatchTargets(ctx context.Context, tx *sql.Tx, selecti
 		STRAIGHT_JOIN station_groups g ON g.id=wanted.group_id AND g.station_id=s.id AND g.active=1
 		JOIN station_group_secrets k ON k.group_id=g.id
 		LEFT JOIN relay_group_bindings b ON b.group_id=g.id
-		LEFT JOIN relay_group_quotes q ON q.group_id=g.id
-		LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
 		LEFT JOIN station_generation_settings gs ON gs.station_id=s.id
 		LEFT JOIN station_group_models m ON wanted.catalogue AND m.group_id=g.id AND BINARY m.base_url=BINARY s.base_url
-		FOR UPDATE OF g,s,k,b,q,qt,gs`, enabled, pkg.Version, string(data))
+		FOR UPDATE OF g,s,k,b,gs`, enabled, pkg.Version, string(data))
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +295,7 @@ func (s *store) fingerprintBatchTargets(ctx context.Context, tx *sql.Tx, selecti
 		var sealed, models []byte
 		var unavailable, occupied bool
 		if err := rows.Scan(&t.GroupID, &t.StationID, &t.BaseURL, &sealed, &unavailable, &t.Relay,
-			&t.Price.Multiplier, &t.Price.QuoteUpdatedAt, &t.identity, &models, &occupied); err != nil {
+			&t.identity, &models, &occupied); err != nil {
 			return nil, err
 		}
 		if unavailable {
@@ -335,6 +332,10 @@ func (s *store) fingerprintBatchTargets(ctx context.Context, tx *sql.Tx, selecti
 		history endpointHistory
 		safe    bool
 	}
+	c, err := s.currentConfig()
+	if err != nil {
+		return nil, err
+	}
 	routes := make(map[destination]frozenRoute)
 	targets := make([]fingerprintBatchTarget, len(selections))
 	for i, selection := range selections {
@@ -361,6 +362,7 @@ func (s *store) fingerprintBatchTargets(ctx context.Context, tx *sql.Tx, selecti
 		targets[i] = g.fingerprintBatchTarget
 		targets[i].freezeRoute(route.egress, route.history, route.safe)
 		targets[i].Model = selection.Model
+		targets[i].Price = c.detectionPrice(selection.GroupID, selection.Model)
 		if !pkg.supports(selection.Model) {
 			targets[i].identity = ""
 		}
@@ -368,53 +370,28 @@ func (s *store) fingerprintBatchTargets(ctx context.Context, tx *sql.Tx, selecti
 	return targets, checkFingerprintBatchModels(ctx, tx, targets)
 }
 
-// Occupancy uses the exact upstream ID; pricing uses the normalized model.
+// Occupancy uses the exact upstream ID, not the normalized pricing model.
 func checkFingerprintBatchModels(ctx context.Context, tx *sql.Tx, targets []fingerprintBatchTarget) error {
-	type lookup struct {
-		detectionTarget
-		PriceModel string `json:"price_model"`
-	}
-	keys := make([]lookup, len(targets))
+	keys := make([]detectionTarget, len(targets))
 	for i, t := range targets {
-		keys[i] = lookup{t.target(), priceModel(t.Model)}
+		keys[i] = t.target()
 	}
 	data, err := json.Marshal(keys)
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT p.data,EXISTS(SELECT 1 FROM model_fingerprint_runs r
-		WHERE r.group_id=t.group_id AND BINARY r.model=BINARY t.model AND r.status IN ('queued','running'))
-		FROM JSON_TABLE(?, '$[*]' COLUMNS (pos FOR ORDINALITY,group_id BIGINT PATH '$.group_id',
-		model TEXT CHARACTER SET utf8mb4 PATH '$.model',price_model TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH '$.price_model')) t
-		LEFT JOIN official_model_prices p ON p.model=t.price_model ORDER BY t.pos`, string(data))
+	var occupied bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (group_id BIGINT PATH '$.group_id',
+        model TEXT CHARACTER SET utf8mb4 PATH '$.model')) t
+        JOIN model_fingerprint_runs r ON r.group_id=t.group_id AND BINARY r.model=BINARY t.model
+        WHERE r.status IN ('queued','running'))`, string(data)).Scan(&occupied)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for i := range targets {
-		if !rows.Next() {
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			return sql.ErrNoRows
-		}
-		var occupied bool
-		var raw []byte
-		if err := rows.Scan(&raw, &occupied); err != nil {
-			return err
-		}
-		if occupied {
-			return errGroupRunActive
-		}
-		if raw != nil {
-			var price modelPrice
-			if err := json.Unmarshal(raw, &price); err != nil {
-				return err
-			}
-			targets[i].Price.Rate, targets[i].Price.Version = price.Active, price.Version
-		}
+	if occupied {
+		return errGroupRunActive
 	}
-	return rows.Close()
+	return nil
 }
 
 // Manual runs share their package, sampling parameters and policy snapshot.

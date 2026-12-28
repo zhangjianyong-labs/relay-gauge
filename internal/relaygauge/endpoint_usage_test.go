@@ -192,8 +192,12 @@ func TestEndpointFingerprintSwitchMySQL(t *testing.T) {
 	if _, err := db.Exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
+	if err := first.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	target := recoveryRelay(t, first, primary, "sample", "gpt-5-mini")
 	activateTestEndpoints(t, first)
+	configClient(t, second)(syncURL, "{}", 200)
 	second.endpointCheck = first.endpointCheck
 	upstream := fingerprintUpstream{steps: make(chan fingerprintReply, 1)}
 	upstream.steps <- fingerprintReply{question: 1, count: 296, model: target.Model}
@@ -338,6 +342,7 @@ func TestEndpointClientModelsMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	mockRecoveryGeneration(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("unexpected catalog request")
 		w.WriteHeader(503)
@@ -417,7 +422,7 @@ func TestEndpointDetectionAdmissionMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, allowed := range []bool{false, true} {
-		if err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := entry.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 			list, err := entry.stationEndpoints(ctx, tx, manual.StationID, true)
 			if err != nil {
 				return err

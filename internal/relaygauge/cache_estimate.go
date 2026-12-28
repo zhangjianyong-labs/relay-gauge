@@ -14,6 +14,7 @@ const estimateDDL = `CREATE TABLE IF NOT EXISTS codex_cache_estimates (
 ) ENGINE=InnoDB`
 
 type estimateBasis struct {
+	PriceVersion    string  `json:"price_version,omitempty"`
 	Version         int     `json:"version"`
 	Quote           *string `json:"quote"`
 	QuoteUpdatedAt  string  `json:"quote_updated_at,omitempty"`
@@ -48,8 +49,7 @@ func (batch estimateBatch) save(ctx context.Context, tx *sql.Tx) error {
 		return nil
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES `+
-		strings.TrimSuffix(strings.Repeat("(?,?,UTC_TIMESTAMP(6)),", len(batch)/2), ",")+
-		` ON DUPLICATE KEY UPDATE request_id=VALUES(request_id)`, batch...)
+		strings.TrimSuffix(strings.Repeat("(?,?,UTC_TIMESTAMP(6)),", len(batch)/2), ","), batch...)
 	return err
 }
 
@@ -66,9 +66,10 @@ func (s *store) saveRankingBackfill(ctx context.Context, tx *sql.Tx, batch estim
 
 // Only activated versions can supply historical cache prices. The current
 // version may also carry metadata added to a seed after initial installation.
-func estimatePrices(ctx context.Context, tx *sql.Tx) (map[[2]string]priceRate, error) {
+func estimatePrices(ctx context.Context, tx *sql.Tx, models ...string) (map[[2]string]priceRate, error) {
 	rates := map[[2]string]priceRate{}
-	rows, err := tx.QueryContext(ctx, "SELECT model,data FROM official_model_price_history ORDER BY id")
+	filter, args := priceFilter(models)
+	rows, err := tx.QueryContext(ctx, "SELECT model,data FROM official_model_price_history"+filter+" ORDER BY id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +91,7 @@ func estimatePrices(ctx context.Context, tx *sql.Tx) (map[[2]string]priceRate, e
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	prices, err := readPrices(ctx, tx)
+	prices, err := readPriceRows(ctx, tx, filter, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -102,17 +103,24 @@ func estimatePrices(ctx context.Context, tx *sql.Tx) (map[[2]string]priceRate, e
 	return rates, nil
 }
 
-// Caller holds the shared price scheduler lock. Keep legacy estimates intact.
+// Current requests store their basis inline. For legacy rows do a nonlocking
+// candidate read, then lock the request before checking the original cost
+// and the absence of a cache basis again. Never replace another writer's basis.
 func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.model,COALESCE(f.price_version,''),f.group_multiplier,f.estimate_amount,
+	const sources = `codex_relay_requests r JOIN codex_relay_request_costs f ON f.request_id=r.id
+ LEFT JOIN codex_cache_estimates e ON e.request_id=r.id`
+	const eligible = `r.node_id IS NULL AND e.request_id IS NULL AND f.estimate_amount IS NOT NULL AND r.finished_at IS NOT NULL`
+	rows, err := tx.QueryContext(ctx, `SELECT /*+ NO_BNL() NO_BKA() */ STRAIGHT_JOIN
+ candidate.id,COALESCE(owner.node_id,''),COALESCE(DATE_FORMAT(r.started_at + INTERVAL 8 HOUR,'%Y-%m-%d'),''),
+ COALESCE(r.model,''),COALESCE(f.price_version,''),f.group_multiplier,COALESCE(f.estimate_amount,''),
  d.input_tokens,d.output_tokens,d.cached_tokens,COALESCE(u.cached_status,''),COALESCE(u.input_status,''),
  f.standard_amount,f.currency,f.input_price_per_million,f.output_price_per_million
- FROM codex_relay_request_costs f JOIN codex_relay_requests r ON r.id=f.request_id
- LEFT JOIN codex_cache_estimates e ON e.request_id=f.request_id
+ FROM (SELECT r.id FROM `+sources+` WHERE `+eligible+` ORDER BY r.id LIMIT 200) candidate
+ LEFT JOIN (`+sources+`) ON r.id=candidate.id AND `+eligible+`
+ LEFT JOIN codex_relay_request_nodes owner ON owner.request_id=r.id
  LEFT JOIN codex_relay_request_details d ON d.request_id=r.id
  LEFT JOIN codex_relay_request_usage u ON u.request_id=r.id
- WHERE r.node_id IS NULL AND e.request_id IS NULL AND f.estimate_amount IS NOT NULL AND r.finished_at IS NOT NULL
- ORDER BY f.request_id LIMIT 200`)
+ ORDER BY candidate.id FOR UPDATE`)
 	if err != nil {
 		return 0, err
 	}
@@ -122,18 +130,28 @@ func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, er
 		quote, standard, currency, inPrice, outPrice         *string
 		input, output, cached                                *int64
 	}
+	var models []string
 	var items []old
+	var days []priceDay
+	processed := 0
 	for rows.Next() {
 		var t old
-		if err := rows.Scan(&t.id, &t.model, &t.version, &t.quote, &t.original, &t.input, &t.output, &t.cached, &t.cacheState, &t.inputState, &t.standard, &t.currency, &t.inPrice, &t.outPrice); err != nil {
+		var day priceDay
+		if err := rows.Scan(&t.id, &day.nodeID, &day.day, &t.model, &t.version, &t.quote, &t.original, &t.input, &t.output, &t.cached, &t.cacheState, &t.inputState, &t.standard, &t.currency, &t.inPrice, &t.outPrice); err != nil {
 			return 0, err
 		}
+		processed++
+		if day.day == "" {
+			continue
+		}
+		days = append(days, day)
+		models = append(models, priceModel(t.model))
 		items = append(items, t)
 	}
 	if err := rows.Err(); err != nil || len(items) == 0 {
-		return 0, err
+		return processed, err
 	}
-	rates, err := estimatePrices(ctx, tx)
+	rates, err := estimatePrices(ctx, tx, models...)
 	if err != nil {
 		return 0, err
 	}
@@ -154,11 +172,15 @@ func (s *store) backfillCacheEstimates(ctx context.Context, tx *sql.Tx) (int, er
 		} else {
 			result.Basis.Original = &t.original
 		}
+		result.Basis.PriceVersion = t.version
 		if err := batch.add(t.id, result); err != nil {
 			return 0, err
 		}
 	}
-	return len(items), s.saveRankingBackfill(ctx, tx, batch)
+	if err = s.saveRankingBackfill(ctx, tx, batch); err != nil {
+		return 0, err
+	}
+	return processed, s.invalidatePriceDays(ctx, tx, days)
 }
 func samePrice(raw *string, value string) bool {
 	if raw == nil {

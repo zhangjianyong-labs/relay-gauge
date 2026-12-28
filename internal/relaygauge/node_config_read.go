@@ -49,6 +49,9 @@ func (s *store) readConfig(ctx context.Context, tx *sql.Tx, c *nodeConfig, scope
 	}
 	if scope&configPrices != 0 {
 		var err error
+		if c.priceSchedule, err = s.readPriceSchedule(ctx, tx); err != nil {
+			return err
+		}
 		if c.prices, err = readPrices(ctx, tx); err != nil {
 			return err
 		}
@@ -243,7 +246,7 @@ func (s *store) readNetwork(ctx context.Context, tx *sql.Tx, c *nodeConfig) erro
 
 func (s *store) readConfigEgress(ctx context.Context, tx *sql.Tx, c *nodeConfig) error {
 	c.egress = make(map[int64]siteEgress)
-	rows, err := tx.QueryContext(ctx, `SELECT station_id,mode,config_version,sequence_no,fingerprint,snapshot,due_at<0,current_proxy_node_id,blocked FROM station_egress_settings WHERE node_id=?`, s.nodeID)
+	rows, err := tx.QueryContext(ctx, `SELECT station_id,mode,config_version,sequence_no,fingerprint,snapshot,current_proxy_node_id,blocked FROM station_egress_settings WHERE node_id=?`, s.nodeID)
 	if err != nil {
 		return err
 	}
@@ -253,7 +256,7 @@ func (s *store) readConfigEgress(ctx context.Context, tx *sql.Tx, c *nodeConfig)
 		var data []byte
 		var proxy sql.NullString
 		var blocked bool
-		if err := rows.Scan(&e.StationID, &e.Mode, &e.Version, &e.seq, &e.fingerprint, &data, &e.inputsChanged, &proxy, &blocked); err != nil {
+		if err := rows.Scan(&e.StationID, &e.Mode, &e.Version, &e.seq, &e.fingerprint, &data, &proxy, &blocked); err != nil {
 			return err
 		}
 		e.State = routeprobe.State{Current: routeprobe.Direct, Routes: map[string]*routeprobe.Route{}}

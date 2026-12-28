@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -79,21 +78,6 @@ func (s *store) observeTrip(key trafficKey, snap egressSnapshot, t *routeTrip, s
 	}
 	now := time.Now()
 	early := false
-	if success && d > 0 {
-		p := &s.probes
-		p.mu.Lock()
-		// Configuration revisions fence writes, but may not reset the
-		// 10-minute station/model/protocol/stream cooldown.
-		window := key
-		window.version = 0
-		w := p.traffic[window]
-		if w == nil {
-			w = &trafficWindow{}
-			p.traffic[window] = w
-		}
-		early = w.add(now, d)
-		p.mu.Unlock()
-	}
 	fault := false
 	if !success {
 		switch {
@@ -116,52 +100,45 @@ func (s *store) observeTrip(key trafficKey, snap egressSnapshot, t *routeTrip, s
 	if id == "" {
 		id = routeprobe.Direct
 	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		e, err := s.readEgress(ctx, tx, key.station, true)
-		if err != nil {
-			return err
+
+	s.config.mu.Lock()
+	defer s.config.mu.Unlock()
+	p := &s.probes
+	p.mu.Lock()
+	e := p.sites[key.station]
+	if _, err := s.currentConfig(); err != nil || e == nil || e.inputs.frozen || e.Mode != "auto" || e.Version != key.version || e.CurrentKey() != id || e.Blocked || e.SelectionVersion != snap.selectionVersion {
+		p.mu.Unlock()
+		return
+	}
+	r := e.Routes[id]
+	if r == nil || r.Until != 0 || snap.endpointID != 0 && e.inputs.endpoints[snap.endpointID].Version != snap.endpointVersion {
+		p.mu.Unlock()
+		return
+	}
+	if success && d > 0 {
+		// Configuration revisions fence writes, but may not reset the
+		// 10-minute station/model/protocol/stream cooldown.
+		window := key
+		window.version = 0
+		w := p.traffic[window]
+		if w == nil {
+			w = &trafficWindow{}
+			p.traffic[window] = w
 		}
-		if e.Version != key.version || e.Mode != "auto" {
-			return nil
-		}
-		r := e.Routes[id]
-		if r == nil || r.Until != 0 {
-			return nil
-		}
-		if snap.endpointID != 0 {
-			if e.CurrentKey() != id || e.SelectionVersion != snap.selectionVersion || e.Blocked {
-				return nil
-			}
-			// An in-flight request cannot authorize failover to a stale pool.
-			in, err := s.probeInputs(ctx, tx, key.station, false)
-			if err != nil {
-				return err
-			}
-			if in.frozen || in.fingerprint != e.fingerprint || in.endpoints[snap.endpointID].Version != snap.endpointVersion {
-				return nil
-			}
-			if !success && !fault {
-				e.Contrast(id, now)
-			} else {
-				e.Observe(id, success, now)
-				if early && !s.probes.running(key.station, e.Version) {
-					e.Early, e.inputsChanged = true, true
-				}
-			}
-		} else {
-			if !early && success && len(r.Failures) == 0 {
-				return nil
-			}
-			if success || fault {
-				e.Observe(id, success, now)
-			}
-			if early {
-				e.Next = 0
-			}
-		}
-		return s.writeEgress(ctx, tx, e)
-	})
-	if err != nil {
+		early = w.add(now, d)
+	}
+	if success || fault {
+		e.Observe(id, success, now)
+	} else if snap.endpointID != 0 {
+		e.Contrast(id, now)
+	}
+	if early && snap.endpointID == 0 {
+		e.Next = 0
+	} else if early && success && p.jobs[key.station] == nil {
+		e.Early = true
+	}
+	p.mu.Unlock()
+	if err := s.persistChoice(e, now); err != nil {
 		slog.Warn("egress.observe_failed", "station", key.station)
 	}
 	if early || fault {

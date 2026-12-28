@@ -181,9 +181,14 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		bench.call(t, http.MethodPost, "/api/login", map[string]string{"password": admin}, http.StatusOK)
 		benches = append(benches, bench)
 	}
+	syncNode := func(t *testing.T, bench int) {
+		t.Helper()
+		benches[bench].call(t, http.MethodPost, syncURL, struct{}{}, http.StatusOK)
+	}
 	choose := func(t *testing.T, model, group string) {
 		t.Helper()
 		benches[0].call(t, http.MethodPost, "/api/codex/routes", map[string]any{"model": model, "group_id": groupIDs[group]}, http.StatusOK)
+		syncNode(t, 1)
 	}
 	issue := func(t *testing.T, bench int) string {
 		t.Helper()
@@ -193,6 +198,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		if err := json.Unmarshal(benches[bench].call(t, http.MethodPost, "/api/codex/key/issue", struct{}{}, http.StatusOK), &data); err != nil || data.Key == "" {
 			t.Fatal("issuance did not return a client key")
 		}
+		syncNode(t, 1-bench)
 		return data.Key
 	}
 	listRecords := func(t *testing.T, bench int, path string) []codexRelayRequestView {
@@ -438,6 +444,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				t.Fatalf("group sync ended in state %q", state.Status)
 			}
 		}
+		syncNode(t, 1)
 		for entry := range benches {
 			complete(t, entry, clientKey, fmt.Sprintf("sync-new-%d", entry), modelM, "A", aNew)
 		}
@@ -464,6 +471,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				}
 			} else {
 				benches[0].call(t, http.MethodPost, "/api/codex/key/revoke", struct{}{}, http.StatusOK)
+				syncNode(t, 1)
 			}
 			for entry := range benches {
 				attempt := relayRequest{entry: entry, model: modelM, label: fmt.Sprintf("%s-fresh-%d", operation, entry), status: http.StatusUnauthorized}
@@ -505,7 +513,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 				// Each failure classification is an independent acceptance scenario.
 				// Clear the rolling state so an earlier 429/5xx cannot make this
 				// scenario fail before it reaches the controlled upstream.
-				resetCodexRouteHealth(t, db, modelM, groupIDs["A"])
+				resetCodexRouteHealth(t, second, modelM, groupIDs["A"])
 				attempt := relayRequest{entry: 1, model: modelM, label: tc.outcome, outcome: tc.outcome, group: "A", keyID: currentAKeyID, status: tc.status}
 				relay := start(t, key, attempt)
 				body := readBody(t, relay)
@@ -537,6 +545,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), "UPDATE relay_group_bindings SET unavailable = 1 WHERE group_id = ?", groupIDs["A"]); err != nil {
 			t.Fatal(err)
 		}
+		syncNode(t, 0)
 		unavailable := start(t, key, relayRequest{model: modelM, label: "unavailable-before-rebind", group: "A", status: http.StatusServiceUnavailable, unavailable: true})
 		if body := readBody(t, unavailable); !strings.Contains(body, `"relay_unavailable"`) {
 			t.Fatalf("unavailable route response = %q", body)
@@ -561,6 +570,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 	t.Run("missing group keeps the configured ID", func(t *testing.T) {
 		const missingModel = "gpt-missing-group"
 		const missingGroupID = 1000000
+		key := issue(t, 0)
 		// Emulate an orphaned route without removing either upstream fixture.
 		err := first.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			data, err := lockCodexModelRoutes(ctx, tx)
@@ -577,7 +587,7 @@ func TestCodexParallelAcceptanceMySQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		key := issue(t, 0)
+		benches[0].call(t, http.MethodPost, syncURL, struct{}{}, http.StatusServiceUnavailable)
 		missing := start(t, key, relayRequest{model: missingModel, label: "missing-group", missingGroupID: missingGroupID, status: http.StatusServiceUnavailable})
 		if body := readBody(t, missing); !strings.Contains(body, `"relay_unavailable"`) {
 			t.Fatalf("missing group response = %q", body)

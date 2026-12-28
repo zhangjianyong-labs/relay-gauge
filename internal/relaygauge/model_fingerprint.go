@@ -201,17 +201,13 @@ func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID in
 	var sealed []byte
 	var unavailable, relay bool
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
-		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
-		IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
-		COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),'')
+		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL
 		FROM stations s JOIN station_groups sg ON s.id=sg.station_id
 		JOIN station_group_secrets sgs ON sgs.group_id=sg.id
 		LEFT JOIN relay_group_bindings b ON b.group_id=sg.id
-		LEFT JOIN relay_group_quotes q ON q.group_id=sg.id
-		LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
 		LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
 		WHERE s.id=? AND sg.id=? AND sg.active=1 FOR UPDATE`, task.StationID, task.GroupID).
-		Scan(&task.BaseURL, &sealed, &unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt)
+		Scan(&task.BaseURL, &sealed, &unavailable, &relay)
 	if errors.Is(err, sql.ErrNoRows) {
 		return task.invalidateTarget(validationError("指定分组不存在、已停用或缺少凭据。"))
 	}
@@ -424,17 +420,11 @@ func (s *store) insertFingerprintRun(ctx context.Context, tx *sql.Tx, task *fing
 	if err != nil {
 		return err
 	}
-	var priceJSON sql.NullString
-	if err := tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(task.Model)).Scan(&priceJSON); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	c, err := s.currentConfig()
+	if err != nil {
 		return err
 	}
-	if priceJSON.Valid {
-		var official modelPrice
-		if err := json.Unmarshal([]byte(priceJSON.String), &official); err != nil {
-			return err
-		}
-		task.Price.Rate, task.Price.Version = official.Active, official.Version
-	}
+	task.Price = c.detectionPrice(task.GroupID, task.Model)
 	price, err := json.Marshal(task.Price)
 	if err != nil {
 		return err

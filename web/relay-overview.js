@@ -2777,6 +2777,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         historical_basis_missing: "历史计价依据不完整，保留原估算。",
       };
       if (warnings[calc.warning]) costs.push(["估算说明", warnings[calc.warning], true]);
+      if (calc.price_version && !item.price_backfill) costs.push(["官方价格版本", calc.price_version]);
       if (calc.quote != null) costs.push(["请求时分组报价", Number(calc.quote) + "×"],
         ["报价更新时间", calc.quote_updated_at ? requestTime(calc.quote_updated_at) : "历史未记录"]);
     }

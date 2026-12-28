@@ -80,13 +80,15 @@ func blockPelicanExit(t *testing.T, database *sql.DB, entry *store, target detec
 	t.Helper()
 	if _, err := database.Exec(`INSERT INTO station_egress_settings
 		(node_id,station_id,mode,blocked,config_version,sequence_no,fingerprint,snapshot,due_at)
-		VALUES (?,?,'auto',1,1,0,'','{}',0)`, entry.nodeID, target.StationID); err != nil {
+		VALUES (?,?,'fixed',1,1,0,'','{}',0)`, entry.nodeID, target.StationID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, entry)(syncURL, "{}", 200)
 	return func() {
 		if _, err := database.Exec(`DELETE FROM station_egress_settings WHERE node_id=? AND station_id=?`, entry.nodeID, target.StationID); err != nil {
 			t.Fatal(err)
 		}
+		configClient(t, entry)(syncURL, "{}", 200)
 	}
 }
 

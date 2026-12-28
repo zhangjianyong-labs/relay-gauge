@@ -2,12 +2,10 @@ package relaygauge
 
 import (
 	"context"
-	"crypto/sha256"
-	"database/sql"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,96 +27,6 @@ type probeInputs struct {
 	nodes                            map[string]*proxysub.Node
 }
 
-// Node IDs include the connection parameters, not the display name or the
-// randomized encryption nonce. Never put credentials in a snapshot or event.
-func (s *store) probeInputs(ctx context.Context, tx *sql.Tx, id int64, lock bool) (probeInputs, error) {
-	return s.probeInputsForNode(ctx, tx, id, lock, s.nodeID, true)
-}
-
-func (s *store) probeInputsForNode(ctx context.Context, tx *sql.Tx, id int64, lock bool, node string, credentials bool) (probeInputs, error) {
-	in := probeInputs{groups: []probeGroup{}, nodes: map[string]*proxysub.Node{routeprobe.Direct: nil}}
-	suffix := ""
-	if lock {
-		suffix = " FOR SHARE"
-	}
-	var phase string
-	if err := tx.QueryRowContext(ctx, "SELECT s.base_url,m.phase FROM stations s JOIN endpoint_migration m ON m.id=1 WHERE s.id=?"+suffix, id).Scan(&in.base, &phase); err != nil {
-		return in, err
-	}
-	in.frozen = phase == "frozen"
-	in.joint = phase == "active" || in.frozen
-	hash := sha256.New()
-	fmt.Fprintf(hash, "%q", in.base)
-	rows, err := tx.QueryContext(ctx, `SELECT g.id,g.name,k.ciphertext,COALESCE(m.base_url,st.base_url) FROM station_groups g JOIN stations st ON st.id=g.station_id JOIN station_group_secrets k ON k.group_id=g.id LEFT JOIN station_group_models m ON m.group_id=g.id AND BINARY m.base_url=BINARY st.base_url LEFT JOIN relay_group_bindings b ON b.group_id=g.id WHERE g.station_id=? AND g.active=1 AND COALESCE(b.unavailable,0)=0 AND (m.group_id IS NULL OR BINARY m.base_url=BINARY st.base_url) ORDER BY g.id`+suffix, id)
-	if err != nil {
-		return in, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var g probeGroup
-		var sealed []byte
-		if err = rows.Scan(&g.id, &g.name, &sealed, &g.baseURL); err != nil {
-			return in, err
-		}
-		if credentials {
-			g.key, err = s.decryptGroupKey(g.id, sealed)
-			if err != nil {
-				return in, err
-			}
-		}
-		if in.joint {
-			fmt.Fprintf(hash, "|%d:%x", g.id, sha256.Sum256(sealed))
-		} else {
-			fmt.Fprintf(hash, "|%d:%q:%q:%x", g.id, g.name, g.baseURL, sha256.Sum256([]byte(g.key)))
-		}
-		if g.key != "" || !credentials {
-			in.groups = append(in.groups, g)
-		}
-	}
-	if err = rows.Err(); err != nil {
-		return in, err
-	}
-	columns := "id,name"
-	if credentials {
-		columns += ",type,server,port,tls,secret_ciphertext,source_type,COALESCE(proxy_url,'')"
-	}
-	nodes, err := tx.QueryContext(ctx, `SELECT `+columns+` FROM proxy_nodes WHERE node_id=? AND available=1 ORDER BY id`+suffix, node)
-	if err != nil {
-		return in, err
-	}
-	defer nodes.Close()
-	pool := sha256.New()
-	for nodes.Next() {
-		var n proxysub.Node
-		var sealed []byte
-		var source string
-		fields := []any{&n.ID, &n.Name}
-		if credentials {
-			fields = append(fields, &n.Type, &n.Server, &n.Port, &n.TLS, &sealed, &source, &n.ProxyURL)
-		}
-		if err = nodes.Scan(fields...); err != nil {
-			return in, err
-		}
-		if credentials && source != "external" {
-			c, err := s.proxyCredentials(n.ID, sealed)
-			if err != nil {
-				return in, err
-			}
-			n.Username, n.Password, n.VLESS = c.Username, c.Password, c.VLESS
-		}
-		fmt.Fprintf(pool, "|%s", n.ID)
-		in.nodes[n.ID] = &n
-	}
-	if err := nodes.Err(); err != nil {
-		return in, err
-	}
-	if err := s.jointInputs(ctx, tx, id, lock, &in, hash); err != nil {
-		return in, err
-	}
-	hash.Write(pool.Sum(nil))
-	in.fingerprint = fmt.Sprintf("%x", hash.Sum(nil))
-	return in, nil
-}
 func (e *siteEgress) resetInputs(in probeInputs, now time.Time) {
 	if in.joint {
 		e.resetJoint(in, now)
@@ -174,13 +82,15 @@ type probeJob struct {
 	progress              func(string, int, int)
 }
 type probeScheduler struct {
-	retry              map[int64]time.Time
-	mu                 sync.Mutex
-	jobs               map[int64]*probeJob
-	wake               chan struct{}
-	dirty, poolChanged bool
-	headers, catalog   probeSlots
-	traffic            map[trafficKey]*trafficWindow
+	demands          map[int64]detectionTarget // config.mu, indexed by local automatic run
+	sites            map[int64]*localEgress
+	retry            map[int64]time.Time
+	mu               sync.Mutex
+	jobs             map[int64]*probeJob
+	wake             chan struct{}
+	dirty            bool
+	headers, catalog probeSlots
+	traffic          map[trafficKey]*trafficWindow
 	// Optional local test transport, installed before enabling any probes.
 	transport func(*proxysub.Node) http.RoundTripper
 }
@@ -192,58 +102,34 @@ func (p *probeScheduler) init() {
 }
 func (p *probeScheduler) wakeUp() { signalBackground(p.wake) }
 
-func (p *probeScheduler) invalidate(pool bool) {
+func (p *probeScheduler) invalidate(_ bool) {
 	p.mu.Lock()
 	p.dirty = true
-	p.poolChanged = p.poolChanged || pool
 	p.mu.Unlock()
 	p.wakeUp()
 }
 
-// A group change must be visible to all nodes even if the writer exits
-// immediately after commit. Keep the original fingerprint for comparison.
-func invalidateProbeInputs(ctx context.Context, tx *sql.Tx, station int64) error {
-	_, err := tx.ExecContext(ctx, `UPDATE station_egress_settings SET due_at=-1 WHERE station_id=? AND mode='auto'`, station)
-	return err
-}
-
-func (p *probeScheduler) running(id, version int64) bool {
+// Only local publication changes the candidate set. A timer wake never reads SQL.
+func (s *store) probeQueue() ([]int64, error) {
+	p := &s.probes
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	j := p.jobs[id]
-	return j != nil && j.version == version
-}
-
-// Discover only routing metadata. Never transfer group secrets or the proxy
-// pool to decide whether a future deadline has arrived.
-func (s *store) probeQueue(now time.Time, prune, pool bool) ([]int64, map[int64]bool, time.Time, error) {
+	if _, err := s.currentConfig(); err != nil {
+		return nil, err
+	}
 	var ids []int64
-	enabled := make(map[int64]bool)
-	next := now.Add(30 * time.Second)
-	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		rows, err := c.QueryContext(ctx, `SELECT e.station_id,e.mode,e.due_at FROM station_egress_settings e
- WHERE e.node_id=? AND (e.mode='auto' OR ? OR (e.mode='fixed' AND e.blocked=EXISTS(
- SELECT 1 FROM proxy_nodes n WHERE n.id=e.current_proxy_node_id AND n.node_id=e.node_id AND n.available=1))) ORDER BY e.station_id`, s.nodeID, prune)
-		if err != nil {
-			return err
+	for id, site := range p.sites {
+		if site.Mode == "auto" || site.pending() {
+			ids = append(ids, id)
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var id, due int64
-			var mode string
-			if err := rows.Scan(&id, &mode, &due); err != nil {
-				return err
-			}
-			enabled[id] = mode == "auto"
-			if prune || pool || mode != "auto" || due <= now.UnixMilli() {
-				ids = append(ids, id)
-			} else {
-				next = earlier(next, time.UnixMilli(due))
-			}
+	}
+	slices.Sort(ids)
+	for id, j := range p.jobs {
+		if site := p.sites[id]; site == nil || site.Mode != "auto" {
+			j.cancel()
 		}
-		return rows.Err()
-	})
-	return ids, enabled, next, err
+	}
+	return ids, nil
 }
 
 // One pending deadline per station. Advancing it at launch (not completion)
@@ -254,35 +140,23 @@ func (s *store) scheduleProbes() {
 	p := &s.probes
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	var lastPrune, next time.Time
+	var next time.Time
 	runBackground(s.ctx, p.wake, func() (time.Time, error) {
 		now := time.Now()
 		p.mu.Lock()
-		dirty, pool := p.dirty, p.poolChanged
-		p.dirty, p.poolChanged = false, false
+		dirty := p.dirty
+		p.dirty = false
 		p.mu.Unlock()
 		if !dirty && now.Before(next) {
 			return next, nil
 		}
-		prune := now.Sub(lastPrune) >= time.Hour
-		ids, enabled, due, err := s.probeQueue(now, prune, pool)
+		ids, err := s.probeQueue()
 		if err != nil {
 			next = time.Time{}
-			p.mu.Lock()
-			p.poolChanged = p.poolChanged || pool
-			p.mu.Unlock()
 			return next, err
 		}
-		next = due
-		if prune {
-			lastPrune = now
-		}
+		next = time.Time{}
 		p.mu.Lock()
-		for id, j := range p.jobs {
-			if !enabled[id] {
-				j.cancel()
-			}
-		}
 		for k, w := range p.traffic {
 			if now.Sub(w.last) > 10*time.Minute {
 				delete(p.traffic, k)
@@ -296,18 +170,13 @@ func (s *store) scheduleProbes() {
 			j, deadline, probeErr := s.nextProbe(id, now)
 			next = earlier(next, deadline)
 			if probeErr != nil {
-				if probeErr != sql.ErrNoRows {
-					err = errors.Join(err, probeErr)
-					slog.Warn("egress.schedule_failed", "event", "egress.schedule_failed", "station", id)
-				}
+				err = errors.Join(err, probeErr)
+				slog.Warn("egress.schedule_failed", "event", "egress.schedule_failed", "station", id)
 				continue
 			}
 			if j == nil {
 				continue
 			}
-			p.mu.Lock()
-			p.jobs[id] = j
-			p.mu.Unlock()
 			workers.Go(func() {
 				defer j.cancel()
 				result := p.measure(j)
@@ -330,140 +199,33 @@ func (s *store) scheduleProbes() {
 				delete(p.jobs, id)
 				p.mu.Unlock()
 				p.invalidate(false)
-				s.wakeScheduler()
 			})
 		}
 		if err != nil {
 			p.mu.Lock()
 			p.dirty = true
-			p.poolChanged = p.poolChanged || pool
 			p.mu.Unlock()
 		}
 		return next, err
 	})
 }
 func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error) {
+	s.config.mu.Lock()
+	defer s.config.mu.Unlock()
 	p := &s.probes
 	p.mu.Lock()
-	active := p.jobs[id]
-	p.mu.Unlock()
-	var job *probeJob
-	var deadline time.Time
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		e, err := s.readEgress(ctx, tx, id, true)
-		if err != nil {
-			return err
-		}
-		n := len(e.History)
-		e.Prune(now)
-		dirty := len(e.History) != n || e.inputsChanged
-		e.inputsChanged = false
-		if e.Mode != "auto" {
-			if active != nil {
-				active.cancel()
-			}
-			if e.Mode == "fixed" {
-				var available bool
-				err := tx.QueryRowContext(ctx, `SELECT available FROM proxy_nodes WHERE node_id=? AND id=?`, s.nodeID, e.Current).Scan(&available)
-				missing := err == sql.ErrNoRows || err == nil && !available
-				if err != nil && err != sql.ErrNoRows {
-					return err
-				}
-				if missing && !e.Blocked {
-					e.Blocked = true
-					e.Log(now, "候选移除 · 固定节点不可用")
-					dirty = true
-				}
-				if !missing && e.Blocked && e.EndpointID == 0 {
-					e.Blocked = false
-					e.Log(now, "固定节点已恢复可用")
-					dirty = true
-				}
-			}
-			if dirty {
-				return s.writeEgress(ctx, tx, e)
-			}
-			return nil
-		}
-		in, err := s.probeInputs(ctx, tx, id, false)
-		if err != nil {
-			return err
-		}
-		if in.frozen {
-			if active != nil {
-				active.cancel()
-			}
-			return nil
-		}
-		if e.fingerprint != in.fingerprint {
-			e.resetInputs(in, now)
-			dirty = true
-		}
-		if in.joint {
-			job, deadline = s.nextJoint(&e, in, active, now)
-			return s.writeEgress(ctx, tx, e)
-		}
-		paused := map[string]bool{}
-		var recovery []string
-		for key, r := range e.Routes {
-			if r.Until != 0 {
-				paused[key] = true
-				if r.Until > now.UnixMilli() {
-					deadline = earlier(deadline, time.UnixMilli(r.Until))
-				}
-				if r.Until <= now.UnixMilli() {
-					recovery = append(recovery, key)
-				}
-			}
-		}
-		if active != nil {
-			if active.version != e.Version || len(recovery) > 0 && len(active.recovery) == 0 {
-				active.cancel()
-				e.Next = 0
-				dirty = true
-			}
-		} else if len(recovery) > 0 || e.Next <= now.UnixMilli() {
-			e.seq++
-			dirty = true
-			if len(recovery) == 0 {
-				// Stagger the first periodic deadline by up to 15s, then use
-				// a full five-minute cadence without accumulating jitter.
-				stagger := time.Duration(0)
-				if e.seq == 1 {
-					stagger = time.Duration((id*7919)%15000) * time.Millisecond
-				}
-				e.Next = now.Add(routeprobe.Period - stagger).UnixMilli()
-			}
-			job = &probeJob{station: id, version: e.Version, seq: e.seq, recovery: recovery, current: e.Current, inputs: in, paused: paused}
-			phase, total := "公开 HTTPS 初筛", len(in.nodes)
-			if len(recovery) > 0 {
-				phase, total = "恢复验证", len(recovery)
-			}
-			nowMS := now.UnixMilli()
-			e.Probe = routeprobe.ProbeStatus{Status: "running", Phase: phase, StartedAt: nowMS, UpdatedAt: nowMS, Total: total}
-			job.progress = func(phase string, done, total int) {
-				_ = s.updateProbeProgress(id, e.Version, e.seq, phase, done, total)
-			}
-			if len(recovery) == 0 {
-				job.priority = 1
-				if e.Chosen && e.Routes[e.Current] != nil && e.Routes[e.Current].Tested > now.Add(-4*time.Minute).UnixMilli() {
-					job.priority = 2
-				}
-			}
-			if e.Blocked {
-				job.current = ""
-			}
-		}
-		if e.Next > now.UnixMilli() {
-			deadline = earlier(deadline, time.UnixMilli(e.Next))
-		}
-		if dirty {
-			return s.writeEgress(ctx, tx, e)
-		}
-		return nil
-	})
-	if err != nil {
+	site := p.sites[id]
+	if _, err := s.currentConfig(); err != nil || site == nil {
+		p.mu.Unlock()
 		return nil, time.Time{}, err
+	}
+	job, deadline := s.planProbe(&site.siteEgress, site.inputs, p.jobs[id], now)
+	p.mu.Unlock()
+	if err := s.persistChoice(site, now); err != nil {
+		slog.Warn("egress.save_failed", "station", id)
+	}
+	if site.pending() {
+		deadline = earlier(deadline, site.retryAt)
 	}
 	if job != nil {
 		if job.inputs.joint {
@@ -471,54 +233,131 @@ func (s *store) nextProbe(id int64, now time.Time) (*probeJob, time.Time, error)
 		} else {
 			job.ctx, job.cancel = context.WithCancel(s.ctx)
 		}
+		p.mu.Lock()
+		p.jobs[id] = job
+		p.mu.Unlock()
 	}
 	return job, deadline, nil
 }
-func (s *store) finishProbe(j *probeJob, result probeResult, now time.Time) error {
-	var changed bool
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		e, err := s.readEgress(ctx, tx, j.station, true)
-		if err != nil {
-			return err
+
+func (s *store) planProbe(e *siteEgress, in probeInputs, active *probeJob, now time.Time) (*probeJob, time.Time) {
+	e.Prune(now)
+	if e.Mode != "auto" || in.frozen {
+		if active != nil {
+			active.cancel()
 		}
-		if j.ctx.Err() != nil || e.Mode != "auto" || j.version != e.Version || j.seq != e.seq {
-			return nil
-		}
-		in, err := s.probeInputs(ctx, tx, j.station, true)
-		if err != nil {
-			return err
-		}
-		if j.inputs.joint {
-			changed, err = s.finishJoint(ctx, tx, &e, j, in, result, now)
-			return err
-		}
-		if j.ctx.Err() != nil || in.fingerprint != j.inputs.fingerprint {
-			return nil
-		}
-		if len(j.recovery) > 0 {
-			for id, count := range result.recovered {
-				e.Recover(id, count, now)
-			}
-		} else {
-			for id, r := range e.Routes {
-				if (r.Until != 0) != j.paused[id] {
-					e.Next = 0
-					return s.writeEgress(ctx, tx, e)
-				}
-			}
-			e.Apply(now, result.routes, result.health, result.complete)
-		}
-		e.Probe.Status = "waiting"
-		e.Probe.Phase = "已完成"
-		e.Probe.Done = e.Probe.Total
-		e.Probe.UpdatedAt = now.UnixMilli()
-		e.Probe.CompletedAt = now.UnixMilli()
-		e.Probe.Error = ""
-		e.Probe.Reason = "等待下一轮探测"
-		return s.writeEgress(ctx, tx, e)
-	})
-	if err == nil && changed {
-		s.signalWorkbench()
+		return nil, time.Time{}
 	}
-	return err
+	if in.joint {
+		return s.nextJoint(e, in, active, now)
+	}
+	var job *probeJob
+	var deadline time.Time
+	id := e.StationID
+	paused := map[string]bool{}
+	var recovery []string
+	for key, r := range e.Routes {
+		if r.Until != 0 {
+			paused[key] = true
+			if r.Until > now.UnixMilli() {
+				deadline = earlier(deadline, time.UnixMilli(r.Until))
+			}
+			if r.Until <= now.UnixMilli() {
+				recovery = append(recovery, key)
+			}
+		}
+	}
+	if active != nil {
+		if active.version != e.Version || len(recovery) > 0 && len(active.recovery) == 0 {
+			active.cancel()
+			e.Next = 0
+		}
+	} else if len(recovery) > 0 || e.Next <= now.UnixMilli() {
+		e.seq++
+
+		if len(recovery) == 0 {
+			// Stagger the first periodic deadline by up to 15s, then use
+			// a full five-minute cadence without accumulating jitter.
+			stagger := time.Duration(0)
+			if e.seq == 1 {
+				stagger = time.Duration((id*7919)%15000) * time.Millisecond
+			}
+			e.Next = now.Add(routeprobe.Period - stagger).UnixMilli()
+		}
+		job = &probeJob{db: s, state: routeprobe.State{SelectionVersion: e.SelectionVersion}, station: id, version: e.Version, seq: e.seq, recovery: recovery, current: e.Current, inputs: in, paused: paused}
+		phase, total := "公开 HTTPS 初筛", len(in.nodes)
+		if len(recovery) > 0 {
+			phase, total = "恢复验证", len(recovery)
+		}
+		nowMS := now.UnixMilli()
+		e.Probe = routeprobe.ProbeStatus{Status: "running", Phase: phase, StartedAt: nowMS, UpdatedAt: nowMS, Total: total}
+		job.progress = func(phase string, done, total int) {
+			_ = s.updateProbeProgress(id, job.version, job.seq, phase, done, total)
+		}
+		if len(recovery) == 0 {
+			job.priority = 1
+			if e.Chosen && e.Routes[e.Current] != nil && e.Routes[e.Current].Tested > now.Add(-4*time.Minute).UnixMilli() {
+				job.priority = 2
+			}
+		}
+		if e.Blocked {
+			job.current = ""
+		}
+	}
+	if e.Next > now.UnixMilli() {
+		deadline = earlier(deadline, time.UnixMilli(e.Next))
+	}
+
+	return job, deadline
+}
+
+func (s *store) finishProbe(j *probeJob, result probeResult, now time.Time) error {
+	s.config.mu.Lock()
+	defer s.config.mu.Unlock()
+	p := &s.probes
+	p.mu.Lock()
+	site := p.sites[j.station]
+	if _, err := s.currentConfig(); err != nil || site == nil {
+		p.mu.Unlock()
+		return err
+	}
+	e := &site.siteEgress
+	if j.ctx.Err() != nil || site.inputs.frozen || e.Mode != "auto" || j.version != e.Version || j.seq != e.seq || e.Probe.Status != "running" {
+		p.mu.Unlock()
+		return nil
+	}
+	if j.inputs.joint {
+		s.finishJoint(e, j, site.inputs, result, now)
+	} else {
+		finishLegacy(e, j, result, now)
+	}
+	p.mu.Unlock()
+	return s.persistChoice(site, now)
+}
+func finishLegacy(e *siteEgress, j *probeJob, result probeResult, now time.Time) {
+	if e.SelectionVersion != j.state.SelectionVersion || e.fingerprint != j.inputs.fingerprint {
+		e.Probe.Status = "changed"
+		return
+	}
+	if len(j.recovery) > 0 {
+		for id, count := range result.recovered {
+			e.Recover(id, count, now)
+		}
+	} else {
+		for id, r := range e.Routes {
+			if (r.Until != 0) != j.paused[id] {
+				e.Next = 0
+				e.Probe.Status = "changed"
+				return
+			}
+		}
+		e.Apply(now, result.routes, result.health, result.complete)
+	}
+	e.Probe.Status = "waiting"
+	e.Probe.Phase = "已完成"
+	e.Probe.Done = e.Probe.Total
+	e.Probe.UpdatedAt = now.UnixMilli()
+	e.Probe.CompletedAt = now.UnixMilli()
+	e.Probe.Error = ""
+	e.Probe.Reason = "等待下一轮探测"
 }

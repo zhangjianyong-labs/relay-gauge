@@ -96,16 +96,8 @@ func (s *store) deleteResponsesRoute(model string) error {
 		if err != nil {
 			return err
 		}
-		previous := channels[model]
 		delete(channels, model)
-		if err := writeCodexRouteChannels(ctx, tx, channels); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, "DELETE FROM codex_model_route_health WHERE model = ?", model)
-		if err != nil {
-			return err
-		}
-		return invalidateProbeDemand(ctx, tx, previous, nil)
+		return writeCodexRouteChannels(ctx, tx, channels)
 	})
 	if err == nil {
 		s.probes.invalidate(false)

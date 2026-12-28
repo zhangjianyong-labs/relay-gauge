@@ -193,3 +193,28 @@ test("newer GPT versions lead the price list after searching and filtering", asy
   assert.deepEqual(models(), expected.slice(0, 4));
   f.ui.leave();
 });
+
+test("local schedule and backfill are independent of the price proxy", async () => {
+  const f = fixture();
+  f.response = { prices: [], schedule: { enabled: false, time: "08:15" }, proxy: { available: false } };
+  await f.ui.open();
+  assert.match(f.byId("official-prices").textContent, /自动核查已关闭/);
+  f.button("核查计划").click();
+  const content = f.byId("official-price-dialog-content");
+  const enabled = f.descendants(content).find(n => n.type === "checkbox");
+  const time = f.descendants(content).find(n => n.type === "time");
+  assert.equal(enabled.checked, false);
+  assert.equal(time.value, "08:15");
+  enabled.checked = true;
+  time.value = "04:30";
+  f.button("保存计划", content).click();
+  await settle();
+  const call = f.calls.find(c => c.path.endsWith("/schedule"));
+  assert.equal(call.data.enabled, true);
+  assert.equal(call.data.time, "04:30");
+  f.button("补算历史").click();
+  await settle();
+  assert.equal(f.calls.filter(c => c.path.endsWith("/backfill")).length, 1);
+  assert.equal(f.calls.filter(c => c.path.endsWith("/sync")).length, 0);
+  f.ui.leave();
+});

@@ -270,11 +270,6 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 			station.Groups[index] = group.groupView
 		}
 		station.Model = station.Groups[0].Model
-		if input.ID != nil {
-			if err := invalidateProbeInputs(ctx, tx, station.ID); err != nil {
-				return err
-			}
-		}
 		return s.mirrorStationKey(ctx, tx, station.ID, savedGroups[0].apiKey)
 	})
 	if err == nil && input.ID != nil {
@@ -694,7 +689,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			groupIDs = append(groupIDs, target.groupID)
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT stations.id, stations.name, COALESCE(station_generation_settings.base_url, stations.base_url),
-			station_groups.id, station_groups.name, station_groups.model, station_groups.multiplier,
+			station_groups.id, station_groups.name, station_groups.model,
 			station_group_secrets.ciphertext, (relay_group_bindings.group_id IS NOT NULL OR station_generation_settings.base_url IS NOT NULL),
 			COALESCE(relay_group_bindings.unavailable, 0), COALESCE(relay_connections.provider, '')
 			FROM stations JOIN station_groups ON stations.id = station_groups.station_id
@@ -723,7 +718,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 		for rows.Next() {
 			var group runGroup
 			if err := rows.Scan(&group.stationID, &group.station, &group.baseURL, &group.groupID,
-				&group.name, &group.model, &group.multiplier, &group.sealed, &group.relay, &group.unavailable, &group.provider); err != nil {
+				&group.name, &group.model, &group.sealed, &group.relay, &group.unavailable, &group.provider); err != nil {
 				rows.Close()
 				return err
 			}
@@ -777,8 +772,13 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 			}
 		}
 		createdAt := time.Now().UTC().Format("2006-01-02T15:04:05.000-07:00")
+		c, err := s.currentConfig()
+		if err != nil {
+			return err
+		}
 		for _, target := range uniqueTargets {
 			group := found[target]
+			group.multiplier = c.groups[group.groupID].Multiplier
 			if group.unavailable {
 				return errRelayGroupUnavailable
 			}
@@ -822,18 +822,20 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				return err
 			}
 			var priceJSON any
-			var priceData []byte
-			if err := tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(group.model)).Scan(&priceData); err == nil {
-				var current modelPrice
-				if json.Unmarshal(priceData, &current) == nil && current.Active != nil {
-					encoded, marshalErr := json.Marshal(current.Active)
-					if marshalErr != nil {
-						return marshalErr
-					}
-					priceJSON = string(encoded)
+			price := c.detectionPrice(group.groupID, group.model)
+			if price.Rate != nil && price.Multiplier != nil {
+				group.multiplier, err = strconv.ParseFloat(*price.Multiplier, 64)
+				if err != nil {
+					return err
 				}
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return err
+				encoded, err := json.Marshal(struct {
+					*priceRate
+					Version string `json:"version"`
+				}{price.Rate, price.Version})
+				if err != nil {
+					return err
+				}
+				priceJSON = string(encoded)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO run_request_details(run_id,automatic,node_name,egress_mode,proxy_name,price_json) VALUES(?,?,?,?,?,?)`, runID, automaticID != 0, s.node, egress, proxyName, priceJSON); err != nil {
 				return err
@@ -876,6 +878,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	}
 	for _, task := range tasks {
 		if automaticID != 0 {
+			s.setProbeDemand(task, true)
 			s.group.Go(func() { s.completeRun(task) })
 			continue
 		}

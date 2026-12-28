@@ -71,6 +71,13 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := owner.currentConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Hold dispatch on the real owner and meter only admission, not workers or fixture writes.
 	owner.queueMu.Lock()
 	defer owner.queueMu.Unlock()
@@ -101,6 +108,7 @@ func TestGenerationFingerprintBatchAdmissionMySQL(t *testing.T) {
 		fingerprintPending: make(map[int64]fingerprintTask), schedulerWake: make(chan struct{}, 1),
 		fingerprintPackage: fingerprintPackage{Version: "fixture", Candidates: models[:1], Calibrated: true},
 		fingerprintRunner:  func(context.Context, fingerprintTask) (fingerprintResult, error) { return testFingerprintResult(), nil }}
+	s.config.current.Store(snapshot)
 	// Reject a stale owner at the final lease check, after all three writes.
 	s.leaseConnectionID++
 	if failed, err := s.startFingerprintBatch(in); err != errStoreUnavailable || len(failed.RunIDs) != 0 || len(s.fingerprintPending) != 0 || len(s.schedulerWake) != 0 {

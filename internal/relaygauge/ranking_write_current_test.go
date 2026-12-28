@@ -325,9 +325,6 @@ func rankingMaintenanceWrites(t *testing.T, s *store, db *sql.DB, group int64, i
 	if _, err := db.Exec(`INSERT INTO codex_relay_request_costs(request_id,group_multiplier) VALUES (?,1)`, fill); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE official_price_sync_runs SET fill=1 WHERE id=1`); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := db.Exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES (?,?)`, lost, s.nodeID); err != nil {
 		t.Fatal(err)
 	}
@@ -343,10 +340,10 @@ func rankingMaintenanceWrites(t *testing.T, s *store, db *sql.DB, group int64, i
 		t.Fatalf("recovered %d requests: %v", n, err)
 	}
 	start = time.Now()
-	ran, err := s.runPriceBatch(false, true)
+	ran, err := s.runPriceBatch(s.backfillPrices)
 	price := time.Since(start)
-	if err != nil || !ran {
-		t.Fatalf("price backfill ran=%t: %v", ran, err)
+	if err != nil || ran == 0 {
+		t.Fatalf("price backfill processed=%d: %v", ran, err)
 	}
 	return recovery, price
 }

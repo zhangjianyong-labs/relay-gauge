@@ -9,13 +9,82 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"relaygauge/internal/proxysub"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"relaygauge/internal/proxysub"
+	"relaygauge/internal/routeprobe"
 )
+
+// Even tests with a synthetic transport go through the real send fence.
+func publishTestProbe(j *probeJob) {
+	s := &store{ctx: j.ctx}
+	s.probes.init()
+	station := stationView{ID: j.station, BaseURL: j.inputs.base}
+	groups := make(map[int64]nodeGroup)
+	for _, g := range j.inputs.groups {
+		view := groupView{ID: g.id, Name: g.name}
+		station.Groups = append(station.Groups, view)
+		groups[g.id] = nodeGroup{groupView: view, stationID: j.station, active: true, key: g.key}
+	}
+	nodes := make(map[string]*proxysub.Node)
+	for id, n := range j.inputs.nodes {
+		if n != nil {
+			nodes[id] = n
+		}
+	}
+	if j.current == "" {
+		j.current = routeprobe.Direct
+	}
+	seed := siteEgress{StationID: j.station, Mode: "auto", State: routeprobe.State{Current: j.current, Routes: map[string]*routeprobe.Route{}}}
+	s.publishConfig(&nodeConfig{stations: map[int64]stationView{j.station: station}, groups: groups, nodes: nodes, egress: map[int64]siteEgress{j.station: seed}})
+	j.db, j.inputs = s, s.probes.sites[j.station].inputs
+	s.probes.jobs[j.station] = j
+}
+
+func TestProbeSendRequiresPublishedPermission(t *testing.T) {
+	const base = "https://probe.fixture.example/v1"
+	j := &probeJob{ctx: t.Context(), station: 1, current: "direct", inputs: probeInputs{
+		base: base, groups: []probeGroup{{1, "one", "fixture", base}}, nodes: map[string]*proxysub.Node{"proxy": {ID: "proxy"}},
+	}}
+	publishTestProbe(j)
+	original, err := j.db.currentConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []string{"none", "pending", "rotated", "removed", "unavailable"} {
+		next := *original
+		switch change {
+		case "pending":
+			next.status.Pending = true
+		case "rotated":
+			g := next.groups[1]
+			g.key = "replacement"
+			next.groups = map[int64]nodeGroup{1: g}
+		case "removed":
+			next.nodes = nil
+		case "unavailable":
+			next.groups = nil
+		}
+		sent := false
+		j.db.config.current.Store(original)
+		j.db.probes.transport = func(*proxysub.Node) http.RoundTripper {
+			// Change permission after request construction, before RoundTrip.
+			j.db.config.current.Store(&next)
+			return relayTestTransport(func(*http.Request) (*http.Response, error) {
+				sent = true
+				return &http.Response{StatusCode: 401, Body: http.NoBody}, nil
+			})
+		}
+		j.db.probes.requestSample(j, "proxy", "fixture", base, 1)
+		if sent != (change == "none") {
+			t.Errorf("change=%s sent=%v", change, sent)
+		}
+	}
+}
 
 func TestProbeNodeCapsEveryAttemptAndUsesSeparateConnections(t *testing.T) {
 	var active, maxActive, requests atomic.Int32
@@ -51,6 +120,7 @@ func TestProbeNodeCapsEveryAttemptAndUsesSeparateConnections(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range jobs {
 		jobs[i] = &probeJob{ctx: base.ctx, station: int64(i + 1), inputs: base.inputs, priority: 1}
+		publishTestProbe(jobs[i])
 		wg.Go(func() { p.measure(jobs[i]) })
 	}
 	wg.Wait()
@@ -80,6 +150,7 @@ func TestProbeRouteFailureStopsAfterThreeAndRecoversPerGroup(t *testing.T) {
 	}}
 	ctx := t.Context()
 	j := &probeJob{ctx: ctx, station: 1, current: "proxy", inputs: probeInputs{base: "https://site.example/v1", nodes: map[string]*proxysub.Node{"direct": nil, "proxy": {ID: "proxy"}}, groups: []probeGroup{{1, "one", "key", "https://site.example/v1"}, {2, "two", "key", "https://site.example/v1"}}}}
+	publishTestProbe(j)
 	result := p.measure(j)
 	if requests.Load() != 6 {
 		t.Fatalf("failed route sent %d requests, want three per group", requests.Load())

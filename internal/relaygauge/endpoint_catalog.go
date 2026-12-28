@@ -113,9 +113,8 @@ func storeCatalogs(ctx context.Context, tx *sql.Tx, station, group int64, byEndp
 	return !slices.Equal(old, models), saveGroupModelCache(ctx, tx, group, base, models)
 }
 
-func (s *store) publishCatalogs(ctx context.Context, tx *sql.Tx, j *probeJob, out probeResult) (bool, error) {
-	// Exits can report different catalogs for the same endpoint. Retain the
-	// union of confirmed facts for discovery only; never score this union.
+func markCatalogDisputes(out probeResult) {
+	// Conflicting samples are local evidence only, never directory updates.
 	groups := map[int64]map[int64]endpointObservation{}
 	for key, confirmed := range out.confirmed {
 		_, id := routeprobe.SplitRouteKey(key)
@@ -127,7 +126,7 @@ func (s *store) publishCatalogs(ctx context.Context, tx *sql.Tx, j *probeJob, ou
 			if existing.models == nil {
 				groups[group][id] = endpointObservation{models: models}
 			} else if !slices.Equal(existing.models, models) {
-				groups[group][id] = endpointObservation{models: append(existing.models, models...), disputed: true}
+				groups[group][id] = endpointObservation{models: existing.models, disputed: true}
 			}
 		}
 	}
@@ -138,50 +137,4 @@ func (s *store) publishCatalogs(ctx context.Context, tx *sql.Tx, j *probeJob, ou
 			}
 		}
 	}
-	changed := false
-	for _, group := range slices.Sorted(maps.Keys(groups)) {
-		updated, err := storeCatalogs(ctx, tx, j.station, group, groups[group], j.started, true)
-		if err != nil {
-			return false, err
-		}
-		changed = changed || updated
-	}
-	if changed {
-		_, err := tx.ExecContext(ctx, configChanged)
-		return true, err
-	}
-	return false, nil
-}
-
-// Age is shared by all exits on this endpoint, not derived from a local
-// route score. A fresh measurement may have no two matching directories.
-func markCatalogAge(ctx context.Context, tx *sql.Tx, site *siteEgress, now time.Time) error {
-	if len(site.Routes) == 0 {
-		return nil
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.id,c.group_id FROM station_endpoints e
- JOIN endpoint_group_catalogs c ON c.endpoint_id=e.id
- JOIN station_group_secrets k ON k.group_id=c.group_id
- WHERE e.station_id=? AND c.binding=`+catalogBinding+` AND c.observed_at>?`, site.StationID, now.Add(-24*time.Hour).UnixMicro())
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	fresh := map[[2]int64]bool{}
-	for rows.Next() {
-		var id, group int64
-		if err := rows.Scan(&id, &group); err != nil {
-			return err
-		}
-		fresh[[2]int64{id, group}] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, r := range site.Routes {
-		for i, g := range r.Groups {
-			r.Groups[i].Stale = !fresh[[2]int64{r.EndpointID, g.ID}]
-		}
-	}
-	return nil
 }

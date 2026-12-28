@@ -259,6 +259,7 @@ func TestCodexRouteQualityOverridePriorityMySQL(t *testing.T) {
 	}
 	target := detectionTarget{routes[0].Channels[1].StationID, backup, qualityModel}
 	qualityOverrideRequest(t, admin, target, "POST", "30", 200)
+	configClient(t, relay)(syncURL, "{}", 200)
 	var calls []string
 	post := qualityRelay(t, relay, func(host string) { calls = append(calls, host) })
 	check := func(want string) {
@@ -284,9 +285,9 @@ func TestCodexRouteQualityOverridePriorityMySQL(t *testing.T) {
 	if err != nil || routes[1].QualityStatus != "paused" || routes[0].GroupID != primary || routes[0].SelectedGroupID != backup {
 		t.Fatal("override changed the saved order or affected another model")
 	}
-	freezeCodexRouteForTest(t, db, qualityModel, backup)
+	freezeCodexRouteForTest(t, relay, qualityModel, backup)
 	check("relay_quality_unavailable")
-	resetCodexRouteHealth(t, db, qualityModel, backup)
+	resetCodexRouteHealth(t, relay, qualityModel, backup)
 	if _, err := db.Exec(`UPDATE station_groups SET active=0 WHERE id=?`, backup); err != nil {
 		t.Fatal(err)
 	}
@@ -298,14 +299,14 @@ func TestCodexRouteQualityOverridePriorityMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("relay_quality_unavailable")
-	freezeCodexRouteForTest(t, db, qualityModel, primary)
-	freezeCodexRouteForTest(t, db, qualityModel, legacy)
+	freezeCodexRouteForTest(t, relay, qualityModel, primary)
+	freezeCodexRouteForTest(t, relay, qualityModel, legacy)
 	check("relay_unavailable")
 	if _, err := db.Exec(`UPDATE relay_group_bindings SET unavailable=0 WHERE group_id=?`, backup); err != nil {
 		t.Fatal(err)
 	}
 	check("backup")
-	resetCodexRouteHealth(t, db, qualityModel, legacy)
+	resetCodexRouteHealth(t, relay, qualityModel, legacy)
 	recovered := saveCodexRouteTestWork(t, db, legacy, qualityModel, "2026-12-10T01:00:00Z")
 	if err := admin.saveDetectionJudgment(recovered, "pass"); err != nil {
 		t.Fatal(err)

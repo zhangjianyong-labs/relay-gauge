@@ -1,7 +1,6 @@
 package relaygauge
 
 import (
-	"database/sql"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,17 +11,6 @@ import (
 
 	"relaygauge/internal/responses"
 )
-
-func freezeCodexRouteForTest(t *testing.T, db *sql.DB, model string, groupID int64) {
-	t.Helper()
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO codex_model_route_health
-		(model, group_id, failure_count, frozen_at, frozen_until, freeze_reason, updated_at)
-		VALUES (?, ?, 0, UTC_TIMESTAMP(6), DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE), 'http', UTC_TIMESTAMP(6))
-		ON DUPLICATE KEY UPDATE failure_count=0, window_started_at=NULL, frozen_at=VALUES(frozen_at),
-		frozen_until=VALUES(frozen_until), freeze_reason=VALUES(freeze_reason), updated_at=VALUES(updated_at)`, model, groupID); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestCodexFailoverProxyEntrypointsMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
@@ -133,41 +121,49 @@ func TestCodexFailoverProxyEntrypointsMySQL(t *testing.T) {
 
 	responsesFailure := `{"model":"gpt-6.3-astra","stream":true,"label":"responses-primary-failure"}`
 	responsesFallback := `{"model":"gpt-6.3-astra","stream":true,"label":"responses-backup-success"}`
-	if status, body := post(t, "/v1/responses", responsesFailure); status != http.StatusTooManyRequests || !strings.Contains(body, "upstream_error") {
-		t.Fatalf("Responses primary failure = HTTP %d %q", status, body)
+	for range 3 {
+		if status, body := post(t, "/v1/responses", responsesFailure); status != http.StatusTooManyRequests || !strings.Contains(body, "upstream_error") {
+			t.Fatalf("Responses primary failure = HTTP %d %q", status, body)
+		}
 	}
-	assertCalls(t, []string{responsesFailure}, nil)
-	freezeCodexRouteForTest(t, db, responsesModel, primary)
 	if status, body := post(t, "/v1/responses", responsesFallback); status != http.StatusOK || !strings.Contains(body, "response.completed") {
 		t.Fatalf("Responses fallback = HTTP %d %q", status, body)
 	}
-	assertCalls(t, []string{responsesFailure}, []string{responsesFallback})
+	failures := []string{responsesFailure, responsesFailure, responsesFailure}
+	assertCalls(t, failures, []string{responsesFallback})
 
 	chatFailure := `{"model":"gpt-5.5","messages":[{"role":"user","content":"chat-primary-failure"}],"stream":false}`
 	chatFallback := `{"model":"gpt-5.5","messages":[{"role":"user","content":"chat-backup-success"}],"stream":false}`
-	if status, body := post(t, "/v1/chat/completions", chatFailure); status != http.StatusTooManyRequests || !strings.Contains(body, "upstream_error") {
-		t.Fatalf("Chat primary failure = HTTP %d %q", status, body)
+	for range 3 {
+		if status, body := post(t, "/v1/chat/completions", chatFailure); status != http.StatusTooManyRequests || !strings.Contains(body, "upstream_error") {
+			t.Fatalf("Chat primary failure = HTTP %d %q", status, body)
+		}
 	}
-	assertCalls(t, []string{responsesFailure, chatFailure}, []string{responsesFallback})
-	freezeCodexRouteForTest(t, db, chatModel, primary)
 	if status, body := post(t, "/v1/chat/completions", chatFallback); status != http.StatusOK || !strings.Contains(body, "fallback") {
 		t.Fatalf("Chat fallback = HTTP %d %q", status, body)
 	}
-	assertCalls(t, []string{responsesFailure, chatFailure}, []string{responsesFallback, chatFallback})
+	assertCalls(t, append(failures, chatFailure, chatFailure, chatFailure), []string{responsesFallback, chatFallback})
 
 	rows, err := store.listCodexRequests()
 	if err != nil {
 		t.Fatal(err)
 	}
+	failed := map[string]int{}
 	foundRouteSnapshot := false
 	for _, row := range rows {
-		if row.Model == chatModel {
+		if row.Status == "error" && row.GroupID == primary && row.UpstreamRequest != nil && row.UpstreamRequest.HTTPStatus == 429 {
+			failed[row.Model]++
+			continue
+		}
+		if row.Model == chatModel && row.Status == "success" {
 			foundRouteSnapshot = true
 			if row.RoutePosition == nil || *row.RoutePosition != 2 || row.RouteSwitched == nil || !*row.RouteSwitched {
 				t.Fatalf("Chat fallback route snapshot = %+v", row)
 			}
-			break
 		}
+	}
+	if len(rows) != 8 || failed[responsesModel] != 3 || failed[chatModel] != 3 {
+		t.Fatalf("history rows=%d primary failures=%v", len(rows), failed)
 	}
 	if !foundRouteSnapshot {
 		t.Fatalf("Chat fallback request record is missing from %+v", rows)
