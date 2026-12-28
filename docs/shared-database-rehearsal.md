@@ -64,9 +64,56 @@ MySQL 撤回库级授权后，既有连接可能继续持有该授权，直到�
 
 ## 复验
 
-历史演练的旧版不包含在此代码快照中。升级回退用例需要另行提供可信、符合相应迁移前条件的旧版二进制，不能用当前构建代替。
+### 节点请求快照升级与回退
 
-本轮候选二进制使用 Go 1.25.0（linux/amd64）构建。
+从仓库根目录运行以下 Bash 命令。需要本地已有旧版提交、两版的 Go 构建依赖及[隔离 MySQL 工具](mysql-test-environment.md)，包括 `mysql` 和 `mysqldump`。临时目录须允许执行。若要保留三份 SQL 全备，事先将 `PELICAN_TEST_BACKUP_DIR` 导出为仓库外的私有目录。测试配置和密钥仅在本次测试中使用。
+
+```bash
+(
+  set -euo pipefail
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  mkdir "$work/src"
+  git archive d2e78e82d214286ccf395d2c2b28139b5eca57b6 | tar -x -C "$work/src"
+  go build -C "$work/src" -trimpath -buildvcs=false -o "$work/legacy" ./cmd/relaygauge
+  go build -trimpath -buildvcs=false -o "$work/candidate" ./cmd/relaygauge
+  export PELICAN_TEST_WORKBENCH_LEGACY="$work/legacy"
+  export PELICAN_TEST_WORKBENCH_A="$work/candidate" PELICAN_TEST_WORKBENCH_B="$work/candidate"
+  python3 -I -B - <<'PY'
+import os, subprocess, sys
+sys.path.insert(0, "scripts")
+import run_tests as runner
+
+env = runner.test_environment(os.environ, "quick")
+for name in ("PELICAN_TEST_WORKBENCH_LEGACY", "PELICAN_TEST_WORKBENCH_A",
+             "PELICAN_TEST_WORKBENCH_B", "PELICAN_TEST_BACKUP_DIR"):
+    if name in os.environ:
+        env[name] = os.environ[name]
+with runner.temporary_mysql(env, False):
+    subprocess.run(["go", "test", "-count=1", "-v", "-run",
+                    "^TestSharedDatabaseUpgradeAndRollbackMySQL$", "./internal/relaygauge"],
+                   env=env, check=True)
+PY
+)
+```
+
+核对旧版、A、B 的构建摘要和日志中的 `scenario: node request snapshots`。旧程序真实建库后，夹具按表结构选择场景。缺少旧版导致的跳过、用候选替代旧版或跑到早期渠道场景均不能作为本轮证据。
+
+| 全备与恢复点 | 应核对的结果 |
+| --- | --- |
+| `before-upgrade.sql` | 旧程序在独立恢复库读到切换前的三笔请求并可追加。恢复此备份不包含切换后的增量。 |
+| `after-upgrade.sql` | 原库执行 `deploy/codex-requests-upgrade.sql` 后启动 A、B。候选在恢复库读到六笔请求和 B 的暂停批次。原库停写排空后执行 `deploy/codex-requests-rollback.sql`，在旧程序重新写入前，核对切换完成标记已清除、全部日汇总失效且修订各增加一次。旧程序读到全部六笔并追加第七笔。 |
+| `before-reupgrade.sql` | 从旧程序回写后的全备恢复，保留 A、B 的节点身份再升级。两端核对全部及本端请求、无主历史、重试序号、补算费用、排名和各自价格计划。B 可继续原批次，A 不接管。核对配置提交、历史日修订、专用 Key 绑定和未决操作只允许回查。 |
+
+每次全备前，测试入口拒绝新写，核对进程退出、测试账号会话归零和生成、中转、指纹任务排空。每份全备恢复到独立库并比对结构指纹。首次升级和回退再升级均在核验备份后，向 A 的配置目录写入有效期 15 分钟、权限 `0600` 的 `endpoint-upgrade.json`，包含目标库身份、两端持久节点 ID 和隔离、停写、排空确认。`-check-db` 后正常启动 A，成功后删除确认文件。回退后再升级时，先验证缺少确认文件和沿用首轮格式的确认均被拒绝，再从恢复库的 `independent_cutover_epoch` 读取本轮 `epoch` 填入 `rollback_epoch`，核对切换完成标记已恢复。切换完成后 B 和重启不再出具。
+
+真实进程用未配置的合成模型验证 HTTP 503 和失败终态持久化。成功重试由候选包内代理、内存模拟上游和真实数据库记录器在 B 启动前写入。隔离依靠测试进程直接起停、无自动拉起和私有临时库，实际部署仍需独立落实旧入口隔离和停写。
+
+### 早期渠道场景
+
+历史演练的旧版不包含在此代码快照中。须另行提供符合相应迁移前条件的可信旧版二进制。早期共库演练应看到 `scenario: legacy channel management`，渠道下线专项使用单独的 `PELICAN_TEST_WORKBENCH_PRE_RETIREMENT`。三个场景分别核验。
+
+早期候选二进制使用 Go 1.25.0（linux/amd64）构建。
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o relaygauge ./cmd/relaygauge
