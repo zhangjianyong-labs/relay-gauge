@@ -1951,6 +1951,68 @@ ok 1 - $name
             self.assertEqual(report["node"], "fail")
             self.assertNotIn("go_started", report)
 
+    def test_affected_limits_race_to_concurrent_changes(self):
+        self.go_fixture([dict(Action="run", Test="TestWrite"), dict(Action="pass", Test="TestWrite"),
+                         dict(Action="pass")])
+        self.base = self.commit()
+        (self.repo / "internal/relaygauge/fixture.go").write_text("func write() { go save() }\n")
+        commit = self.commit()
+        plan = self.preview()
+        self.assertEqual(plan["race_filters"], {"./internal/relaygauge": "^(TestWrite)$"})
+        self.assertFalse(plan["needs_mysql"])
+        self.assertTrue(any("fixture.go" in line and "-race" in line for line in plan["reasons"]))
+        self.tool("cc", "read source; test -n \"$source\"")
+        self.env["GORACE"] = "exitcode=0"
+        self.go_events([dict(Action="run", Test="TestWrite"), dict(Action="pass", Test="TestWrite"),
+                        dict(Action="pass")], """case "$*" in
+'env CGO_ENABLED') echo 1; exit;;
+'env CC') echo cc; exit;;
+*' -race -run ^(TestWrite)$ ./internal/relaygauge') test -z "$GORACE" || exit 1;;
+*) exit 1;;
+esac""")
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(report["preflight"]), {"python", "git", "go", "cgo", "cc"})
+        self.assertEqual(report["race_started"], ["relaygauge/internal/relaygauge/TestWrite"])
+        self.verify(report, commit)
+        self.verify(dict(report, race_started=[]), commit, code=1)
+        self.verify(dict(report, race_started=report["race_started"] * 2), commit, code=1)
+        self.verify(dict(report, race_started=["relaygauge/internal/relaygauge/TestOther"]), commit, code=1)
+        del report["race_started"]
+        self.verify(report, commit, code=1)
+
+    def test_affected_mixed_race_keeps_ordinary_tests_separate(self):
+        self.go_fixture([dict(Action="run", Test="TestConcurrentWrite"), dict(Action="pass", Test="TestConcurrentWrite"),
+                         dict(Action="pass")])
+        folder = self.repo / "internal/relaygauge"
+        (folder / "plain_test.go").write_text("func TestCompute(t *testing.T) {}\n")
+        self.base = self.commit()
+        (folder / "fixture.go").touch()
+        (folder / "plain.go").touch()
+        commit = self.commit()
+        selection = self.preview()
+        self.assertEqual(selection["race_filters"], {"./internal/relaygauge": "^(TestConcurrentWrite)$"})
+        self.tool("cc", 'read source; test -n "$source"')
+        self.go_events([dict(Action="run", Test="TestConcurrentWrite"), dict(Action="pass", Test="TestConcurrentWrite"),
+                        dict(Action="pass")], """case "$*" in
+'env CGO_ENABLED') echo 1; exit;;
+'env CC') echo cc; exit;;
+*' -race -run ^(TestConcurrentWrite)$ ./internal/relaygauge') ;;
+*' -race '*) exit 1;;
+*' -skip ^(TestConcurrentWrite)$ ./internal/relaygauge')
+    echo '{"Package":"relaygauge/internal/relaygauge","Action":"run","Test":"TestCompute"}'
+    echo '{"Package":"relaygauge/internal/relaygauge","Action":"pass","Test":"TestCompute"}'
+    echo '{"Package":"relaygauge/internal/relaygauge","Action":"pass"}'
+    exit;;
+*) exit 1;;
+esac""")
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["race_started"], ["relaygauge/internal/relaygauge/TestConcurrentWrite"])
+        self.assertEqual(len(report["go_started"]), 2)
+        self.verify(report, commit)
+        self.verify(dict(report, race_started=report["go_started"]), commit, code=1)
+
     def test_affected_pure_go_does_not_require_mysql(self):
         self.go_fixture([dict(Action="run", Test="TestCompute"), dict(Action="pass", Test="TestCompute"),
                          dict(Action="pass")])
@@ -2908,6 +2970,18 @@ class sync_playwright:
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
+
+    def test_affected_race_covers_background_and_mysql_lock_behavior(self):
+        package = "./internal/relaygauge"
+        background = self.select("internal/relaygauge/background.go")
+        self.assertFalse(background["needs_mysql"])
+        self.assertRegex("TestBackgroundDispatch", background["race_filters"][package])
+        locks = self.select("internal/relaygauge/ranking_worker.go", "internal/relaygauge/store_named_lock.go")
+        self.assertTrue(locks["needs_mysql"])
+        for name in ("TestGroupRankingsBackfillLockOrderMySQL", "TestGroupRankingsConcurrentBackfillMySQL",
+                     "TestSharedRelayStationWritesRejectLostMySQLLock"):
+            self.assertRegex(name, locks["race_filters"][package])
+        self.assertEqual(self.select("internal/relaygauge/official_price_store.go")["race_filters"], {})
 
     def test_deploy_local_preserves_billing_selection(self):
         for path in ("deploy/ranking-install.sql", "deploy/ranking.sh"):

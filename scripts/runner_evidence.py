@@ -371,6 +371,14 @@ def verify_go(entry, expected, report):
     require(all(entry["go_packages"].get(package) == "pass" for package in packages)
             and set(entry["go_packages"].values()) <= {"pass", "skip"}, "Go 包未通过")
     filters = (report.get("selection") or {}).get("go_filters", {})
+    if mode == "affected":
+        raced = set()
+        for package, pattern in (report.get("selection") or {}).get("race_filters", {}).items():
+            prefix = "relaygauge/" + package.removeprefix("./") + "/"
+            matches = {name for name in expected if name.startswith(prefix) and re.search(pattern, name[len(prefix):])}
+            require(any(tests[name]["status"] == "pass" for name in matches), "定向 -race 未命中通过的用例")
+            raced.update(matches)
+        require(sorted(entry.get("race_started", [])) == sorted(raced), "定向 -race 顶层用例未执行、重复或缺项")
     if mode == "affected" and filters and "./..." not in filters:
         selected = {"relaygauge/" + package.removeprefix("./") for package in filters}
         require(set(entry["go_packages"]) == selected, "Go 执行包与选测不符")

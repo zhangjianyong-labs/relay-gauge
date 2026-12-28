@@ -135,8 +135,18 @@ STORE_CASES = {
 }
 
 
+def concurrency_risk(path, source):
+    if re.search(r"(?:^|_)(?:concurrent|shared|worker|background|scheduler|queue|transaction|lock)(?:_|\.)", Path(path).name):
+        return True
+    if not (Path(path).is_file() if source is None else path in source):
+        return False
+    text = Path(path).read_text(encoding="utf-8") if source is None else source.read(path)
+    return bool(re.search(r"\bgo\s+\w+|\b(?:sync|atomic)\.|\bchan\b|\.(?:R?Lock|BeginTx|Begin)\(|\bFOR UPDATE\b", text))
+
+
 def affected_selection(paths, source=None):
     go_patterns = defaultdict(set)
+    race_patterns = defaultdict(set)
     python_tests = set()
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
@@ -149,9 +159,12 @@ def affected_selection(paths, source=None):
         if message not in selection["reasons"]:
             selection["reasons"].append(message)
 
-    def add_go(package, pattern="", *, mysql=False):
+    def add_go(package, pattern="", *, mysql=False, race=False):
         # 空筛选只扩大当前包。不同来源的数据库需求只累加。
         go_patterns[package].add(pattern)
+        if race:
+            race_patterns[package].add(pattern)
+            reason(f"{path} 涉及并发、共享状态或锁 → {package} 定向 -race")
         selection["go"] = True
         selection["needs_mysql"] |= mysql
 
@@ -227,38 +240,40 @@ def affected_selection(paths, source=None):
         package = "./" + str(Path(path).parent)
         domain = classify_go_path(path)
         target = None if embedded_catalog else go_companion_test_names(path, source)
+        race = not embedded_catalog and concurrency_risk(path, source)
         if package == "./internal/dbtraffic":
             add_go(TRAFFIC_PACKAGE, "^TestDBTraffic", mysql=True)
             reason(f"{path} → MySQL 流量校准")
         if target:
             test_file, names = target
+            race |= any(re.search(r"Concurrent|Shared|Background|Transaction|Lock(?:[A-Z]|$)", name) for name in names)
             selection["go_test_files"].add(test_file)
             mysql = package == TRAFFIC_PACKAGE and any(
                 name.endswith("MySQL") or name in DATABASE_TESTS_WITHOUT_SUFFIX for name in names)
-            add_go(package, "^(" + "|".join(re.escape(name) for name in names) + ")$", mysql=mysql)
+            add_go(package, "^(" + "|".join(re.escape(name) for name in names) + ")$", mysql=mysql, race=race)
             reason(f"{path} → 同名 Go 测试 {test_file}（{len(names)} 个顶层用例）")
         elif package == TRAFFIC_PACKAGE:
             if Path(path).name in STORE_CASES:
-                add_go(package, "^Test(" + STORE_CASES[Path(path).name] + ")$", mysql=True)
+                add_go(package, "^Test(" + STORE_CASES[Path(path).name] + ")$", mysql=True, race=race)
                 reason(f"{path} → 存储关联 MySQL 测试")
             elif domain and domain.get("regex"):
-                add_go(package, domain["regex"], mysql=bool(domain.get("mysql")))
+                add_go(package, domain["regex"], mysql=bool(domain.get("mysql")), race=race)
                 reason(f"{path} 无同名测试文件 → {domain['name']} 测试域专项")
             else:
-                add_go(package, mysql=True)
+                add_go(package, mysql=True, race=race)
                 reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
         elif path == "internal/openai/endpoint.go":
-            add_go(package, "^Test(Chat|Models)Endpoint$")
+            add_go(package, "^Test(Chat|Models)Endpoint$", race=race)
             reason(f"{path} → 对话和模型端点测试")
         elif package in GO_CONSUMERS:
             for consumer in GO_CONSUMERS[package]:
-                add_go(consumer)
+                add_go(consumer, race=race)
             reason(f"{path} 无同名测试 → 调用方包测试")
         elif embedded_catalog:
             add_go("./internal/responses")
             reason(f"{path} → responses 内嵌目录所在包测试")
         else:
-            add_go(package)
+            add_go(package, race=race)
             reason(f"{path} 无同名测试 → {package} 包测试")
 
     if selection["full"]:
@@ -272,10 +287,13 @@ def affected_selection(paths, source=None):
         reason("涉及工作台或验收流程 → 本地浏览器、扩展及路线验收")
         add_go(TRAFFIC_PACKAGE, f"^{WORKSPACE}$", mysql=True)
     if selection["full"]:
+        race_patterns.clear()
         go_patterns.clear()
         add_go("./...", mysql=True)
     filters = {package: "" if "" in parts else join_test_regex(parts) for package, parts in sorted(go_patterns.items())}
     selection["go_filters"] = filters
+    selection["race_filters"] = {package: "" if "" in parts else join_test_regex(parts)
+                                 for package, parts in sorted(race_patterns.items())}
     selection["go_packages"] = set(filters)
     if len(filters) == 1:
         selection["go_regex"] = list(filter(None, filters.values()))
@@ -644,6 +662,7 @@ def test_environment(source, mode):
     env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "RELAYGAUGE_")))
            and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "pythonoptimize")}
     env["GOFLAGS"] = ""
+    env.pop("GORACE", None)
     env["TZ"] = "UTC"
     return env
 
@@ -717,8 +736,18 @@ def run_go(args, env, selection, report):
     if args.shuffle:
         command.append("-shuffle=on")
     if args.mode == "affected" and selection.get("go_filters"):
-        commands = [command + (["-run", pattern] if pattern else []) + [package]
-                    for package, pattern in selection["go_filters"].items()]
+        commands = []
+        races = selection.get("race_filters", {})
+        for package, pattern in selection["go_filters"].items():
+            skip = []
+            if package in races:
+                race = races[package]
+                commands.append(command + ["-race"] + (["-run", race] if race else []) + [package])
+                if race == pattern:
+                    continue
+                # 同包的低风险用例保留普通执行，交集只在 -race 下运行一次。
+                skip = ["-skip", race]
+            commands.append(command + (["-run", pattern] if pattern else []) + skip + [package])
         execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
         try:
             evidence.verify_go(report, evidence.expected_go(args.mode, selection, None), report)
@@ -759,7 +788,11 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
                                 stderr=subprocess.DEVNULL if diagnostic else None,
                                 cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
         try:
-            yield from go_events(proc, compiled_test in (TRAFFIC_WINDOW, TRAFFIC_VIEWS))
+            for event in go_events(proc, compiled_test in (TRAFFIC_WINDOW, TRAFFIC_VIEWS)):
+                test = event.get("Test", "")
+                if args.mode == "affected" and "-race" in command and event["Action"] == "run" and test and "/" not in test:
+                    report.setdefault("race_started", []).append(event["Package"] + "/" + test)
+                yield event
             status = proc.wait()
         finally:
             if diagnostic and proc.returncode is None:

@@ -294,7 +294,7 @@ def probes(args, selection, env):
     if plan["go"]:
         offline = dict(env, GOPROXY="off", GOSUMDB="off", GOVCS="*:off")
         yield "go", partial(go_version, offline), "请准备满足 go.mod 的本地 Go 工具链"
-        if args.mode == "race":
+        if args.mode == "race" or (selection and selection.get("race_filters")):
             yield "cgo", partial(cgo, offline), "请核对 go env CGO_ENABLED，race 需要启用 cgo"
             yield "cc", partial(compiler, offline), "请为 go env CC 配置可用的 C 编译器"
     if plan["needs_mysql"]:
