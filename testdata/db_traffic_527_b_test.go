@@ -6,19 +6,50 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
 	"relaygauge/internal/routeprobe"
+	"relaygauge/internal/testupstream"
 )
 
 // 经实际代理入口，所有传输仅在内存执行；首选拒绝不能漏计或误发。
 func TestRouteBOffline(t *testing.T) {
+	t.Run("labels", checkRouteLabels)
+	t.Run("backlog", func(t *testing.T) {
+		w := &trafficWorkload{}
+		a, b := &store{}, &store{}
+		w.nodes[0], w.nodes[1] = &benchmarkHandler{workspace: a}, &benchmarkHandler{workspace: b}
+		a.pendingTasks = map[int64]runTask{1: {}}
+		b.fingerprintPending = map[int64]fingerprintTask{2: {}}
+		b.detections.waiting = map[detectionKey]detectionDemand{{}: {}, {fingerprint: true}: {}}
+		if n := localBacklog(w); n != 4 {
+			t.Fatalf("local backlog = %d, want 4", n)
+		}
+		clear(a.pendingTasks)
+		clear(b.fingerprintPending)
+		clear(b.detections.waiting)
+		b.detections.usage = map[detectionKey]*detectionUsage{{}: {successes: 1}}
+		if localBacklog(w) != 0 {
+			t.Fatal("usage is not pending work")
+		}
+	})
+
+	upstream, err := testupstream.NewHandler(testupstream.Config{
+		DefaultScenario: "stream",
+		Models:          []testupstream.ModelRoute{{ID: trafficModel, Scenario: "stream"}},
+		Scenarios: map[string]testupstream.Scenario{
+			"stream": {Chunks: []string{"ok"}, Usage: testupstream.Usage{InputTokens: 128, OutputTokens: 16, TotalTokens: 144}},
+		},
+	})
+	routeCheck(t, err)
 	for _, rejected := range []int{0, 1, 2} {
-		item := routeRequest{model: "gpt-5.5"}
-		var sends, prepares, backups, checks int
+		item := routeRequest{model: trafficModel}
+		var sends, prepares, backups, checks, finishes int
 		candidate := func(id int64) responses.Upstream {
 			return responses.Upstream{
 				EndpointSnapshot: responses.EndpointSnapshot{SelectionVersion: id},
@@ -51,13 +82,21 @@ func TestRouteBOffline(t *testing.T) {
 				return candidate(2), nil
 			}
 			return timedRoute(start, up, func(up responses.Upstream) http.RoundTripper {
-				return relayTestTransport(func(*http.Request) (*http.Response, error) {
+				return relayTestTransport(func(req *http.Request) (*http.Response, error) {
 					if up.SelectionVersion != int64(prepares) {
 						t.Fatal("wrong candidate")
 					}
 					item.checkSelection(t, up)
 					sends++
-					return nil, responses.ErrUnavailable
+					recorder := httptest.NewRecorder()
+					if req.URL.String() != up.BaseURL+"/responses" {
+						t.Fatal("unexpected upstream path")
+					}
+					// 模拟服务端收到的 origin-form 请求，保留 Host，不建监听。
+					in := req.Clone(req.Context())
+					in.URL.Scheme, in.URL.Host = "", ""
+					upstream.ServeHTTP(recorder, in)
+					return recorder.Result(), nil
 				})
 			})
 		}
@@ -68,21 +107,59 @@ func TestRouteBOffline(t *testing.T) {
 				item.id = record.ID
 			case responses.RouteAfterAcceptance:
 				item.noteSelection(t, record)
+			case responses.FinishAfterRoute:
+				finishes++
+				if !record.Accepted() || record.ID != item.id || record.Status != "success" ||
+					record.RetryAttempt != 1 || record.RetryGroup != "" || record.CodexCLI ||
+					record.InputTokens == nil || *record.InputTokens != 128 || record.OutputTokens == nil ||
+					*record.OutputTokens != 16 || record.TotalTokens == nil || *record.TotalTokens != 144 {
+					t.Error("unexpected terminal snapshot or usage")
+				}
 			}
 			return nil
 		})
 		ctx := context.WithValue(t.Context(), routeKey{}, &item)
-		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/responses", strings.NewReader(`{"model":"gpt-5.5","input":"test"}`))
+		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/responses", strings.NewReader(`{"model":"gpt-5.5","input":"test","stream":true}`))
 		req.Header.Set("Authorization", "Bearer fixture")
 		req.Header.Set("Content-Type", "application/json")
 		p.ServeHTTP(httptest.NewRecorder(), req)
 		want := min(rejected, 1)
-		if backups != want || prepares != 1+want || sends != min(1, 2-rejected) || checks != sends || (item.selected.ID != "") != (sends == 1) {
+		if backups != want || prepares != 1+want || sends != min(1, 2-rejected) || checks != sends || finishes != sends || (item.selected.ID != "") != (sends == 1) {
 			t.Fatal("unexpected attempt sequence")
 		}
 		if item.Prepares != prepares || item.PrepareNS < int64(prepares)*1e6 || item.Backups != backups || item.BackupNS < int64(backups)*1e6 ||
 			item.LookupNS < item.PrepareNS+item.BackupNS || item.BeforeSendNS < int64(checks)*1e6 {
 			t.Fatal("incomplete route timing")
+		}
+	}
+}
+
+// 直接对导出产品中的完整 SQL 字面量执行计量分类；不执行语句。
+func checkRouteLabels(t *testing.T) {
+	for _, test := range []struct{ file, prefix, detail, kind, business string }{
+		{"codex_request_write.go", "INSERT INTO codex_relay_requests\n", "accept", "write", "requests"},
+		{"codex_request_write.go", "UPDATE codex_relay_requests SET\n", "finish", "write", "requests"},
+		{"site_egress.go", "INSERT INTO station_egress_settings(", "choice", "write", "proxy"},
+		{"endpoint_activation.go", "SELECT phase='frozen'", "barrier", "read", "unattributed"},
+		{"../dbtraffic/mysql.go", "SET NAMES", "names", "control", "connection"},
+		{"db_connections_guard.go", "SELECT @@server_uuid", "target", "read", "connection"},
+		{"db_connections_guard.go", "SELECT database_id, key_check", "identity", "read", "connection"},
+	} {
+		raw, err := os.ReadFile(test.file)
+		routeCheck(t, err)
+		quote := "`"
+		if test.business == "connection" {
+			quote = "\""
+		}
+		anchor := quote + test.prefix
+		_, tail, found := strings.Cut(string(raw), anchor)
+		suffix, _, closed := strings.Cut(tail, quote)
+		if !found || !closed || strings.Contains(tail, anchor) {
+			t.Fatalf("missing or ambiguous SQL for %s", test.detail)
+		}
+		label := dbtraffic.RouteLabelForTest(t.Context(), test.prefix+suffix)
+		if label.Detail != test.detail || label.Kind != test.kind || label.Business != test.business {
+			t.Errorf("unexpected SQL label for %s", test.detail)
 		}
 	}
 }
@@ -157,12 +234,25 @@ func (item *routeRequest) checkSelection(t *testing.T, up responses.Upstream) {
 	}
 }
 
+// 仅适用于夹具新建的隔离库，切换标记不能替代旧库的停写、隔离和排空证明。
+func checkCutoverReady(w *trafficWorkload) {
+	target := w.nodes[0].workspace.target
+	var marked bool
+	routeCheck(w.t, w.check.QueryRowContext(w.t.Context(),
+		"SELECT database_id=? FROM independent_node_cutover WHERE id=1", target.DatabaseID).Scan(&marked))
+	for _, h := range w.nodes {
+		if !marked || h.workspace.target != target || h.workspace.localMigrationBusy() || h.relay.localSyncBusy() {
+			w.t.Fatal("cutover identity or local drain not confirmed")
+		}
+	}
+}
+
 func localBacklog(w *trafficWorkload) int {
 	n := 0
 	for _, h := range w.nodes {
 		s := h.workspace
 		s.queueMu.Lock()
-		n += len(s.pendingTasks) + len(s.fingerprintPending)
+		n += len(s.pendingTasks) + len(s.fingerprintPending) + len(s.detections.waiting)
 		s.queueMu.Unlock()
 	}
 	return n
@@ -259,14 +349,37 @@ func (p *probeScheduler) setRunning(on bool) {
 	p.running = on
 }
 
-func (p *probeScheduler) noteScan(at, next time.Time, dirty bool) {
+func (p *probeScheduler) noteScan(at, next time.Time, dirty, swept bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	row := routeScan{At: at.UnixMilli(), Done: time.Now().UnixMilli(), Dirty: dirty, Pruned: p.pruned}
+	row := routeScan{At: at.UnixMilli(), Done: time.Now().UnixMilli(), Dirty: dirty, Swept: swept, Failed: err != nil, Pruned: p.pruned}
 	if !next.IsZero() {
 		row.Next = next.UnixMilli()
 	}
 	p.scans = append(p.scans, row)
+}
+
+// 在预热前由独立检查池确认两节点都完成了启动补算。不移动到期时间。
+func checkDaily(w *trafficWorkload, r *routeWindow) {
+	now := time.Now()
+	end := now.Add(time.Duration(r.Plan.Warmup+r.Plan.Seconds+3) * time.Second)
+	for i, h := range w.nodes {
+		s := h.workspace
+		c, err := s.currentConfig()
+		routeCheck(w.t, err)
+		due := nextDailyRun(now, c.dailyTime)
+		if !s.rankingSummary || s.summaryWorkerDisabled || !due.After(end) || beijingDay(now) != beijingDay(end) {
+			w.t.Fatal("invalid daily schedule for window")
+		}
+		r.DailyDue[i] = due.UnixMilli()
+		var ready bool
+		routeCheck(w.t, w.check.QueryRowContext(w.t.Context(),
+			"SELECT complete AND published_revision=revision FROM codex_daily_state WHERE node_id=? AND start_day=?",
+			s.nodeID, dayName(beijingDay(now).Add(-24*time.Hour))).Scan(&ready))
+		if !ready {
+			w.t.Fatal("daily startup incomplete")
+		}
+	}
 }
 
 func checkArm(w *trafficWorkload, r *routeWindow, opening bool) {
@@ -274,6 +387,16 @@ func checkArm(w *trafficWorkload, r *routeWindow, opening bool) {
 		s := h.workspace
 		c, err := s.currentConfig()
 		routeCheck(w.t, err)
+		if s.nodeID != [2]string{"node-a", "node-b"}[i] || s.ctx.Err() != nil ||
+			s.guard == nil || s.guard.target != s.target || s.guard.ctx.Err() != nil {
+			w.t.Fatal("invalid node or database session")
+		}
+		s.daily.mu.Lock()
+		busy := len(s.daily.writers)+len(s.daily.builds) != 0
+		s.daily.mu.Unlock()
+		if busy || nextDailyRun(r.WarmStart, c.dailyTime).UnixMilli() != r.DailyDue[i] {
+			w.t.Fatal("daily boundary changed")
+		}
 		if c.effectivePriceSchedule().Enabled {
 			w.t.Fatal("unexpected external price schedule")
 		}

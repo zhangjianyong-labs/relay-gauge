@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from db_traffic_527_check import balance, replay, report
+from db_traffic_527_check import START, balance, iso, replay, report
 
 
 class Adapter(unittest.TestCase):
@@ -15,13 +15,19 @@ class Adapter(unittest.TestCase):
         env = dict(os.environ, GOPROXY='off', GOSUMDB='off', GOWORK='off', GOTOOLCHAIN='local')
         with tempfile.TemporaryDirectory() as root:
             binary, cwd = replay.build(Path(root), env, {'arm': 'B'})
-            result = subprocess.check_output([binary, '-test.run=^TestRouteBOffline$', '-test.v'],
-                                             text=True, stderr=subprocess.STDOUT, cwd=cwd, env=env)
-            self.assertIn('--- PASS: TestRouteBOffline ', result)
+            result = subprocess.run([binary, '-test.run=^TestRouteBOffline$', '-test.v'],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env)
+            failures = [line for line in result.stdout.splitlines() if 'db_traffic_527_b_test.go:' in line]
+            self.assertEqual(result.returncode, 0, failures)
+            self.assertIn('--- PASS: TestRouteBOffline ', result.stdout)
+            for case in ('backlog', 'labels'):
+                self.assertIn(f'--- PASS: TestRouteBOffline/{case} ', result.stdout)
+            fixture = (cwd / 'db_traffic_527_test.go').read_text()
+            self.assertIn('func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")', fixture)
 
     def test_frozen_sources(self):
         identity = replay.identity('B')
-        self.assertEqual(len(identity['base']), 40)
+        self.assertEqual(identity['base'], 'f5284f327f66f114d32ab7e269d9697cdfda07c6')
         self.assertNotEqual(identity['adapter'], replay.identity('A')['adapter'])
         with tempfile.TemporaryDirectory() as root:
             source = replay.db.extract(Path(root), identity['base'], 'B')
@@ -32,6 +38,7 @@ def candidate(scene):
     r = report(scene)
     r.update(replay.identity('B'), arm='B')
     w = r['window']
+    w['DailyDue'] = [START + 8*3600000 + 1800000]*2  # 北京时间 16:00 起算
     for key in ('Warmup', 'Work'):
         w[key]['RouteWrite'] = dict(w[key]['Workspace'])
     for item in w['Trace'] + w['WarmTrace']:
@@ -39,14 +46,18 @@ def candidate(scene):
     n = w['Matched']//2
     for i, node in enumerate(w['Nodes']):
         scans = w['Scans'][i]
+        turns = [r for r in w['Rounds'] if r['Node'] == i and r['Seq'] > 1]
+        changed = len(turns)
+        stopped = scene in ('quiet', 'workspace')
+        deadlines = [r['Started'] for r in turns if not r['Emergency']]
+        deadlines += [r['Next'] for r in w['Final'] if r['Node'] == i]
         for row in scans:
-            row.update(Hourly=False, HourDue=0, Next=0, Pruned=0)
-        for turn in w['Rounds']:
-            if turn['Node'] != i or turn['Seq'] == 1:
-                continue
-            wake = next(row for row in scans if row['At'] == turn['Started'])
-            wake.update(Pruned=4, Next=turn['Started']+300000)
-        changed = sum(row['Pruned'] > 0 for row in scans)
+            at = row['At']
+            dirty = any(r['Started'] == at and r['Emergency'] for r in turns)
+            swept = stopped or dirty or at in deadlines
+            row.update(Hourly=False, HourDue=0, Dirty=dirty, Failed=False, Swept=swept,
+                       Next=0 if stopped else min(t for t in deadlines if t > at),
+                       Pruned=[1, 2, 3, 4] if swept and not stopped else None)
         w['WaitNS'][i] = dict(main=[1]*(2*n), work=[1]*changed)
         stage = 'observe' if scene == 'fault' else 'publish'
         node['Rows'] = []
@@ -80,10 +91,19 @@ class Window(unittest.TestCase):
         w = r['window']
         for row in w['Rounds'] + w['Final']:
             row.update(Endpoint=1, Selection=1)
-        for node in w['Nodes']:
+        for i, node in enumerate(w['Nodes']):
             node['Rows'] = []
+            w['WaitNS'][i] = {}
         balance(w)
         self.assertEqual(replay.validate(r)['sql'], 0)
+
+    def test_daily_schedule(self):
+        for offset in (8*3600000, 8*3600000+1200000):
+            # 北京跨日、同日撞上 00:30。只复核 B 边界，保留真实的下次到期值。
+            w = candidate('idle')['window']
+            w.update(WarmStart=iso(START+offset-120100), Start=iso(START+offset))
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, '日统计'):
+                replay.adapter('B').check(w)
 
     def test_prepare_and_rebuild(self):
         r = candidate('relay')
@@ -96,12 +116,46 @@ class Window(unittest.TestCase):
                 r['window']['Trace'][0] = dict(row, **change)
                 replay.validate(r)
 
+    def test_scheduler_cleanup(self):
+        for change in (dict(Pruned=[1, 2, 3, 3]), dict(Pruned=None), dict(Swept=False), dict(Failed=True)):
+            r = candidate('idle')
+            next(row for row in r['window']['Scans'][0] if row['Swept']).update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay.validate(r)
+        for change in (dict(Pruned=[1]), dict(Swept=False), dict(Next=START+125000)):
+            r = candidate('quiet')
+            r['window']['Scans'][1][-1].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay.validate(r)
+
     def test_bindings(self):
         for name in ('base', 'workload', 'adapter', 'instrument', 'fixture'):
             r = candidate('quiet')
             r[name] = '0'*len(r[name])
             with self.subTest(field=name), self.assertRaises(ValueError):
                 replay.validate(r)
+
+    def test_connection_sql_per_pool(self):
+        r = candidate('quiet')
+        w = r['window']
+        rows = w['Nodes'][0]['Rows']
+        for pool in ('main', 'ranking'):
+            for detail, kind in (('', 'connect'), ('names', 'control'), ('target', 'read'), ('identity', 'read')):
+                rows.append(dict(dict.fromkeys(replay.db.COUNTS, 0), Pool=pool, Stage='connection', Detail=detail,
+                                 Business='connection', Kind=kind, Connect=int(not detail), SQL=int(bool(detail)),
+                                 Sent=1, Received=2, Turns=1))
+        w['After']['Connections'] = 2
+        balance(w)
+        self.assertEqual(replay.validate(r)['sql'], 6)
+        for index, change in [(0, dict(Received=0)), (0, dict(Turns=0)), (2, dict(Detail='names')),
+                              (3, dict(Pool='ranking')), (1, dict(BatchRows=1)),
+                              (6, dict(Stage='other', Business='routing', Detail=''))]:
+            old = rows[index]
+            rows[index] = dict(old, **change)
+            balance(w)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay.validate(r)
+            rows[index] = old
 
     def test_connection_bytes_not_business(self):
         r = candidate('workspace')
@@ -114,15 +168,22 @@ class Window(unittest.TestCase):
         w['After']['Questions'] += 1
         self.assertEqual(replay.validate(r)['stages']['connection']['Sent'], 5)
         # 同样能与服务端配平，但不能把旧轮询或不完整的建连藏在连接字节里。
-        for mutation in (dict(Kind='ping'), dict(Kind='read', Detail='target', SQL=1, Quit=0),
-                         dict(Stage='workspace', Business='lease', Kind='read', SQL=1, Quit=0)):
-            rows[0] = dict(close, **mutation)
+        read = dict(close, Kind='read', Detail='target', SQL=1, Quit=0, Close=0, Turns=1, Received=1)
+        for mutation in (dict(close, Kind='ping'), read,
+                         dict(read, Stage='workspace', Business='lease', Detail='')):
+            rows[0] = mutation
+            balance(w)
+            w['After']['Questions'] += mutation['Quit']
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 replay.validate(r)
 
     def test_reject_balanced_counterexamples(self):
         for change in (
+            lambda w: w['DailyDue'].pop(),
+            lambda w: w['DailyDue'].__setitem__(0, 0),
             lambda w: w['WarmTrace'][0].update(Prepares=0),
+            lambda w: w['Trace'][0].update(RouteWriteNS=False),
+            lambda w: w['Trace'][0].update(SelectedAt=w['Trace'][0]['CheckAt']-.5),
             lambda w: w['Trace'][0].update(SelectedAt=w['Trace'][0]['BeganAt']),
             lambda w: w['Trace'][0].update(SelectedAt=w['Trace'][0]['SentAt']),
             lambda w: w['Nodes'][0]['Rows'][0].update(Affected=0),
@@ -130,10 +191,19 @@ class Window(unittest.TestCase):
             lambda w: w['Nodes'][0]['Rows'][2].update(Stage='lease'),
             lambda w: w['Nodes'][0]['Rows'].pop(3),
             lambda w: w['WaitNS'][0]['main'].pop(),
+            lambda w: w['WaitNS'][0]['main'].append(1),
+            lambda w: w['WaitNS'][1].update(ranking=[1]),
+            lambda w: w['WaitNS'][0].update(other=[1]),
+            lambda w: w['Nodes'][0]['Rows'][0].update(BatchRows=2),
             lambda w: w['Scans'][1].clear(),
+            lambda w: w['Scans'][0][0].update(At=START-1, Done=START+1),
+            lambda w: w['Scans'][0].append(dict(w['Scans'][0][-1], At=START+600000, Done=START+600050)),
+            lambda w: w['Scans'][0][0].update(Dirty=True),
             lambda w: w['Scans'][0].pop(1),
             lambda w: w['Scans'][0][2].update(Hourly=True),
-            lambda w: next(row for row in w['Scans'][0] if row['Pruned']).update(Pruned=0),
+            lambda w: w['Scans'][0][-1].update(Next=START+599000),
+            lambda w: w['Scans'][0][1].update(Next=0),
+            lambda w: w['Scans'][0][1].update(Swept=True, Pruned=[1, 2, 3, 4]),
         ):
             r = candidate('relay')
             change(r['window'])
