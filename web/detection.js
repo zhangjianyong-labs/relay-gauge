@@ -352,7 +352,7 @@
     }
   }
 
-  async function loadFingerprintRuns() {
+  async function loadFingerprintRuns({ historyOnly = false } = {}) {
     const review = currentReview;
     if (!review || document.visibilityState === "hidden") return;
     const workID = review.run.id;
@@ -363,12 +363,14 @@
       const query = "?work_id=" + encodeURIComponent(workID);
       const [history, status] = await Promise.all([
         request("/api/model-fingerprint/runs" + query, undefined, { method: "GET", signal }),
-        request("/api/model-fingerprint/status" + query, undefined, { method: "GET", signal }).catch(() => null),
+        historyOnly ? null : request("/api/model-fingerprint/status" + query, undefined, { method: "GET", signal }).catch(() => null),
       ]);
       if (signal.aborted || currentReview !== review) return;
-      review.library = status?.package;
-      review.route = status?.current_route;
-      review.enabled = Boolean(status?.enabled && review.route);
+      if (!historyOnly) {
+        review.library = status?.package;
+        review.route = status?.current_route;
+        review.enabled = Boolean(status?.enabled && review.route);
+      }
       review.history = (history || []).filter(item => item.work_id === workID);
       const latest = review.history.at(-1);
       const selected = review.history.find(item => item.id === review.selected) || latest;
@@ -395,7 +397,8 @@
     if (!review) return;
     const latest = review.history?.at(-1);
     const live = runs.find(run => run.work_id === review.run.id);
-    if (!live && finished && (fingerprintRequest || activeRunStatuses.has(latest?.status))) return void loadFingerprintRuns();
+    // The terminal revision can cover a missed run even if another is already live.
+    if (finished) return void loadFingerprintRuns({ historyOnly: Boolean(review.history) });
     if (!live || !review.history) return;
     if (latest?.id === live.id) review.history[review.history.length - 1] = withFingerprintProgress(latest, live);
     else if (!latest || live.id > latest.id) review.history.push(live);

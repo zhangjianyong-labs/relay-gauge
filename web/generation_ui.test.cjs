@@ -228,6 +228,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   let runs = initialRuns;
   let demands = [];
   let conclusions = [];
+  let fingerprintState = {};
   let nextRead;
   let now = Date.now();
   function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups, updatedDemands = []) {
@@ -239,7 +240,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   const ordered = () => [...runs].sort((a,b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id);
   const active = work => ["running", "queued"].includes(work.status);
   const state = () => Response.json({
-    config: JSON.stringify(groups), works: JSON.stringify(runs.map(({id,status}) => [id,status])),
+    ...fingerprintState, config: JSON.stringify(groups), works: JSON.stringify(runs.map(({id,status}) => [id,status])),
     reviews: JSON.stringify([conclusions,runs.map(w => w.judgment)]), runs: runs.filter(active), pelican_demands: demands,
   });
   function workbench(path) {
@@ -421,6 +422,10 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
       }
       await settle();
     },
+    async fingerprintEvent(revision, fingerprints, fingerprint_results = 0, name = "change") {
+      fingerprintState = { revision, fingerprints, fingerprint_results };
+      await this.event(name, revision);
+    },
     async finishFingerprint(expected = 1) {
       assert.ok(![...timers.values()].some(t => t.delay === 2500));
       if (!expected) return;
@@ -544,6 +549,32 @@ test("作品预览可发起并取消活动模型指纹运行", async () => {
   await page.refresh([current]);
   assert.deepEqual(historyReads(), before);
   page.node("preview-dialog").close();
+});
+
+function groupsPageWithResponder(runs, groups, respond) {
+  return generationPage(runs, groups, undefined, undefined, undefined, undefined, false, { respond });
+}
+
+test("作品预览：重连漏过整轮旁证时只补本作品历史，不重读路线或评审", async () => {
+  const current = run(4, primary);
+  const records = [];
+  const page = await groupsPageWithResponder([current], [primary], path => {
+    if (path === "/api/model-fingerprint/runs?work_id=4") return Response.json(records);
+  });
+  page.openRow(primary);
+  await settle();
+  page.historyRow(primary).cards.get(4).preview.click();
+  await settle();
+  const start = page.requests.length;
+  records.push(fpRun(18, primary, "cancelled", { work_id: 4, source: "work", batch_id: undefined }));
+  await page.fingerprintEvent(7, [], 1, "ready");
+  assert.match(page.node("preview-fingerprint-status").textContent, /已取消/);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes", "/api/model-fingerprint/runs?work_id=4"]);
+  await page.fingerprintEvent(8, [], 1);
+  assert.equal(page.requests.slice(start).length, 3);
+  page.node("preview-dialog").close();
+  await page.fingerprintEvent(9, [], 2);
+  assert.deepEqual(page.requests.slice(start + 3), ["/api/workbench/changes"]);
 });
 
 test("workspace settings enable combined checks without overwriting other entries", async () => {
@@ -2107,6 +2138,111 @@ test("通知设置独立加载与保存补提醒，拒绝越界间隔，关闭�
   assert.equal(enabled.checked, false);
   assert.equal(interval.value, "1440");
   assert.equal(interval.disabled, true);
+});
+
+test("鹈鹕取消：其他任务触发重绘，提交中和受理后都不能重复取消", async () => {
+  const a = run(52, primary, "running");
+  const b = run(53, secondary, "queued");
+  const held = deferred();
+  const page = await groupsPageWithResponder([a, b], [primary, secondary], path => {
+    if (path === "/api/runs/52/cancel") return held.promise;
+  });
+  const cancel = () => page.jobList.children.find(row => row.textContent.includes(primary.name)).querySelector("button");
+  const start = page.requests.length;
+  const original = cancel();
+  original.click();
+  page.updateState([a, { ...b, status: "running" }]);
+  await page.event("change", 1);
+  assert.notEqual(cancel(), original);
+  cancel().click();
+  assert.equal(cancel().disabled, true);
+  held.resolve(Response.json({ id: 52 }, { status: 202 }));
+  await settle();
+  page.updateState([a, b]);
+  await page.event("change", 2);
+  assert.equal(cancel().disabled, true);
+  assert.match(cancel().textContent, /正在取消/);
+  assert.equal(page.requests.slice(start).filter(path => path.endsWith("/cancel")).length, 1);
+});
+
+test("鹈鹕取消：断线后先核对本节点快照，核对失败保持禁用，不重放请求", async () => {
+  const running = run(52, primary, "running");
+  let offline = false;
+  const page = await groupsPageWithResponder([running], [primary], path => {
+    if (path === "/api/runs/52/cancel") return Promise.reject(new TypeError("网络中断"));
+    if (offline && path === "/api/workbench/changes") throw new TypeError("尚未恢复");
+  });
+  const start = page.requests.length;
+  offline = true;
+  const cancel = () => page.jobList.querySelector("button");
+  cancel().click();
+  await settle();
+  assert.equal(cancel().disabled, true);
+  assert.match(page.node("load-error").textContent, /尚未恢复/);
+  offline = false;
+  const finish = page.delayState();
+  const read = page.event("change", 5);
+  await settle();
+  cancel().click();
+  finish([running]);
+  await read;
+  assert.equal(cancel().disabled, false);
+  assert.match(page.node("action-message").textContent, /取消未确认.*网络中断/);
+  assert.deepEqual(page.requests.slice(start), ["/api/runs/52/cancel", "/api/workbench/changes", "/api/workbench/changes"]);
+  page.updateState([{ ...running, cancel_requested: true }]);
+  cancel().click();
+  await settle();
+  assert.equal(cancel().disabled, true);
+  assert.equal(page.node("action-message").textContent, "");
+  assert.deepEqual(page.requests.slice(start + 3), ["/api/runs/52/cancel", "/api/workbench/changes"]);
+});
+
+test("鹈鹕取消：旧任务迟到的错误不覆盖新操作提示，切页再返回不补过时提示", async () => {
+  const a = run(52, primary, "running");
+  const b = run(53, secondary, "running");
+  const first = deferred();
+  const second = deferred();
+  const third = deferred();
+  const attempts = [first, third];
+  const page = await groupsPageWithResponder([a, b], [primary, secondary], path => {
+    if (path === "/api/runs/52/cancel") return attempts.shift().promise;
+    if (path === "/api/runs/53/cancel") return second.promise;
+  });
+  const cancel = group => page.jobList.children.find(row => row.textContent.includes(group.name)).querySelector("button");
+  const message = page.node("action-message");
+  cancel(primary).click();
+  cancel(secondary).click();
+  second.resolve(Response.json({ error: "新操作" }, { status: 503 }));
+  await settle();
+  assert.match(message.textContent, /新操作/);
+  first.resolve(Response.json({ error: "旧操作" }, { status: 503 }));
+  await settle();
+  assert.match(message.textContent, /新操作/);
+  assert.equal(cancel(primary).disabled, false);
+  cancel(primary).click();
+  page.navigation("stations").click();
+  await settle();
+  page.navigation("groups").click();
+  await settle();
+  assert.equal(cancel(primary).disabled, true);
+  third.resolve(Response.json({ error: "已离开的页面" }, { status: 503 }));
+  await settle();
+  assert.equal(cancel(primary).disabled, false);
+  assert.equal(message.textContent, "");
+});
+
+test("鹈鹕取消：后续事件确认取消时清除该任务的未确认提示", async () => {
+  const running = run(52, primary, "running");
+  const page = await groupsPageWithResponder([running], [primary], path => {
+    if (path === "/api/runs/52/cancel") return Promise.reject(new TypeError("断线"));
+  });
+  page.jobList.querySelector("button").click();
+  await settle();
+  assert.match(page.node("action-message").textContent, /取消未确认/);
+  page.updateState([{ ...running, cancel_requested: true }]);
+  await page.event("change", 6);
+  assert.equal(page.node("action-message").textContent, "");
+  assert.equal(page.jobList.querySelector("button").disabled, true);
 });
 
 test("鹈鹕任务通过本机事件显示取消中，不重读作品或评审", async () => {
@@ -3810,6 +3946,100 @@ test("独立指纹：两目录分别核对、重复模型去重，两目标三�
   })));
   assert.equal(writes[0].data.confirmed, true);
   assert.equal(writes[0].data.rounds, 3);
+});
+
+test("指纹历史：跨窗新增和逐题进度只合并本页，翻页不混入新任务", async () => {
+  const records = Array.from({ length: 100 }, (_, i) => fpRun(100 - i, primary, "success"));
+  const page = await fingerprintPage({ records });
+  const { fp, click } = page;
+  await page.enter();
+  fp("records").click();
+  await settle();
+  const reads = () => page.requests.filter(path => path.includes("model-fingerprint/history"));
+  const live = fpRun(101, primary, "running", { result: { questions: [{ completed: true }] } });
+  await page.fingerprintEvent(1, [live]);
+  const list = fp("runs");
+  assert.equal(list.children[0].dataset.runId, "101");
+  assert.match(list.children[0].textContent, /第 2\/3 题/);
+  assert.equal(list.children.length, 100);
+  assert.equal(list.children.at(-1).dataset.runId, "2");
+  await page.fingerprintEvent(2, [{ ...live, cancel_requested: true }]);
+  assert.match(list.children[0].textContent, /正在取消/);
+  assert.equal(reads().length, 1);
+  click("pages", /下一页/);
+  await settle();
+  assert.match(reads().at(-1), /before_id=2/);
+  assert.deepEqual(list.children.map(row => row.dataset.runId), ["1"]);
+});
+
+test("指纹历史：跨窗插入不会关闭已展开的旧轮次或重新获取明细", async () => {
+  const page = await fingerprintPage({ records: [fpRun(10, primary, "success")] });
+  await page.enter();
+  page.fp("records").click();
+  await settle();
+  const list = page.fp("runs");
+  const detail = list.children[0].querySelector("details");
+  detail.open = true;
+  detail.dispatchEvent(new Event("toggle"));
+  await settle();
+  const start = page.requests.length;
+  await page.fingerprintEvent(1, [fpRun(11, secondary, "running")]);
+  assert.equal(list.children[1].querySelector("details"), detail);
+  assert.equal(detail.open, true);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
+test("指纹历史：跨窗生效的分组、模型、来源及批次筛选与历史接口一致", async () => {
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch });
+  const { fp } = page;
+  const work = { source: "workspace_admin", work_id: 7, work_available: false, batch_id: undefined, round: 0 };
+  await page.fingerprintEvent(1, [
+    fpRun(20, primary, "queued"),
+    fpRun(21, primary, "queued", work),
+    fpRun(22, secondary, "running", { ...work, work_id: 8, model: primary.model }),
+    fpRun(23, primary, "running", { ...work, work_id: 9, model: secondary.model }),
+  ]);
+  const ids = () => fp("runs").children.map(row => row.dataset.runId);
+  assert.deepEqual(ids(), ["20"]);
+  fp("history-group").value = String(primary.id);
+  fp("history-model").value = primary.model;
+  fp("history-source").value = "work";
+  fp("filter").click();
+  await settle();
+  assert.deepEqual(ids(), ["21"]);
+  assert.match(fp("runs").textContent, /作品旁证.*关联作品 #7/);
+});
+
+test("指纹历史：重连合并跨窗终态与新进度，旧页没有活动行也按原版本增量校准", async () => {
+  const reads = [];
+  const page = await fingerprintPage({ respond(route, query) {
+    if (route !== "history") return;
+    reads.push(Object.fromEntries(query));
+    if (!query.has("known")) return Response.json({ version: "A".repeat(16), ids: [1], runs: [fpRun(1, primary, "success")] });
+    return Response.json({ version: "B".repeat(32) + "A".repeat(16), ids: [3, 2, 1], runs: [
+      fpRun(3, secondary, "queued"), fpRun(2, primary, "cancelled"), fpRun(1, primary, "success"),
+    ] });
+  } });
+  await page.enter();
+  page.fp("records").click();
+  await settle();
+  const live = [fpRun(3, secondary, "running")];
+  await page.fingerprintEvent(10, live, 2, "ready");
+  assert.deepEqual(reads, [{ view: "summary" }, { view: "summary", known: "A".repeat(16) }]);
+  const list = page.fp("runs");
+  assert.deepEqual(list.children.map(row => row.dataset.runId), ["3", "2", "1"]);
+  assert.match(list.textContent, /采样中.*已取消.*已完成/);
+  await page.fingerprintEvent(10, live, 2, "heartbeat");
+  await page.fingerprintEvent(11, live, 2);
+  assert.equal(reads.length, 2);
+});
+
+test("指纹历史：整批均已归档，其他任务终态不重读该批", async () => {
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch, records: [fpRun(1, primary, "success")] });
+  assert.match(page.fp("progress").textContent, /已结束 1 \/ 1 轮/);
+  const start = page.requests.length;
+  await page.fingerprintEvent(1, [], 1);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
 });
 
 test("指纹历史：每轮先读所测模型及其名次，另列不同的首位，不为列表加载明细", async () => {

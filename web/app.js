@@ -42,6 +42,8 @@ function readRankingPageSize() {
 let rankingPageSize = readRankingPageSize();
 const historyGroups = new Map();
 const pendingGenerations = new Map();
+const pendingCancellations = new Map();
+let cancellationNotice;
 
 let runs = [];
 let pelicanDemands = [];
@@ -351,7 +353,8 @@ function gptCandidates(models) {
   return Array.isArray(models) ? [...new Set(models.filter(isGPTModel))] : [];
 }
 
-function showActionMessage(message, isError = false) {
+function showActionMessage(message, isError = false, cancellation) {
+  cancellationNotice = cancellation;
   const node = byId("action-message");
   node.textContent = message;
   node.classList.toggle("is-error", isError);
@@ -1678,6 +1681,40 @@ function loadPageSummary(ids, refresh) {
   });
 }
 
+async function cancelGeneration(id, button) {
+  if (!watchingGroups() || !button.isConnected || button.disabled || pendingCancellations.has(id)) return;
+  const pending = { id, refreshFrom: Infinity };
+  showActionMessage("", false, pending);
+  pendingCancellations.set(id, pending);
+  button.disabled = true;
+  button.textContent = "正在取消";
+  try {
+    await request(`/api/runs/${id}/cancel`, {});
+  } catch (error) {
+    if (pendingCancellations.get(id) !== pending) return;
+    // A lost response does not imply rejection. Unlock only after a fresh
+    // local snapshot; if that fails, the next group read will reconcile it.
+    pending.refreshFrom = stateRequestNumber + 1;
+    pending.error = error.message;
+    if (watchingGroups()) await loadState({ changed: true });
+  }
+}
+
+function reconcileCancellations(active, requestNumber) {
+  if (!pendingCancellations.size && !cancellationNotice) return false;
+  const cancellable = new Set(active.filter(run => !run.cancel_requested).map(run => run.id));
+  if (cancellationNotice && !cancellable.has(cancellationNotice.id)) showActionMessage("");
+  const previous = pendingCancellations.size;
+  for (const [id, pending] of pendingCancellations) {
+    if (cancellable.has(id)) {
+      if (requestNumber < pending.refreshFrom) continue;
+      if (cancellationNotice === pending) showActionMessage(`任务 #${id} 取消未确认。${pending.error}`, true, pending);
+    }
+    pendingCancellations.delete(id);
+  }
+  return previous !== pendingCancellations.size;
+}
+
 function renderHistory(refresh = false) {
   // Never synthesize a replacement page from configuration while the server
   // is resolving membership. Keep mounted rows for scroll/focus restoration.
@@ -1830,19 +1867,11 @@ function renderHistory(refresh = false) {
   const jobs = [...active.values()].map(run => {
     const item = element("li", "", `${runTitle(run)} · ${run.model} · ${statusNames[run.status] || run.status}`);
     if (run.id && activeRunStatuses.has(run.status)) {
-      const cancel = element("button", "button button-quiet button-small", run.cancel_requested ? "正在取消" : "取消");
+      const cancelling = run.cancel_requested || pendingCancellations.has(run.id);
+      const cancel = element("button", "button button-quiet button-small", cancelling ? "正在取消" : "取消");
       cancel.type = "button";
-      cancel.disabled = Boolean(run.cancel_requested);
-      cancel.addEventListener("click", async () => {
-        cancel.disabled = true;
-        try {
-          await request(`/api/runs/${run.id}/cancel`, {});
-          cancel.textContent = "正在取消";
-        } catch (error) {
-          cancel.disabled = false;
-          showActionMessage("取消失败。" + error.message, true);
-        }
-      });
+      cancel.disabled = Boolean(cancelling);
+      cancel.addEventListener("click", () => cancelGeneration(run.id, cancel));
       item.append(cancel);
     }
     return item;
@@ -2570,6 +2599,7 @@ function watchingGroups() {
 }
 
 function pauseGroupReads() {
+  if (cancellationNotice) showActionMessage("");
   resumeGroups = true;
   rankingCompleted = undefined;
   cancelPageWorks();
@@ -2694,6 +2724,7 @@ async function loadStateOnce(signal, force) {
         pendingGenerations.delete(groupId);
         submitted = true;
       }
+      if (reconcileCancellations(data.runs, requestNumber)) submitted = true;
       runs = [...data.runs, ...runs.filter(run => !activeRunStatuses.has(run.status))].sort(compareRunsNewestFirst);
       activeGenerationGroups = new Set(data.runs.map(run => run.group_id));
       pelicanDemands = data.pelican_demands ?? [];

@@ -433,7 +433,7 @@ function createModelFingerprint() {
     row.dataset.runId = String(run.id);
     const head = element("div", timeline ? "fp-bar" : "fp-run-heading");
     const result = detectionView.fingerprintResultData(run);
-    const completed = result?.completed || 0;
+    const completed = result?.completed ?? result?.questions?.filter(question => question.completed).length ?? 0;
     let status = fingerprintRunStatus(run.status);
     if (active(run) && run.cancel_requested) status = "正在取消";
     else if (run.status === "running") status = completed >= 3 ? "评分中" : `采样中 · 第 ${completed + 1}/3 题`;
@@ -470,7 +470,7 @@ function createModelFingerprint() {
     actions.append(button("组合历史", () => showHistory({ group_id, model })),
       button("路由影响", () => showManagement("auto", run)), button("立即复测", () => open({ target: run })));
     if (run.source === "work") {
-      actions.append(run.work_available ? button(`关联作品 #${run.work_id}`, () => openWork(run)) :
+      actions.append(run.work_available !== false ? button(`关联作品 #${run.work_id}`, () => openWork(run)) :
         element("span", "field-note", `作品 #${run.work_id} 已失效，记录保留`));
     }
     if (batch_id && !filter.batch_id) actions.append(button("查看批次", () => showHistory({ batch_id })));
@@ -526,7 +526,10 @@ function createModelFingerprint() {
       const id = JSON.stringify([run.batch_id, key(run)]);
       const canCancel = Boolean(run.batch_id && active(run) && !run.cancel_requested && !cancellable.has(id));
       if (canCancel) cancellable.add(id);
-      const old = list.children[index];
+      // Both lists are newest first. Insert a new ID ahead of older rows
+      // rather than replacing every open detail below it.
+      const at = list.children[index];
+      const old = at?.run.id === run.id ? at : null;
       if (old?.run === run && old.canCancel === canCancel) {
         if (active(run)) old.updateElapsed();
         return;
@@ -534,8 +537,8 @@ function createModelFingerprint() {
       const { row, details, loadDetail } = renderRun(run, canCancel);
       row.run = run;
       row.canCancel = canCancel;
-      if (old?.run.id === run.id) details.open = old.querySelector("details").open;
-      list.insertBefore(row, old || null);
+      if (old) details.open = old.querySelector("details").open;
+      list.insertBefore(row, at || null);
       old?.detailRead?.abort();
       old?.remove();
       if (details.open) void loadDetail();
@@ -550,11 +553,30 @@ function createModelFingerprint() {
 
   function progress(runs, finished) {
     if (!visit || !filter) return;
-    if (finished && (!historySnapshot || historySnapshot.records.some(active))) return void refreshHistory();
+    // A reconnect can skip every live event. Only a batch has fixed
+    // membership: all of its rounds are created together and read in one page.
+    if (finished) {
+      if (filter.batch_id && historySnapshot?.records.length && !historySnapshot.records.some(active)) return;
+      return void refreshHistory();
+    }
     if (!historySnapshot) return;
-    const live = new Map(runs.map(run => [run.id, run]));
-    const records = historySnapshot.records.map(run => detectionView.withFingerprintProgress(run, live.get(run.id)));
-    renderHistory(records, historySnapshot.next);
+    // Keep the persisted records paired with their version for the next delta.
+    const byID = new Map(historySnapshot.records.map(run => [run.id, run]));
+    const before = cursors.at(-1) ?? filter.before_id;
+    for (const run of runs) {
+      if (before && run.id >= before) continue;
+      const source = run.work_id ? "work" : run.source;
+      if (filter.group_id && run.group_id !== filter.group_id || filter.model && run.model !== filter.model ||
+          filter.source && source !== filter.source || filter.batch_id && run.batch_id !== filter.batch_id.toLowerCase()) continue;
+      const stored = byID.get(run.id);
+      // The queue carries the initiator, not the history source or a work availability check.
+      byID.set(run.id, stored ? detectionView.withFingerprintProgress(stored, run) :
+        { ...run, source, work_available: undefined, round: run.round || 1 });
+    }
+    const records = [...byID.values()].sort((a, b) => b.id - a.id);
+    const page = filter.batch_id ? records : records.slice(0, 100);
+    const next = historySnapshot.next || records.length > page.length ? page.at(-1).id : undefined;
+    renderHistory(page, next);
   }
 
   async function refreshHistory() {
