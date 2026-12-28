@@ -9,7 +9,6 @@ type autoPelicanSettings struct {
 	Enabled          bool   `json:"auto_pelican_enabled"`
 	ValidityMinutes  int    `json:"auto_pelican_validity_minutes"`
 	CooldownMinutes  int    `json:"auto_pelican_cooldown_minutes"`
-	PassSlowdown     bool   `json:"auto_pelican_pass_slowdown"`
 	PendingLimit     bool   `json:"auto_pelican_pending_limit"`
 	RecoveryEnabled  bool   `json:"auto_pelican_recovery_enabled"`
 	RequestThreshold uint32 `json:"auto_pelican_request_threshold"`
@@ -17,7 +16,6 @@ type autoPelicanSettings struct {
 	Generation       uint64 `json:"-"`
 	enabledSet       bool
 	retryCountSet    bool
-	passSlowdownSet  bool
 	pendingLimitSet  bool
 	recoverySet      bool
 	expected         *autoPelicanSettings // Present only for an automatic-only update.
@@ -43,7 +41,7 @@ func validPelicanCooldown(minutes, validity int) bool {
 }
 
 const pelicanSettingsSQL = `SELECT a.enabled,r.request_threshold,r.retry_count,g.generation,p.validity_minutes,p.cooldown_minutes,
-	v.pass_slowdown,v.pending_limit,c.enabled FROM auto_pelican_settings a
+	v.pending_limit,c.enabled FROM auto_pelican_settings a
 	JOIN auto_pelican_request_settings r ON r.id=1 JOIN auto_pelican_generations g ON g.id=1
 	JOIN pelican_trigger_settings p ON p.id=1 JOIN pelican_review_settings v ON v.id=1
 	JOIN pelican_recovery_settings c ON c.id=1 WHERE a.id=1`
@@ -56,7 +54,7 @@ func readAutoPelican(ctx context.Context, tx *sql.Tx, lock bool) (autoPelicanSet
 	var settings autoPelicanSettings
 	err := tx.QueryRowContext(ctx, query).Scan(&settings.Enabled, &settings.RequestThreshold,
 		&settings.RetryCount, &settings.Generation, &settings.ValidityMinutes, &settings.CooldownMinutes,
-		&settings.PassSlowdown, &settings.PendingLimit, &settings.RecoveryEnabled)
+		&settings.PendingLimit, &settings.RecoveryEnabled)
 	return settings, err
 }
 
@@ -119,22 +117,16 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 			}
 		}
 	}
-	if !settings.passSlowdownSet {
-		settings.PassSlowdown = previous.PassSlowdown
-	}
 	if !settings.pendingLimitSet {
 		settings.PendingLimit = previous.PendingLimit
 	}
-	if settings.PassSlowdown != previous.PassSlowdown || settings.PendingLimit != previous.PendingLimit {
-		if _, err := tx.ExecContext(ctx, `UPDATE pelican_review_settings SET pass_slowdown=?, pending_limit=? WHERE id=1`,
-			settings.PassSlowdown, settings.PendingLimit); err != nil {
+	if settings.PendingLimit != previous.PendingLimit {
+		if _, err := tx.ExecContext(ctx, `UPDATE pelican_review_settings SET pending_limit=? WHERE id=1`,
+			settings.PendingLimit); err != nil {
 			return err
 		}
 	}
 	if previous.Enabled && !settings.Enabled {
-		if err := cancelQueuedAutoPelican(ctx, tx); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, "UPDATE auto_pelican_generations SET generation = generation + 1 WHERE id = 1"); err != nil {
 			return err
 		}
@@ -148,17 +140,6 @@ func saveAutoPelican(ctx context.Context, tx *sql.Tx, settings autoPelicanSettin
 		_, err = tx.ExecContext(ctx, `UPDATE auto_pelican_request_settings SET request_threshold=?,retry_count=? WHERE id=1`, settings.RequestThreshold, settings.RetryCount)
 	}
 	return err
-}
-
-func countAutoPelicanRequest(ctx context.Context, tx *sql.Tx, target detectionTarget) (bool, error) {
-	if err := lockGenerationScheduler(ctx, tx); err != nil {
-		return false, err
-	}
-	settings, err := lockAutoPelican(ctx, tx)
-	if err != nil || !settings.Enabled {
-		return false, err
-	}
-	return countPelicanSuccess(ctx, tx, target, settings)
 }
 
 func (s *store) prepareAutoPelicanRetry(task runTask) bool {

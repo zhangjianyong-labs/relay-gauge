@@ -137,60 +137,6 @@ func clearRemovedFingerprintDemands(ctx context.Context, tx *sql.Tx, channels ma
 	return nil
 }
 
-// After the business snapshot commits, persist the selection cycle and
-// update each success marker atomically with its fingerprint progress.
-func (s *store) observeFingerprintRequest(ctx context.Context, tx *sql.Tx, t detectionTarget, id string, now int64, cli, selected, success bool) (bool, error) {
-	if t.StationID <= 0 || t.GroupID <= 0 || !isGPTModel(t.Model) || !selected && !success {
-		return false, nil
-	}
-	p, cycle, _, err := readFingerprintPolicy(ctx, tx)
-	if err != nil || !p.Enabled || !cli && !p.AllClients {
-		return false, err
-	}
-	pkg := s.fingerprintCatalog()
-	active, err := s.fingerprintCatalogActive(pkg)
-	if err != nil || !active {
-		return false, err
-	}
-	if !pkg.supports(t.Model) {
-		return false, nil
-	}
-	if success && !selected {
-		result, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_requests SET counted=1 WHERE request_id=? AND cycle=? AND NOT counted`, id, cycle)
-		if err != nil {
-			return false, err
-		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return false, err
-		}
-	}
-	hash, err := fingerprintIdentity(ctx, tx, t, pkg.Version)
-	if err != nil || hash == "" {
-		return false, err
-	}
-	state, err := lockFingerprintProgress(ctx, tx, t)
-	if err != nil {
-		return false, err
-	}
-	state.reconcileVersion(hash)
-	state.expire(p, now)
-	previous := state.WaitingMS
-	if selected {
-		state.observe(p, now, false)
-	}
-	if success {
-		state.observe(p, now, true)
-	}
-	if err := saveFingerprintProgress(ctx, tx, t, state); err != nil {
-		return false, err
-	}
-	if selected {
-		// The FK takes a shared lock on the business snapshot. Acquire it last:
-		// MySQL can still be waiting for progress after client cancellation.
-		_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_requests(request_id,cycle,counted) VALUES (?,?,?)`, id, cycle, success)
-	}
-	return previous == 0 && state.WaitingMS != 0, err
-}
 func (s *store) fingerprintCatalog() fingerprintPackage {
 	s.fingerprintCatalogMu.RLock()
 	defer s.fingerprintCatalogMu.RUnlock()
@@ -210,15 +156,15 @@ func registerFingerprintEvidence(ctx context.Context, tx *sql.Tx, task fingerpri
 	return err
 }
 
-func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fingerprintResult, failed, cancelled bool) error {
+func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fingerprintResult, failed, cancelled bool, out *fingerprintDecision) error {
 	var t detectionTarget
 	var hash, version, source, event string
-	var admitted, snapshot int64
+	var admitted int64
 	var data []byte
 	// The runner already checked its frozen release against local controls.
 	// A peer may have revoked it without this node having synchronized yet.
-	err := tx.QueryRowContext(ctx, `SELECT r.station_id,r.group_id,r.model,r.package_version,r.initiator,e.cycle,e.identity_hash,e.successes,e.decision
- FROM model_fingerprint_evidence e JOIN model_fingerprint_runs r ON r.id=e.run_id WHERE e.run_id=?`, id).Scan(&t.StationID, &t.GroupID, &t.Model, &version, &source, &admitted, &hash, &snapshot, &data)
+	err := tx.QueryRowContext(ctx, `SELECT r.station_id,r.group_id,r.model,r.package_version,r.initiator,e.cycle,e.identity_hash,e.decision
+ FROM model_fingerprint_evidence e JOIN model_fingerprint_runs r ON r.id=e.run_id WHERE e.run_id=?`, id).Scan(&t.StationID, &t.GroupID, &t.Model, &version, &source, &admitted, &hash, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -263,9 +209,6 @@ func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fing
 			d.Verdict, d.Reason = "error", "检测失败，未计入连续判定"
 		} else {
 			d.classify(p, t.Model, r)
-			if d.Verdict != "ignored" {
-				state.scored(now, snapshot)
-			}
 		}
 		previous := state.AffectingRunID
 		event = state.apply(p, now, id, source, d.Verdict)
@@ -306,6 +249,7 @@ func finishFingerprintDecision(ctx context.Context, tx *sql.Tx, id int64, r fing
 			return err
 		}
 	}
+	*out = d
 	data, err = json.Marshal(d)
 	if err != nil {
 		return err

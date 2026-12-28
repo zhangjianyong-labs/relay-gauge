@@ -1456,7 +1456,6 @@
   };
   const pelicanSwitches = {
     auto_pelican_enabled: byId("auto-pelican-enabled"),
-    auto_pelican_pass_slowdown: byId("auto-pelican-pass-slowdown"),
     auto_pelican_pending_limit: byId("auto-pelican-pending-limit"),
     auto_pelican_recovery_enabled: byId("auto-pelican-recovery-enabled"),
   };
