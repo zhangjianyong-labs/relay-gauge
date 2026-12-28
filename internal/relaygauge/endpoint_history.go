@@ -26,8 +26,8 @@ type endpointHistory struct {
 	RouteVersion     int64  `json:"route_version,omitempty"`
 }
 
-const requestEndpointFields = `COALESCE(r.node_id,rn.node_id,''),COALESCE(IF(r.node_id IS NULL,ep.endpoint_id,r.endpoint_id),0),COALESCE(IF(r.node_id IS NULL,ep.name,r.endpoint_name),''),COALESCE(IF(r.node_id IS NULL,ep.base_url,r.endpoint_url),''),COALESCE(IF(r.node_id IS NULL,ep.endpoint_version,r.endpoint_version),0),COALESCE(IF(r.node_id IS NULL,ep.route_version,r.route_version),0),COALESCE(IF(r.node_id IS NULL,ep.selection_version,r.selection_version),0)`
-const requestEndpointJoins = ` LEFT JOIN codex_relay_request_nodes rn ON rn.request_id=r.id LEFT JOIN codex_request_endpoints ep ON ep.request_id=r.id `
+const requestEndpointFields = codexOwnerSQL + `,COALESCE(IF(r.node_id IS NULL,ep.endpoint_id,r.endpoint_id),0),COALESCE(IF(r.node_id IS NULL,ep.name,r.endpoint_name),''),COALESCE(IF(r.node_id IS NULL,ep.base_url,r.endpoint_url),''),COALESCE(IF(r.node_id IS NULL,ep.endpoint_version,r.endpoint_version),0),COALESCE(IF(r.node_id IS NULL,ep.route_version,r.route_version),0),COALESCE(IF(r.node_id IS NULL,ep.selection_version,r.selection_version),0)`
+const requestEndpointJoins = codexOwnerJoin + ` LEFT JOIN codex_request_endpoints ep ON ep.request_id=r.id `
 
 // Both the paged and detailed request views end with requestEndpointFields.
 func (h *endpointHistory) scanRequest(rows *sql.Rows, fields ...any) error {

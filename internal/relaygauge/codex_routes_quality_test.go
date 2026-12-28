@@ -354,7 +354,7 @@ func TestCodexRouteQualityUpgradeMySQL(t *testing.T) {
 		enabled BOOLEAN DEFAULT FALSE, interval_minutes INT DEFAULT 5, next_check_ms BIGINT DEFAULT 0)`); err != nil {
 		t.Fatal(err)
 	}
-	first, err := startTestStore(t, db, target, key)
+	first, err := startTestUpgrade(t, db, target, key)
 	if err != nil {
 		t.Fatal(err)
 	}

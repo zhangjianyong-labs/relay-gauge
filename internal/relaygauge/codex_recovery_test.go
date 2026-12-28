@@ -303,3 +303,81 @@ func TestCodexRecoveryResumeMySQL(t *testing.T) {
 		t.Fatalf("incomplete local history: %d", page.Total)
 	}
 }
+
+func TestCodexConflictingOwnersMySQL(t *testing.T) {
+	for _, first := range []string{"node-a", "node-b"} {
+		t.Run(first, func(t *testing.T) {
+			a, b, db := testNodePair(t)
+			target := a.target
+			key := bytes.Repeat([]byte{73}, 32)
+			a.close()
+			b.close()
+			exec := historyListWriter(t, db)
+			exec(`INSERT INTO codex_relay_requests(id,node_id,model,group_name,started_at,status) VALUES
+('conflict','node-a','m','g','2026-01-02','active'),('terminal','node-a','m','g','2026-01-02','success')`)
+			exec("INSERT INTO codex_relay_request_nodes VALUES ('conflict','node-b'),('terminal','node-b')")
+			exec("INSERT INTO codex_daily_state(node_id,start_day,complete) VALUES('node-a','2026-01-02',TRUE),('node-b','2026-01-02',TRUE)")
+			check := func() {
+				t.Helper()
+				var n int
+				if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_requests r JOIN codex_relay_request_nodes n ON n.request_id=r.id
+WHERE r.id='conflict' AND r.node_id='node-a' AND n.node_id='node-b' AND r.status='active' AND r.finished_at IS NULL AND NOT r.interrupted AND r.error IS NULL
+AND NOT EXISTS(SELECT 1 FROM codex_relay_interruptions)
+AND (SELECT COUNT(*) FROM codex_daily_state WHERE complete AND revision=0)=2`).Scan(&n); err != nil || n != 1 {
+					t.Fatal("startup claimed a conflicting request or invalidated its day", err)
+				}
+			}
+			second := "node-b"
+			if first == second {
+				second = "node-a"
+			}
+			for _, node := range []string{first, second} {
+				s, err := startTestStoreOnNode(t, db, target, key, node)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(s.close)
+				check()
+				read := historyReader(t, s)
+				var period codexPeriodResult
+				read("/api/codex/overview/period?period=all&scope=current", true, 200, &period)
+				if period.Requests.Total != 0 {
+					t.Fatal("conflicting request included in node statistics")
+				}
+				for _, filter := range []string{"", "&status=running"} {
+					var page codexRequestListResult
+					read("/api/codex/requests?scope=current"+filter, false, 200, &page)
+					if page.Total != 0 {
+						t.Fatal("conflicting request assigned to current node")
+					}
+					read("/api/codex/requests?scope=all"+filter, false, 200, &page)
+					if page.Total != 1 || len(page.Requests) != 1 || page.Requests[0].InstanceID != "" {
+						t.Fatal("conflicting request not preserved without attribution")
+					}
+				}
+				s.close()
+			}
+			exec("DELETE FROM independent_node_cutover")
+			dir := t.TempDir()
+			for _, node := range []string{first, second, first} {
+				s, err := connectStore(t.Context(), db, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.nodeID = node
+				if err = s.verifyDatabase(t.Context(), target); err != nil {
+					t.Fatal(err)
+				}
+				writeTestCutover(t, dir, target, node)
+				err = s.startWithConfig(t.Context(), target.Database, dir)
+				if err == nil {
+					s.close()
+				}
+				if err == nil || !strings.Contains(err.Error(), "归属冲突") {
+					t.Fatalf("conflicting activity did not block cutover: %v", err)
+				}
+				check()
+			}
+		})
+	}
+}
