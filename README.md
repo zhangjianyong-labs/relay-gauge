@@ -83,6 +83,7 @@ flowchart LR
 
 ## 开发与部署
 
+- **日常开发**：运行 `./scripts/dev.sh` 启动[独立工作台和 MySQL](docs/test-environment.md#日常开发服务)，不跑测试，按 `Ctrl+C` 停止并保留数据。网络策略与正式版相同，已启用的自动任务可能产生费用。
 - **构建与维护**：[部署指南](docs/deployment.md) · [服务日志](docs/logging.md) · [安全回滚](docs/billing-upgrade.md) · [旧版渠道与回退](docs/new-api-channels.md) · [共库升级演练](docs/shared-database-rehearsal.md)
 - **数据库流量**：查看[双节点隔离基线与复跑方法](docs/db-traffic.md)，区分 SQL 执行频率和数据库连接收发量。
 - **单例诊断**：用 `./scripts/test.sh mysql-repeat TestDBTrafficMySQL` [在私有 MySQL 复现单个测试](docs/mysql-test-environment.md#单用例隔离诊断)，可逐轮留证，不代替正式回归。
