@@ -98,11 +98,12 @@ func (in *fingerprintBatchInput) normalize() error {
 
 // Replay an accepted submission even after its
 // targets disappear. Never reinterpret the same ID as a different paid batch.
-func (in fingerprintBatchInput) previous(ctx context.Context, tx *sql.Tx) ([]int64, error) {
+func (s *store) previousFingerprintBatch(ctx context.Context, tx *sql.Tx, in fingerprintBatchInput) ([]int64, error) {
 	const conflict = validationError("提交编号已用于其他检测。")
-	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.station_id,r.group_id,r.model,b.round_number
+	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.station_id,r.group_id,r.model,b.round_number,
+  r.status='queued' AND r.accepted_instance=?
   FROM model_fingerprint_batch_runs b JOIN model_fingerprint_runs r ON r.id=b.run_id
-  WHERE b.batch_id=? ORDER BY b.run_id`, in.SubmissionID)
+  WHERE b.batch_id=? ORDER BY b.run_id`, s.instanceID, in.SubmissionID)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +113,8 @@ func (in fingerprintBatchInput) previous(ctx context.Context, tx *sql.Tx) ([]int
 		var id int64
 		var target fingerprintSelection
 		var round int
-		if err := rows.Scan(&id, &target.StationID, &target.GroupID, &target.Model, &round); err != nil {
+		var local bool
+		if err := rows.Scan(&id, &target.StationID, &target.GroupID, &target.Model, &round, &local); err != nil {
 			return nil, err
 		}
 		i := len(ids) / in.Rounds
@@ -123,6 +125,11 @@ func (in fingerprintBatchInput) previous(ctx context.Context, tx *sql.Tx) ([]int
 		want.OutsideCatalog = false
 		if target != want {
 			return nil, conflict
+		}
+		// With queueMu held a local queued row cannot be between commit
+		// and publication. Never report an unverified orphan as dispatched.
+		if _, ok := s.fingerprintPending[id]; local && !ok {
+			return nil, errFingerprintBatchUnverified
 		}
 		ids = append(ids, id)
 	}
@@ -159,7 +166,7 @@ func (s *store) startFingerprintBatch(in fingerprintBatchInput) (fingerprintBatc
 	batch.BatchID = in.SubmissionID
 	var pending []fingerprintTask
 	err := s.fingerprintTransaction(storeTimeout, func(ctx context.Context, tx *sql.Tx) error {
-		ids, err := in.previous(ctx, tx)
+		ids, err := s.previousFingerprintBatch(ctx, tx, in)
 		if err != nil || len(ids) > 0 {
 			batch.RunIDs = ids
 			return err
@@ -181,11 +188,15 @@ func (s *store) startFingerprintBatch(in fingerprintBatchInput) (fingerprintBatc
 		pending, err = s.insertFingerprintBatch(ctx, tx, in, targets)
 		return err
 	})
-	if fingerprintSubmissionConflict(err) {
+	// Only a complete insert can have reached COMMIT. Hold queueMu until
+	// the original tasks are either verified and published or discarded.
+	if err != nil && len(pending) != 0 {
+		err = s.verifyFingerprintBatch(in.SubmissionID, pending)
+	} else if fingerprintSubmissionConflict(err) {
 		conflict := err
 		pending = nil
 		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			ids, lookupErr := in.previous(ctx, tx)
+			ids, lookupErr := s.previousFingerprintBatch(ctx, tx, in)
 			if lookupErr != nil {
 				return lookupErr
 			}
@@ -342,7 +353,54 @@ func (s *store) insertFingerprintBatch(ctx context.Context, tx *sql.Tx, in finge
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_batch_runs(run_id,batch_id,round_number) VALUES `+
 		strings.TrimSuffix(strings.Repeat("(?,?,?),", count), ","), links...)
-	return pending, err
+	if err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
+
+const errFingerprintBatchUnverified = validationError("模型指纹批次提交结果待核实，请勿重复发起，请在受理节点重启后查看历史。")
+
+// Reborrow an identity-checked ordinary session with a new deadline. A
+// submission ID alone might refer to another node's winning transaction.
+func (s *store) verifyFingerprintBatch(batchID string, pending []fingerprintTask) error {
+	if s.nodeID == "" || s.instanceID == "" {
+		return errFingerprintBatchUnverified
+	}
+	err := s.fingerprintTransaction(storeTimeout, func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT b.run_id,b.round_number,r.station_id,r.group_id,r.model,r.submission_id=b.batch_id,
+			r.accepted_instance=? AND BINARY JSON_EXTRACT(r.sampling_egress_json,'$.instance_id')=BINARY JSON_QUOTE(?)
+			AND r.status='queued' AND r.started_at IS NULL AND r.finished_at IS NULL
+			FROM model_fingerprint_batch_runs b LEFT JOIN model_fingerprint_runs r ON r.id=b.run_id
+			WHERE b.batch_id=? ORDER BY b.run_id`, s.instanceID, s.nodeID, batchID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for i, task := range pending {
+			var id int64
+			var target detectionTarget
+			var round int
+			var first, owned bool
+			if !rows.Next() {
+				return errFingerprintBatchUnverified
+			}
+			if err := rows.Scan(&id, &round, &target.StationID, &target.GroupID, &target.Model, &first, &owned); err != nil {
+				return err
+			}
+			if !owned || first != (i == 0) || id != task.ID || round != task.live.Round || target != task.target() {
+				return errFingerprintBatchUnverified
+			}
+		}
+		if rows.Next() {
+			return errFingerprintBatchUnverified
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return errFingerprintBatchUnverified
+	}
+	return nil
 }
 
 type fingerprintCancelBatch struct {
