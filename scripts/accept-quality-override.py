@@ -2,6 +2,7 @@
 import json
 import sys
 from importlib import import_module
+from importlib.metadata import version
 from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
@@ -140,5 +141,8 @@ with TemporaryDirectory() as tmp, sync_playwright() as playwright:
     browser = desktop.desktop_context(playwright, tmp, base, password)
     try:
         check(browser, base, json.loads(config))
+        chromium_version = browser.browser.version
     finally:
         browser.close()
+
+print("browser_passed quality-override", chromium_version, version("playwright"))

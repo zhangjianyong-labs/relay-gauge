@@ -20,21 +20,22 @@
 | `mysql-repeat` | [单用例隔离诊断](mysql-test-environment.md#单用例隔离诊断)，只选一个顶层测试 | 同一批独占临时 MySQL，一次编译，每轮独立进程、随机库和账号 | 非重型，仅诊断；不用重复运行数百次作为普通回归门槛 |
 | `cli-smoke` | [真实 CLI 窄测](codex-cli.md#开发复验)，核对离线开关、模拟请求和后代回收 | 不启动 MySQL 或浏览器；要求显式指定已审核的客户端 | 非重型，仅诊断；不替代 `full` 的完整 CLI 用例 |
 | `quick` | 编排器安全/选测自测、全部 Node 用例、全部 Go 包的快速测试；用于尽早发现语法、单元逻辑和常规回归 | 不启动 MySQL；不启动浏览器；Go 测试允许缓存，未配置的 DB/外部条件用例会跳过 | Node 与普通 Go 测试和 `full` 重叠，但不覆盖真实 MySQL 集成，不可代替 `full`；不属于推荐日常主入口，适合需要快速全局反馈时补跑 |
-| `affected` | 除[普通文档](#普通文档范围)外先跑编排器自测；按改动选测模拟部署、Python 专项，检查改动脚本语法；优先按同名 Node/Go 测试文件精确选测，无同名测试时回退到既有领域专项或整包 | 仅当所选用例需要时创建隔离 MySQL；命中浏览器相关路径时追加整套 `accept`；不继承 `full` 专用的真实 CLI、历史二进制等变量；不访问真实站点或模型 | 日常本机默认入口；改测试编排器、`test.sh`、清单时自动升级到全仓 Node/Go 回归、浏览器验收和全部 Python 专项 |
+| `affected` | 按改动合并静态检查、Node、Go、定向竞态、浏览器场景、模拟部署、脚本语法、Python 专项和编排器自测。[普通文档](#普通文档范围)单独检查 | 按需启动临时 MySQL、Chromium，不继承 `full` 专用变量，不访问真实站点或模型 | 本机默认入口，先用 `--dry-run` 确认选测理由和缺口，不自动扩大到全仓 |
 | `delivery` | 编排器自测和全部 Python 交付保障专项 | 不需要 MySQL 或浏览器；[工具要求与报告](test-environment.md#python-交付保障专项) | CI 的 `Security checks` 使用；`quick`、`full`、`accept` 不重复跑这些专项 |
-| `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于合并前高风险确认 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界；此重复是必要的覆盖扩展。它不替代独立的浏览器验收 |
+| `full` | 全部 Node 和全部 Go 包；保持全量数据库集成、迁移和跨包边界测试，用于 CI、全量故障复现或明确要求的验证 | 每轮独占私有临时 MySQL；不含浏览器；历史二进制、真实 CLI、基准和在线价格等有明确条件的测试按类别跳过，在线价格不得由常规回归触发 | 包含 `quick` 的 Node 和普通 Go 覆盖，并增加 MySQL/全包边界；此重复是必要的覆盖扩展。它不替代独立的浏览器验收 |
 | `disk` | 与 `full` 相同的全量 Node/Go 回归，验证磁盘临时 MySQL 上的持久化语义并可作介质对照 | 独占私有磁盘临时 MySQL；不含浏览器；条件跳过与 `full` 相同 | 测试集合与 `full` 重复，变化的是存储介质。只在需验证落盘或做可比介质测量时运行，不作为每次合并前的额外必跑项 |
 | `race` | `internal/relaygauge` 整包 Go 测试启用 Race Detector，另挂载[页面回放](db-traffic.md#页面专项)夹具的回归用例 | 独占临时 MySQL（优先 tmpfs，必要时回退私有磁盘）；不启动浏览器；页面采样入口按基准跳过 | 与 `full` 中的 relaygauge 用例重叠，但 Race Detector 提供不同信号；不能替代其他 Go 包、Node、浏览器或完整 `full` |
-| `accept` | 独立运行完整浏览器验收：临时工作台、正式扩展包、模拟接口、页面/导入/分组/限流/共享出口及持久化流程 | 需要 Playwright/Chromium 和独占临时 MySQL；真实官网由本地模拟响应，不访问真实站点、在线价格或模型 | 与 `affected` 的浏览器范围以及 CI `browser_accept` 有意重复；它是浏览器核心验收边界，不能因 `full` 通过而删除或拆成只跑 Node |
+| `accept` | 默认运行完整浏览器验收，支持 [单场景](test-environment.md#浏览器自动验收)。覆盖临时工作台、正式扩展包、模拟接口、页面/导入/分组/限流/共享出口及持久化流程 | 需要 Playwright/Chromium 和独占临时 MySQL；真实官网由本地模拟响应，不访问真实站点、在线价格或模型 | 与 `affected` 的浏览器范围以及 CI `browser_accept` 有意重复；它是浏览器核心验收边界，不能因 `full` 通过而删除或拆成只跑 Node |
 | `serve` | 启动隔离临时工作台供人手动检查和调试，不构成自动用例通过 | 独占临时 MySQL及本地模拟上游；需人工浏览器操作；不授权外网/真实站点访问 | 是调试入口而非测试套件，不能替代 `accept`；必须按 `Ctrl+C` 正常结束并确认清理 |
 
 ### 不应削减的边界覆盖
 
 - **隔离与清理**：数据库测试必须只连接本轮通过身份核验的 Unix socket 实例；每个集成用例使用随机库和账号；启动/结束核对实例、库和账号清单。未启动数据库用例、非预期跳过、失败或清理异常都不能报通过。
-- **选测保守性**：`affected` 对无法同名映射、也无法归入既有领域的未知 `internal/relaygauge` 文件，必须回退到带 MySQL 的整包测试；测试编排器、统一入口和 manifest 改动必须触发全仓 Node/Go 回归。路径归属、环境过滤和条件跳过类别需要框架回归守住。
-- **精确选测边界**：`affected` 对源码优先使用同名测试文件；Go 仅运行该文件声明的顶层 `Test*`，Node 仅运行同名 `.test.cjs`。没有唯一同名测试时回退到既有领域专项；不能归属的 `internal/relaygauge` 改动仍运行带临时 MySQL 的整包测试。选中 Go 文件仍按测试域要求隔离 MySQL。`internal/responses/catalog/` 下内嵌的 `models.json` 或 `astra.json` 改动会选中 `./internal/responses` 整包，即使没有 Go 源码改动。
-- **并发信号**：`race` 保留为独立风险检查；不得以常规 `full` 覆盖了相同用例为由删除 Race Detector 验证。
-- **浏览器核心验收**：`accept` 保持完整套件和独立 CI job；浏览器相关的 `affected` 必须追加它。页面与扩展 Node 测试不能替代正式包导入、接口故障注入、限流和浏览器持久化场景。
+- **覆盖缺口** 按整组改动取并集，优先选择直接相关用例，再按同文件、同功能、模块或包扩大范围。检查 `selection.reasons` 和 `selection.gaps`。没有实际检查时失败。存在缺口时，只能确认已选项目的结果，按[风险](agents/issue-tracker.md#按风险安排工作)决定补测。
+- **Go 分包选测** `go_filters` 按包保留正则，空串只扩大该包。优先选同名测试文件的顶层用例，按 `MySQL` 后缀及例外清单判断数据库需求。纯计算不建库，读写、迁移、事务和锁按相关用例验证。无法细分的 `internal/relaygauge` 改动仍用隔离 MySQL 跑整包。`internal/responses/catalog/` 的 `models.json` 和 `astra.json` 选模型目录、能力和展示用例。Go 依赖变化选入口编译和相关包冒烟，完整回归交给 CI。
+- **前端** HTML 检查标签和重复 ID，CSS 检查分隔符、字符串及注释闭合，删除或改名检查同目录直接引用。静态检查无法证明布局和交互正确。脚本优先选同名或直接引用它的 Node 测试，无法定位时扩大到相关模块并提示缺口。
+- **并发信号** 本机根据路径、代码和相关用例识别并发风险。`race_filters` 指定按包加 `-race` 的范围，普通 Go 执行跳过同一批用例。`affected --shuffle` 给同包的普通和竞态测试进程指定同一随机种子，逐个核对回显。核验 `race_started` 中实际使用竞态检测的顶层用例，普通回归无法替代。CI 按[累计风险](#持续集成)决定是否运行完整竞态专项。
+- **浏览器核心验收**：`accept` 保持完整套件和独立 CI job；`affected` 按需选取真实浏览器场景。页面与扩展 Node 测试不能替代正式包导入、接口故障注入、限流和浏览器持久化场景。
 - **外部条件**：历史二进制、真实 CLI、基准等条件跳过必须分类并与通过数区分。模型请求使用模拟上游；真实站点和在线价格不进入日常回归或 CI，后者仅能按独立授权流程执行。
 
 ### 推荐执行分工
@@ -43,10 +44,10 @@
 
 仅专项正式验收、明确要求留存证据或用户指定时，由主代理在整合、必要审查和修复后冻结版本，在干净提交上按[正式验收](test-environment.md#正式验收与只读核验)统一安排一次 `affected --formal` 并核验报告。复用正式报告须核实候选提交、比较基线、范围、配置和相关环境一致，策略适用、报告完整且核验通过、无新增风险。开发结果和预览不能转为正式证据。
 
-2026-12-28 已确认[轻量研发流程规划](https://github.com/zhangjianyong66/relay-gauge/issues/479)。[按改动轻量验收](https://github.com/zhangjianyong66/relay-gauge/issues/478)中的业务选测缩小和 CI 按风险运行竞态检测仍待实施。以下为现有入口行为和交付要求，旧基线 CI 运行期间的合入条件以[工单交付约定](agents/issue-tracker.md#从规格到交付)为准。
+按[轻量研发流程规划](https://github.com/zhangjianyong66/relay-gauge/issues/479)和[按改动轻量验收](https://github.com/zhangjianyong66/relay-gauge/issues/478)分工。中途新增独立需求时，原任务继续，保留未提交改动，在独立工作树开发并分别交付。补充或部分依赖的处理见[工单交付约定](agents/issue-tracker.md#按风险安排工作)。
 
-- **日常本机**：默认 `./scripts/test.sh affected`。选测通过且覆盖了改动风险时不重复跑 `full`；浏览器改动由该入口自动追加 `accept`。要先确认选择理由可运行 `affected --dry-run`，它只显示范围，不算测试通过。
-- **合并前本机**：一般需求由完整 CI 负责全量覆盖；需要本机合并前确认时运行 `full`，若改动涉及浏览器再运行 `accept`（或已由浏览器范围的 `affected` 完整执行）。测试基础设施/编排器、跨领域重大改动、数据库或并发核心逻辑，以及选测风险不明时，本机追加 `full`；落盘风险再选 `disk`，并发风险再选 `race`，不是默认把所有矩阵入口叠加。
+- **日常本机** 默认 `./scripts/test.sh affected`。先用 `--dry-run` 预览，范围异常先查原因。只需调试一个浏览器行为时，用 `./scripts/test.sh accept --scenario review` 等单场景命令。
+- **扩大验证** `quick` 用于全局排查，`full` 用于全量故障复现或明确要求的验证。按需选择 `disk` 验证落盘、`race` 排查并发、完整 `accept` 排查跨场景问题。说明重型任务的原因和预期覆盖，不重复已委派的任务。
 - **CI**：推送到 `reg` 后，安全检查通过即并行运行 `quick`、`full` 和 `browser_accept`。`quick` 与 `full` 的 Node/普通 Go 用例重叠，但保留为较早给出快速结果的独立 job；`full` 保证全 Node/Go 与隔离 MySQL，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
 
 临时 MySQL 优先使用 tmpfs，不可用时自动选择本轮私有磁盘临时目录；`disk` 强制私有磁盘。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
@@ -73,9 +74,9 @@
 入口按以下顺序工作。
 
 1. `affected` 根据 Git 基线、暂存、未暂存和未跟踪文件确定范围；`--dry-run` 打印目标文件、Go 用例筛选器及回退理由后退出。按实际计划[协调重型回归](test-environment.md#重型回归协调)，取得名额后复核版本和选测。
-2. 按选中内容[预检依赖](test-environment.md#环境预检)。失败或指定 `--preflight` 时止于此。普通文档走下述独立检查；其余运行编排器回归，再按范围执行模拟部署、脚本语法检查、Python 专项和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
-3. 按需创建并核验私有临时 MySQL。`full`、`disk` 和全仓 `affected` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
-4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动整套浏览器验收，不因已选全仓回归而省略，也不按页面拆跑。
+2. 按选中内容[预检依赖](test-environment.md#环境预检)。失败或指定 `--preflight` 时止于此。普通文档走下述独立检查；其余按范围执行编排器自测、模拟部署、脚本语法检查、Python 专项、前端静态检查和 Node 测试。常规回归环境（包括脚本语法和 Gitleaks 版本检查）不继承数据库连接、部署配置、代理或 `RELAYGAUGE_LIVE_PRICE_TEST`。
+3. 按需创建并核验私有临时 MySQL。`full` 和 `disk` 先执行[真实实例故障回归](mysql-test-environment.md#真实实例故障回归)，阶段名为 `mysql_fault_tests`；`quick` 不启动真实实例。浏览器验收及手动调试另起本地模拟上游。
+4. 执行选中的 Go 测试。`TestLocalWorkspaceMySQL` 在普通回归中只检查临时工作台与夹具；`accept` 或命中浏览器范围的 `affected` 由该用例启动选中的浏览器场景。
 5. 检查非预期跳过、数据库用例是否实际启动、临时库和账号是否清理。
 6. 任一检查失败时返回非零状态。
 
@@ -104,20 +105,22 @@
 
 [运行和核验命令](test-environment.md#正式验收与只读核验)。`scripts/runner_evidence.py` 同时用于正式运行定稿和独立核验，自身改动属于 `FULL_RUNNER_PATHS`。JSON 保留原有字段及 CI 的开发模式，增加以下信息：
 
-- `format_version: 1`、`run_id`、UTC 起止时间、`formal`、`mode`、`parallel`、`shuffle`、`shuffle_seeds`（按 Go 包）、`host_os`、`python_version`、`optional_inputs`（仅已启用的选项名称）及 `preflight` 的实际依赖版本。未选 MySQL 不传入或声明数据库选项。插值和排名写入开关仅值为 `1` 时启用；`ranking_rows` 单列合法规模整数（1000–1000000），不记录任意输入值。`commit` 和 `tree` 为完整对象 ID，`base` 是解析后的 affected 比较提交，`baseline` 是跨版本流量对照提交；不适用时为 `null`。
+- `format_version: 2`、`policy_version: affected-2`、`run_id`、UTC 起止时间、`formal`、`mode`、`parallel`、`shuffle`、`shuffle_seeds`（按 Go 包）、`host_os`、`python_version`、`optional_inputs`（仅已启用的选项名称）及 `preflight` 的实际依赖版本。未选 MySQL 不传入或声明数据库选项。插值和排名写入开关仅值为 `1` 时启用；`ranking_rows` 单列合法规模整数（1000–1000000），不记录任意输入值。`commit` 和 `tree` 为完整对象 ID，`base` 是解析后的 affected 比较提交，`baseline` 是跨版本流量对照提交；不适用时为 `null`。
+- `actual_dependencies` 记录 MySQL 与浏览器的实际启动情况，分别以 `true`、`false`、`null` 表示已启动、未启动或无法核实。Chromium 空白页预检也属于启动。正式报告另存相关环境的 `environment_digest` 摘要。[复用和追溯](test-environment.md#复用或追溯报告)保留原件，v1 只能按历史规则核验。
+- `timing` 分列等待、扣除等待后的执行耗时、目标和偏差。`affected` 开发目标 10 秒，正式普通 30 秒、数据库 60 秒，多 Go 包或 Go 与 Node、浏览器、Python 专项、前端静态检查混合时优先按 120 秒比较。超目标仅提示，失败仍按实际结果处理。
 - `worktree` 为初始状态。`checkpoints` 在选测前、取得执行权后、预检和各主要阶段、测试和清理结束及定稿前记录版本、状态与策略。开发为 `observe`，正式为 `enforce`。检查点之间短暂变化又恢复的情况不保证检出。`status` 是运行结果，`evidence.valid` 和 `evidence.reasons` 单列正式证据有效性和失效原因。开发结果不能事后升级。
 - `selection` 保留 affected 路径、理由和精确范围或 delivery 专项清单；`planned_stages` 给出阶段顺序，`stages` 记实际结果、边界和耗时，`not_run` 列出中途失败未启动的计划及原因。核验从原提交与基线的差异、原树中的同名文件和当前清单重新推导选测；不认可缺项、重复、额外阶段或仅有顶层通过状态。规则或源码布局改变导致不能重建旧计划时，不自动放行。
 - `affected` 命中 `deploy/` 时，`selection.deploy_local` 指定 `deploy/test-deploy-local.sh`。预检 `deploy_tools` 核对 `flock`、支持 `-k` 的 `timeout` 等本机工具，不要求真实服务或数据库客户端。只执行一次 `deploy_local` 阶段，脚本退出成功且输出「本机部署回归通过」才记录顶层 `deploy_local` 路径。核验要求原提交含该脚本、路径一致、阶段唯一且成功；仅部署回归也算实际选测。
 - `orchestrator_passed`、`checked_scripts`、`python_counts`、`node_files` 区分自测、语法检查和实际运行。Node 逐文件执行，`node_results` 记录退出码、非文件占位的 TAP 成功记录数及各项计数；每份文件须非空、无跳过且全部成功，逐文件合计须匹配 `node_counts`。不保存原始 TAP。
 - 正式 Go 禁用结果缓存；按原提交中项目约定的 `func Test…(` 顶层声明、包与过滤器核对 `go_started`、`go_packages`、`go_exit`、`go_parallel` 和 `tests`。开发和正式模式均检查异常跳过；按启用条件双向核对 CLI、历史程序、排名、流量窗口及在线价格用例。`quick_mysql` 仅限快速模式中有隔离库缺失提示的数据库测试（`MySQL` 后缀或清单列明，含子项）。正式数据库回归必须核对[实例和清理证据](mysql-test-environment.md)。
 - `process_cleanup` 单独记录本轮子进程与后代的回收结果，不能由数据库的 `cleanup` 代替。已退出待收割的后代正常收割；发现活残留时即使已成功回收，本轮仍失败。正式核验要求 `process_cleanup` 为 `pass` 且执行阶段成功。启用[真实 CLI 夹具](codex-cli.md#开发复验)时同样适用，不能仅凭 `go_exit` 为零判定通过。
-- `browser.selected`、`browser.status`、`browser.scenarios` 区分未选、选中未执行、失败和成功。命中时除 Chromium 预检外，还核对 `accept`、工作台 Go 用例、工作台与路线两个实际完成信号及其 Chromium、Playwright 版本。`full` 本身不证明浏览器通过。
+- `browser.selected`、`browser.status`、`browser.scenarios` 区分未选、选中未执行、失败和成功。命中时除 Chromium 预检外，还核对 `accept`、工作台 Go 用例、各选中场景的完成信号、必需子用例及其 Chromium、Playwright 版本。`full` 本身不证明浏览器通过。
 
 用合并后的目标提交核验时自动比较文件树。原提交且其他条件一致才直接对应。不同提交同树仍返回 `1`，只证明受版本管理的内容相同；另核对历史、基线、配置和依赖后可作补充依据，不因产生合并提交就一律重跑。树不同不能证明目标版本通过。核验不会改写归属、自动复用或代替合并提交的 CI。普通 JSON 不是签名，不能证明报告未被人为重写。
 
 ### 预检结果
 
-[`scripts/runner_preflight.py`](../scripts/runner_preflight.py) 与执行器共用选测和过滤后的环境。该模块属于测试编排器，改动触发全仓回归、浏览器和所有交付专项；`requirements.txt` 变更触发浏览器验收。普通探测限时 5 秒，Chromium 15 秒。`full` 显式指定 CLI 时，版本检查后另跑一次[离线窄测](codex-cli.md#开发复验)（含构建限时 3 分钟）；正式核验要求 `preflight.codex.smoke` 为 `pass`，不能只提供版本。探测收割后代进程，失败不回显工具原文。重试不读取上次结果。
+[`scripts/runner_preflight.py`](../scripts/runner_preflight.py) 与执行器共用选测和过滤后的环境。该模块改动选中相关编排器自测。`requirements.txt` 变更触发浏览器验收。普通探测限时 5 秒，Chromium 15 秒。`full` 显式指定 CLI 时，版本检查后另跑一次[离线窄测](codex-cli.md#开发复验)（含构建限时 3 分钟）；正式核验要求 `preflight.codex.smoke` 为 `pass`，不能只提供版本。探测收割后代进程，失败不回显工具原文。重试不读取上次结果。
 
 `--report` 的 `stages` 包含 `preflight` 阶段，顶层 `preflight` 以探测项为键，记录 `status`、`reason`、`hint`、`duration_seconds` 及适用的版本等信息。未选中的依赖不出现。`preflight_only` 标识独立预检；成功时退出码 0、顶层 `status: preflight_only`，不生成 `orchestrator_passed`；失败时 `status: fail`。`cleanup: not_started` 表示未启动数据库，`preflight.chromium.cleanup` 仅描述探测清理，不能替代实际验收的 `accept`。
 
@@ -134,9 +137,8 @@
 ## 已完成的框架加固
 
 - 编排器回归覆盖范围选择、归属声明、条件跳过、环境过滤、socket 对端身份和失败时的清理报告。
-- 除[普通文档](#普通文档范围)外，常规测试执行编排器回归，独立诊断 `mysql-repeat`、`cli-smoke` 不执行；`affected --dry-run` 保持只输出选择结果。CI 的 `quick` 与 `full` 同样执行编排器回归，不依赖日常调用次数或本地缓存。
-- 2026-12-24 的历史样本中编排器自测为 0.071 秒，`affected` 完整入口为 222.229 秒，约占 0.032%；单独连续五次执行分别为 0.06、0.07、0.07、0.06、0.06 秒。此样本早于进程故障与预检回归，不能推算当前开销。非文档回归通过预检后仍运行一次自测，不引入状态缓存或降低 CI 保障。
-- 修改测试编排器或 `test.sh` 时，`affected` 自动升级为全量 Node 与 Go 回归。
+- `affected` 的 `framework_tests` 只列出相关编排器自测。修改编排器、统一入口或清单时包含临时仓库选测与真实入口冒烟，普通业务改动只按需预检并执行选中检查。直接运行单个浏览器场景、`mysql-repeat` 和 `cli-smoke` 也不运行完整自测。CI 的 `delivery`、`quick`、`full` 和完整 `accept` 保留编排器回归。
+- 2026-12-24 的历史样本中编排器自测为 0.071 秒，`affected` 完整入口为 222.229 秒，约占 0.032%；单独连续五次执行分别为 0.06、0.07、0.07、0.06、0.06 秒。此样本早于进程故障与预检回归，不能推算当前开销。
 - 普通源码改动优先映射到同名测试文件；Go 测试文件中没有顶层测试或没有同名文件时回退到原领域规则，不因猜测关联关系而缩小范围。
 - 未分类的 `internal/relaygauge` 改动选择完整 relaygauge 包和临时 MySQL，避免数据库用例在 quick 环境里被跳过。
 - 对 `scripts/` 下受影响的 Python 和 shell 文件执行解释器编译或 shell 语法检查。
@@ -147,6 +149,24 @@
 数据库报告还记录[环境一致性](mysql-test-environment.md#环境一致性)字段 `mysql_environment`；真实故障注入子进程异常退出时，按[故障阶段和错误码](mysql-test-environment.md#真实实例故障回归)核对 `mysql_fault_failure`，不把重跑成功当作原轮次通过。
 
 ## 验证基线
+
+### 2026-12-28 轻量选测对照
+
+[#491](https://github.com/zhangjianyong66/relay-gauge/issues/491) 在改造前固定样本。旧版 `b01815d` 与新版 `3ebdad5` 共用本机热构建缓存，Python 3.13.5、Go 1.25.7、并行度 8。独立工作树先预热相关包编译，再按表中顺序逐组在目标文件末尾追加空行，单独预览后运行一次 `./scripts/test.sh affected --base HEAD --report <新文件>` 并还原改动。计时从启动命令到退出，含报告写入，不含预览。均为开发模式，交付分类只作模拟，不含正式版本核验开销。
+
+| 样本 | 对照目标（秒） | 旧版（秒） | 新版（秒） | 排队（旧 / 新，秒） | 必要覆盖及可比性 |
+| --- | ---: | ---: | ---: | --- | --- |
+| 开发 · `display_preferences.go` | 10 | 211.265 | 0.512 | 0 / 0 | 两侧均通过展示偏好接口用例 |
+| 普通 · `web/login.css` | 30 | 353.585 | 0.263 | 0 / 0 | 新版结构检查通过，旧版 Node 和浏览器通过但无同等静态检查，单列 |
+| 数据库 · `cache_estimate.go` | 60 | 231.971 | 11.820 | 0 / 0 | 估算和历史查询两项通过，均回退私有磁盘，实例身份、资源清单和清理通过 |
+| 跨模块 · `openai/endpoint.go` 与 `responses/catalog/models.json` | 120 | 213.719 | 0.935 | 0 / 0 | 对话、模型端点与目录快照均通过，新版保留各包筛选 |
+| 普通 · `official_price_store.go` | 30 | 227.238 | 5.012 | 0 / 0 | 两项纯计算通过，旧版误要求数据库且缺建库证据，整轮失败，单列 |
+
+三组可比样本的中位数由 213.719 秒降至 0.935 秒，按 1 减去新旧中位数之比计算，降幅 **99.56%**，超过 70% 目标。旧版每组约 209 至 213 秒用于完整编排器自测。两版均无空跑或报告复用，首次准备环境时的工具预检失败单列，不参与计时。样本只改变文件信号，每项只测一轮，不能外推其他工作负载、冷构建或 CI。
+
+新版各组达到表中分类目标，但以开发模式统一比较 10 秒时，数据库样本超过目标，报告扣除等待后用时 11.718 秒，其中数据库生命周期 11.448 秒。另一次含脚本改动的混合验证用时 15.081 秒，其中 16 项定向自测用时 13.671 秒。可继续定位磁盘初始化和临时仓库夹具成本，保留隔离、清理和故障检查。
+
+历史回放单独取 `git rev-list --max-count=100 --no-merges b01815d` 各提交相对父提交的路径，拆开改名。只比较选测，不执行业务。54 组含预先列出的必要项，按同名工作台 Go 测试、页面 Node 测试及上述代表路径累计 1,323 项，两版均无漏选。全仓选择从 33 组降为 0 组，涉及浏览器从 53 组降为 18 组（含部分场景）。其余组未列出必要项，不能据此推定所有行为已覆盖。另合成登录样式、纯计算和模型目录并集，旧版缺样式静态检查，新版四项均命中。
 
 ### 2026-12-24 阶段耗时基线
 
@@ -163,7 +183,7 @@
 | 临时 MySQL 生命周期（`mysql_lifecycle`） | 191.171 | 含启动、Go 和清理；与这些子阶段重叠 |
 | 端到端（`end_to_end`） | 191.975 | 命令总时长，包含报告收尾 |
 
-Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <新 JSON 文件>` 因编排器改动自动升级为全量 Node 与 Go 回归，并追加 `accept`。端到端 222.229 秒，编排器自测 24 项、Node 315 项、Go 872 项通过，11 项按既有类别条件跳过；`accept` 通过，MySQL 实例、库和账号清理复核通过。此前直接 `full` 的本机实测为 190.032 秒；两者差异来自 `affected` 自动追加浏览器验收，不能直接作为编排器成本差异。
+Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <新 JSON 文件>` 在当时的规则下因编排器改动执行全量 Node 与 Go 回归，并追加 `accept`。端到端 222.229 秒，编排器自测 24 项、Node 315 项、Go 872 项通过，11 项按既有类别条件跳过；`accept` 通过，MySQL 实例、库和账号清理复核通过。此前直接 `full` 的本机实测为 190.032 秒；两者差异来自 `affected` 自动追加浏览器验收，不能直接作为编排器成本差异。
 
 本机 tmpfs 无法初始化 mysqld，实际回退到私有磁盘实例；并行度为 4。每个阶段都记录 UTC 开始、结束、墙钟秒数和状态。父子阶段有意重叠，比较时不要把阶段秒数相加。JSON 还保留每个 Go 用例状态与耗时、跳过类别、MySQL 清理结果和既有建库/账号/存储计时。CI 的 `full` job 继续上传同一 JSON 格式的 artifact，可直接跨运行比较；artifact 保留 14 天。
 
@@ -185,7 +205,7 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 
 从 4 调至 8 后，端到端中位数较原基线减少 19.904 秒（10.1%）。与修改后显式指定 4 的对照组相比，8 的中位数低 4.2%。固定为 4 时调度方式不变，两组 4 的耗时差异不计作优化收益。另三轮并行度 8 的探索结果为 177.058、175.999、222.981 秒，保留慢轮次，未与正式结果混算。
 
-各轮 Node 315 项、Go 872 项通过，Go 用例名、状态和 11 项条件跳过类别一致（真实 CLI 5、历史版本二进制 3、基准 2、在线价格 1），MySQL 清理均通过。独立 `accept` 通过；并行度 8 下 `full --shuffle` 和 `race --shuffle` 分别通过 872 和 462 项 Go 测试，各有 11 项条件跳过。`affected` 对编排器修改仍执行全仓回归并追加浏览器验收，`full` 不启动浏览器。
+各轮 Node 315 项、Go 872 项通过，Go 用例名、状态和 11 项条件跳过类别一致（真实 CLI 5、历史版本二进制 3、基准 2、在线价格 1），MySQL 清理均通过。独立 `accept` 通过；并行度 8 下 `full --shuffle` 和 `race --shuffle` 分别通过 872 和 462 项 Go 测试，各有 11 项条件跳过。当时的 `affected` 对编排器修改执行全仓回归并追加浏览器验收，`full` 不启动浏览器。
 
 ### 迁移前记录
 
@@ -202,9 +222,11 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 `affected`（含预览）和 `delivery` 在选测前独立枚举 `scripts/` 下的 `test_*.py`，排除明确归类的编排器自测、清单、生命周期脚本和非交付辅助模块。将其余文件与 [`scripts/test_manifest.py`](../scripts/test_manifest.py) 的 `PYTHON_SUITES` 双向核对；未登记、删除或改名后登记失效都会列出文件并阻塞。新增专项要登记测试路径、源文件、共享夹具和间接依赖；需要 Gitleaks 的专项写入 `GITLEAKS_SUITES`，由总清单统一收录。
 
 - 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如钩子诊断测试提供的夹具也供修复测试和[开工预检](agents/issue-tracker.md#代理开工与交付预检)测试使用。
-- 工单读取、请求统计和共享 `gh` 夹具影响工单、交付检查、批量恢复、传输统计和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`pre-push` 和 `scripts/reg_push.py` 也由联合交付专项覆盖。无法归类的 `scripts/` 或 `.githooks/` 文件和 CI 工作流改动回退到全部专项。明确无关的辅助脚本保留语法检查及既有浏览器选测，不触发交付专项。
+- 工单读取、请求统计和共享 `gh` 夹具影响工单、交付检查、批量恢复、传输统计和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`pre-push` 和 `scripts/reg_push.py` 也由联合交付专项覆盖。CI 工作流选中交付检查专项。未登记的脚本尝试同名或同模块专项，未确认的行为列为缺口，不自动追加全部专项。
 
-Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../scripts/test_manifest.py)。浏览器选测由 [`affected_selection`](../scripts/run_tests.py) 单独判断，覆盖页面、扩展、工作台公共入口、验收脚本、首页夹具、模拟上游和线路探测等改动。`affected` 扩大到全仓范围时也追加整套 `accept`，直接运行 `full` 则不追加。路径与用例改名时同步核对两处规则和编排器回归。
+Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_manifest.py)。价格决策在 `official_price_store.go`，只改这些计算时无需数据库。`official_price_sql.go` 的初始化、保存与读取走隔离 MySQL。分组入队改动会选中双实例并发测试 `TestGroupGenerationConcurrencyMySQL` 并启用竞态检测。
+
+[前端规则](../scripts/runner_frontend.py)维护浏览器场景归属。扩展打包入口、`worker.js` 和限流脚本选 `workspace`，桌面授权页选 `desktop`，站点出口选 `route`。站点授权页选 `workspace`，该场景没有操作授权与取消按钮，选测会列出这个缺口。共享夹具按调用方取并集，场景分派入口 `local_workspace_test.go` 和 `requirements.txt` 选全部七个场景。路径与用例改名时同步核对规则和编排器回归。
 
 ### 跳过项契约
 
@@ -219,13 +241,17 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 - **合并后验收**：默认[只查一次实际合并提交](issue-check.md#独立验收合并后-ci)，未完成就报告状态、可用链接和待办后停止。继续时重查最新轮次；原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。关单还须工单验收和联合检查通过，不以发布或部署为前提。
 - **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
 
-`Security checks` 准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
+`Security checks` 限时 30 分钟，`Full suite with isolated MySQL` 限时 75 分钟。安全任务准备固定版本的 Gitleaks 后，运行 `./scripts/test.sh delivery` 核对[同一份清单](#测试归属声明)。与 `affected` 一样，用 `python3 -I -B scripts/run_python_suite.py` 逐个加载登记模块的 `unittest` 用例；导入模块或调用 `load_tests` 时抛出 `SystemExit`、空跑、任一跳过或失败都将该专项记为失败并停止。工单与联合交付检查共用模拟 `gh`，[敏感信息扫描、钩子诊断和修复](deployment.md#敏感信息检查)使用临时 Git 仓库。专项无需联网或登录，也不修改检出仓库的 Git 配置。
 
-随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。
+随后检查 `origin/main..本次推送的提交` 的全部提交信息和变更版本，以及当前文件，避免旧运行取消后漏扫中间提交；不加载本机私有规则。若配置 `FEISHU_WEBHOOK_URL`，推送 CI 结束后向飞书发送各项结果和运行链接；取消不发失败通知，通知发送失败不改变 CI 结果。独立的 [PR 合入提醒](agents/issue-tracker.md#从规格到交付)只提示可手动重新部署验收，不表示已经部署或 CI 成功。
 
 `Quick checks` 在 `./scripts/test.sh quick` 之外单独运行一次 `bash deploy/test-deploy-local.sh`，使用临时目录和模拟命令。其他 CI 任务及编排器自测不重复跑该脚本。本机 `affected` 对所有 `deploy/` 改动合并选测一次，排名或 SQL 改动仍追加原有 `billing` 专项。
 
 `full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`full` 成功后用 `python3 -I scripts/check_mysql_faults.py <报告文件>` 复核自测及真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
+
+`Security checks` 用 `python3 -I scripts/test_manifest.py --race-scope` 检查自 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`full` 任务还运行 `race --parallel 4 --formal`，核验同一提交的正式报告及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
+
+CI 失败先核对任务、日志与用例，定向复现和验证修复。无法定位或怀疑测试相互影响时再扩大范围，保留原失败和修复结果。
 
 `Security checks` 调用 `python3 -I scripts/test_manifest.py --traffic-scope`，从 `origin/main` 与当前提交的共同祖先检查累计变更，避免连续推送取消旧运行后漏测。命中数据库计量、回放夹具、相关存储与启动逻辑、Go 依赖、测试编排或 CI 工作流（路径见 `TRAFFIC_PATHS`，与本机选测共用 `FULL_RUNNER_PATHS`），或无法比较时，`full` job 另跑[数据库流量短窗](db-traffic.md#中断恢复与核验)。单独改动 `internal/relaygauge/` 下的 `store.go`、`http.go` 或 `codex_billing.go` 也会触发，分别覆盖连接与租约、HTTP 入口及查账路径。
 
@@ -235,7 +261,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 **#468 十单验证** 运行 `python3 -I -B scripts/run_python_suite.py scripts/test_delivery_batch.py`，查看 `test_ten_issues_request_budget` 的输出。隔离 Git 仓库内的模拟 `gh` 实测从生成计划到最终复核共 100 次逻辑请求，无重试。初始化 8 次（0.387 秒）、预览 6 次（0.344 秒）、执行 86 次（3.114 秒），执行包含 30 次回读和 8 次最终复核；执行阶段 33 次 GraphQL 共请求 396 个业务对象。墙钟合计 3.845 秒，含命令启动和夹具准备。原实现仅初始化和预览已用 98 次。模拟结果低于 1–3 分钟的对照目标，不能用于推算真实网络耗时。
 
-编排器自测不允许跳过。各入口和 CI 都核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
+编排器自测不允许跳过。运行自测时按选中清单核对 `orchestrator_passed`，它只收录 unittest 实际成功的用例。关键自测缺失即失败；变更这些用例名称时，同步核对 `scripts/check_mysql_faults.py` 中的 `REQUIRED_SELF_TESTS`，保留对应行为覆盖。
 
 `browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。两个全量任务的 JSON 报告作为短期 artifact 保存；浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
@@ -243,7 +269,7 @@ Go 测试域、包和专项过滤器集中在 [`scripts/test_manifest.py`](../sc
 
 ### 测试成本与信号
 
-全量回归目前约 3 分钟，已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
+全量回归已有每用例耗时及数据库准备、清理计时，可用报告识别慢测试。优化并行度前需先用 shuffle 和 race 检查隔离性，随后在相同环境多轮比较中位数。覆盖率可以辅助发现未覆盖逻辑，但不能代替边界条件、故障注入和持久化断言。
 
 测试矩阵审计结论已落实在上文“测试矩阵与覆盖审计”。后续如要减少重复或调整入口执行频率，应结合阶段耗时并先执行[编排器自测策略](https://github.com/zhangjianyong66/relay-gauge/issues/281)和[全量流程提速](https://github.com/zhangjianyong66/relay-gauge/issues/282)的验收要求；不得用覆盖范围相似作为删减隔离、并发或浏览器关键边界的唯一依据。
 

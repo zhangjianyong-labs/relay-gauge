@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -104,6 +105,10 @@ class DeliveryBase(GitHubFixture):
         self.jobs = [dict(id=i, name=name, head_sha=MERGE, run_id=81, run_attempt=2,
                           head_branch='reg', status='completed', conclusion='success')
                      for i, name in enumerate(NAMES, 1)]
+        self.jobs[2]["steps"] = [
+            dict(name="Run full race suite", status="completed", conclusion="success"),
+            dict(name="Verify race (required)", status="completed", conclusion="success"),
+        ]
         self.data = {ROOT: {'full_name': REPO}, ROOT + '/pulls/325': self.pr,
                      ROOT + '/branches/reg': {'name': 'reg', 'commit': {'sha': MERGE}},
                      EXACT: runs(self.run_info), JOBS: [dict(total_count=4, jobs=self.jobs)]}
@@ -415,6 +420,61 @@ class DeliveryTests(DeliveryBase):
                      ("--base-ci", "--base-sha", MERGE, "--branch", "main"), ("--base-ci", "--ci-only", "--pr", "325"),
                      ("--ci-only", "--pr", "325", "--head-sha", HEAD), ("320", "325", "--phase", "after", "--base-sha", MERGE)):
             self.run_check(2, self.prepare_gh({}), SCRIPT, *args)
+
+    def test_ci_race_gate_checks_real_step_outcome_and_report(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+        gate = workflow.split("- name: Verify race (", 1)[1].split("run: |", 1)[1].split("\n      - ", 1)[0]
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        verifier = scripts / "test.sh"
+        verifier.write_text('#!/bin/bash\n'
+                            '[[ "$*" == "verify-report --mode race --parallel 4 --commit $GITHUB_SHA '
+                            '--require-mysql --report $RUNNER_TEMP/relaygauge-race.json" ]] || exit 2\n'
+                            'test -s "$RUNNER_TEMP/relaygauge-race.json"\n')
+        verifier.chmod(0o700)
+        summary = self.root / "summary"
+        report = self.root / "relaygauge-race.json"
+        for scope, outcome, evidence, passed in (
+                ("required", "failure", True, False), ("required", "cancelled", True, False),
+                ("required", "", True, False), ("required", "skipped", True, False),
+                ("unknown", "skipped", True, False), ("", "skipped", True, False),
+                ("required", "success", False, False), ("unknown", "success", True, True),
+                ("required", "success", True, True), ("exempt", "skipped", False, True)):
+            with self.subTest(scope=scope, outcome=outcome, evidence=evidence):
+                report.unlink(missing_ok=True)
+                if evidence:
+                    report.write_text("fixture")
+                env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=str(self.root), GITHUB_SHA=MERGE,
+                           GITHUB_STEP_SUMMARY=str(summary), RACE_SCOPE=scope, RACE_OUTCOME=outcome)
+                run = subprocess.run(["bash", "-e", "-c", textwrap.dedent(gate)], env=env, cwd=self.root,
+                                     capture_output=True)
+                self.assertEqual(run.returncode == 0, passed)
+        self.assertIn("免测", summary.read_text())
+
+    def test_ci_requires_race_evidence_in_the_successful_full_job(self):
+        race, verify = self.jobs[2]["steps"]
+        skipped = dict(race, conclusion="skipped")
+        unknown = dict(verify, name="Verify race (unknown)")
+        exempt = dict(verify, name="Verify race (exempt)")
+        for steps in ([], [verify], [race], [race, race, verify], [skipped, verify], [skipped, unknown],
+                      [race, dict(verify, conclusion="skipped")], [race, verify, exempt],
+                      [dict(race, conclusion="failure"), verify], [dict(race, conclusion="cancelled"), verify]):
+            with self.subTest(steps=steps):
+                self.jobs[2]["steps"] = steps
+                self.assertIn("竞态", "".join(self.ci(2, "--json")["reasons"]))
+        self.jobs[2]["steps"] = [skipped, verify]
+        self.assertIn("竞态", self.check(2))
+        for steps in ([race, verify], [race, unknown], [skipped, exempt]):
+            self.jobs[2]["steps"] = steps
+            self.assertEqual(self.ci(0, "--json")["result"], "passed")
+
+    def test_prior_ci_workflow_requires_its_original_successful_steps(self):
+        self.jobs[2]["steps"] = [dict(name="Run full suite", status="completed", conclusion="success")]
+        self.open_pr()
+        self.assertEqual(self.pre_merge(2)["decision"], "stop")
+        self.jobs[0]["steps"] = [dict(name="Select database traffic smoke coverage",
+                                     status="completed", conclusion="success")]
+        self.assertEqual(self.pre_merge(0)["result"], "passed")
 
     def test_ci_only_proves_exact_attempt_without_issue_or_comment_access(self):
         self.pr.pop("body_html")

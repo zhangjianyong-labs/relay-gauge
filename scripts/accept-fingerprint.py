@@ -1,6 +1,7 @@
 """Verify paid-action boundaries against the disposable workbench and a loopback fixture."""
 import os
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -54,9 +55,19 @@ def relay(page, key, expected):
     assert response.ok and expected in response.text(), '中转未走预期渠道'
 
 
+def submit_batch(page, button):
+    # The hidden history keeps the previous batch's completed progress until showHistory runs.
+    with page.expect_response(lambda r: r.url.endswith('/api/model-fingerprint/batches')
+                              and r.request.method == 'POST') as submitted:
+        page.locator(button).click()
+    assert submitted.value.status == 202
+    batch_id = submitted.value.json()['batch_id']
+    expect(page.locator('#fp-history-title')).to_have_text(f'批次进度 · {batch_id}')
+
+
 def submit_one(page, outcome):
     check_plan(page)
-    page.locator('#fp-submit').click()
+    submit_batch(page, '#fp-submit')
     expect(page.locator('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
     row = page.locator('#fp-runs .fp-run')
     expect(row).to_have_count(1)
@@ -384,8 +395,7 @@ with sync_playwright() as pw:
     find('#fp-submit').click()
     expect(find('#fp-confirm-cost')).to_contain_text('最多 6 次')
     find('#fp-risk').check()
-    find('#fp-execute').click()
-    expect(find('#fp-history-title')).to_contain_text('批次进度')
+    submit_batch(page, '#fp-execute')
     fits(page)
     page.set_viewport_size({'width': 390, 'height': 800})
     page.reload()
@@ -396,7 +406,7 @@ with sync_playwright() as pw:
     expect(find('#fp-plan .fp-pair')).to_have_count(1)
     expect(find('#fp-plan')).to_contain_text('目录组')
     expect(find('#fp-cost')).to_contain_text('最多 3 次')
-    find('#fp-submit').click()
+    submit_batch(page, '#fp-submit')
     expect(find('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
     page.set_viewport_size({'width': 320, 'height': 800})
     expect(find('#fp-runs .fp-run-score').get_by_text('未收录', exact=True)).to_be_visible()
@@ -440,5 +450,8 @@ with sync_playwright() as pw:
     restore_settings(page, False, False)
     check_judgment(page, work_id)
     assert len(page.request.get('/api/model-fingerprint/history').json()['runs']) == 11
+    chromium_version = browser.version
     browser.close()
     print('独立模型指纹：工作台真实接口、模拟上游、费用确认、刷新进度、仅重测失败、窄屏及开关不回放通过')
+
+print("browser_passed fingerprint", chromium_version, version("playwright"))

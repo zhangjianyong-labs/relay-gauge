@@ -1,5 +1,6 @@
 import os
 from importlib import import_module
+from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -94,6 +95,7 @@ with fixture.open_connection(CONFIG) as connection, TemporaryDirectory() as tmp,
             SET @desktop_group=LAST_INSERT_ID();
         """)
         check(context, connection, works)
+        chromium_version = context.browser.version
     finally:
         context.close()
         connection.query("""
@@ -110,3 +112,5 @@ with fixture.open_connection(CONFIG) as connection, TemporaryDirectory() as tmp,
                 DELETE FROM run_groups WHERE run_id IN ({ids});
                 DELETE FROM runs WHERE id IN ({ids});
             """)
+
+print("browser_passed desktop", chromium_version, version("playwright"))

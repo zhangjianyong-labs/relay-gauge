@@ -253,6 +253,30 @@ def require_success(label, item, result):
         result.blockers.append(message)
 
 
+def verify_race_steps(security, full):
+    """只采信本轮 full 的步骤，不能用整项绿色掩盖未运行的竞态专项。"""
+    steps = full.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(step, dict) and isinstance(step.get("name"), str)
+                                              for step in steps):
+        raise VerificationError("竞态步骤数据缺失或无效")
+    runs = [step for step in steps if step["name"] == "Run full race suite"]
+    checks = [step for step in steps if step["name"].startswith("Verify race (")]
+    if not runs and not checks:
+        # 首次集成本策略时，旧 reg 基线仍由原工作流生成，须能正向识别旧版。
+        previous = security.get("steps") if security else None
+        if (isinstance(previous, list) and any(isinstance(step, dict)
+                and step.get("name") == "Select database traffic smoke coverage"
+                and outcome(step) == "success" for step in previous)
+                and any(step["name"] == "Run full suite" and outcome(step) == "success" for step in steps)):
+            return
+    if len(runs) != 1 or len(checks) != 1 or outcome(checks[0]) != "success":
+        raise VerificationError("竞态执行或核验步骤缺失、重复或未通过")
+    expected = {"Verify race (exempt)": "skipped", "Verify race (required)": "success",
+                "Verify race (unknown)": "success"}
+    if outcome(runs[0]) != expected.get(checks[0]["name"]):
+        raise VerificationError("竞态执行结果与风险范围不符")
+
+
 def required_jobs(run, path, api=read_api, *, strict=False):
     jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
     seen = set()
@@ -272,6 +296,9 @@ def required_jobs(run, path, api=read_api, *, strict=False):
         if len(matches) > 1:
             raise VerificationError(f"{name} 重复")
         required[name] = matches[0] if matches else None
+    full = required["Full suite with isolated MySQL"]
+    if outcome(full) == "success":
+        verify_race_steps(required["Security checks"], full)
     return required
 
 
