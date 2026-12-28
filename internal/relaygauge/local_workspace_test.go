@@ -62,14 +62,14 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) 
 	}
 	password := rand.Text()
 	writeWorkspaceConfig(t, dir, cfg, hex.EncodeToString(key), password)
-	bench := launchTestWorkbench(t, currentWorkbench(t), dir, proxy)
-	defer bench.stop()
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
 	defer client.CloseIdleConnections()
+	bench := sharedWorkbench{testWorkbench: launchTestWorkbench(t, currentWorkbench(t), dir, proxy), client: client}
+	defer bench.stop()
 	login, err := client.Post(bench.baseURL+"/api/login", "application/json", strings.NewReader(`{"password":"`+password+`"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -124,19 +124,31 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) 
 		run("accept-desktop.py")
 	}
 	if mode != "accept" || selected("route") {
-		fixture := filepath.Join(dir, "route.json")
-		createLocalRouteFixture(t, db, nodeID, key, fixture)
-		if selected("route") {
-			run("accept-route.py", fixture)
-		}
-		cleanupLocalRouteFixture(t, db, nodeID, fixture)
+		path := filepath.Join(dir, "route.json")
+		func() {
+			createLocalRouteFixture(t, db, nodeID, key, path)
+			defer func() {
+				cleanupLocalRouteFixture(t, db, nodeID, path)
+				syncLocalRoutes(t, bench, 0)
+			}()
+			syncLocalRoutes(t, bench, 2)
+			if selected("route") {
+				run("accept-route.py", path)
+			}
+		}()
 	}
 	if workspaceCounts(t, db) != baseline {
 		t.Fatal("工作台验收后站点、分组、连接数量与基线不符")
 	}
 	if selected("fingerprint") {
-		checkLocalModelCatalog(t, db, key, client, bench.baseURL)
-		checkLocalFingerprintBatch(t, db, key, cfg.Target, run)
+		checkLocalFingerprintBatch(t, db, key, cfg.Target, bench, run)
+	}
+}
+
+func syncLocalWorkspace(t *testing.T, bench sharedWorkbench) {
+	t.Helper()
+	if _, err := bench.request(t.Context(), http.MethodPost, syncURL, struct{}{}, http.StatusOK); err != nil {
+		t.Fatal("工作台同步离线夹具失败")
 	}
 }
 
@@ -150,13 +162,8 @@ func workspaceCounts(t *testing.T, db *sql.DB) [3]int {
 	return counts
 }
 
-func checkLocalModelCatalog(t *testing.T, db *sql.DB, key []byte, client *http.Client, base string) {
+func checkLocalModelCatalog(t *testing.T, s *store, bench sharedWorkbench) {
 	t.Helper()
-	s, err := connectStore(t.Context(), db, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.conn.Close()
 	input := sharedStationInput(1)
 	input.BaseURL = os.Getenv("RELAYGAUGE_TEST_UPSTREAM")
 	input.Groups[0].APIKey = "fixture-upstream-key"
@@ -166,17 +173,14 @@ func checkLocalModelCatalog(t *testing.T, db *sql.DB, key []byte, client *http.C
 	}
 	station := saved.(stationView)
 	saveLocalCompatibilityEndpoint(t, s, station)
-	body := fmt.Sprintf(`{"station_id":%d,"group_id":%d,"base_url":%q}`, station.ID, station.Groups[0].ID, station.BaseURL)
-	res, err := client.Post(base+"/api/models", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
+	syncLocalWorkspace(t, bench)
+	inputModels := map[string]any{"station_id": station.ID, "group_id": station.Groups[0].ID, "base_url": station.BaseURL}
+	body, err := bench.request(t.Context(), http.MethodPost, "/api/models", inputModels, http.StatusOK)
 	var out struct {
 		Models []string `json:"models"`
 	}
-	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&out) != nil || len(out.Models) == 0 {
-		t.Fatalf("工作台未读取模拟上游模型目录: HTTP %d", res.StatusCode)
+	if err != nil || json.Unmarshal(body, &out) != nil || len(out.Models) == 0 {
+		t.Fatal("工作台未读取模拟上游模型目录")
 	}
 }
 
@@ -196,25 +200,28 @@ func saveLocalCompatibilityEndpoint(t *testing.T, s *store, station stationView)
 }
 
 // Exercise the actual workspace API and scorer, not a page.route replacement.
-func checkLocalFingerprintBatch(t *testing.T, db *sql.DB, key []byte, target databaseTarget, run func(string, ...string)) {
-	singleFingerprintSlot(t, db)
+func checkLocalFingerprintBatch(t *testing.T, db *sql.DB, key []byte, target databaseTarget, bench sharedWorkbench, run func(string, ...string)) {
 	t.Helper()
+	singleFingerprintSlot(t, db)
 	upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 7)}
 	server := httptest.NewServer(upstream.serve(t))
 	defer server.Close()
-	s, err := connectStore(t.Context(), db, key)
+	// The second node prepares the stations and drives the relay flow with a test-only transport.
+	peer, err := startTestStoreOnNode(t, db, target, key, "fingerprint-browser")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.conn.Close()
-	saved, err := s.saveStation(StationInput{Name: "独立指纹验收", BaseURL: server.URL, Groups: []GroupInput{
+	defer configureFingerprintRunner(peer)()
+	defer peer.close()
+	checkLocalModelCatalog(t, peer, bench)
+	saved, err := peer.saveStation(StationInput{Name: "独立指纹验收", BaseURL: server.URL, Groups: []GroupInput{
 		{Name: "目录组", Model: "gpt-5-mini", Models: []string{"gpt-5-mini"}, APIKey: "fixture-key"},
 		{Name: "手填组", Model: "gpt-5-mini", APIKey: "fixture-key"},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveLocalCompatibilityEndpoint(t, s, saved.(stationView))
+	saveLocalCompatibilityEndpoint(t, peer, saved.(stationView))
 	// First target fails at question one. The second succeeds, as does the explicit retry.
 	upstream.steps <- fingerprintReply{question: 1, scenario: "http"}
 	for range 2 {
@@ -222,15 +229,8 @@ func checkLocalFingerprintBatch(t *testing.T, db *sql.DB, key []byte, target dat
 			upstream.steps <- fingerprintReply{question: i + 1, count: count, model: "gpt-5-mini"}
 		}
 	}
-	// Keep the existing batch coverage on the standalone binary. The second
-	// node shares its workspace and scorer but has a test-only relay transport.
-	peer, err := startTestStoreOnNode(t, db, target, key, "fingerprint-browser")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer configureFingerprintRunner(peer)()
-	defer peer.close()
 	checkFlow := localFingerprintFlow(t, db, peer)
+	syncLocalWorkspace(t, bench)
 	browser := httptest.NewServer(newHandler(peer, false))
 	defer browser.Close()
 	run("accept-fingerprint.py", strings.TrimPrefix(browser.URL, "http://127.0.0.1:"))

@@ -432,9 +432,12 @@ with sync_playwright() as pw:
     expect(find('#fp-metrics').locator('strong').first).to_have_text('0')
     peer = login(browser, sys.argv[1])
     target, work_id = prepare_reviewed_work(peer)
-    peer.close()
     check_judgment(page, work_id)
     check_switches(page, work_id)
+    # Reopening a page does not publish the first node's policy to the relay node.
+    synced = peer.request.post('/api/workbench/sync-config', data={}, max_redirects=0)
+    assert synced.ok, f'中转节点同步指纹策略失败：HTTP {synced.status}'
+    peer.close()
     fits(page)
     page.set_viewport_size({'width': 1366, 'height': 800})
     find('#fp-recovery').click()
