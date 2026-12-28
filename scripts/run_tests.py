@@ -30,13 +30,12 @@ import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
-                           ENDPOINT_FILTER, GO_CONSUMERS, OPTIONAL_TESTS, STORE_CASES, TRAFFIC_FILTER,
+                           ENDPOINT_FILTER, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
                            browser_scenarios, classify_go_path, framework_cases, go_packages, single_browser,
                            verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
-OPTIONAL = frozenset(OPTIONAL_TESTS)
 ADMIN = "relaygauge_test_admin"
 WORKSPACE = evidence.WORKSPACE
 CLI_SMOKE_TIMEOUT = 180

@@ -3633,7 +3633,6 @@ class AffectedSelectionTests(unittest.TestCase):
         expected = {"benchmark", "external_service", "external_cli", "historical_binary"}
         self.assertTrue(test_manifest.OPTIONAL_TESTS)
         self.assertTrue(set(test_manifest.OPTIONAL_TESTS.values()) <= expected)
-        self.assertEqual(set(test_manifest.OPTIONAL_TESTS), run_tests.OPTIONAL)
 
     def test_framework_paths_select_only_targeted_self_tests(self):
         for path in test_manifest.FULL_RUNNER_PATHS:
