@@ -86,7 +86,7 @@ func (config *mysqlSettings) openRuntimePool(p connectionPolicy, key []byte) (*s
 	ctx, stop := context.WithCancelCause(context.Background())
 	config.guard = &databaseGuard{ctx: ctx, stop: stop, target: config.Target, cipher: aead, waitObserver: config.waitObserver}
 	if p.MainOpen > 0 {
-		// One permanent work session, one recovery and one ownership check.
+		// Keep the work session, ownership check and existing spare capacity.
 		config.guard.ordinary = make(chan struct{}, p.MainOpen-3)
 	}
 	pool, err := config.newPool(false, p.MainCompress, p.Interpolate)

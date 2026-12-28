@@ -201,9 +201,8 @@ func newTrafficWorkloadWithPools(t *testing.T, meters [2]*dbtraffic.Meter, polic
 	work.seed(db)
 	for _, handler := range work.nodes {
 		storage := handler.workspace
-		storage.group.Add(2)
+		storage.group.Add(1)
 		go storage.schedulePrices()
-		go storage.recoverCodexRequests()
 	}
 	return work
 }

@@ -6,111 +6,80 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
-	"time"
+
+	"relaygauge/internal/logging"
 )
 
-const unlockedRunning = `status='running' AND finished_at IS NULL
- AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii),LEFT(SHA2(id,256),40)))=1`
+const recoveryBatchSize = 500
+const localRunning = "r.status='running' AND r.finished_at IS NULL AND " + codexNodeScopeSQL
 
-// Older nodes release ownership before their final transaction. Observe the
-// same unowned row twice, never inferring a disconnect from request age.
-func (s *store) recoverCodexRequests() {
-	defer s.group.Done()
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	var previous map[string]time.Time
+// Only during startup, on the verified initialization session. No request
+// can be admitted under this identity until recovery commits.
+func (s *store) recoverCodexRequests(ctx context.Context) error {
 	for {
-		ctx, cancel := context.WithTimeout(s.ctx, storeTimeout)
-		next, count, err := s.recoverCodexBatch(ctx, previous)
-		cancel()
-		if err != nil && s.ctx.Err() == nil {
-			slog.Warn("codex.request_recovery_failed", "event", "codex.request_recovery_failed", "error", err.Error())
-			previous = nil
-		} else {
-			previous = next
-			if count > 0 {
-				slog.Info("codex.requests_recovered", "event", "codex.requests_recovered", "count", count)
-			}
+		count, err := s.recoverCodexBatch(ctx, s.conn)
+		if err != nil {
+			slog.Error("codex.request_recovery_failed", append([]any{"event", "codex.request_recovery_failed"}, logging.ErrorMetadata(err)...)...)
+			return errors.New("启动时未能收尾本节点中转请求，请检查数据库后重新启动。")
 		}
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
+		if count > 0 {
+			slog.Info("codex.requests_recovered", "event", "codex.requests_recovered", "count", count)
+		}
+		if count < recoveryBatchSize {
+			return nil
 		}
 	}
 }
 
-func (s *store) recoverCodexBatch(ctx context.Context, previous map[string]time.Time) (map[string]time.Time, int64, error) {
-	conn, _, err := s.borrow(ctx, s.db, false)
+func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT r.id FROM codex_relay_requests r WHERE `+localRunning+`
+ ORDER BY r.id LIMIT ?`, s.nodeID, recoveryBatchSize)
 	if err != nil {
-		return nil, 0, err
-	}
-	defer conn.Close()
-	if err = s.target.checkConnection(ctx, conn); err != nil {
-		return nil, 0, err
-	}
-	rows, err := conn.QueryContext(ctx, `SELECT id FROM codex_relay_requests WHERE `+unlockedRunning+`
- ORDER BY started_at,id LIMIT 500`, codexRequestLockPrefix)
-	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer rows.Close()
-	now := time.Now()
-	next := make(map[string]time.Time)
 	var ids []any
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, 0, err
+			return 0, err
 		}
-		first, ok := previous[id]
-		if !ok {
-			first = now
-		}
-		if now.Sub(first) >= 30*time.Second {
-			ids = append(ids, id)
-		} else {
-			next[id] = first
-		}
+		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	if len(ids) == 0 {
-		return next, 0, nil
+	if err := rows.Err(); err != nil || len(ids) == 0 {
+		return 0, err
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer tx.Rollback()
+	// Lock the batch in primary key order, then mark interruptions and
+	// invalidate rankings in the same transaction. Never invent a finish time.
 	in := "(" + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + ")"
-	result, err := tx.ExecContext(ctx, `UPDATE codex_relay_requests SET status='disconnected',
- error='请求锁已释放，未能保存最终状态，实际结束时间未知。' WHERE `+unlockedRunning+" AND id IN "+in, append([]any{codexRequestLockPrefix}, ids...)...)
+	result, err := tx.ExecContext(ctx, `UPDATE codex_relay_requests r FORCE INDEX (PRIMARY)
+ SET status='disconnected', error=COALESCE(NULLIF(error,''),'服务重启时未能确认请求的最终状态，实际结束时间未知。')
+ WHERE `+localRunning+" AND r.id IN "+in+" ORDER BY r.id", append([]any{s.nodeID}, ids...)...)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return nil, 0, err
-	}
-	if n == 0 {
-		// Another node may have committed the same batch first.
-		return next, 0, nil
+		return 0, err
 	}
 	if n != int64(len(ids)) {
-		return nil, 0, errors.New("恢复期间请求状态已变化")
+		return 0, errors.New("恢复期间请求归属或状态已变化")
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO codex_relay_interruptions(request_id)
- SELECT id FROM codex_relay_requests WHERE id IN `+in, ids...); err != nil {
-		return nil, 0, err
+	if _, err = tx.ExecContext(ctx, "INSERT INTO codex_relay_interruptions(request_id) VALUES "+
+		strings.TrimSuffix(strings.Repeat("(?),", len(ids)), ","), ids...); err != nil {
+		return 0, err
 	}
 	if err = s.queueRanking(ctx, tx, ids...); err != nil {
-		return nil, 0, err
+		return 0, err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, 0, err
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	signalBackground(s.rankingWake)
-	return next, n, nil
+	return n, nil
 }

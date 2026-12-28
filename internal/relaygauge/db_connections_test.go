@@ -424,9 +424,6 @@ func TestConnectionLockReserveMySQL(t *testing.T) {
 	if first == nil || first.checkOwner(probe) != nil {
 		t.Fatal("lock holders starved ownership checks")
 	}
-	if _, _, err := s.recoverCodexBatch(probe, nil); err != nil {
-		t.Fatal("lock holders starved recovery")
-	}
 	// A different session holding the same instance name is not our lease.
 	if err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
 		return releaseLock(ctx, c, instanceLockPrefix+s.instanceID)

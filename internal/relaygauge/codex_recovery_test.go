@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -90,99 +92,200 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
 	target := enrollTestDatabase(t, db, key)
-	open := func() *store {
-		s, err := startTestStore(t, db, target, key)
+	start := func(dir string) *store {
+		t.Helper()
+		id, err := loadOrCreateNodeID(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := startTestStoreOnNode(t, db, target, key, id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(s.close)
 		return s
 	}
-	a, b := open(), open()
-	rec := responses.RequestRecord{StartedAt: time.Now().UTC().Add(-time.Hour), Model: "gpt-5", Status: "running", Protocol: "responses"}
-	write := func(s *store, id, status string) {
+	dir := t.TempDir()
+	a, b := start(dir), start(t.TempDir())
+	now := time.Now().UTC().Add(-time.Hour)
+	codexOverviewFixture(t, a, "completed", now, now.Add(time.Second), "success", codexOverviewTokens(42))
+	codexOverviewFixture(t, b, "active", now, time.Time{}, "running", nil)
+	exec := historyListWriter(t, db)
+	exec(`INSERT INTO codex_relay_requests(id, model, group_name, started_at, status)
+ VALUES ('legacy', 'gpt-5', '', ?, 'running'), ('unassigned', 'gpt-5', '', ?, 'error')`, now, now)
+
+	// The upstream responds, but its terminal write fails. The durable
+	// acceptance must survive until this node starts again.
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	ddl := historyListWriter(t, admin)
+	ddl(`CREATE TRIGGER reject_finish BEFORE UPDATE ON codex_relay_requests FOR EACH ROW
+ BEGIN IF NEW.status='success' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'; END IF; END`)
+	calls := 0
+	h := newHandler(a, false)
+	h.responses = responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+		return responses.Upstream{BaseURL: "https://fixture.example/v1", APIKey: "test"}, nil
+	}, relayTestTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"status":"completed","output":[]}`)), Request: r}, nil
+	}))
+	h.responses.SetRecorder(a.recordCodexRequest)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5","input":"x"}`))
+	req.Header.Set("Authorization", "Bearer test")
+	if w := callWeb(h, req, nil); w.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("relay status=%d calls=%d", w.Code, calls)
+	}
+	ddl("DROP TRIGGER reject_finish")
+	a.close()
+
+	local := func(s *store) codexRequestListResult {
 		t.Helper()
-		r := rec
-		r.ID = id
-		r.Status = status
-		if status != "running" {
-			r.FinishedAt = r.StartedAt.Add(time.Second)
+		var page codexRequestListResult
+		historyReader(t, s)("/api/codex/requests?scope=current", false, 200, &page)
+		return page
+	}
+	restarted := start(dir)
+	restarted.node = "renamed"
+	page := local(restarted)
+	if page.Total != 2 || len(page.Requests) != 2 || calls != 1 {
+		t.Fatalf("restart history=%d calls=%d", page.Total, calls)
+	}
+	lost, completed := page.Requests[0], page.Requests[1]
+	if lost.Status != "interrupted" || lost.FinishedAt != nil || lost.DurationMS != nil ||
+		lost.TotalTokens != nil || lost.Estimate != nil || lost.Billing.Status == "in_progress" {
+		t.Fatal("interruption lost or unknown terminal details fabricated")
+	}
+	if completed.ID != "completed" || completed.Status != "success" || completed.TotalTokens == nil || *completed.TotalTokens != 42 {
+		t.Fatal("completed history changed")
+	}
+	if local(b).Total != 0 {
+		t.Fatal("foreign history leaked into peer scope")
+	}
+	var all codexRequestListResult
+	historyReader(t, b)("/api/codex/requests?scope=all", false, 200, &all)
+	if all.Total != 3 {
+		t.Fatal("all-node history lost unassigned terminal")
+	}
+	codexOverviewFixture(t, restarted, "orphan", now, time.Time{}, "running", nil)
+	restarted.close()
+	if err := os.Remove(filepath.Join(dir, nodeIDFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if local(start(dir)).Total != 0 {
+		t.Fatal("replacement identity inherited old history")
+	}
+	var unchanged int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_requests
+ WHERE id IN ('active','legacy','orphan') AND status='running' AND finished_at IS NULL`).Scan(&unchanged); err != nil || unchanged != 3 {
+		t.Fatalf("other node or legacy request changed: %d %v", unchanged, err)
+	}
+}
+
+func TestCodexRecoveryExclusiveNodeMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	target := enrollTestDatabase(t, db, key)
+	id, err := loadOrCreateNodeID(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func() (*store, error) {
+		s, err := startTestStoreOnNode(t, db, target, key, id)
+		if err == nil {
+			t.Cleanup(s.close)
 		}
-		if err := s.recordCodexRequest(r); err != nil {
-			t.Fatal(err)
-		}
+		return s, err
 	}
-	write(a, "active", "running")
-	write(a, "ok", "success")
-	write(a, "client", "disconnected")
-	write(a, "failed", "error")
-	write(b, "lost", "running")
-	write(b, "late", "running")
-	write(a, "rollback", "running")
-	bad := rec
-	bad.ID = "rollback"
-	bad.Status = "success"
-	bad.Protocol = strings.Repeat("x", 33)
-	bad.FinishedAt = time.Now().UTC()
-	if err := a.recordCodexRequest(bad); err == nil {
-		t.Fatal("expected terminal rollback")
+	first, err := start()
+	if err != nil {
+		t.Fatal(err)
 	}
-	b.close()
-	waitForRequestUnlock(t, db, "lost")
-	scan := func(prev map[string]time.Time) map[string]time.Time {
-		t.Helper()
-		next, n, err := a.recoverCodexBatch(t.Context(), prev)
-		if err != nil || n != 0 {
-			t.Fatalf("premature recovery %v %d", err, n)
-		}
-		return next
+	now := time.Now().UTC()
+	codexOverviewFixture(t, first, "in-flight", now, time.Time{}, "running", nil)
+	for _, state := range []string{"success", "disconnected", "error"} {
+		codexOverviewFixture(t, first, state, now, now.Add(time.Second), state, nil)
 	}
-	seen := scan(scan(nil))
-	if len(seen) != 3 || seen["lost"].IsZero() || seen["rollback"].IsZero() || seen["late"].IsZero() {
-		t.Fatalf("unexpected candidates %v", seen)
+	if _, err := start(); err == nil || !strings.Contains(err.Error(), "服务节点 ID 正在使用") {
+		t.Fatalf("expected duplicate service node rejection, got %v", err)
 	}
-	write(a, "late", "success")
-	for id := range seen {
-		seen[id] = time.Now().Add(-time.Minute)
+	var status string
+	if err := db.QueryRow("SELECT status FROM codex_relay_requests WHERE id='in-flight'").Scan(&status); err != nil || status != "running" {
+		t.Fatalf("live request changed: %s %v", status, err)
 	}
-	seen["active"] = time.Now().Add(-time.Minute)
-	type result struct {
-		n   int64
-		err error
+	first.close()
+	restarted, err := start()
+	if err != nil {
+		t.Fatalf("restart after shutdown: %v", err)
 	}
-	results := make(chan result, 2)
-	for _, s := range []*store{a, open()} {
-		go func() { _, n, err := s.recoverCodexBatch(t.Context(), seen); results <- result{n, err} }()
-	}
-	x, y := <-results, <-results
-	if x.err != nil || y.err != nil || x.n+y.n != 2 {
-		t.Fatalf("concurrent recovery %d %d %v %v", x.n, y.n, x.err, y.err)
-	}
-	if len(scan(seen)) != 0 {
-		t.Fatal("recovered twice")
-	}
-	items, err := a.listCodexRequests()
-	if err != nil || len(items) != 7 {
-		t.Fatalf("list %v %v", items, err)
-	}
-	for _, item := range items {
-		if item.ID == "lost" || item.ID == "rollback" {
-			if item.Status != "interrupted" || item.FinishedAt != nil || item.DurationMS != nil || item.Billing.Status == "in_progress" {
-				t.Fatalf("lost %+v", item)
-			}
-		}
-	}
-	stats, err := a.listCodexChannelStats(t.Context(), codexChannelFilter{})
+	stats, err := restarted.listCodexChannelStats(t.Context(), codexChannelFilter{currentNode: true})
 	if err != nil || len(stats.Channels) != 1 {
-		t.Fatalf("stats %+v %v", stats, err)
+		t.Fatalf("restart channel count=%d: %v", len(stats.Channels), err)
 	}
 	c := stats.Channels[0]
-	if c.Interrupted != 2 || c.Canceled != 1 || c.Running != 0 || c.Success != 2 || c.Failed != 1 || c.SuccessRate == nil || *c.SuccessRate != 2.0/3 {
-		t.Fatalf("counts %+v", c)
+	if c.Interrupted != 1 || c.Canceled != 1 || c.Running != 0 || c.Success != 1 || c.Failed != 1 || c.SuccessRate == nil || *c.SuccessRate != 0.5 {
+		t.Fatal("restart changed channel counts or success rate")
 	}
-	write(a, "lost", "disconnected")
-	stats, err = a.listCodexChannelStats(t.Context(), codexChannelFilter{})
-	if err != nil || stats.Channels[0].Interrupted != 1 || stats.Channels[0].Canceled != 2 {
-		t.Fatalf("late result %+v %v", stats, err)
+	// The existing compatibility writer may supply a late, known result.
+	codexOverviewFixture(t, restarted, "in-flight", now, now.Add(time.Second), "disconnected", nil)
+	stats, err = restarted.listCodexChannelStats(t.Context(), codexChannelFilter{currentNode: true})
+	if err != nil || len(stats.Channels) != 1 || stats.Channels[0].Interrupted != 0 || stats.Channels[0].Canceled != 2 {
+		t.Fatalf("late result did not replace an unknown interruption: %v", err)
+	}
+}
+
+func TestCodexRecoveryResumeMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{73}, 32)
+	target := enrollTestDatabase(t, db, key)
+	start := func() (*store, error) {
+		s, err := startTestStoreOnNode(t, db, target, key, "local")
+		if err == nil {
+			t.Cleanup(s.close)
+		}
+		return s, err
+	}
+	first, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.close()
+	exec := historyListWriter(t, db)
+	exec(`INSERT INTO codex_relay_requests(id,model,group_name,started_at,status)
+ WITH RECURSIVE seq AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM seq WHERE n<600)
+ SELECT LPAD(n+base,4,'0'),'gpt-5','',UTC_TIMESTAMP(6)-INTERVAL 2 DAY,'running'
+ FROM seq CROSS JOIN (SELECT 0 AS base UNION ALL SELECT 600) batches`)
+	exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id) SELECT id,'local' FROM codex_relay_requests`)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	ddl := historyListWriter(t, admin)
+	ddl(`CREATE TRIGGER reject_batch BEFORE INSERT ON codex_relay_interruptions FOR EACH ROW
+ BEGIN IF NEW.request_id='0502' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'; END IF; END`)
+	if _, err := start(); err == nil || strings.Contains(err.Error(), "fixture") {
+		t.Fatal("failed recovery admitted service or exposed a database error")
+	}
+	check := func(done, active int) {
+		t.Helper()
+		var interrupted, running int
+		if err := db.QueryRow(`SELECT SUM(r.status='disconnected' AND i.request_id IS NOT NULL),
+ SUM(r.status='running' AND i.request_id IS NULL)
+ FROM codex_relay_requests r LEFT JOIN codex_relay_interruptions i ON i.request_id=r.id
+ WHERE r.finished_at IS NULL`).Scan(&interrupted, &running); err != nil || interrupted != done || running != active {
+			t.Fatalf("interrupted=%d running=%d: %v", interrupted, running, err)
+		}
+	}
+	check(500, 700)
+	ddl("DROP TRIGGER reject_batch")
+	ddl(`CREATE TRIGGER reject_rewrite BEFORE UPDATE ON codex_relay_requests FOR EACH ROW
+ BEGIN IF OLD.status<>'running' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'; END IF; END`)
+	s, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(1200, 0)
+	var page historyListResponse
+	historyReader(t, s)("/api/codex/requests?summary=1&scope=current", false, 200, &page)
+	if page.Total != 1200 {
+		t.Fatalf("incomplete local history: %d", page.Total)
 	}
 }

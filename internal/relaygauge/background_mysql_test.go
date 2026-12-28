@@ -231,18 +231,22 @@ func TestBackgroundRankingMySQL(t *testing.T) {
 }
 
 func TestBackgroundRecoveryMySQL(t *testing.T) {
-	s, meter := meteredScheduler(t)
-	time.Sleep(300 * time.Millisecond)
-	if err := s.db.PingContext(t.Context()); err != nil {
-		t.Fatal(err)
+	_, meter := meteredScheduler(t)
+	requestReads := func() int {
+		var reads int
+		for _, row := range meter.Drain().Rows {
+			if row.Business == "requests" && row.Kind == "read" {
+				reads += int(row.SQL)
+			}
+		}
+		return reads
 	}
-	meter.Drain()
-	_, n, err := s.recoverCodexBatch(t.Context(), nil)
-	if err != nil || n != 0 {
-		t.Fatalf("idle recovery %d: %v", n, err)
+	if got := requestReads(); got != 1 {
+		t.Fatalf("empty startup: %d request reads, want one recovery check", got)
 	}
-	if got := meter.Drain().Total; got.SQL > 2 {
-		t.Fatalf("idle recovery exceeded identity + candidate read: %d SQL", got.SQL)
+	time.Sleep(time.Second)
+	if got := requestReads(); got != 0 {
+		t.Fatalf("idle after startup: %d request reads", got)
 	}
 }
 

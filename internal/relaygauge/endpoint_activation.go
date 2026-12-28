@@ -17,6 +17,22 @@ const endpointWorkerDDL = `CREATE TABLE IF NOT EXISTS endpoint_workers (
  instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
 ) ENGINE=InnoDB`
 
+const endpointWorkerLiveSQL = `SELECT EXISTS(SELECT 1 FROM endpoint_workers
+ WHERE node_id=? AND IS_USED_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii),instance_id)) IS NOT NULL)`
+
+// The initialization lock serializes this check through worker registration.
+// Until old workers are fenced, honor their existing instance locks too.
+func (s *store) checkNodeAvailable(ctx context.Context) error {
+	var busy bool
+	if err := s.conn.QueryRowContext(ctx, endpointWorkerLiveSQL, s.nodeID, instanceLockPrefix).Scan(&busy); err != nil {
+		return err
+	}
+	if busy {
+		return validationError("服务节点 ID 正在使用，请先排空并停止原进程。")
+	}
+	return nil
+}
+
 // Older programs cannot announce readiness or be fenced by new SQL. Require
 // the operator to stop and exclude them even when every known node is live.
 func (s *store) checkEndpointWorkers(ctx context.Context, tx *sql.Tx, in endpointMigrationInput) error {
@@ -28,7 +44,7 @@ func (s *store) checkEndpointWorkers(ctx context.Context, tx *sql.Tx, in endpoin
 	}
 	for _, node := range s.serviceNodes {
 		var ready bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM endpoint_workers WHERE node_id=? AND IS_USED_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii),instance_id)) IS NOT NULL)`, node.ID, instanceLockPrefix).Scan(&ready); err != nil {
+		if err := tx.QueryRowContext(ctx, endpointWorkerLiveSQL, node.ID, instanceLockPrefix).Scan(&ready); err != nil {
 			return err
 		}
 		if !ready {

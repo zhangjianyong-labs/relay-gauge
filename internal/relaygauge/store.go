@@ -291,11 +291,14 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	if err == nil {
 		err = s.initialize(ctx)
 	}
-	if err == nil {
-		err = s.ensureLegacyProxyNode(ctx)
+	// Legacy stores without an identity cannot claim any requests.
+	if err == nil && s.nodeID != "" {
+		if err = s.checkNodeAvailable(ctx); err == nil {
+			err = s.recoverCodexRequests(ctx)
+		}
 	}
 	if err == nil {
-		err = releaseLock(ctx, s.conn, initializationLock)
+		err = s.ensureLegacyProxyNode(ctx)
 	}
 	if err != nil {
 		discardConnection(s.conn)
@@ -315,6 +318,7 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
 	if err := s.markInterruptedProbes(); err != nil {
+		s.close()
 		return err
 	}
 	if dir != "" {
@@ -329,6 +333,10 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 		}
 	}
 	if _, err := s.conn.ExecContext(ctx, `INSERT INTO endpoint_workers(node_id,instance_id) VALUES(?,?) ON DUPLICATE KEY UPDATE instance_id=VALUES(instance_id)`, s.nodeID, s.instanceID); err != nil {
+		s.close()
+		return err
+	}
+	if err := releaseLock(ctx, s.conn, initializationLock); err != nil {
 		s.close()
 		return err
 	}

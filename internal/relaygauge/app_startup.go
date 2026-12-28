@@ -214,8 +214,6 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	handler := newHandler(store, secure)
 	handler.responses.SetTimeouts(relayIdle, relayTotal)
 	handler.responses.SetCapabilityProfile(os.Getenv("RELAYGAUGE_CODEX_CAPABILITY_PROFILE"))
-	store.group.Add(1)
-	go store.recoverCodexRequests()
 	base, interrupt := context.WithCancelCause(context.Background())
 	defer interrupt(nil)
 	server := &http.Server{

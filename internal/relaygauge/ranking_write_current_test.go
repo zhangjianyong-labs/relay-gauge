@@ -127,7 +127,7 @@ func rankingWorkerCovered(summary, gate bool, active, drain int64) bool {
 	return active > 0 || !gate && drain > 0
 }
 
-func probeRankingWrite(t *testing.T, a, b *store, db *sql.DB, upstream responses.Upstream) {
+func probeRankingWrite(t *testing.T, a *store, db *sql.DB, upstream responses.Upstream) {
 	t.Helper()
 	// Before the workers start, check each committed step from another session.
 	_, err := currentRankingWrite(a, upstream, func(r responses.RequestRecord) {
@@ -139,12 +139,6 @@ func probeRankingWrite(t *testing.T, a, b *store, db *sql.DB, upstream responses
 		terminal := r.WriteStep() == responses.FinishAfterRoute
 		if err != nil || free != terminal || finished != terminal || routed != (r.WriteStep() != responses.AcceptRequest) {
 			t.Fatalf("step %d: unlocked=%t finished=%t routed=%t: %v", r.WriteStep(), free, finished, routed, err)
-		}
-		if !terminal {
-			seen := map[string]time.Time{r.ID: time.Now().Add(-time.Minute)}
-			if _, n, err := b.recoverCodexBatch(t.Context(), seen); err != nil || n != 0 {
-				t.Fatalf("recovered locked request: %d: %v", n, err)
-			}
 		}
 		if a.rankingSummary {
 			var queued int
@@ -183,7 +177,7 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 	for _, s := range nodes {
 		s.rankingSummary = summary
 	}
-	probeRankingWrite(t, a, b, db, upstream)
+	probeRankingWrite(t, a, db, upstream)
 	if summary {
 		// Start the second worker on an empty queue, as in a rolling upgrade.
 		a.startRankingWorker()
@@ -317,8 +311,8 @@ func waitRankingWrites(t *testing.T, db *sql.DB, want int) {
 	time.Sleep(250 * time.Millisecond)
 }
 
-// Seed one unowned request and one missing-price terminal per batch. Only
-// time the actual recovery recheck/commit and the offline price batch.
+// Seed one interrupted local request and one missing-price terminal per batch. Only
+// time the startup recovery batch and the offline price batch.
 func rankingMaintenanceWrites(t *testing.T, s *store, db *sql.DB, group int64, i int) (time.Duration, time.Duration) {
 	t.Helper()
 	lost, fill := fmt.Sprintf("lost-%06d", i), fmt.Sprintf("fill-%06d", i)
@@ -337,9 +331,16 @@ func rankingMaintenanceWrites(t *testing.T, s *store, db *sql.DB, group int64, i
 	if _, err := db.Exec(`UPDATE official_price_sync_runs SET fill=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	previous := map[string]time.Time{lost: time.Now().Add(-time.Minute)}
+	if _, err := db.Exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES (?,?)`, lost, s.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	var n int64
 	start := time.Now()
-	_, n, err := s.recoverCodexBatch(t.Context(), previous)
+	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+		var err error
+		n, err = s.recoverCodexBatch(ctx, conn)
+		return err
+	})
 	recovery := time.Since(start)
 	if err != nil || n != 1 {
 		t.Fatalf("recovered %d requests: %v", n, err)
