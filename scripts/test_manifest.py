@@ -192,8 +192,38 @@ def classify_go_path(path):
     return None
 
 
+def race_scope():
+    """仅普通文档和页面样式可以免测，未知范围也执行完整竞态专项。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from runner_docs import DOCUMENTS
+
+    try:
+        # 使用共同祖先以来的净改动。拆开重命名，防止仅看到新文件名。
+        diff = subprocess.check_output([
+            'git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
+            '--ignore-submodules=none', '--merge-base', 'refs/remotes/origin/main', 'HEAD', '--',
+        ], stderr=subprocess.DEVNULL).decode()
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return 'unknown'
+    fields = diff.split('\0')
+    if not diff or fields[-1] or len(fields) % 2 != 1:
+        return 'unknown'
+    scope = 'exempt'
+    for record, path in zip(fields[::2], fields[1::2]):
+        # 按文件保守覆盖跨函数的共享状态、后台任务、锁与事务，不依赖关键词命中。
+        if path.endswith(('.go', '.sql')) or path in ('go.mod', 'go.sum'):
+            return 'required'
+        if (not re.match(r'^:(100644|000000) (100644|000000) ', record)
+                or (path not in DOCUMENTS and not re.fullmatch(r'web/[a-z0-9-]+\.css', path))):
+            scope = 'unknown'
+    return scope
+
+
 if __name__ == '__main__':
-    if sys.argv[1:] != ['--traffic-scope']:
-        sys.exit('usage: test_manifest.py --traffic-scope')
-    comparison = subprocess.run(['git', 'diff', '--quiet', 'refs/remotes/origin/main...HEAD', '--', *TRAFFIC_PATHS])
-    print('traffic=true' if comparison.returncode else 'traffic=false')
+    if sys.argv[1:] == ['--race-scope']:
+        print('race=' + race_scope())
+    elif sys.argv[1:] == ['--traffic-scope']:
+        comparison = subprocess.run(['git', 'diff', '--quiet', 'refs/remotes/origin/main...HEAD', '--', *TRAFFIC_PATHS])
+        print('traffic=true' if comparison.returncode else 'traffic=false')
+    else:
+        sys.exit('usage: test_manifest.py --traffic-scope | --race-scope')

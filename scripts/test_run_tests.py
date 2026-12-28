@@ -2823,41 +2823,58 @@ class AffectedSelectionTests(unittest.TestCase):
             def git(*args):
                 return command('git', '-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', *args)
 
+            def change(path, content):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                git('add', '.')
+                git('commit', '-qm', 'change')
+
             def scope(expected):
                 result = command(sys.executable, '-I', test_manifest.__file__, '--traffic-scope')
                 self.assertEqual(result, 'traffic=' + expected)
 
+            def race(expected):
+                self.assertEqual(command(sys.executable, '-I', test_manifest.__file__, '--race-scope'),
+                                 'race=' + expected)
+
             git('init', '-q')
             git('commit', '-qm', 'base', '--allow-empty')
             scope('true')
+            race('unknown')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-            (root / 'README.md').touch()
-            git('add', '.')
-            git('commit', '-qm', 'docs')
+            change('README.md', 'docs')
             scope('false')
-            (root / 'scripts').mkdir()
-            (root / 'scripts/check_db_traffic.py').touch()
-            git('add', '.')
-            git('commit', '-qm', 'checker')
+            race('exempt')
+            change('web/login.css', 'body {}')
+            race('exempt')
+            change('docs/unknown.md', 'unknown')
+            race('unknown')
+            change('scripts/check_db_traffic.py', '')
             scope('true')
-            (root / 'README.md').write_text('docs')
-            git('commit', '-qam', 'later docs')
+            change('README.md', 'later docs')
             scope('true')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-            (root / 'internal/dbtraffic').mkdir(parents=True)
-            (root / 'internal/dbtraffic/meter.go').touch()
-            git('add', '.')
-            git('commit', '-qm', 'meter')
+            change('internal/dbtraffic/meter.go', '')
             scope('true')
-            package = root / 'internal/relaygauge'
-            package.mkdir()
             for name in ('store.go', 'http.go', 'codex_billing.go'):
                 with self.subTest(path=name):
                     git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-                    (package / name).touch()
-                    git('add', '.')
-                    git('commit', '-qm', name)
+                    change('internal/relaygauge/' + name, '')
                     scope('true')
+            for name, source in (('spawn.go', 'go execute()'), ('state.go', 'shared++'),
+                                 ('worker.go', 'ticker.Reset(timeout)'), ('lock.go', 'mu.Lock()'),
+                                 ('query.go', 'db.BeginTx(ctx, nil)'), ('migration.sql', 'BEGIN')):
+                with self.subTest(name=name):
+                    git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+                    change('internal/relaygauge/' + name, source)
+                    race('required')
+                    change('README.md', name)
+                    race('required')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            git('mv', 'internal/relaygauge/spawn.go', 'GLOSSARY.md')
+            git('commit', '-qm', 'rename')
+            race('required')
 
     def test_runner_change_runs_full_suite(self):
         selected = self.select("scripts/run_tests.py")
