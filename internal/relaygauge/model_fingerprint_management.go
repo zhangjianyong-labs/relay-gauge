@@ -133,7 +133,8 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
  SELECT id, ROW_NUMBER() OVER(PARTITION BY station_id,group_id,BINARY model ORDER BY finished_at DESC,id DESC) AS pos
  FROM model_fingerprint_runs WHERE finished_at IS NOT NULL
  UNION ALL SELECT id,1 FROM model_fingerprint_runs WHERE status='running' AND initiator='recovery'
- ) SELECT r.station_id,r.group_id,r.model,r.id,r.status,IF(r.source_work_id IS NULL,r.initiator,'work'),r.finished_at,
+ ) SELECT r.station_id,r.group_id,r.model,r.id,r.status,IF(r.source_work_id IS NULL,r.initiator,'work'),
+ CAST(UNIX_TIMESTAMP(r.finished_at)*1000 AS SIGNED),
  COALESCE(st.reason,r.error,''),COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(e.decision,'$.verdict')),''),'ignored'),
  `+fingerprintResultSummarySQL+`
  FROM latest l JOIN model_fingerprint_runs r ON r.id=l.id
@@ -148,8 +149,8 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
 		var id int64
 		var status, source, reason, verdict string
 		var result json.RawMessage
-		var finished *time.Time
-		if err := rows.Scan(&t.StationID, &t.GroupID, &t.Model, &id, &status, &source, &finished, &reason, &verdict, &result); err != nil {
+		var finishedMS *int64
+		if err := rows.Scan(&t.StationID, &t.GroupID, &t.Model, &id, &status, &source, &finishedMS, &reason, &verdict, &result); err != nil {
 			return err
 		}
 		row := targets[t]
@@ -158,7 +159,7 @@ func addFingerprintLatest(ctx context.Context, tx *sql.Tx, targets map[detection
 			row.RunningRecoveryID = id
 		} else {
 			row.LastRunID, row.LastVerdict = id, verdict
-			row.LastStatus, row.LastSource, row.LastFinishedAt = fingerprintHistoryStatus(status, reason), source, finished
+			row.LastStatus, row.LastSource, row.LastFinishedAt = fingerprintHistoryStatus(status, reason), source, fingerprintTime(finishedMS)
 			row.LastResult, err = summarizeFingerprintResult(result, t.Model, row.LastStatus)
 			if err != nil {
 				return err

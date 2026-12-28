@@ -295,6 +295,53 @@ func TestGenerationFingerprintWholeBatchCancelAndRotatedKeyMySQL(t *testing.T) {
 	}
 }
 
+func TestFingerprintHistoryTimeZoneMySQL(t *testing.T) {
+	for _, zone := range []string{"+00:00", "+08:00"} {
+		t.Run(zone, func(t *testing.T) {
+			db := newTestDatabaseInZone(t, zone)
+			key := bytes.Repeat([]byte{72}, 32)
+			s, err := startTestStore(t, db, enrollTestDatabase(t, db, key), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.close()
+			created := time.Date(2026, 1, 1, 15, 59, 59, 123000000, time.UTC)
+			if _, err := db.Exec(`INSERT INTO model_fingerprint_runs
+				(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,source_egress_json,sampling_egress_json,
+				parameters_json,price_json,question_set_sha256,package_version,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,
+				status,created_at,started_at,finished_at)
+				VALUES (UUID(),1,2,'gpt-5-mini','manual','fixture','','{}','{}','{}','{}','','fixture',1,1,1,
+				'error',FROM_UNIXTIME(?/1000),created_at + INTERVAL 1 SECOND,created_at + INTERVAL 2 SECOND)`, created.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO model_fingerprint_actions(affecting_run_id,last_run_id,action,reason,snapshot,created_at)
+				SELECT id,id,'pause','',JSON_OBJECT(),finished_at + INTERVAL 1 SECOND FROM model_fingerprint_runs`); err != nil {
+				t.Fatal(err)
+			}
+			for _, summary := range []bool{true, false} {
+				page, err := s.fingerprintHistory(fingerprintHistoryQuery{Summary: summary})
+				if err != nil || len(page.Runs) != 1 || len(page.Runs[0].Actions) != 1 {
+					t.Fatalf("missing history or action: %v", err)
+				}
+				run := page.Runs[0]
+				for i, got := range []*time.Time{&run.CreatedAt, run.StartedAt, run.FinishedAt, &run.Actions[0].CreatedAt} {
+					want := created.Add(time.Duration(i) * time.Second)
+					if got == nil || !got.Equal(want) {
+						t.Errorf("summary=%v timestamp %d = %v, want %v", summary, i, got, want)
+					}
+				}
+			}
+			view, err := s.fingerprintOverview()
+			if err != nil || len(view.Targets) != 1 {
+				t.Fatalf("missing overview: %v", err)
+			}
+			if got := view.Targets[0].LastFinishedAt; got == nil || !got.Equal(created.Add(2*time.Second)) {
+				t.Errorf("wrong last finish time: %v", got)
+			}
+		})
+	}
+}
+
 func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	owner, db := openRelayTestStore(t)
 	// Only meter reads on dedicated test sessions, not background schedulers.
