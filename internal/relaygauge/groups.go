@@ -634,7 +634,7 @@ func (s *store) enqueueGroupRuns(targets []RunTarget, detectionModel string) ([]
 	return s.enqueueGenerationRuns(targets, detectionModel, 0)
 }
 
-func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string, automaticID int64) ([]int64, error) {
+func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string, automaticID int64) (runIDs []int64, err error) {
 	if len(targets) == 0 {
 		return nil, validationError("请选择至少一个有效分组。")
 	}
@@ -656,8 +656,22 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 
 	var admitted []runTask
 	s.queueMu.Lock()
+	var k detectionKey
+	var demand detectionDemand
+	if automaticID == localPelicanDemand {
+		k = detectionKey{detectionTarget{targets[0].StationID, targets[0].GroupID, detectionModel}, false}
+		var ok bool
+		demand, ok = s.detections.waiting[k]
+		if !ok {
+			s.queueMu.Unlock()
+			return nil, nil
+		}
+	}
 	defer func() {
 		s.queueMu.Unlock()
+		if automaticID == localPelicanDemand {
+			demand.warnSubmission(k, err)
+		}
 		// Config publication may take queueMu. Register demands only after
 		// unlocking, and undo registration if an earlier wake finished the run.
 		for _, task := range admitted {
@@ -671,7 +685,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 		return nil, errStoreUnavailable
 	}
 	tasks := make([]runTask, 0, len(uniqueTargets))
-	runIDs := make([]int64, 0, len(uniqueTargets))
+	runIDs = make([]int64, 0, len(uniqueTargets))
 	timeouts := defaultDetectionTimeoutSettings
 	c, err := s.currentConfig()
 	if err != nil {
@@ -679,19 +693,14 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	}
 	var reasons []string
 	if automaticID == localPelicanDemand {
-		k := detectionKey{detectionTarget{targets[0].StationID, targets[0].GroupID, detectionModel}, false}
-		d, ok := s.detections.waiting[k]
-		if !ok {
-			return nil, nil
-		}
-		if c.auto.Enabled && c.auto.Generation == d.generation && s.checkFingerprintOccupancy(k.GroupID, "") != nil {
+		if c.auto.Enabled && c.auto.Generation == demand.generation && s.checkFingerprintOccupancy(k.GroupID, "") != nil {
 			return nil, errGroupRunActive
 		}
 		delete(s.detections.waiting, k)
-		if !c.auto.Enabled || c.auto.Generation != d.generation {
+		if !c.auto.Enabled || c.auto.Generation != demand.generation {
 			return nil, nil
 		}
-		reasons = d.reasons
+		reasons = demand.reasons
 	}
 	var autoRetries int
 	if automaticID != 0 {
