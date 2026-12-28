@@ -41,8 +41,11 @@ func TestOfficialPriceDecisions(t *testing.T) {
 }
 func TestOfficialPriceScheduling(t *testing.T) {
 	now := time.Date(2026, 12, 17, 7, 0, 0, 0, time.UTC)
+	if got := nextPriceCheck(now, "15:00", 0); got.Sub(now) != 24*time.Hour || nextPriceCheck(now, "15:04", 1).Sub(now) != 4*time.Minute {
+		t.Fatal("Beijing deadline or retry cap")
+	}
 	for attempt, delay := range []time.Duration{12 * time.Hour, 10 * time.Minute, time.Hour, 6 * time.Hour, 12 * time.Hour} {
-		if got := nextPriceCheck(now, attempt); got.Sub(now) != delay {
+		if got := nextPriceCheck(now, "03:00", attempt); got.Sub(now) != delay {
 			t.Fatal(attempt, got)
 		}
 	}

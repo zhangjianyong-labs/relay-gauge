@@ -25,6 +25,9 @@ func startFingerprintFixture(t *testing.T, runner fingerprintRunner) (*store, *s
 	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"price-v1","active":{"input":"1","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	owner.fingerprintPackage = testFingerprintPackage()
 	owner.fingerprintRunner = runner
 	id, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710262")

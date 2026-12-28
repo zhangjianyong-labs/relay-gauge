@@ -49,6 +49,9 @@ func (s *store) readConfig(ctx context.Context, tx *sql.Tx, c *nodeConfig, scope
 	}
 	if scope&configPrices != 0 {
 		var err error
+		if c.priceSchedule, err = s.readPriceSchedule(ctx, tx); err != nil {
+			return err
+		}
 		if c.prices, err = readPrices(ctx, tx); err != nil {
 			return err
 		}

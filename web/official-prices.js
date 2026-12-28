@@ -14,7 +14,7 @@ function createOfficialPrices() {
   let data;
   let active = false;
   let timer;
-  let reading = false;
+  let readVersion = 0;
   let writing = false;
   let search = "";
   let status = "";
@@ -237,6 +237,57 @@ function createOfficialPrices() {
     list.append(table);
   }
 
+  function editSchedule() {
+    const visit = beginDialog("官方价格 · 核查计划");
+    const enabled = element("input");
+    enabled.type = "checkbox";
+    enabled.checked = data.schedule.enabled;
+    const label = element("label");
+    label.append(enabled, element("span", "", "当前服务每天自动核查"));
+    const time = element("input", "input");
+    time.type = "time";
+    time.value = data.schedule.time;
+    time.setAttribute("aria-label", "核查时间（北京时间）");
+    const feedback = element("p", "action-message");
+    feedback.setAttribute("role", "status");
+    const save = button("保存计划", async () => {
+      if (writing) return;
+      if (!time.value) {
+        feedback.textContent = "请选择核查时间。";
+        return;
+      }
+      writing = true;
+      save.disabled = true;
+      try {
+        await request("/api/official-prices/schedule", { enabled: enabled.checked, time: time.value });
+        if (visit === dialogRead) dialog.close();
+        if (active) await refresh();
+      } catch (error) {
+        if (visit === dialogRead) feedback.textContent = error.message;
+      } finally {
+        writing = false;
+        save.disabled = false;
+      }
+    }, true);
+    dialogContent.append(label, element("p", "field-note", "北京时间。关闭自动核查后仍可立即核查。"),
+      time, feedback, save);
+  }
+
+  async function backfill(event) {
+    const control = event.currentTarget;
+    control.disabled = true;
+    try {
+      await request("/api/official-prices/backfill", {});
+      if (!active) return;
+      showMessage("已发起历史补算。");
+      await refresh();
+    } catch (error) {
+      if (active) showMessage(error.message, true);
+    } finally {
+      control.disabled = Boolean(data.backfilling);
+    }
+  }
+
   function manageProxies() {
     dialog.close();
     document.querySelector('[data-page="proxies"]').click();
@@ -338,7 +389,14 @@ function createOfficialPrices() {
       timing.append(element("p", "", `当前服务 ${proxy.node}（${proxy.node_id_short}） · ${status}`));
       if (!proxy.available) timing.append(element("span", "official-price-error", "当前服务已暂停核查，请配置可用代理。"), button("前往代理管理", manageProxies));
     }
-    timing.append(element("span", "field-note", "每日 03:00（北京时间） · 美元 / 百万 Token"));
+    if (data.schedule) {
+      const plan = data.schedule.enabled ? `每日 ${data.schedule.time}（北京时间）` : "自动核查已关闭";
+      timing.append(element("span", "field-note", plan), button("核查计划", editSchedule));
+    }
+    const fill = button("补算历史", backfill);
+    fill.disabled = Boolean(data.backfilling);
+    timing.append(fill, element("span", "field-note", "美元 / 百万 Token · 缺价与补算笔数截至最近一次补算"));
+    if (data.backfill_error) timing.append(element("p", "official-price-error", data.backfill_error));
     if (data.error) timing.append(element("p", "official-price-error", `最近核查失败 · ${data.error}`));
     if (data.backfilling) timing.append(element("p", "field-note", "正在补算历史缺价请求…"));
     syncButton.disabled = Boolean(data.running) || !data.proxy?.available;
@@ -352,21 +410,22 @@ function createOfficialPrices() {
   }
 
   async function refresh() {
-    if (reading) return;
-    reading = true;
+    const version = ++readVersion;
     refreshButton.disabled = true;
     try {
       const result = await request("/api/official-prices");
+      if (!active || version !== readVersion) return;
       if (!Array.isArray(result?.prices)) throw new Error("官方价目表返回的数据无法识别。");
       result.prices.sort(newestModelFirst);
       data = result;
       render();
     } catch (error) {
-      showMessage(error.message, true);
+      if (active && version === readVersion) showMessage(error.message, true);
     } finally {
-      reading = false;
-      refreshButton.disabled = false;
-      schedule();
+      if (version === readVersion) {
+        refreshButton.disabled = false;
+        schedule();
+      }
     }
   }
 
@@ -389,6 +448,6 @@ function createOfficialPrices() {
 
   return {
     open() { active = true; return refresh(); },
-    leave() { active = false; clearTimeout(timer); dialog.close(); },
+    leave() { active = false; readVersion += 1; clearTimeout(timer); dialog.close(); },
   };
 }

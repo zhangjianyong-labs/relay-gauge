@@ -218,6 +218,7 @@ func (s *store) updateCodexRequest(ctx context.Context, tx *sql.Tx, r responses.
 		}, r.InputTokens, r.OutputTokens)
 		if cost.StandardAmount != nil {
 			cost.Basis.Amount = cost.EstimateAmount
+			cost.Basis.PriceVersion = c.PriceVersion
 			raw, err := json.Marshal(cost.Basis)
 			if err != nil {
 				return err

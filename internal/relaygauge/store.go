@@ -207,7 +207,7 @@ type store struct {
 	speedJobs                map[string]string
 	proxySubscriptionFetcher func(context.Context, string) ([]byte, error)
 	priceWake                chan struct{}
-	nextEstimateSweep        time.Time
+	priceState               priceRuntime
 }
 
 func storeCipher(masterKey []byte) (cipher.AEAD, error) {

@@ -64,6 +64,7 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 	if _, err = db.Exec(`UPDATE official_model_prices SET data=JSON_SET(data,'$.active.cached','0.1') WHERE model=?`, model); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	up, err := s.responsesUpstream(key, model)
 	if err != nil || up.CostSnapshot.QuoteUpdatedAt == "" || up.CostSnapshot.CachedPrice != "0.1" {
 		t.Fatal(err, "missing snapshot")

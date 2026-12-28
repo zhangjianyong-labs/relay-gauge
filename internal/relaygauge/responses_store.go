@@ -676,21 +676,18 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 		upstream.RouteSwitched = routePosition > 1
 		var provider, panelURL, baseURL, remoteID, remoteKeyID string
 		var quoteCapturedAt []byte
-		var quoteUpdatedAt string
 		var connectionID int64
 		var connectionIdentity []byte
-		var multiplier sql.NullString
 		err = tx.QueryRowContext(ctx, `SELECT s.id, s.name, s.base_url, g.name,
 			COALESCE(c.id, 0), COALESCE(c.provider, ''), COALESCE(c.panel_url, ''), COALESCE(c.base_url, ''),
-			c.identity_hash, b.remote_id, b.remote_key_id, q.multiplier, COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
+			c.identity_hash, b.remote_id, b.remote_key_id,
 			CAST(UTC_TIMESTAMP(6) AS CHAR) `+
 			`FROM station_groups g JOIN stations s ON s.id = g.station_id
 			JOIN relay_group_bindings b ON b.group_id = g.id
 			LEFT JOIN relay_connections c ON c.id = b.connection_id AND c.station_id = s.id
-			LEFT JOIN relay_group_quotes q ON q.group_id = g.id LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
 			WHERE g.active = 1 AND b.unavailable = 0 AND b.remote_key_id <> '' AND g.id = ?`, groupID).
 			Scan(&upstream.StationID, &upstream.StationName, &upstream.BaseURL, &upstream.GroupName,
-				&connectionID, &provider, &panelURL, &baseURL, &connectionIdentity, &remoteID, &remoteKeyID, &multiplier, &quoteUpdatedAt, &quoteCapturedAt)
+				&connectionID, &provider, &panelURL, &baseURL, &connectionIdentity, &remoteID, &remoteKeyID, &quoteCapturedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			outcome = responses.ErrUnavailable
 			// An unavailable group may still have station and group names to snapshot.
@@ -712,30 +709,9 @@ func (s *store) responsesUpstream(clientKey, model string) (responses.Upstream, 
 			StationID: upstream.StationID, StationName: upstream.StationName, ConnectionID: connectionID,
 			Provider: provider, PanelURL: relayOrigin(panelURL), BaseURL: baseURL,
 			AccountIDHash: hex.EncodeToString(connectionIdentity), RemoteGroupID: remoteID, RemoteKeyID: remoteKeyID,
-			QuoteCapturedAt: capturedAt, QuoteUpdatedAt: quoteUpdatedAt,
+			QuoteCapturedAt: capturedAt,
 		}
-		if multiplier.Valid {
-			value := multiplier.String
-			upstream.CostSnapshot.GroupMultiplier = &value
-		}
-		var priceData []byte
-		if err := tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(model)).Scan(&priceData); err == nil {
-			var p modelPrice
-			if err = json.Unmarshal(priceData, &p); err != nil {
-				return err
-			}
-			if p.Active != nil {
-				rate := p.Active.snapshot()
-				snap := &upstream.CostSnapshot
-				snap.CachedPrice, snap.LongCachedPrice = rate.CachedPrice, rate.LongCachedPrice
-				snap.Currency, snap.PriceVersion = rate.Currency, p.Version
-				snap.InputPricePerMillion, snap.OutputPricePerMillion = rate.InputPricePerMillion, rate.OutputPricePerMillion
-				snap.LongContext, snap.LongContextThreshold = rate.LongContext, rate.LongContextThreshold
-				snap.LongContextInputMultiplier, snap.LongContextOutputMultiplier = rate.LongContextInputMultiplier, rate.LongContextOutputMultiplier
-			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
+		c.captureRequestPrice(&upstream.CostSnapshot, model, groupID)
 		upstream.RequestIDHeader = billingRequestIDHeader(provider)
 		selected, ok := access[groupID]
 		if !ok {

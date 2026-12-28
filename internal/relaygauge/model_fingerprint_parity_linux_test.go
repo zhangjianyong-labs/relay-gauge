@@ -229,6 +229,9 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini',?),(?,?)`, prices, parityModel, prices); err != nil {
 				t.Fatal(err)
 			}
+			if err := owner.syncConfig(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			autoSettingsAPI(t, owner, combinedPelicanFields)
 			relay := newParityRelay(t, owner, db)
 			upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 3)}

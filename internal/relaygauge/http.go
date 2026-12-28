@@ -660,7 +660,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			result, err = h.relay.finishBrowserSync(input)
 		}
 		writeStoreResult(w, http.StatusOK, result, err)
-	case "/api/official-prices/proxy", "/api/official-prices/sync", "/api/official-prices/confirm", "/api/official-prices/reject":
+	case "/api/official-prices/backfill", "/api/official-prices/schedule", "/api/official-prices/proxy", "/api/official-prices/sync", "/api/official-prices/confirm", "/api/official-prices/reject":
 		h.priceAction(w, path, data)
 	case "/api/relay/access/verify", "/api/relay/access/save", "/api/relay/access/remove", "/api/relay/access/sync":
 		if h.relay == nil || h.relay.db == nil {
