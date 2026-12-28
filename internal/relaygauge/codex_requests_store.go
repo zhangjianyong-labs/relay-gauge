@@ -121,6 +121,7 @@ func (s *store) observeCodexSelection(record responses.RequestRecord) {
 }
 
 func (s *store) observeCodexSuccess(record responses.RequestRecord) {
+	s.rates.observe(record.FinishedAt, record.TotalTokens)
 	if record.CodexCLI {
 		target := detectionTarget{StationID: record.StationID, GroupID: record.GroupID, Model: record.Model}
 		s.observeReviewActivity(target, record.FinishedAt)

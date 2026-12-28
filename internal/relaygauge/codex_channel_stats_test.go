@@ -340,3 +340,42 @@ func TestCodexChannelReadDeadlinePreservesWorkSessionMySQL(t *testing.T) {
 		t.Fatal("channel accepted mismatched identity")
 	}
 }
+
+func TestCodexChannelDailyMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	day := beijingDay(time.Now()).AddDate(0, 0, -6)
+	for i, s := range []*store{a, b, a} {
+		start := day.AddDate(0, 0, i)
+		codexOverviewFixture(t, s, []string{"free", "paid", "unknown"}[i], start, start.Add(time.Duration(i+1)*time.Second), "success", nil)
+	}
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET currency='USD',estimate_amount=CASE id WHEN 'free' THEN '0' WHEN 'paid' THEN '0.125' END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.rebuildDay(t.Context(), day, true); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := a.listCodexChannelStats(t.Context(), codexChannelFilter{})
+	if err != nil || len(stats.Channels) != 1 || stats.Channels[0].Unestimated != 1 || !slices.Equal(stats.Channels[0].Estimates, []codexPeriodEstimate{{"USD", "0.125", 2}}) {
+		t.Errorf("mixed source amounts: %v", err)
+	}
+	get := historyReader(t, a)
+	var page struct {
+		From, To string
+		Channels []codexChannelView
+	}
+	get("/api/codex/channel-stats?period=7d&page=1", true, 200, &page)
+	if page.From != day.Format(time.RFC3339Nano) || len(page.Channels) != 1 || page.Channels[0].Requests != 3 || page.Channels[0].AvgDurationMS == nil || *page.Channels[0].AvgDurationMS != 2000 {
+		t.Fatal("expected seven calendar days and weighted duration")
+	}
+	q := url.Values{"from": {page.From}, "to": {page.To}, "station_id": {"41"}, "group_id": {"0"}, "snapshot": {page.Channels[0].Snapshot}}
+	var drill channelSummaryPage
+	get("/api/codex/channel-requests?"+q.Encode(), true, 200, &drill)
+	if len(drill.Requests) != 3 {
+		t.Fatal("mixed source drill mismatch")
+	}
+	get("/api/codex/channel-stats?period=7d&minutes=30", true, 400, nil)
+	get("/api/codex/channel-stats?period=30d&node=current", true, 200, &page)
+	if len(page.Channels) != 1 || page.Channels[0].Requests != 2 || len(page.Channels[0].Estimates) != 1 || page.Channels[0].Estimates[0].Amount != "0" {
+		t.Fatal("current channel includes other node")
+	}
+}

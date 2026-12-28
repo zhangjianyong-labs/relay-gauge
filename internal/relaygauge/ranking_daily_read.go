@@ -13,6 +13,7 @@ type dailyRange struct {
 	node, model, protocol   string
 	from, to                time.Time
 	pricing, includeRunning bool
+	view                    dailyView
 }
 
 type dailyKey struct {
@@ -33,6 +34,23 @@ type dailyRow struct {
 	Reasons                          []int64
 	Amount                           string
 	Estimated                        int64
+}
+
+func (p *dailyRow) setAmount(special, amount sql.NullString) {
+	if special.Valid {
+		amount = special
+	}
+	value, ok := new(big.Rat).SetString(amount.String)
+	if ok && value.Sign() >= 0 && p.Currency != "" && p.Estimated > 0 {
+		if special.Valid {
+			value.Mul(value, big.NewRat(p.Estimated, 1))
+			p.Amount = value.RatString()
+		} else {
+			p.Amount = formatRequestCost(value)
+		}
+	} else {
+		p.Estimated = 0
+	}
 }
 
 const dailyOwner = "COALESCE(r.node_id,owner.node_id,'')"
@@ -138,20 +156,7 @@ func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) (
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		if special.Valid {
-			amount = special
-		}
-		value, ok := new(big.Rat).SetString(amount.String)
-		if ok && value.Sign() >= 0 && p.Currency != "" && p.Estimated > 0 {
-			if special.Valid {
-				value.Mul(value, big.NewRat(p.Estimated, 1))
-				p.Amount = value.RatString()
-			} else {
-				p.Amount = formatRequestCost(value)
-			}
-		} else {
-			p.Estimated = 0
-		}
+		p.setAmount(special, amount)
 		parts = append(parts, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -182,18 +187,30 @@ func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) (
 const intactDay = "MIN(p.parts)=COUNT(*) AND MAX(p.parts)=COUNT(*) AND MIN(p.part)=0 AND MAX(p.part)=COUNT(*)-1"
 
 // Pin the same day boundary for both queries, even across midnight.
-func (q dailyRange) validDays() (string, []any) {
-	end := q.today
+func (q dailyRange) wholeDays() (first, end time.Time) {
+	end = q.today
 	if !q.to.IsZero() && q.to.Before(end) {
 		end = beijingDay(q.to)
 	}
-	valid := "v.complete AND v.published_revision=v.revision AND v.node_id<>'' AND v.start_day<?"
-	args := []any{dayName(end)}
 	if !q.from.IsZero() {
-		first := beijingDay(q.from)
+		first = beijingDay(q.from)
 		if first.Before(q.from) {
 			first = first.Add(24 * time.Hour)
 		}
+	}
+	return first, end
+}
+
+func (q dailyRange) hasWholeDays() bool {
+	first, end := q.wholeDays()
+	return first.Before(end)
+}
+
+func (q dailyRange) validDays() (string, []any) {
+	first, end := q.wholeDays()
+	valid := "v.complete AND v.published_revision=v.revision AND v.node_id<>'' AND v.start_day<?"
+	args := []any{dayName(end)}
+	if !first.IsZero() {
 		valid += " AND v.start_day>=?"
 		args = append(args, dayName(first))
 	}
@@ -204,11 +221,66 @@ func (q dailyRange) validDays() (string, []any) {
 	return "SELECT v.node_id,v.start_day FROM codex_daily_state v JOIN codex_daily_stats p USING(node_id,start_day) WHERE " + valid + " GROUP BY v.node_id,v.start_day HAVING " + intactDay, args
 }
 
+// Published rows contain independent ranking, channel and period inputs.
+// Project only the selected card's fields; never round-trip pricing evidence
+// or route labels for a period total. Keep the full format for rankings.
+type dailyView int
+
+const (
+	dailyFull dailyView = iota
+	dailyPeriod
+	dailyChannel
+)
+
+func (v dailyView) selectSQL() string {
+	if v == dailyFull {
+		return "p.data"
+	}
+	fields := `'$.Stats.Total','$.Stats.Success','$.Stats.Failed','$.Disconnected','$.Interrupted','$.Amount','$.Estimated'`
+	if v == dailyPeriod {
+		fields += `,'$.Latest','$.PeriodStamp','$.Tokens','$.Known','$.Reasons'`
+	} else {
+		fields += `,'$.Station','$.Group','$.Model','$.Protocol','$.Latest','$.LatestID','$.StationName','$.GroupName',
+		'$.Stats.s1','$.Stats.Duration','$.Stats.Durations','$.Stats.First','$.Stats.Firsts','$.Stats.Output','$.Stats.Elapsed','$.Stats.Hits','$.Stats.Input','$.Stats.Samples'`
+	}
+	data := "IF(JSON_VALID(CONVERT(p.data USING utf8mb4)),JSON_EXTRACT(CONVERT(p.data USING utf8mb4)," + fields + "),NULL)"
+	if v == dailyPeriod {
+		// The numeric arrays, decimal amounts and UTC timestamps contain no
+		// free text. Strip MySQL's extra separators only in this projection.
+		data = "REPLACE(" + data + ",', ',',')"
+	}
+	return "p.currency," + data + " AS data"
+}
+
+func (v dailyView) decode(raw []byte, p *dailyRow) bool {
+	a := &p.Stats
+	if v == dailyFull {
+		return json.Unmarshal(raw, p) == nil && a.Total > 0 && len(p.Reasons) == len(periodReasons) && len(a.Stamp) == len(p.PeriodStamp)
+	}
+	fields := []any{&a.Total, &a.Success, &a.Failed, &p.Disconnected, &p.Interrupted, &p.Amount, &p.Estimated}
+	if v == dailyPeriod {
+		fields = append(fields, &p.Latest, &p.PeriodStamp, &p.Tokens, &p.Known, &p.Reasons)
+	} else {
+		fields = append(fields, &p.Station, &p.Group, &p.Model, &p.Protocol, &p.Latest, &p.LatestID, &p.StationName, &p.GroupName,
+			&a.Stamp, &a.Duration, &a.Durations, &a.First, &a.Firsts, &a.Output, &a.Elapsed, &a.Hits, &a.Input, &a.Samples)
+	}
+	n := len(fields)
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != n || a.Total <= 0 {
+		return false
+	}
+	if v == dailyPeriod {
+		return !p.Latest.IsZero() && len(p.Reasons) == len(periodReasons)
+	}
+	return len(a.Stamp) == len(p.PeriodStamp)
+}
+
 // The caller owns a single repeatable-read snapshot. Data and completion
 // markers are published together; invalid or missing days use details only.
 func readDailyStats(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, error) {
-	q.today = beijingDay(time.Now())
-	if !q.from.IsZero() && !q.from.Before(q.today) {
+	if q.today.IsZero() {
+		q.today = beijingDay(time.Now())
+	}
+	if !q.hasWholeDays() {
 		return aggregateDaily(ctx, tx, q, false)
 	}
 	valid, args := q.validDays()
@@ -222,7 +294,7 @@ func readDailyStats(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, 
 		want += " AND p.protocol=?"
 		filters = append(filters, q.protocol)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT p.data FROM ("+valid+") covered JOIN codex_daily_stats p USING(node_id,start_day) WHERE "+want, append(args, filters...)...)
+	rows, err := tx.QueryContext(ctx, "SELECT "+q.view.selectSQL()+" FROM ("+valid+") covered JOIN codex_daily_stats p USING(node_id,start_day) WHERE "+want, append(args, filters...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -231,10 +303,14 @@ func readDailyStats(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, 
 	for rows.Next() {
 		var raw []byte
 		var p dailyRow
-		if err := rows.Scan(&raw); err != nil {
+		dest := []any{&raw}
+		if q.view != dailyFull {
+			dest = []any{&p.Currency, &raw}
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		if json.Unmarshal(raw, &p) != nil || p.Stats.Total <= 0 || len(p.Reasons) != len(periodReasons) || len(p.Stats.Stamp) != len(p.PeriodStamp) {
+		if !q.view.decode(raw, &p) {
 			if err := rows.Close(); err != nil {
 				return nil, err
 			}

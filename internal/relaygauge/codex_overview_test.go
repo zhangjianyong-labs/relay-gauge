@@ -482,7 +482,7 @@ func codexOverviewTokens(value int64) *int64 {
 func TestRealtimeRejectsAllNodes(t *testing.T) {
 	h := newHandler(nil, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
-	for _, path := range []string{"active-requests", "overview", "overview/live", "overview/trend", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
+	for _, path := range []string{"active-requests", "overview", "overview/rates", "overview/live", "overview/trend", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/codex/"+path+"?scope=all", nil)
 		res := callWeb(h, req, cookie)
 		if res.Code != 400 || !strings.Contains(res.Body.String(), "不支持") {
@@ -751,5 +751,70 @@ func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
 	get(overview, true, 200, &stats)
 	if stats.Trend[1].Requests != 1 || stats.Reasons[0].Requests != 2 {
 		t.Fatal("refresh must include the recovered request at its original start time")
+	}
+}
+
+func TestCodexRatesRestartMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	start := now.Add(-2 * time.Hour)
+	codexOverviewFixture(t, a, "before", start, now.Add(-10*time.Second), "success", codexOverviewTokens(23))
+	codexOverviewFixture(t, b, "peer", start, now, "success", codexOverviewTokens(100))
+	codexOverviewFixture(t, a, "expired", start, now.Add(-61*time.Second), "success", codexOverviewTokens(200))
+	codexOverviewFixture(t, a, "error", start, now, "error", codexOverviewTokens(300))
+	codexOverviewFixture(t, a, "active", start, time.Time{}, "running", nil)
+	a.close()
+	restarted, err := startTestStoreOnNode(t, db, a.target, bytes.Repeat([]byte{73}, 32), a.nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.close)
+	get := historyReader(t, restarted)
+	check := func(rpm int64, tpm json.Number) {
+		t.Helper()
+		var got codexOverview
+		get("/api/codex/overview/rates?scope=current", false, 200, &got)
+		if got.RPM != rpm || got.TPM != tpm || got.AsOf.Before(now) {
+			t.Fatalf("current rates %d/%s; want %d/%s", got.RPM, got.TPM, rpm, tpm)
+		}
+	}
+	check(1, "23")
+	for range 2 {
+		codexOverviewFixture(t, restarted, "after", start, now, "success", codexOverviewTokens(5))
+	}
+	codexOverviewFixture(t, restarted, "unknown", start, now, "success", nil)
+	check(3, "28")
+	// An out-of-band database change must not become a new event.
+	if _, err := db.Exec("UPDATE codex_relay_requests SET total_tokens=999 WHERE id='before'"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		after time.Duration
+		rpm   int64
+		tpm   json.Number
+	}{{50 * time.Second, 3, "28"}, {50*time.Second + time.Microsecond, 2, "5"}, {time.Minute + time.Microsecond, 0, "0"}} {
+		at := now.Add(tc.after)
+		live, err := restarted.codexLiveSummary(t.Context(), 15, at)
+		if err != nil || live.RPM != tc.rpm || live.TPM != tc.tpm {
+			t.Fatalf("live at %v: %d/%s, %v", tc.after, live.RPM, live.TPM, err)
+		}
+		overview, err := restarted.codexOverview(t.Context(), restarted.nodeID, at)
+		if err != nil || overview.RPM != tc.rpm || overview.TPM != tc.tpm {
+			t.Fatalf("overview at %v: %d/%s, %v", tc.after, overview.RPM, overview.TPM, err)
+		}
+	}
+}
+
+func TestCodexRatesBoundaries(t *testing.T) {
+	var window codexRateWindow
+	now := time.Date(2026, 12, 28, 0, 0, 0, 123456000, time.UTC)
+	for _, delta := range []time.Duration{-time.Minute, -30 * time.Second, -30 * time.Second, 0, time.Microsecond, -time.Minute - time.Microsecond, -61 * time.Second} {
+		window.observe(now.Add(delta), codexOverviewTokens(9223372036854775807))
+	}
+	if got := window.snapshot(now); got.RPM != 4 || got.TPM != "36893488147419103228" {
+		t.Fatalf("inclusive boundary or token sum: %d/%s", got.RPM, got.TPM)
+	}
+	if got := window.snapshot(now.Add(time.Minute + time.Microsecond)); got.RPM != 1 || got.TPM != "9223372036854775807" {
+		t.Fatalf("unexpected expiry: %d/%s", got.RPM, got.TPM)
 	}
 }

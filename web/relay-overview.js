@@ -749,7 +749,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const periodControls = element("div", "relay-period-controls");
   const periodSelect = element("select");
   periodSelect.setAttribute("aria-label", "统计时间范围");
-  for (const [value, label] of [["today", "北京时间今天"], ["24h", "最近 24 小时"], ["7d", "最近 7 天"], ["all", "全部历史"], ["custom", "自定义"]]) {
+  for (const [value, label] of [["today", "北京时间今天"], ["24h", "最近 24 小时"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部历史"], ["custom", "自定义"]]) {
     const option = element("option", "", label);
     option.value = value;
     periodSelect.append(option);
@@ -822,7 +822,85 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     periodResults.append(card);
     periodSummary.set(key, { card, value, detail });
   }
-  periodPanel.append(periodControls, customStatus, periodStatus, periodResults, periodTrend, periodEstimate, periodCoverage);
+  function dailyManagement() {
+    const section = element("section");
+    section.hidden = true;
+    const status = note("");
+    status.setAttribute("role", "status");
+    const controls = element("div", "relay-period-controls");
+    function field(type, label) {
+      const input = element("input");
+      input.type = type;
+      input.setAttribute("aria-label", label);
+      const wrapper = element("label", "relay-period-time", label);
+      wrapper.append(input);
+      controls.append(wrapper);
+      return input;
+    }
+    const at = field("time", "每日汇总时间");
+    const save = button("保存时间", () => {
+      if (at.value) void run("/schedule", { time: at.value });
+      else show("请指定每日汇总时间。", true);
+    });
+    controls.append(save);
+    const from = field("date", "重算起始日");
+    const to = field("date", "重算结束日");
+    const rebuild = button("重算日统计", () => {
+      if (!from.value || !to.value || from.value > to.value || to.value > yesterday() ||
+          Date.parse(to.value) - Date.parse(from.value) > 365 * 86400000) {
+        show("请选择有效的过去日期范围，最多 366 天。", true);
+        return;
+      }
+      void run("/rebuild", { from: from.value, to: to.value });
+    });
+    controls.append(rebuild);
+    section.append(note("仅管理当前节点，使用北京时间。重算包含起止两日，最晚到昨天，单次最多 366 天。"), controls, status);
+    function yesterday() {
+      return new Date(Date.now() - 16 * 3600000).toISOString().slice(0, 10);
+    }
+    const toggle = button("日统计管理", () => {
+      section.hidden = !section.hidden;
+      toggle.setAttribute("aria-expanded", String(!section.hidden));
+      if (section.hidden) return;
+      from.max = to.max = yesterday();
+      from.value = to.value = to.max;
+      void run("");
+    });
+    toggle.setAttribute("aria-expanded", "false");
+    periodControls.append(toggle);
+    function show(message, error = false) {
+      status.className = error ? "relay-overview-note is-error" : "relay-overview-note";
+      status.textContent = message;
+    }
+    async function run(action, body) {
+      if (toggle.disabled) return;
+      const inputs = [at, save, from, to, rebuild];
+      toggle.disabled = true;
+      inputs.forEach(input => { input.disabled = true; });
+      show(action === "/rebuild" ? "正在重算…" : action ? "正在保存…" : "正在读取汇总时间…");
+      let ready = false;
+      try {
+        const data = await request("/api/daily-stats" + action, body, { refresh: true });
+        at.value = data.time;
+        ready = true;
+        show(action === "/rebuild" ? "重算完成。" : action ? "汇总时间已保存。" : "");
+        if (action === "/rebuild") void refreshPeriod(true);
+      } catch (error) {
+        if (action && (!error.status || error.status >= 500)) {
+          show("未确认操作结果，请重新打开日统计管理并核对统计结果，不要重复提交。", true);
+        } else {
+          ready = Boolean(action) && error.status !== 409;
+          show(ready ? error.message : error.message + " 请重新打开日统计管理。", true);
+        }
+      } finally {
+        toggle.disabled = false;
+        inputs.forEach(input => { input.disabled = !ready; });
+      }
+    }
+    return section;
+  }
+
+  periodPanel.append(periodControls, dailyManagement(), customStatus, periodStatus, periodResults, periodTrend, periodEstimate, periodCoverage);
   let periodData;
   let periodView;
   let periodRead;
@@ -2016,6 +2094,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   });
   const channelModel = channelFilter("model", "模型", new Map([["", "全部模型"]]), () => void readChannelStats());
   const channelProtocol = channelFilter("protocol", "协议", new Map([["", "全部协议"], ...protocolNames]), () => void readChannelStats());
+  periodNames.set("24h", "最近 24 小时");
+  periodNames.set("7d", "近 7 天");
+  periodNames.set("30d", "近 30 天");
   const channelMinutes = channelFilter("minutes", "时段", periodNames, () => void readChannelStats(true));
   channelMinutes.value = "30";
 
@@ -2114,7 +2195,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   async function readChannelStats(renew = false, paging = false, refresh = false) {
     if (!paging) channelPage = 1;
     const params = channelQuery(renew);
-    if (renew || !channelWindow) params.set("minutes", channelMinutes.value);
+    if (renew || !channelWindow) {
+      const key = ["24h", "7d", "30d"].includes(channelMinutes.value) ? "period" : "minutes";
+      params.set(key, channelMinutes.value);
+    }
     if (channelStation.value) params.set("station_id", channelStation.value);
     if (channelGroup.value) params.set("group_id", channelGroup.value);
     params.set("page", String(channelPage));

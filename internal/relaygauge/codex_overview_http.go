@@ -67,6 +67,14 @@ func (h *benchmarkHandler) getCodexLive(w http.ResponseWriter, r *http.Request, 
 	if !validRealtimeScope(w, query, err) {
 		return
 	}
+	if r.URL.Path == "/api/codex/overview/rates" {
+		if h.workspace == nil {
+			writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, h.workspace.rates.snapshot(time.Now()))
+		return
+	}
 	minutes, err := strconv.Atoi(query.Get("minutes"))
 	if !trend && (len(query["minutes"]) != 1 || err != nil || minutes != 5 && minutes != 15 && minutes != 30 && minutes != 60) {
 		writeError(w, http.StatusBadRequest, "指标统计参数无效。")

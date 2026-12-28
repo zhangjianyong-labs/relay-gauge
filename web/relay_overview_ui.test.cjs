@@ -160,6 +160,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
   let overviewResponse;
   let minuteResponse = { requests: [] };
   let periodStats = {};
+  let daily = () => ({ time: "00:30" });
   let periodRequests = { requests: [], total: 0 };
   let cacheResponse = { as_of: "2026-12-11T06:26:27.123456Z", from: "2026-12-11T06:11:27.123456Z",
     summary: emptyCacheMetrics(), trend: [], combinations: [], total: 0, page: 1, page_size: 3,
@@ -227,6 +228,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     element: (...args) => new Node(...args),
     request: async (path, _, options) => {
       const url = new URL(path, "https://relaygauge.example.test");
+      if (url.pathname.startsWith("/api/daily-stats")) return daily(url.pathname, _);
       if (url.pathname.startsWith("/api/codex/overview/cache")) {
         cacheReads.push({ url, signal: options?.signal });
         const configured = url.pathname.endsWith("/requests") ? cacheRequestResponse : cacheResponse;
@@ -309,6 +311,7 @@ function fixture(initialRequests = [], readChannels = () => assert.fail("unexpec
     eventSources,
     get cacheReads() { return cacheReads; },
     setPeriod(data) { periodStats = data; },
+    setDaily(fn) { daily = fn; },
     setPeriodRequests(data) { periodRequests = data; },
     setCache(data) { cacheResponse = data; },
     setCacheRequests(data) { cacheRequestResponse = data; },
@@ -2231,4 +2234,80 @@ test("后置指纹渠道只解释兜底分档，不是实际转发或跳过的�
   assert.equal(details["实际渠道"], "首站 / 原分组");
   assert.match(text(page.dialog), /采用.*作品 #2.*分档依据.*备用站.*指纹证据 #42/);
   assert.doesNotMatch(text(page.dialog), /跳过/);
+});
+
+test("calendar periods and node-local daily maintenance load on demand", async () => {
+  const page = fixture([], channelPage);
+  const calls = [];
+  page.setDaily((path, data) => {
+    calls.push([path, data]);
+    return { time: data?.time || "00:30" };
+  });
+  page.showPage("overview");
+  await settle();
+  assert.equal(calls.length, 0);
+  const field = label => nodes(page.overview).find(node => node["aria-label"] === label);
+  const period = field("统计时间范围");
+  assert.ok(period.children.some(option => option.value === "30d"));
+  period.value = "30d";
+  period.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(page.requested.at(-1).url.searchParams.get("period"), "30d");
+  click(page.overview, "日统计管理");
+  await settle();
+  assert.match(text(page.overview), /当前节点.*北京时间/);
+  assert.equal(field("每日汇总时间").value, "00:30");
+  field("每日汇总时间").value = "02:15";
+  click(page.overview, "保存时间");
+  await settle();
+  field("重算起始日").value = "2026-11-01";
+  field("重算结束日").value = "2026-10-01";
+  click(page.overview, "重算日统计");
+  assert.equal(calls.length, 2);
+  field("重算结束日").value = "2026-11-02";
+  const rebuild = click(page.overview, "重算日统计");
+  assert.ok(rebuild.disabled);
+  await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ["/api/daily-stats", null], ["/api/daily-stats/schedule", { time: "02:15" }],
+    ["/api/daily-stats/rebuild", { from: "2026-11-01", to: "2026-11-02" }],
+  ]);
+  assert.match(text(page.overview), /重算完成/);
+  click(page.overview, "查看渠道统计");
+  await settle();
+  channelFilter(page, "minutes", "7d");
+  await settle();
+  const params = page.requested.at(-1).url.searchParams;
+  assert.equal(params.get("period"), "7d");
+  assert.ok(!params.has("minutes"));
+});
+
+test("unconfirmed daily schedule changes require a fresh read rather than replay", async () => {
+  const page = fixture();
+  let reads = 0;
+  let writes = 0;
+  page.setDaily((path, data) => {
+    if (data) {
+      writes++;
+      throw new Error("connection lost");
+    }
+    return { time: reads++ ? "04:30" : "00:30" };
+  });
+  page.showPage("overview");
+  await settle();
+  click(page.overview, "日统计管理");
+  await settle();
+  const at = nodes(page.overview).find(node => node["aria-label"] === "每日汇总时间");
+  at.value = "04:30";
+  const save = click(page.overview, "保存时间");
+  await settle();
+  assert.ok(save.disabled);
+  assert.match(text(page.overview), /未确认操作结果/);
+  click(page.overview, "日统计管理");
+  click(page.overview, "日统计管理");
+  await settle();
+  assert.equal(at.value, "04:30");
+  assert.ok(!save.disabled);
+  assert.equal(writes, 1);
+  assert.equal(reads, 2);
 });

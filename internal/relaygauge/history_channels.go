@@ -3,10 +3,11 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"math/big"
+	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
-	"strings"
+
 	"time"
 
 	"relaygauge/internal/dbtraffic"
@@ -32,7 +33,17 @@ func (f *codexChannelFilter) setHistoryPage(q url.Values, page, size int, drill 
 	if token != "" && !boundary.Equal(f.to) {
 		return errHistoryChanged
 	}
-	if !drill && (q.Has("minutes") || f.from.IsZero()) {
+	if q.Has("period") {
+		period := q.Get("period")
+		if drill || len(q["period"]) != 1 || q.Has("minutes") || q.Has("from") || q.Has("to") || (period != "7d" && period != "30d" && period != "24h") {
+			return validationError("请选择有效的渠道时段。")
+		}
+		bounds, err := codexPeriodBounds(period, f.to, "", "")
+		if err != nil {
+			return err
+		}
+		f.from = *bounds.From
+	} else if !drill && (q.Has("minutes") || f.from.IsZero()) {
 		minutes := 30
 		if q.Has("minutes") {
 			minutes, err = strconv.Atoi(q.Get("minutes"))
@@ -75,39 +86,82 @@ func (f codexChannelFilter) stamp(node string, station, group int64, digest stri
 	return historySnapshot(f.to, "channel", node, f.currentNode, f.inferStationFromGroup, f.passedOnly, f.excludeFailed, f.model, f.protocol, f.from, station, group, digest)
 }
 
-func (s *store) channelDirectory(ctx context.Context, tx *sql.Tx, f codexChannelFilter, result *codexChannelStatsResult) error {
-	options := f
-	options.stationID = nil
-	options.groupID = nil
-	where, args := options.conditions(s.nodeID)
-	rows, err := tx.QueryContext(ctx, `WITH directory AS (
- SELECT `+codexChannelStationID+` AS station,`+codexRequestGroupID+` AS grp,`+codexRequestStationName+` AS name,r.group_name,
- ROW_NUMBER() OVER(PARTITION BY `+codexChannelStationID+`,`+codexRequestGroupID+` ORDER BY r.started_at DESC,r.id DESC) AS newest,
- `+channelRowSQL+` AS stamp
- `+historyJoins+historyCostsSQL+where+`)
- SELECT station,grp,COALESCE(MAX(IF(newest=1,name,NULL)),''),MAX(IF(newest=1,group_name,NULL)),HEX(BIT_XOR(stamp))
- FROM directory GROUP BY station,grp ORDER BY station=0,station,grp=0,grp`, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var stamps []string
-	var matched []channelOption
-	for rows.Next() {
-		var opt channelOption
-		var digest string
-		if err := rows.Scan(&opt.StationID, &opt.GroupID, &opt.StationName, &opt.GroupName, &digest); err != nil {
-			return err
+type channelTotal struct {
+	view    codexChannelView
+	stats   rankStats
+	amounts estimateTotals
+	latest  time.Time
+	id      string
+}
+
+func (result *codexChannelStatsResult) mergeChannels(f codexChannelFilter, node string, parts []dailyRow) error {
+	models := map[string]bool{}
+	byID := map[[2]int64]*channelTotal{}
+	var ordered []*channelTotal
+	for i := range parts {
+		p := &parts[i]
+		if p.Model != "" && !models[p.Model] {
+			models[p.Model] = true
+			result.Models = append(result.Models, p.Model)
 		}
-		result.Options = append(result.Options, opt)
-		if f.stationID != nil && *f.stationID != opt.StationID || f.groupID != nil && *f.groupID != opt.GroupID {
+		if f.model != "" && p.Model != f.model || f.protocol != "" && p.Protocol != f.protocol {
 			continue
 		}
-		matched = append(matched, opt)
-		stamps = append(stamps, f.stamp(s.nodeID, opt.StationID, opt.GroupID, digest))
+		key := [2]int64{p.Station, p.Group}
+		c := byID[key]
+		if c == nil {
+			c = &channelTotal{amounts: estimateTotals{}}
+			c.view.StationID, c.view.GroupID = p.Station, p.Group
+			byID[key] = c
+			ordered = append(ordered, c)
+		}
+		if p.Latest.After(c.latest) || p.Latest.Equal(c.latest) && p.LatestID > c.id {
+			c.latest, c.id = p.Latest, p.LatestID
+			c.view.StationName, c.view.GroupName = p.StationName, p.GroupName
+		}
+		c.stats.merge(&p.Stats, 1)
+		c.view.Canceled += p.Disconnected
+		c.view.Interrupted += p.Interrupted
+		c.amounts.add(p)
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	sort.Strings(result.Models)
+	// Unassigned stations and groups sort last.
+	less := func(a, b int64) bool { return a != 0 && (b == 0 || a < b) }
+	sort.Slice(ordered, func(i, j int) bool {
+		a, b := ordered[i].view, ordered[j].view
+		if a.StationID != b.StationID {
+			return less(a.StationID, b.StationID)
+		}
+		return less(a.GroupID, b.GroupID)
+	})
+	var stamps []string
+	for _, c := range ordered {
+		v := &c.view
+		if f.page != nil {
+			result.Options = append(result.Options, channelOption{v.StationID, v.StationName, v.GroupID, v.GroupName})
+		}
+		if f.stationID != nil && *f.stationID != v.StationID || f.groupID != nil && *f.groupID != v.GroupID {
+			continue
+		}
+		if f.page != nil {
+			v.Snapshot = f.stamp(node, v.StationID, v.GroupID, fmt.Sprintf("%X", c.stats.Stamp))
+			stamps = append(stamps, v.Snapshot)
+			if len(stamps) <= (f.page.Page-1)*f.page.PageSize || len(stamps) > f.page.Page*f.page.PageSize {
+				continue
+			}
+		}
+		var metrics groupRanking
+		if err := c.stats.apply(&metrics); err != nil {
+			return err
+		}
+		v.codexRequestMetrics = metrics.codexRequestMetrics
+		v.Requests, v.Success, v.Failed = c.stats.Total, c.stats.Success, c.stats.Failed
+		estimates, n := c.amounts.estimates()
+		v.Estimates, v.Unestimated = estimates, v.Requests-n
+		result.Channels = append(result.Channels, *v)
+	}
+	if f.page == nil {
+		return nil
 	}
 	result.From = f.from.Format(time.RFC3339Nano)
 	result.To = f.to.Format(time.RFC3339Nano)
@@ -119,79 +173,7 @@ func (s *store) channelDirectory(ctx context.Context, tx *sql.Tx, f codexChannel
 		return errHistoryChanged
 	}
 	result.Snapshot = token
-	start := min(len(stamps), (result.Page-1)*result.PageSize)
-	end := min(len(stamps), start+result.PageSize)
-	for i := start; i < end; i++ {
-		opt := matched[i]
-		result.Channels = append(result.Channels, codexChannelView{
-			StationID: opt.StationID, StationName: opt.StationName,
-			GroupID: opt.GroupID, GroupName: opt.GroupName, Snapshot: stamps[i],
-		})
-	}
 	return nil
-}
-
-func (result *codexChannelStatsResult) pageScope(where string, args []any) (string, []any) {
-	for _, item := range result.Channels {
-		args = append(args, item.StationID, item.GroupID)
-	}
-	pairs := strings.TrimSuffix(strings.Repeat("(?,?),", len(result.Channels)), ",")
-	return where + " AND (" + codexChannelStationID + "," + codexRequestGroupID + ") IN (" + pairs + ")", args
-}
-
-// Prices use at most 30 fractional digits. Sum those in DECIMAL, including
-// genuine zeroes. Keep exceptional wider historical values as text instead
-// of allowing MySQL to round or saturate them silently.
-func (s *store) channelAmounts(ctx context.Context, tx *sql.Tx, f codexChannelFilter, result *codexChannelStatsResult) error {
-	where, args := f.conditions(s.nodeID)
-	where, args = result.pageScope(where, args)
-	byID := map[[2]int64]*codexChannelView{}
-	for i := range result.Channels {
-		item := &result.Channels[i]
-		item.Unestimated = item.Requests
-		byID[[2]int64{item.StationID, item.GroupID}] = item
-	}
-	rows, err := tx.QueryContext(ctx, `WITH costs AS (SELECT `+codexChannelStationID+` AS station,`+codexRequestGroupID+` AS grp,BINARY IF(r.node_id IS NULL,fees.currency,r.currency) AS unit,`+historyAmountSQL+` AS amount `+historyJoins+historyCostsSQL+where+`
- AND IF(r.node_id IS NULL,fees.currency,r.currency)<>''),
- checked AS (SELECT *,REGEXP_LIKE(amount,'^[0-9]{1,16}([.][0-9]{1,30})?$') AS normal FROM costs WHERE amount IS NOT NULL)
- SELECT station,grp,unit,COUNT(*),SUM(IF(normal,CAST(amount AS DECIMAL(65,30)),0)),IF(normal,NULL,amount) AS special
- FROM checked GROUP BY station,grp,unit,special ORDER BY station,grp,unit`, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id [2]int64
-		var unit, total string
-		var n int64
-		var special *string
-		if err := rows.Scan(&id[0], &id[1], &unit, &n, &total, &special); err != nil {
-			return err
-		}
-		amount, ok := new(big.Rat).SetString(total)
-		if special != nil {
-			amount, ok = new(big.Rat).SetString(*special)
-			if ok {
-				amount.Mul(amount, big.NewRat(n, 1))
-			}
-		}
-		if !ok || amount.Sign() < 0 {
-			continue
-		}
-		item := byID[id]
-		i := len(item.Estimates) - 1
-		if i < 0 || item.Estimates[i].Currency != unit {
-			item.Estimates = append(item.Estimates, codexPeriodEstimate{Currency: unit})
-			i++
-		} else {
-			previous, _ := new(big.Rat).SetString(item.Estimates[i].Amount)
-			amount.Add(amount, previous)
-		}
-		item.Estimates[i].Amount = formatRequestCost(amount)
-		item.Estimates[i].Requests += n
-		item.Unestimated -= n
-	}
-	return rows.Err()
 }
 
 type channelSummaryPage struct {

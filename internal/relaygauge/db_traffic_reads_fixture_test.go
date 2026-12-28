@@ -159,6 +159,11 @@ func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, f
 		discardConnection(s.conn)
 		t.Fatal(err)
 	}
+	if err := s.loadCodexRates(t.Context(), time.Now()); err != nil {
+		s.cancel()
+		discardConnection(s.conn)
+		t.Fatal(err)
+	}
 	return h, func() {
 		s.cancel()
 		s.conn.Close()

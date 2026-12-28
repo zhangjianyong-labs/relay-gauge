@@ -182,40 +182,17 @@ func (s *store) listCodexChannelStats(parent context.Context, filter codexChanne
 	parent = dbtraffic.Channels.Context(parent)
 	var result codexChannelStatsResult
 	err := s.withCodexChannelRead(parent, func(ctx context.Context, tx *sql.Tx) error {
-		result = codexChannelStatsResult{Channels: []codexChannelView{}, Models: []string{}}
-		if filter.page != nil {
-			if err := s.channelDirectory(ctx, tx, filter, &result); err != nil {
-				return err
-			}
+		q := dailyRange{from: filter.from, to: filter.to, view: dailyChannel}
+		if filter.currentNode {
+			q.node = s.nodeID
 		}
-		if filter.page == nil || len(result.Channels) > 0 {
-			if err := s.channelMetrics(ctx, tx, filter, &result); err != nil {
-				return err
-			}
-		}
-		if filter.page != nil && len(result.Channels) > 0 {
-			if err := s.channelAmounts(ctx, tx, filter, &result); err != nil {
-				return err
-			}
-		}
-		modelFilter := codexChannelFilter{currentNode: filter.currentNode, from: filter.from, to: filter.to}
-		modelWhere, modelArgs := modelFilter.conditions(s.nodeID)
-		models, err := tx.QueryContext(ctx, `SELECT DISTINCT CAST(r.model AS BINARY) AS name
-			FROM codex_relay_requests r`+modelWhere+` ORDER BY name`, modelArgs...)
+		// Model options deliberately ignore all filters except node and time.
+		parts, err := readDailyStats(ctx, tx, q)
 		if err != nil {
 			return err
 		}
-		defer models.Close()
-		for models.Next() {
-			var name string
-			if err := models.Scan(&name); err != nil {
-				return err
-			}
-			if name != "" {
-				result.Models = append(result.Models, name)
-			}
-		}
-		return models.Err()
+		result = codexChannelStatsResult{Channels: []codexChannelView{}, Models: []string{}}
+		return result.mergeChannels(filter, s.nodeID, parts)
 	})
 	return result, err
 }
@@ -245,70 +222,4 @@ func (filter codexChannelFilter) judged(ctx context.Context, tx *sql.Tx, where s
 		args = append(args, data)
 	}
 	return where, args, nil
-}
-
-func (s *store) channelMetrics(ctx context.Context, tx *sql.Tx, filter codexChannelFilter, result *codexChannelStatsResult) error {
-	where, args := filter.conditions(s.nodeID)
-	newest := "ROW_NUMBER() OVER (PARTITION BY station_id, group_id ORDER BY started_at DESC, id DESC)"
-	if filter.page != nil {
-		// The directory has already resolved names. Only compute metrics for the selected pairs.
-		newest = "0"
-		where, args = result.pageScope(where, args)
-	}
-	// A channel keeps its IDs through renames. Take the names from its latest matching snapshot.
-	rows, err := tx.QueryContext(ctx, `WITH matching_requests AS (
-			SELECT r.id, r.started_at, `+codexRequestStatus+` AS status,
-				`+codexChannelStationID+` AS station_id, `+codexRequestStationName+` AS station_name,
-				`+codexRequestGroupID+` AS group_id, r.group_name,
-				`+codexRequestDuration+` AS duration_us, `+codexRequestFirstByte+` AS first_byte_us,
-				IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
-				`+codexCacheInputStatus+` AS input_status,
-				`+codexCacheCachedStatus+` AS cached_status
-			`+historyJoins+codexInterruptionJoin+codexCacheUsageJoin+where+`
-		), samples AS (
-			SELECT matching_requests.*,
-				`+newest+` AS newest,
-				`+codexRequestMetricSamplesSQL+`
-			FROM matching_requests
-		)
-		SELECT station_id, COALESCE(MAX(CASE WHEN newest = 1 THEN station_name END), ''),
-			group_id, COALESCE(MAX(CASE WHEN newest = 1 THEN group_name END), ''),
-			COUNT(*), SUM(status = 'success'), SUM(status = 'error'), SUM(status = 'disconnected'), SUM(status = 'interrupted'), SUM(status = 'running'),
-			`+codexRequestMetricsSQL+`
-		FROM samples
-		GROUP BY station_id, group_id
-		ORDER BY station_id = 0, station_id, group_id = 0, group_id`, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	i := 0
-	for rows.Next() {
-		var item codexChannelView
-		if err := rows.Scan(&item.StationID, &item.StationName, &item.GroupID, &item.GroupName,
-			&item.Requests, &item.Success, &item.Failed, &item.Canceled, &item.Interrupted, &item.Running,
-			&item.SuccessRate, &item.AvgDurationMS, &item.AvgFirstByteMS, &item.OutputTPS,
-			&item.CacheRate, &item.CacheSamples); err != nil {
-			return err
-		}
-		if filter.page == nil {
-			result.Channels = append(result.Channels, item)
-		} else {
-			if i >= len(result.Channels) || item.GroupID != result.Channels[i].GroupID || item.StationID != result.Channels[i].StationID {
-				return errHistoryChanged
-			}
-			selected := result.Channels[i]
-			item.StationName, item.GroupName, item.Snapshot = selected.StationName, selected.GroupName, selected.Snapshot
-			result.Channels[i] = item
-			i++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	if filter.page != nil && i != len(result.Channels) {
-		return errHistoryChanged
-	}
-	return nil
 }

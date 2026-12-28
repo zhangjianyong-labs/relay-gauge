@@ -171,6 +171,7 @@ type store struct {
 	guard                 *databaseGuard
 	target                databaseTarget
 	nodeID                string
+	rates                 codexRateWindow
 	serviceNodes          []serviceNode
 	instanceID            string
 	node                  string
@@ -312,6 +313,9 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 		if err = s.recoverCodexRequests(ctx); err == nil {
 			err = s.recoverDetections(ctx, true)
 		}
+	}
+	if err == nil && s.nodeID != "" {
+		err = s.loadCodexRates(ctx, time.Now().UTC())
 	}
 	if err == nil {
 		err = s.ensureLegacyProxyNode(ctx)

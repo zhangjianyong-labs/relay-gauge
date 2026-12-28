@@ -263,7 +263,7 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		h.streamCodexActiveRequests(w, r)
 	case "/api/codex/overview", "/api/codex/overview/minute":
 		h.getCodexOverview(w, r, path == "/api/codex/overview/minute")
-	case "/api/codex/overview/live", "/api/codex/overview/trend":
+	case "/api/codex/overview/rates", "/api/codex/overview/live", "/api/codex/overview/trend":
 		h.getCodexLive(w, r, path == "/api/codex/overview/trend")
 	case "/api/codex/overview/latency":
 		h.getCodexLatency(w, r)
