@@ -105,6 +105,7 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	if err := admin.saveCodexModelChannels(qualityModel, order); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, relay)(syncURL, "{}", 200)
 	var calls []string
 	post := qualityRelay(t, relay, func(host string) { calls = append(calls, host) })
 	check := func(want string) {
@@ -149,8 +150,9 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	check("primary")
 	qualityAdmin(t, admin, "prefer_pass", 200)
 	check("backup")
-	freezeCodexRouteForTest(t, db, qualityModel, backup)
+	freezeCodexRouteForTest(t, relay, qualityModel, backup)
 	check("primary")
+	freezeCodexRouteForTest(t, admin, qualityModel, backup)
 	qualityAdmin(t, admin, "strict", 400)
 	check("primary")
 	handler := newHandler(admin, false)
@@ -165,13 +167,14 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 		}
 	}
 	check("relay_quality_unavailable")
-	resetCodexRouteHealth(t, db, qualityModel, backup)
+	resetCodexRouteHealth(t, relay, qualityModel, backup)
+	resetCodexRouteHealth(t, admin, qualityModel, backup)
 	fail(backup)
 	check("relay_quality_unavailable")
-	freezeCodexRouteForTest(t, db, qualityModel, primary)
-	freezeCodexRouteForTest(t, db, qualityModel, backup)
+	freezeCodexRouteForTest(t, relay, qualityModel, primary)
+	freezeCodexRouteForTest(t, relay, qualityModel, backup)
 	check("relay_unavailable")
-	resetCodexRouteHealth(t, db, qualityModel, primary, backup)
+	resetCodexRouteHealth(t, relay, qualityModel, primary, backup)
 	recovered := saveCodexRouteTestWork(t, db, backup, qualityModel, "2026-12-10T00:00:00Z")
 	if err := admin.saveDetectionJudgment(recovered, "pass"); err != nil {
 		t.Fatal(err)

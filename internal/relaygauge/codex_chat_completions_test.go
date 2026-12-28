@@ -206,7 +206,7 @@ func TestCodexChatCompletionsMySQL(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				// Keep structured error cases independent. A previous 429 or 5xx
 				// must not freeze the route before format validation runs.
-				resetCodexRouteHealth(t, db, textModel, firstGroup)
+				resetCodexRouteHealth(t, store, textModel, firstGroup)
 				before := upstreamCalls.Load()
 				res := post(t, tc.key, tc.body)
 				body := read(t, res, tc.status, "application/json")

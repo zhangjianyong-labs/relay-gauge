@@ -418,6 +418,9 @@ func TestPelicanRecoveryQueueRecheckMySQL(t *testing.T) {
 				}
 				writeGenerationStream(response, "<html><svg>pelican</svg></html>")
 			})
+			for _, entry := range []*store{scenario.first, scenario.second} {
+				configClient(t, entry)(syncURL, "{}", 200)
+			}
 			if _, err := scenario.first.startDetectionRun(scenario.target); err != nil {
 				t.Fatal(err)
 			}
@@ -462,7 +465,9 @@ func TestPelicanRecoveryQueueRecheckMySQL(t *testing.T) {
 				autoSettingsAPI(t, scenario.second, `,"auto_pelican_recovery_enabled":false`)
 				queue(0)
 			case "freeze":
-				freezeCodexRouteForTest(t, scenario.database, scenario.target.Model, scenario.target.GroupID)
+				for _, entry := range []*store{scenario.first, scenario.second} {
+					freezeCodexRouteForTest(t, entry, scenario.target.Model, scenario.target.GroupID)
+				}
 			case "remove":
 				if err := scenario.second.deleteResponsesRoute(scenario.target.Model); err != nil {
 					t.Fatal(err)

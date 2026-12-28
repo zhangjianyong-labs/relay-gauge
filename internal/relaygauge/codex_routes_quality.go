@@ -95,7 +95,7 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 		fallbackVersion = pkg.Version
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT saved.group_id, COALESCE(s.id,0), COALESCE(s.name,''),
-		COALESCE(g.name,''), h.frozen_until, COALESCE(h.freeze_reason,''), o.expires_at, fo.expires_at, COALESCE(fp.avoiding,0), COALESCE(fp.affecting_run_id,0), fp.state_json,
+		COALESCE(g.name,''), o.expires_at, fo.expires_at, COALESCE(fp.avoiding,0), COALESCE(fp.affecting_run_id,0), fp.state_json,
 		CASE WHEN fp.group_id IS NULL THEN NULL WHEN k.group_id IS NULL THEN ''
 			ELSE SHA2(CONCAT(COALESCE(fc.package_version,?),`+fingerprintTargetBytesSQL+`),256) END,
 		CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),
@@ -105,7 +105,6 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 		FROM JSON_TABLE(?, '$[*]' COLUMNS (pos FOR ORDINALITY, group_id BIGINT PATH '$')) saved
 		LEFT JOIN station_groups g ON g.id=saved.group_id
 		LEFT JOIN stations s ON s.id=g.station_id
-		LEFT JOIN codex_model_route_health h ON h.model=? AND h.group_id=g.id
 		LEFT JOIN codex_quality_overrides o ON o.station_id=s.id AND o.group_id=g.id AND o.model=? AND o.expires_at>UTC_TIMESTAMP(3)
 		LEFT JOIN codex_quality_fingerprint_overrides fo ON fo.station_id=s.id AND fo.group_id=g.id AND fo.model=? AND fo.expires_at>UTC_TIMESTAMP(3)
 		LEFT JOIN model_fingerprint_progress fp ON fp.station_id=s.id AND fp.group_id=g.id AND fp.model_key=UNHEX(SHA2(?,256)) AND BINARY fp.model=?
@@ -116,24 +115,23 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 		LEFT JOIN station_group_models m ON m.group_id=b.group_id AND BINARY m.base_url=BINARY s.base_url
 		LEFT JOIN station_egress_settings e ON e.node_id=? AND e.station_id=s.id
 		LEFT JOIN proxy_nodes n ON n.node_id=e.node_id AND n.id=e.current_proxy_node_id
-		ORDER BY saved.pos`, fallbackVersion, string(data), model, model, model, model, model, s.nodeID)
+		ORDER BY saved.pos`, fallbackVersion, string(data), model, model, model, model, s.nodeID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	channels := make([]responsesRouteGroup, 0, len(groups))
 	var active bool
-	now := time.Now()
 	for rows.Next() {
 		channel := responsesRouteGroup{Position: len(channels) + 1, Status: "unavailable"}
-		var frozen, override, fingerprintOverride sql.NullTime
+		var override, fingerprintOverride sql.NullTime
 		var blocked bool
 		var sealed, cached, state []byte
 		var identity sql.NullString
 		var nowMS int64
 		var window sql.NullInt64
 		if err := rows.Scan(&channel.GroupID, &channel.StationID, &channel.StationName, &channel.GroupName,
-			&frozen, &channel.FreezeReason, &override, &fingerprintOverride, &channel.FingerprintAvoiding, &channel.FingerprintRunID, &state, &identity, &nowMS, &window, &sealed, &cached, &blocked, &active); err != nil {
+			&override, &fingerprintOverride, &channel.FingerprintAvoiding, &channel.FingerprintRunID, &state, &identity, &nowMS, &window, &sealed, &cached, &blocked, &active); err != nil {
 			return nil, err
 		}
 		// Only the materialized avoidance flag is authoritative for selection.
@@ -189,9 +187,10 @@ func (s *store) loadRouteCandidates(ctx context.Context, tx *sql.Tx, model strin
 			channel.Judgment = *conclusion.Judgment
 			channel.JudgedRunID = *conclusion.JudgedRunID
 		}
-		if frozen.Valid && frozen.Time.After(now) {
+		if until, reason := s.codexRouteFreeze(model, channel.GroupID); !until.IsZero() {
 			channel.Status = "frozen"
-			channel.FrozenUntil = frozen.Time.UTC().Format(time.RFC3339Nano)
+			channel.FreezeReason = reason
+			channel.FrozenUntil = until.UTC().Format(time.RFC3339Nano)
 		} else if len(sealed) != 0 && len(cached) != 0 {
 			models, err := codexGroupModels(cached)
 			if err == nil && slices.Contains(models, model) {
