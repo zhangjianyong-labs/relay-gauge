@@ -1,0 +1,333 @@
+"""#527 候选臂。仅适配临时导出树，不改 #495 输入或产品。"""
+from collections import Counter
+from pathlib import Path
+
+from db_traffic_527_common import millis, patch
+from db_traffic_routes import db, require
+
+# 开发绑定：截至 #525 合流（含 #516、#518、#520、#526），不是最终产品。
+# 由集成方同时更新产品提交、原始负载摘要，复核测点和断言后再开放采集。
+BASE = '523824a7986e024c5341a98c05e330918f25cec1'
+WORKLOAD = '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0'
+FIXTURE = Path('testdata/db_traffic_527_b_test.go')
+PAGES = Path('testdata/db_traffic_527_b_pages_test.go')
+FILES = [Path(__file__), FIXTURE, PAGES]
+
+
+def section(path, start, end, replacement=''):
+    text = path.read_text()
+    require(text.count(start) == text.count(end) == 1 and text.index(start) < text.index(end),
+            f'{path.name} 区间锚点不唯一')
+    patch(path, (text[text.index(start):text.index(end)], replacement))
+
+
+def adapt(source):
+    package = source / db.TRAFFIC_PACKAGE
+    for src in (FIXTURE, PAGES):
+        with (package / src.name).open('xb') as out:
+            out.write(src.read_bytes())
+    shared = package / 'db_traffic_527_test.go'
+    # 未冻结全量产品前只允许离线构建，避免提前产出貌似正式的报告。
+    patch(shared, ('func TestRouteTrafficMySQL(t *testing.T) {',
+                   'func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")'),
+          ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64; RequestEvents [2][2]uint64'),
+          ('r.WarmStart = time.Now()', 'checkDaily(w, &r)\n r.WarmStart = time.Now()'),
+          ('type routeScan struct {', 'type routeScan struct {\n Pruned []int64; Swept, Failed bool'))
+    patch(package / 'db_traffic_workload_test.go', ('deferPrices(work, db)', ''),
+          ('if index==0 {installRanking(t,storage,db)}', ''),
+          ("(SELECT COUNT(*) FROM runs WHERE status='error')",
+           "(SELECT COUNT(*) FROM runs WHERE status<>'success') + (SELECT COUNT(*) FROM model_fingerprint_runs)"),
+          ('&snapshot.generationErrors)', """&snapshot.generationErrors)
+           // 四站、三组、两模型各一条建场通过作品，不能只比较完成数差值。
+           if err == nil && (snapshot.generated != 4*3*2 || snapshot.generationErrors != 0) {
+               work.t.Fatal("unexpected detection rows")
+           }"""),
+          ("""(SELECT COUNT(*) FROM codex_relay_billing WHERE status IN ('pending','retrying')) +
+ (SELECT COUNT(*) FROM generation_jobs WHERE phase<>'finished') +
+ (SELECT COUNT(*) FROM auto_pelican_targets WHERE run_id IS NULL)""",
+           """(SELECT COUNT(*) FROM codex_relay_billing WHERE status IN ('pending','retrying'))"""))
+    fixture = package / 'db_traffic_routes_test.go'
+    section(fixture, '// Separate the hourly sweep', 'func routeCheck(')
+    section(fixture, 'var n int\n\t\trouteCheck', 'if n == 2*sites', 'n := initialRounds(w)\n')
+    # 全新隔离库、无旧程序；建场尚未开放请求，两个节点均须排空。
+    patch(fixture, ('migration, err := s.endpointMigration', 'checkCutoverReady(w)\n migration, err := s.endpointMigration'),
+          ('WorkersReady: true', 'WritesBlocked: true, Drained: true'),
+          ('if len(migration.Stations) != sites', 'if migration.Phase != "active" || len(migration.Stations) != sites'),
+          ('for _, h := range w.nodes {\n\t\tfor j := range proxies',
+                    'for _, h := range w.nodes {\n routeCheck(t,h.workspace.syncConfig(ctx))\n for j := range proxies'),
+          ('for _, h := range w.nodes {\n\t\t\trouteCheck(t, h.workspace.configureEgress',
+           '''}
+           if plan.Scenario=="workspace" {enableDesktop(w)}
+           for _, h := range w.nodes { routeCheck(t,h.workspace.syncConfig(ctx)) }
+           for _, site := range migration.Stations {
+             id := site.StationID
+             for _, h := range w.nodes {
+                routeCheck(t, h.workspace.configureEgress'''),
+          ('StationID: id, Mode: "auto"', 'StationID: id, Version: liveRoute(w, h.workspace, id).Version, Mode: "auto"'))
+    adapt_pages(shared, fixture)
+    adapt_requests(fixture)
+    adapt_probes(package)
+    adapt_labels(source / 'internal/dbtraffic')
+
+
+def adapt_pages(shared, fixture):
+    patch(fixture, ('AccountID: "42"', 'AccountID: routeAccount(plan)'))
+    # 保留共享 SSE 订阅、首载和变更检查。B 首次校准历史与处理到期任务在订阅之前。
+    patch(shared, ('type pageEvidence struct {', 'type pageEvidence struct {\n Local [2]localPage'),
+          ('w.trafficGroup, w.generation.GroupID = 1, 2', 'p.loadPages()\n p.subscribe(ctx)\n return p\n}\n'
+           'func (p *routePages) subscribe(ctx context.Context) {\n w:=p.w'),
+          ('p.Beats[i] = stream.beats', 'p.Local[i].Ready=stream.revision\n p.Beats[i] = stream.beats'),
+          ('paths := w.visits(1)[0]', ''),
+          ('p.next = now.Add(30 * time.Second)\n\treturn p', 'p.next = now.Add(15*time.Second)'),
+          ('p.Changes[i] = append', 'p.pollHome(i)\n if p.tick%2!=0 {continue}\n p.Changes[i] = append'),
+          ('if p.tick%2 == 0 {', 'if p.tick%4 == 0 {\n p.pollDesktop(i)'),
+          ('p.next.Add(30 * time.Second)', 'p.next.Add(15*time.Second)'))
+    section(shared, 'for _, path := range paths {', 'now := time.Now()',
+            'p.recordChanges(i)\n }\n')
+    section(shared, 'func (p *routePages) quote(', '// 首载和首次扩展检查')
+
+
+def adapt_requests(fixture):
+    section(fixture, 'trip, ok := up.Transport.', 'relayTestTransport(func(r *http.Request)',
+            'return timedRoute(began,up,func(up responses.Upstream) http.RoundTripper { return ')
+    section(fixture, 'var dirty int', '// Bind each HTTP input', 'return w.backlog()+localBacklog(w)\n}\n\n')
+    section(fixture, 'SELECT r.id,r.status', 'WHERE r.finished_at IS NOT NULL',
+            """SELECT r.id,r.status,r.model,r.node_id,r.station_id,r.group_id,r.endpoint_id,r.endpoint_url,
+            COALESCE(r.proxy_node_id,''),r.selection_version FROM codex_relay_requests r """)
+    patch(fixture, ('observeLookup(&up, time.Since(began))', ''),
+          ('return up, nil', '})'),
+          ('type routeReceipt struct {', 'type routeReceipt struct {\n routeTiming'),
+          ('type routeRequest struct {', 'type routeRequest struct {\n selected responses.RequestRecord'),
+          ('phase = &route', '''var i int
+          if _,err:=fmt.Sscanf(record.HTTPRequestID,"route-%d",&i); err!=nil { return err }
+          requests[i].noteSelection(t,record)
+          return h.workspace.recordCodexRequest(record)'''),
+          ('item.Calls++', 'item.checkSelection(w.t,up); item.Calls++'),
+          ('WHERE r.finished_at IS NOT NULL', """WHERE r.finished_at IS NOT NULL AND r.finish_id IS NOT NULL AND NOT r.interrupted
+            AND r.retry_attempt=1 AND r.retry_group IS NULL AND NOT r.codex_cli
+            AND (r.status<>'success' OR (r.input_tokens=128 AND r.output_tokens=16 AND r.total_tokens=144))"""),
+          ('var station, group, endpoint int64', 'var station, group, endpoint, selection int64'),
+          ('&base, &proxy)', '&base, &proxy, &selection)'),
+          ('proxy == item.proxy', 'proxy == item.proxy && selection == item.Selection'))
+
+
+def adapt_probes(package):
+    rounds = package / 'db_traffic_rounds_test.go'
+    text, marker, _ = rounds.read_text().partition('// Independent reads')
+    require(marker, '缺少探测快照边界')
+    rounds.write_text(text)
+    patch(rounds, ('"context"\n\t"database/sql"\n\t"encoding/json"', ''),
+          ('Node: log.node,', 'publication:j.publication, Node: log.node,'))
+    patch(package / 'site_probe.go', ('res, err := rt.RoundTrip(req)',
+                                     'j.samples.sent(key!=""); res, err := rt.RoundTrip(req)'))
+    patch(package / 'site_probe_scheduler.go',
+          ('type probeJob struct {', 'type probeJob struct {\n samples routeSendCounts; publication publication'),
+          ('type probeScheduler struct {', '''type probeScheduler struct {
+           routeLog *routeLog
+           scans []routeScan
+           running bool
+           pruned []int64'''),
+          ('runBackground(s.ctx, p.wake, func() (time.Time, error)',
+           'runBackground(s.ctx, p.wake, func() (due time.Time, scanErr error)'),
+          ('var workers sync.WaitGroup', 'p.setRunning(true); defer p.setRunning(false); var workers sync.WaitGroup'),
+          ('dirty := p.dirty', '''dirty := p.dirty
+           swept := false
+           p.pruned=nil
+           defer func(){p.noteScan(now,due,dirty,swept,scanErr)}()'''),
+          ('for _, id := range ids {', 'swept = true; for _, id := range ids {'),
+          ('e.Prune(now)', 'e.Prune(now); s.probes.pruned=append(s.probes.pruned,e.StationID)'),
+          ('s.finishProbe(j, result, time.Now())', 's.routeFinish(j, result, time.Now())'),
+          ('s.finishJoint(e, j, site.inputs, result, now)',
+           's.finishJoint(e, j, site.inputs, result, now); j.publication=publishedRoute(e)'))
+
+
+def adapt_labels(meter):
+    # 只把实际建连时必需的三个固定语句归连接；仍逐池与 Connect 次数核对。
+    patch(meter / 'meter.go',
+          ('func classify(', '''func RouteLabelForTest(ctx context.Context, query string) Label {
+              return classify(ctx, query)
+          }
+          func classify('''),
+          ('verb, _, _ := strings.Cut(query, " ")', '''
+    switch query {
+    case "set names utf8mb4":
+        return Label{Business:"connection", Kind:"control", Detail:"names"}
+    case "select @@server_uuid, database(), current_user()":
+        return Label{Business:"connection", Kind:"read", Detail:"target"}
+    case "select database_id, key_check from relaygauge_database_identity where id = 1":
+        return Label{Business:"connection", Kind:"read", Detail:"identity"}
+    }
+    verb, _, _ := strings.Cut(query, " ")'''))
+    patch(meter / 'routes.go',
+          ('case "responsesUpstream":', '''case "workbenchRead","workbenchSession":
+                label.Stage="workspace"
+                if label.Business=="stations" || label.Business=="proxy" {label.Stage="page_route"}
+            case "quoteStatuses":
+                label.Stage="page_route"
+            case "responsesUpstream","selectRelay":'''),
+          ('case strings.HasPrefix(query, "insert into codex_relay_request_routes',
+           '''case strings.HasPrefix(query,"insert into codex_relay_requests\\n"):
+        return "accept"
+    case strings.HasPrefix(query,"update codex_relay_requests set\\n"):
+        return "finish"
+    case strings.HasPrefix(query,"insert into station_egress_settings("):
+        return "choice"
+    case query=="select phase='frozen' from endpoint_migration where id=1 for share":
+        return "barrier"
+    case strings.HasPrefix(query, "insert into codex_relay_request_routes'''))
+
+
+def check(w):
+    # 初始库使用节点默认的北京时间 00:30。跨日失效和到期汇总须另计。
+    warm = millis(w['WarmStart'])
+    end = millis(w['Start']) + int(w['Seconds']*1000)
+    day = 86400000
+    midnight = warm - (warm + 8*3600000) % day
+    due = midnight + 1800000
+    if due <= warm:
+        due += day
+    require(end < min(midnight + day, due) and db.same_record(w['DailyDue'], [due, due]), '日统计期限或自然日异常')
+    # 本机首次终态推进 requests，失败和断连也在内，不以双节点合计代替。
+    before = Counter(item['Node'] for item in w['WarmTrace'])
+    after = before + Counter(item['Node'] for item in w['Trace'])
+    require(db.same_record(w.get('RequestEvents'), [[before[i], after[i]] for i in range(2)]),
+            '节点终态事件与轨迹不符')
+    if w['Plan']['Scenario'] == 'workspace':
+        check_pages(w, warm, millis(w['Start']), end)
+    for trace in (w['Trace'], w['WarmTrace']):
+        for item in trace:
+            count, backups = item['Prepares'], item['Backups']
+            prepare, backup = item['PrepareNS'], item['BackupNS']
+            require(all(db.nonnegative(v) for v in (count, backups, prepare, backup))
+                    and count == 1 + backups and backups <= 1 and prepare > 0
+                    and (backup > 0) == bool(backups) and prepare + backup <= item['LookupNS']
+                    and db.nonnegative(item['SelectedAt']) and db.nonnegative(item['RouteWriteNS'])
+                    and item['BeganAt'] <= item['SelectedAt'] <= item['CheckAt'],
+                    '选定事件、准备或备用重建不符')
+    require(len(w['Scans']) == 2, '缺少调度节点')
+    for i, node in enumerate(w['Nodes']):
+        rounds = [r for r in w['Rounds'] if r['Node'] == i]
+        check_scans(w, w['Scans'][i], rounds)
+        changes = Counter()
+        previous = {}
+        for row in rounds:
+            old = previous.get(row['Station'])
+            previous[row['Station']] = row
+            if old is None:
+                continue
+            changed = (row['Endpoint'], row['Proxy']) != (old['Endpoint'], old['Proxy'])
+            require(row['Selection'] == old['Selection'] + changed, '组合切换与选择版本不符')
+            if changed:
+                changes['observe' if row['Emergency'] else 'publish'] += 1
+        n = w['Matched']//2
+        waits = w['WaitNS'][i]
+        require(set(waits) <= {'main', 'work', 'ranking'} and not waits.get('ranking')
+                and len(waits.get('main', [])) == 2*n and len(waits.get('work', [])) == sum(changes.values()),
+                '请求借用或切换写锁等待次数异常')
+        check_sql(node['Rows'] or [], n, changes)
+
+
+def check_pages(w, warm, start, end):
+    page = w['Page']
+    local = page.get('Local')
+    require(isinstance(local, list) and len(local) == 2, '缺少本机页面证据')
+    for i, node in enumerate(local):
+        # 只有建场节点提交过 24 次评审；另一节点同步配置不继承评审事件和核价时钟。
+        require(node['Node'] == ('node-a', 'node-b')[i] and node['Subscribed'] is True
+                and all(db.nonnegative(node[k]) for k in ('Authorized', 'Cursor', 'Ready', 'Revision', 'Latest'))
+                and w['StoppedAt'] <= node['Authorized'] <= page['Opened']
+                and node['Cursor'] == node['Latest'] == local[0]['Cursor']
+                and node['Ready'] == node['Revision'] > 0 and len(page['Beats'][i]) == 16
+                and page['Unchanged'][i] is True
+                and db.same_record([node[k] for k in ('Requests', 'Reviews', 'Judged', 'InitialQuotes')],
+                                   [0, 24*(1-i), 24, 4*i]), '本机事件、核价或订阅初始状态异常')
+        for key, period in [('Rates', 15000), ('Desktop', 60000)]:
+            samples = node[key]
+            times = [item['At'] for item in samples]
+            require(len(times) == 240000//period and all(
+                db.nonnegative(t) and 0 <= t-page['Opened']-tick*period <= 1000
+                for tick, t in enumerate(times, 1)), '页面刷新时序不符')
+            for lo, hi in ((warm, warm+120000), (start, end)):
+                require(sum(lo <= t < hi for t in times) == 120000//period, '漏测页面刷新')
+        for item in node['Rates']:
+            require(db.nonnegative(item['AsOf']) and 0 <= item['AsOf']-item['At'] <= 1000
+                    and db.same_record([item['RPM'], item['TPM']], [0, 0]), '首页指标不符')
+        for item in node['Desktop']:
+            require(db.same_record([item['After'], item['Cursor']], [node['Cursor']]*2), '桌面增量游标不符')
+
+
+def check_scans(w, scans, rounds):
+    start = millis(w['Start'])
+    end = start + int(w['Seconds']*1000)
+    # 本版本 runBackground 最多睡 30 秒。实际清理是随本地调度逐站 Prune，
+    # 没有 A 的整点数据库扫描，不能用虚构的小时任务补齐。
+    require(scans and scans[0]['Done'] < start and end-31000 <= scans[-1]['At'] <= scans[-1]['Done'] <= end+1,
+            '调度未覆盖窗口')
+    stopped = w['Plan']['Scenario'] in ('quiet', 'workspace')
+    launches = set()
+    for i, row in enumerate(scans):
+        at, due = row['At'], row['Next']
+        swept = row['Swept']
+        require(all(db.nonnegative(row[k]) for k in ('At', 'Done', 'Next'))
+                and at <= row['Done'] <= at+1000 and (not due or due >= at)
+                and row['Hourly'] is False and row['HourDue'] == 0 and row['Failed'] is False
+                and type(swept) is bool and type(row['Dirty']) is bool, '本地调度证据异常')
+        # 只有实际扫描才清理十分钟流量记录，并依次清理全部自动站点的历史。
+        require((not row['Dirty'] or swept) and (not stopped or (swept and not due))
+                and row['Pruned'] == ([1, 2, 3, 4] if swept and not stopped else None),
+                '调度清理与实际站点不符')
+        if swept and not stopped:
+            launches.add(at)
+        if i:
+            last = scans[i-1]
+            deadline = min(last['At']+30000, last['Next'] or last['At']+30000)
+            require(start <= at and last['Done'] <= at <= deadline+1000, '漏调度或调度超时')
+            require(swept == (row['Dirty'] or at >= last['Next']) and (swept or due == last['Next']),
+                    '提前扫描或跳过到期清理')
+    require(not scans[-1]['Next'] or scans[-1]['Next'] > end, '关窗前仍有调度到期')
+    require(all(r['Started'] in launches for r in rounds if r['Seq'] > 1), '轮次缺少到期调度和本地清理')
+
+
+def check_sql(rows, requests, changes):
+    expected = Counter()
+    expected['request', 'accept', 'write', 'requests'] = requests
+    expected['request', 'finish', 'write', 'requests'] = requests
+    expected['request', '', 'control', 'transaction'] = 2*requests
+    for stage, n in changes.items():
+        expected[stage, 'choice', 'write', 'proxy'] = n
+        expected[stage, 'barrier', 'read', 'unattributed'] = n
+        expected[stage, '', 'control', 'transaction'] = 2*n
+    actual = Counter()
+    connections = Counter()
+    for row in rows:
+        stage, detail, kind, business = (row[key] for key in ('Stage', 'Detail', 'Kind', 'Business'))
+        n = row['SQL']
+        require(not row['Prepare'] and not row['Failed'] and not row['BatchRows'], '意外预编译、批写或 SQL 失败')
+        wire = row['Connect'], row['Ping'], row['Close'], row['Quit']
+        if not n:
+            require(stage == business == 'connection' and not detail and not row['Affected'] and row['Sent']
+                    and ((kind == 'connect' and row['Connect'] and not any(wire[1:])
+                          and row['Received'] and row['Turns'] >= row['Connect'])
+                         or (kind == 'ping' and row['Ping'] and sum(wire) == row['Ping']
+                             and row['Received'] and row['Turns'] == row['Ping'])
+                         or (kind == 'close' and row['Quit'] and wire == (0, 0, row['Quit'], row['Quit'])
+                             and not row['Received'] and not row['Turns'])),
+                    '未知连接流量')
+            connections[row['Pool'], 'connect'] += row['Connect']
+            continue
+        require(not any(wire) and row['Sent'] and row['Received'] and row['Turns'] == n, 'SQL 传输不符')
+        if stage == 'connection':
+            require(business == 'connection' and not row['Affected']
+                    and (kind, detail) in {('control', 'names'), ('read', 'target'), ('read', 'identity')},
+                    '连接阶段混入业务 SQL')
+            connections[row['Pool'], detail] += n
+            continue
+        key = stage, detail, kind, business
+        affected = {'choice': 2, 'accept': 1, 'finish': 1}.get(detail, 0)
+        require(row['Pool'] == 'main' and key in expected and row['Affected'] == n*affected,
+                '非预期业务 SQL 或写入')
+        actual[key] += n
+    require(actual == expected, '受理、终态、切换或事务次数不符')
+    for pool in ('main', 'ranking'):
+        require(all(connections[pool, key] == connections[pool, 'connect']
+                    for key in ('names', 'target', 'identity')), '连接身份核验次数不符')
