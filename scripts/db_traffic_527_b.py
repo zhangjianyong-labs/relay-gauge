@@ -5,9 +5,8 @@ from pathlib import Path
 from db_traffic_527_common import millis, patch
 from db_traffic_routes import db, require
 
-# 开发绑定：截至 #521 终拒分类与告警去重合流，不是最终产品。
-# 由集成方同时更新产品提交、原始负载摘要，复核测点和断言后再开放采集。
-BASE = 'e70f544d791c95e6e4ea22ae52ea744f48320858'
+# 冻结的 #506 产品。更新时同步核验负载摘要、测点和任务边界。
+BASE = '1a157c8ac06f3a7e0d5a4d4bbdaf3e91e9204008'
 WORKLOAD = '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0'
 FIXTURE = Path('testdata/db_traffic_527_b_test.go')
 PAGES = Path('testdata/db_traffic_527_b_pages_test.go')
@@ -28,10 +27,7 @@ def adapt(source):
         with (package / src.name).open('xb') as out:
             out.write(src.read_bytes())
     shared = package / 'db_traffic_527_test.go'
-    # 未冻结全量产品前只允许离线构建，避免提前产出貌似正式的报告。
-    patch(shared, ('func TestRouteTrafficMySQL(t *testing.T) {',
-                   'func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")'),
-          ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64; RequestEvents [2][2]uint64; SetupReviews [2]int'),
+    patch(shared, ('type windowEvidence struct {', 'type windowEvidence struct {\n DailyDue [2]int64; RequestEvents [2][2]uint64; SetupReviews [2]int'),
           ('setupRoutes(w, plan)', 'setupRoutes(w, plan)\n checkSetup(w, &r)'),
           ('r.WarmStart = time.Now()', 'checkDaily(w, &r)\n r.WarmStart = time.Now()'),
           ('type routeScan struct {', 'type routeScan struct {\n Pruned []int64; Swept, Failed bool'))

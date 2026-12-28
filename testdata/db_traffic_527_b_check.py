@@ -23,11 +23,14 @@ class Adapter(unittest.TestCase):
             for case in ('backlog', 'labels', 'pages', 'budget', 'rejection', 'fault', 'resolution'):
                 self.assertTrue(f'--- PASS: TestRouteBOffline/{case} ' in result.stdout, case)
             fixture = (cwd / 'db_traffic_527_test.go').read_text()
-            self.assertIn('func TestRouteTrafficMySQL(t *testing.T) {\n t.Fatal("B development binding only")', fixture)
+            self.assertIn('func TestRouteTrafficMySQL(t *testing.T) {\n\tvar r routeWindow', fixture)
+            listing = subprocess.run([binary, '-test.list=^TestRouteTrafficMySQL$'], text=True,
+                                     capture_output=True, cwd=cwd, env=env, check=True)
+            self.assertEqual(listing.stdout.splitlines().count('TestRouteTrafficMySQL'), 1)
 
     def test_frozen_sources(self):
         identity = replay.identity('B')
-        self.assertEqual(identity['base'], 'e70f544d791c95e6e4ea22ae52ea744f48320858')
+        self.assertEqual(identity['base'], '1a157c8ac06f3a7e0d5a4d4bbdaf3e91e9204008')
         self.assertEqual(identity['workload'], '797e7c3ba9ef8197980bd0f90683d36a405969215bc8733c31a8f3eedb5c61d0')
         self.assertNotEqual(identity['adapter'], replay.identity('A')['adapter'])
         with tempfile.TemporaryDirectory() as root:
