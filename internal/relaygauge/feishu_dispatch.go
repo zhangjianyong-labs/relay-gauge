@@ -16,11 +16,12 @@ import (
 type notificationBatchKey struct{}
 
 func (s *store) notifyingTransaction(ctx context.Context, conn *sql.Conn, action func(context.Context, *sql.Tx) error) error {
-	var ids []int64
-	if err := inTransaction(context.WithValue(ctx, notificationBatchKey{}, &ids), conn, action); err != nil {
+	var batch notificationBatch
+	if err := inTransaction(context.WithValue(ctx, notificationBatchKey{}, &batch), conn, action); err != nil {
 		return err
 	}
-	for _, id := range ids {
+	s.workbench.publishNotifications(batch)
+	for _, id := range batch.ids {
 		s.notificationCommitted(id)
 	}
 	return nil
@@ -43,8 +44,8 @@ func recordNotification(ctx context.Context, result sql.Result, err error) error
 }
 
 func rememberNotificationID(ctx context.Context, id int64) {
-	if ids, ok := ctx.Value(notificationBatchKey{}).(*[]int64); ok && id > 0 {
-		*ids = append(*ids, id)
+	if batch, ok := ctx.Value(notificationBatchKey{}).(*notificationBatch); ok && id > 0 {
+		batch.ids = append(batch.ids, id)
 	}
 }
 
@@ -64,7 +65,6 @@ type feishuDispatch struct {
 
 // No SQL or network waits on the committing connection.
 func (s *store) notificationCommitted(id int64) {
-	s.signalWorkbench()
 	c, err := s.currentConfig()
 	if err != nil || c.feishu.Webhook == "" {
 		return

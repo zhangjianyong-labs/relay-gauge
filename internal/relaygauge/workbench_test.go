@@ -226,6 +226,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 		Runs                   []runView
 		Notifications          notificationSummary
 	}
+	if _, err := s.notificationSummary(); err != nil {
+		t.Fatal(err)
+	}
 	var before, after change
 	get("/api/workbench/changes", 200, &before)
 	if before.Config == 0 || len(before.Runs) != 0 || before.Notifications.Judged != 3 {
@@ -262,6 +265,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 		counts := settings.meter.Drain().Total
 		size := counts.Sent + counts.Received
 		t.Logf("%s: SQL=%d sent=%d received=%d elapsed=%v", name, counts.SQL, counts.Sent, counts.Received, time.Since(start))
+		if limit == 0 && counts.SQL == 0 && size == 0 {
+			return 0
+		}
 		if counts.SQL == 0 || size <= 0 || size > limit {
 			t.Errorf("%s: unexpected database traffic: %d bytes", name, size)
 		}
@@ -274,7 +280,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	pageReads := []string{changes, "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary?groups=" + strings.Join(groupIDs, ","), "/api/group-rankings?period=7d&exclude_failed=true", "/api/runs/8/preview", "/api/runs/10/preview"}
 	measure("cold page", 100000, pageReads...)
-	measure("unchanged", 5000, changes)
+	measure("unchanged", 0, changes)
 	baseline := measure("warm page", 100000, pageReads...)
 
 	server := httptest.NewServer(h)
@@ -321,7 +327,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	if len(after.Runs) != 0 {
 		t.Fatal("legacy queue metrics leaked into local progress")
 	}
-	measure("progress", 10000, changes)
+	measure("progress", 0, changes)
 	exec(`INSERT INTO runs(id,station_id,station_name,base_url,model,created_at,status,html)
  WITH RECURSIVE n AS (SELECT 11 AS i UNION ALL SELECT i+1 FROM n WHERE i<310)
  SELECT i,?,'演示','','gpt-5.0','2025-12-01T00:00:00Z','success',REPEAT('x',4096) FROM n`, station.ID)
@@ -354,7 +360,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	startRead := func(ctx context.Context) <-chan int {
 		ch := make(chan int, 1)
 		go func() {
-			ch <- callWeb(measured, httptest.NewRequestWithContext(ctx, http.MethodGet, changes, nil), session).Code
+			ch <- callWeb(measured, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/workbench/filter", nil), session).Code
 		}()
 		return ch
 	}
@@ -383,7 +389,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 		t.Fatal("one cancellation terminated another reader")
 	}
 	if counts := settings.meter.Drain().Total; counts.SQL != 2 {
-		t.Fatalf("shared change read used %d statements", counts.SQL)
+		t.Fatalf("shared filter read used %d statements", counts.SQL)
 	}
 
 	// Block the pool, not the work session. Canceling HTTP must unblock the
@@ -437,20 +443,19 @@ func TestWorkbenchMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Pin a snapshot, then advance the version on a separate connection.
+	// Pin a snapshot, then change a visible model on a separate connection.
 	disableAutocommit()
-	var old int64
-	if err := pool.QueryRow("SELECT works FROM workbench_versions WHERE id=1").Scan(&old); err != nil {
+	var old string
+	if err := pool.QueryRow("SELECT model FROM runs WHERE id=10").Scan(&old); err != nil {
 		t.Fatal(err)
 	}
-	exec(worksChanged)
-	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, changes, nil), session)
-	var latest change
-	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &latest) != nil || latest.Works != old+1 {
-		t.Errorf("changes: HTTP %d, got works=%d, want committed %d", resp.Code, latest.Works, old+1)
+	exec("UPDATE runs SET model='fresh-model' WHERE id=10")
+	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, "/api/workbench/filter", nil), session)
+	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &filter) != nil || !slices.Contains(filter.Models, "fresh-model") {
+		t.Errorf("filter: HTTP %d, missing committed model", resp.Code)
 	}
 	if pool.Stats().OpenConnections != 0 {
-		t.Error("changes retained a session with autocommit disabled")
+		t.Error("filter retained a session with autocommit disabled")
 	}
 
 	// The identity SELECT itself starts an implicit transaction on these
@@ -518,9 +523,9 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		}
 		sample := b.config.meter.Drain()
 		t.Logf("%s: SQL=%d sent=%d received=%d", scene, sample.Total.SQL, sample.Total.Sent, sample.Total.Received)
-		if scene == "config" {
+		if scene == "config" || scene == "unchanged" {
 			if sample.Total.SQL != 0 || sample.Total.Sent+sample.Total.Received != 0 {
-				t.Error("已发布配置不应访问数据库")
+				t.Errorf("%s 不应访问数据库", scene)
 			}
 			return resp.Body.Bytes()
 		}
@@ -528,9 +533,6 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		transaction := multi || fallback
 		if !transaction && sample.Total.SQL != 2 {
 			t.Errorf("%s: expected only session check and one snapshot query, got %d statements", scene, sample.Total.SQL)
-		}
-		if scene == "unchanged" && sample.Total.Sent+sample.Total.Received > 5000 {
-			t.Error("unchanged check exceeded 5 KB")
 		}
 		if multi && !fallback && sample.Total.SQL > 7 {
 			t.Errorf("%s: expected at most 7 statements on a normal session, got %d", scene, sample.Total.SQL)

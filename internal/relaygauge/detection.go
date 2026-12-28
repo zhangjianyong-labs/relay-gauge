@@ -90,8 +90,10 @@ func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
 				}
 			}
 		}
-		_, err = tx.ExecContext(ctx, reviewsChanged)
-		return err
+		if _, err = tx.ExecContext(ctx, reviewsChanged); err != nil {
+			return err
+		}
+		return refreshBell(ctx, tx, true)
 	})
 	if err == nil {
 		signalBackground(s.autoWake)

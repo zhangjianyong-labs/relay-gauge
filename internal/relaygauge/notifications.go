@@ -35,8 +35,9 @@ type notification struct {
 }
 
 type notificationPage struct {
-	Items []notification `json:"items"`
-	More  bool           `json:"more"`
+	Items   []notification `json:"items"`
+	More    bool           `json:"more"`
+	Blocked bool           `json:"blocked,omitempty"`
 }
 
 type notificationStore interface {
@@ -50,12 +51,59 @@ const notificationSummarySQL = `SELECT (SELECT COALESCE(MAX(id),0) FROM workspac
 			LEFT JOIN run_detection d ON n.outcome='success' AND d.run_id=n.source_id
 			WHERE n.read_at IS NULL AND (n.outcome<>'success' OR d.judgment IS NULL)`
 
-func (s *store) notificationSummary() (notificationSummary, error) {
+// Notification writers and explicit reloads use the same work connection.
+// Never wait for SQL while holding the monitor lock. Publish only on commit,
+// and only one event even when a transaction generated several notifications.
+type notificationBatch struct {
+	ids     []int64
+	summary *notificationSummary
+	review  bool
+}
+
+func (m *workbenchMonitor) publishNotifications(batch notificationBatch) {
+	if batch.summary == nil && len(batch.ids) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	before := m.bell
+	if batch.summary != nil {
+		m.bell = *batch.summary
+	} else {
+		for _, id := range batch.ids {
+			m.bell.Latest = max(m.bell.Latest, id)
+			m.bell.Unread++
+		}
+	}
+	if batch.review {
+		m.reviews++
+	}
+	if batch.review || before != m.bell {
+		m.signalLocked()
+	}
+}
+
+func (s *store) cachedNotifications() notificationSummary {
+	s.workbench.mu.Lock()
+	defer s.workbench.mu.Unlock()
+	return s.workbench.bell
+}
+
+// Reconcile shared history on explicit reads and when a write can affect
+// several notifications (e.g. both rounds of one reviewed work).
+func refreshBell(ctx context.Context, tx *sql.Tx, review bool) error {
+	batch := ctx.Value(notificationBatchKey{}).(*notificationBatch)
+	batch.review = review
 	var summary notificationSummary
+	batch.summary = &summary
+	return tx.QueryRowContext(ctx, notificationSummarySQL).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
+}
+
+func (s *store) notificationSummary() (notificationSummary, error) {
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, notificationSummarySQL).Scan(&summary.Latest, &summary.Unread, &summary.Judged)
+		return refreshBell(ctx, tx, false)
 	})
-	return summary, err
+	return s.cachedNotifications(), err
 }
 
 var notificationFailureReasons = map[string]string{
@@ -189,7 +237,28 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			}
 			page.Items = append(page.Items, item)
 		}
-		return rows.Err()
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Auto-increment allocation is not commit order. An all-events
+		// cursor must not skip a lower ID still being committed by a peer.
+		if after >= 0 && view == "all" {
+			for i, item := range page.Items {
+				next, err := nextNotificationID(ctx, tx, after, item.ID)
+				if err != nil {
+					return err
+				}
+				if !next {
+					page.Items, page.More, page.Blocked = page.Items[:i], false, true
+					break
+				}
+				after = item.ID
+			}
+		}
+		return nil
 	})
 	return page, err
 }
@@ -201,7 +270,10 @@ func (s *store) markNotificationsRead(id int64, all bool) error {
 	}
 	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, "UPDATE workspace_notifications SET read_at=CURRENT_TIMESTAMP(3) WHERE read_at IS NULL AND "+predicate, id)
-		return err
+		if err != nil {
+			return err
+		}
+		return refreshBell(ctx, tx, false)
 	})
 }
 
@@ -212,6 +284,10 @@ func (h *benchmarkHandler) getNotifications(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.URL.Path == "/api/notifications/summary" {
+		if h.workspace != nil && !workspaceRefresh(r) {
+			writeJSON(w, http.StatusOK, h.workspace.cachedNotifications())
+			return
+		}
 		result, err := db.notificationSummary()
 		writeStoreResult(w, http.StatusOK, result, err)
 		return

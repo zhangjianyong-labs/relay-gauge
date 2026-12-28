@@ -91,6 +91,11 @@
 
   const officialPrices = createOfficialPrices();
   let fingerprints;
+  window.relaygaugeWorkbenchChanged = (data, previous, progress, finished) => {
+    overview.requestsChanged?.(data.requests);
+    if (data.prices !== previous?.prices || data.config !== previous?.config) void officialPrices.changed?.();
+    if (progress) fingerprints?.progress(data.fingerprints ?? [], finished);
+  };
   openWorkspaceFingerprint = fingerprint => showWorkspacePage("fingerprint", { fingerprint });
 
   function updateOverview() {
