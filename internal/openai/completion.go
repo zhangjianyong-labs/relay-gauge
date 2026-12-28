@@ -59,6 +59,13 @@ func requestFailureMessage(status int) string {
 	return fmt.Sprintf("API 请求失败（HTTP %d）。", status)
 }
 
+type TokenUsage struct {
+	InputTokens  *int64 `json:"input_tokens"`
+	CachedTokens *int64 `json:"cached_tokens"`
+	OutputTokens *int64 `json:"output_tokens"`
+	TotalTokens  *int64 `json:"total_tokens"`
+}
+
 type Metrics struct {
 	StartedAtMS       int64  `json:"started_at_ms"`
 	LastOutputAtMS    *int64 `json:"last_output_at_ms"`
@@ -71,6 +78,12 @@ type Metrics struct {
 	OutputTokens      *int64 `json:"output_tokens"`
 	FailureKind       string `json:"failure_kind"`
 	UpstreamRequestID string `json:"upstream_request_id,omitempty"`
+
+	PreviousUsage []TokenUsage `json:"-"`
+}
+
+func (m Metrics) Usage() TokenUsage {
+	return TokenUsage{m.InputTokens, m.CachedTokens, m.OutputTokens, m.TotalTokens}
 }
 
 type Completion struct {

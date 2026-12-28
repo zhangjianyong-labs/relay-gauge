@@ -113,6 +113,8 @@ type runView struct {
 	Metrics           *openai.Metrics `json:"metrics,omitempty"`
 	PelicanReasons    []string        `json:"pelican_reasons,omitempty"`
 	UpstreamRequestID string          `json:"-"`
+
+	Attempts []generationAttempt `json:"attempts,omitempty"`
 }
 
 type benchmarkState struct {
@@ -1303,13 +1305,19 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 		if automatic.Valid {
 			item.Automatic = &automatic.Bool
 		}
+		var previous []openai.TokenUsage
 		if priceJSON.Valid {
-			var rate priceRate
-			if json.Unmarshal([]byte(priceJSON.String), &rate) == nil {
-				item.priceRate = &rate
+			var basis struct {
+				priceRate
+				Previous []openai.TokenUsage `json:"previous_usage"`
+			}
+			if json.Unmarshal([]byte(priceJSON.String), &basis) == nil {
+				item.priceRate, previous = &basis.priceRate, basis.Previous
 			}
 		}
-		if item.priceRate != nil && item.Metrics != nil && item.Metrics.InputTokens != nil && item.Metrics.OutputTokens != nil {
+		if len(previous) > 0 && item.Metrics != nil {
+			item.applyGenerationRetries(previous)
+		} else if item.priceRate != nil && item.Metrics != nil && item.Metrics.InputTokens != nil && item.Metrics.OutputTokens != nil {
 			quote := strconv.FormatFloat(item.Multiplier, 'f', -1, 64)
 			cache := item.Metrics.CachedTokens
 			if cache == nil {
@@ -1399,7 +1407,13 @@ func (s *store) completeRun(task runTask) {
 			if s.checkDetectionTarget(runCtx, task.endpoint, task.relay) != nil || !s.prepareAutoPelicanRetry(task) {
 				break
 			}
+			previous := metrics
 			html, metrics, err = s.generateWithProgress(runCtx, task)
+			if metrics.StartedAtMS == 0 {
+				metrics = previous
+			} else if previous.StartedAtMS != 0 {
+				metrics.PreviousUsage = append(previous.PreviousUsage, previous.Usage())
+			}
 		}
 	}
 	s.queueMu.Lock()
