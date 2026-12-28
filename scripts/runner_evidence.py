@@ -18,11 +18,12 @@ import check_db_traffic
 import db_traffic
 import runner_docs
 import runner_frontend
+import runner_node
 import runner_preflight
-from check_mysql_faults import verify_faults, verify_self_tests
+from check_mysql_faults import verify_ci_self_tests, verify_faults, verify_injections, verify_self_tests
 from test_manifest import (BROWSER_SCENARIOS, DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
                            TRAFFIC_PACKAGE, TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           browser_scenarios, go_packages, heavy_run, single_browser)
+                           browser_scenarios, go_packages, heavy_run, self_test_cases, single_browser)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -81,7 +82,7 @@ def checkpoint(report, point, *, stop=True):
     current = revision()
     if not report["checkpoints"]:
         report.update(current)
-    policy = "enforce" if report["formal"] else "observe"
+    policy = "enforce" if report["formal"] or "ci" in report else "observe"
     report["checkpoints"].append(dict(point=point, policy=policy, **current))
     reason = current["worktree"]
     if any(current[key] != report[key] for key in ("commit", "tree")):
@@ -92,7 +93,7 @@ def checkpoint(report, point, *, stop=True):
     if reason not in reasons:
         reasons.append(reason)
         print(f"Git 版本或工作树状态：{reason}，不能用作正式证据", file=sys.stderr)
-    if stop and report["formal"]:
+    if stop and policy == "enforce":
         raise RuntimeError("正式验收要求版本固定、工作树干净且无进行中的 Git 操作")
 
 
@@ -160,7 +161,7 @@ def ranking_rows(env):
     return None
 
 
-def stages(mode, selection, preflight_only=False):
+def stages(mode, selection, preflight_only=False, *, ci=None):
     names = ["orchestrator", "preflight"]
     if preflight_only:
         return names
@@ -189,12 +190,12 @@ def stages(mode, selection, preflight_only=False):
         names.append("db_traffic" if mode == "db-traffic" else "go_tests")
     if plan["needs_mysql"]:
         names.append("mysql_cleanup")
-    return names
+    return [name for name in names if not ci or name not in ci["pending"]]
 
 
-def verify_stages(report, selection, source):
+def verify_stages(report, selection, source, ci=None):
     mode = report["mode"]
-    names = stages(mode, selection)
+    names = stages(mode, selection, ci=ci)
     require(report["planned_stages"] == names == [stage["name"] for stage in report["stages"]]
             and report["not_run"] == [], "阶段缺失、重复或顺序错误")
     start, end = span(report, "seconds")
@@ -222,11 +223,16 @@ def verify_stages(report, selection, source):
     require("documentation_only" not in report, "非文档选测不接受文档凭证")
     if "orchestrator_tests" in names:
         try:
-            verify_self_tests(report["orchestrator_passed"], (selection or {}).get("framework_tests"))
-        except RuntimeError:
-            raise Rejected("必要自测未通过") from None
+            if ci:
+                require("orchestrator_count" not in report, "CI 编排器自测只接受逐项结果")
+                verify_ci_self_tests(report, self_test_cases())
+            else:
+                verify_self_tests(report["orchestrator_passed"], (selection or {}).get("framework_tests"))
+        except RuntimeError as error:
+            raise Rejected(str(error)) from None
     else:
-        require("orchestrator_passed" not in report, "未选择编排器自测却声称已执行")
+        require(not {"orchestrator_passed", "orchestrator_started", "orchestrator_count"}.intersection(report),
+                "未选择编排器自测却声称已执行")
     counts = report["python_counts"]
     suites = selection["python_tests"] if selection else []
     require(sorted(counts) == suites and all(type(value) is int and value > 0 for value in counts.values()),
@@ -423,7 +429,7 @@ def verify_database_phases(entry, disk=False):
                 and abs(elapsed - sum(records)) <= 0.000501, "缺少建库、删库或账号清理计时")
 
 
-def verify_mysql(report):
+def verify_mysql(report, *, ci=None):
     expected = mysql_environment(dict.fromkeys(report['optional_inputs'], '1') | {'TZ': 'UTC'})
     require(report.get('mysql_environment') == expected and 'mysql_fault_failure' not in report,
             'MySQL 环境配置不符或存在故障注入失败')
@@ -435,7 +441,10 @@ def verify_mysql(report):
             "MySQL 身份、清单或清理未确认")
     if "mysql_fault_tests" in report["planned_stages"]:
         try:
-            verify_faults(report)
+            if ci:
+                verify_injections(report)
+            else:
+                verify_faults(report)
         except RuntimeError:
             raise Rejected("故障注入或清理凭证异常") from None
     if report["mode"] != "db-traffic":
@@ -463,14 +472,16 @@ def verify_window(window):
             require(all(isinstance(row[key], str) for key in ("Pool", "Business", "Kind")), "流量贡献维度无效")
 
 
-def verify_traffic(report):
+def verify_traffic(report, *, smoke=False):
     traffic = report["traffic"]
     parameters = traffic.get("parameters")
     require(isinstance(parameters, dict) and parameters.get("protocol") in (2, 3), "正式验收只接受加权回放")
     baseline = report["baseline"]
     if baseline is not None:
         require(resolve(baseline) == baseline == report["preflight"]["baseline"]["commit"], "流量基线不符")
-    require(traffic["smoke"] is False and not report["shuffle"] and traffic["paired_versions"] is bool(baseline)
+    if smoke:
+        require(baseline == report["commit"] and traffic["dirty"] is False, "CI 流量短窗必须从当前提交双构建")
+    require(traffic["smoke"] is smoke and not report["shuffle"] and traffic["paired_versions"] is bool(baseline)
             and traffic["errors"] == [] and traffic["windows"], "流量计划不完整")
     require(traffic["commits"] == {"A": baseline or report["commit"], "B": report["commit"]}
             and len(traffic["batches"]) == 1, "正式回放需要当前版本的一次完整执行")
@@ -478,10 +489,14 @@ def verify_traffic(report):
         for window in traffic[field]:
             verify_window(window)
     try:
-        check_db_traffic.verify_report(report)
+        if smoke:
+            check_db_traffic.verify_replay(report, True)
+        else:
+            check_db_traffic.verify_report(report)
     except ValueError as error:
         raise Rejected(str(error)) from None
-    require(traffic["verdict"] in ("同版基线", "整体及空闲流量达标"), "流量未达标或不可判定")
+    if not smoke:
+        require(traffic["verdict"] in ("同版基线", "整体及空闲流量达标"), "流量未达标或不可判定")
     for entry in report["go_runs"]:
         stage, = entry["stages"]
         span(stage, "duration_seconds")
@@ -508,11 +523,11 @@ def browser_passed(report, selection, *, historical=False):
     return True
 
 
-def verify_execution(report, selection, source, *, historical=False):
+def verify_execution(report, selection, source, *, historical=False, ci=None):
     mode = report["mode"]
     scope = runner_preflight.scope(mode, selection)
     if mode == "db-traffic":
-        verify_traffic(report)
+        verify_traffic(report, smoke=ci is not None)
     else:
         require(report["baseline"] is None, "流量基线不适用")
     if selection and selection.get("frontend_static"):
@@ -520,23 +535,45 @@ def verify_execution(report, selection, source, *, historical=False):
                 "页面静态检查凭证不符")
     else:
         require("frontend_static" not in report, "未选择页面静态检查却声称已执行")
-    if scope["node"]:
-        files = (sorted(path for path in source.files if re.fullmatch(r"(?:web|browser-extension)/[^/]*\.test\.cjs", path))
-                 if not selection or selection["node_all"] else selection["node_files"])
+    if "node_tests" in stages(mode, selection, ci=ci):
+        files = runner_node.files(source) if not selection or selection["node_all"] else selection["node_files"]
         results = report["node_results"]
+        if ci:
+            missing = set(files) - {item["file"] for item in results}
+            if missing:
+                raise Rejected("Node 缺少实跑文件：" + min(missing))
         require(files and sorted(report["node_files"]) == files == sorted(item["file"] for item in results)
                 and report["node"] == "pass" and all(node_passed(item) for item in results), "Node 未执行或覆盖不全")
         totals = {key: sum(item["counts"][key] for item in results) for key in results[0]["counts"]}
         require(report["node_counts"] == totals and all(type(value) is int for value in report["node_counts"].values()),
                 "Node 逐文件结果与汇总不一致")
-    elif mode == "affected" and "frontend_static" in selection:
+        if ci:
+            try:
+                for item in results:
+                    runner_node.verify_cases(item, runner_node.declarations(item["file"], source))
+            except RuntimeError as error:
+                raise Rejected(str(error)) from None
+    elif ci or mode == "affected" and "frontend_static" in selection:
         require(not {"node", "node_files", "node_results", "node_counts"}.intersection(report),
                 "未选择 Node 测试却声称已执行")
     if scope["go"] and mode != "db-traffic":
         expected = expected_go(mode, selection, source, historical=historical)
+        if ci and mode in ("quick", "full"):
+            import ci_go
+            expected = ci_go.verify_execution(report, ci, expected)
         verify_go(report, expected, report)
+        if ci and mode == "race":
+            require(sorted(report.get("race_started", [])) == sorted(expected), "完整竞态用例未执行")
+    elif ci:
+        require(not {"go_started", "go_packages", "tests", "go_exit"}.intersection(report),
+                "未选择普通 Go 套件却声称已执行")
+    if ci:
+        require(mode == "race" or "race_started" not in report, "额外竞态执行记录")
+        require(mode == "db-traffic" or not {"traffic", "go_runs"}.intersection(report), "额外流量执行记录")
+        require(mode == "full" or not {"mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"}.intersection(report),
+                "额外真实故障执行记录")
     if scope["needs_mysql"]:
-        verify_mysql(report)
+        verify_mysql(report, ci=ci)
     else:
         require(report["cleanup"] == ("not_required" if scope["go"] else "not_started"), "清理状态不符")
     browser = report["browser"]
@@ -618,7 +655,24 @@ def timing(report):
                 delta_seconds=round(execution - target, 3) if target is not None else None)
 
 
-def verify(report, select, *, historical=False):
+def verify(report, select, *, historical=False, ci=None):
+    if ci is None:
+        require("ci" not in report, "CI 分片只能由同轮汇总核验")
+    else:
+        if "orchestrator_tests" in ci["pending"]:
+            expected = ci["pending"]["orchestrator_tests"]
+            declared = report["ci"]["pending"].get("orchestrator_tests", {})
+            require(declared.get("source") == "delivery", "缺少对 delivery 编排器自测的直接引用")
+            if not same(declared, expected):
+                missing = set(expected["cases"]).difference(declared.get("cases", []))
+                if missing:
+                    raise Rejected("引用 delivery 编排器自测缺项：" + min(missing))
+                raise Rejected("引用 delivery 编排器自测清单重复或不符")
+        require(not historical and same(report.get("ci"), ci) and report["mode"] == ci["mode"]
+                and report["parallel"] == ci["parallel"] and report["commit"] == ci["sha"]
+                and report["shuffle"] is False and not report["optional_inputs"]
+                and (report["mode"] == "delivery" or report["selection"] is None),
+                "CI 来源、实跑计划或待核验引用不符")
     if type(report["format_version"]) is not int:
         raise ValueError
     if historical:
@@ -627,10 +681,10 @@ def verify(report, select, *, historical=False):
         from runner_legacy import selected_files as select
     else:
         require(report["format_version"] == FORMAT_VERSION, "版本不符，v1 报告仅支持 --historical 历史核验")
-    require(report["formal"] is True and report["preflight_only"] is False and report["mode"] in MODES,
-            "不是正式验收")
-    require(report["status"] == "pass" and report["evidence"]["valid"] is True
-            and report["evidence"]["reasons"] == [], "验收失败或证据无效")
+    require(report["formal"] is (ci is None) and report["preflight_only"] is False and report["mode"] in MODES,
+            "验收类型不符" if ci else "不是正式验收")
+    require(report["status"] == "pass" and report["evidence"]["valid"] is (ci is None)
+            and report["evidence"]["reasons"] == (["pending_round"] if ci else []), "验收失败或证据无效")
     span(report, "seconds")
     if not (re.fullmatch("[a-f0-9]{32}", report["run_id"]) and report["host_os"] and report["python_version"]
             and type(report["parallel"]) is int and report["parallel"] in (1, 2, 4, 8)
@@ -664,9 +718,9 @@ def verify(report, select, *, historical=False):
                 and type(coordination["previous_cleanup_unverified"]) is bool, "重型回归协调证据不符")
     else:
         require(coordination["status"] == "not_required" and "wait_seconds" not in coordination, "轻量任务协调状态不符")
-    verify_stages(report, selection, source)
+    verify_stages(report, selection, source, ci)
     verify_preflight(report, selection, source)
-    verify_execution(report, selection, source, historical=historical)
+    verify_execution(report, selection, source, historical=historical, ci=ci)
     if historical:
         return
     require(report["policy_version"] == POLICY_VERSION, "验收策略版本不符")
@@ -681,22 +735,22 @@ def verify(report, select, *, historical=False):
 INVALID = (OSError, RuntimeError, LookupError, TypeError, ValueError, AttributeError, ArithmeticError)
 
 
-def finalize(report, select):
+def finalize(report, select, *, ci=None):
     report.update(actual_dependencies=actual_dependencies(report), timing=timing(report))
     ran = {stage["name"] for stage in report.get("stages", [])}
     report["not_run"] = [dict(name=name, reason="earlier_failure") for name in report["planned_stages"] if name not in ran]
     evidence = report["evidence"]
     if report["status"] != "pass":
         evidence["reasons"].append(report["status"])
-    elif report["formal"]:
-        evidence["valid"] = True
+    elif report["formal"] or ci:
+        evidence["valid"] = ci is None
         try:
-            verify(report, select)
+            verify(report, select, ci=ci)
         except Rejected as error:
             evidence["reasons"].append(str(error))
         except INVALID:
             evidence["reasons"].append("缺少必要证据或无法核实")
-        if evidence["reasons"]:
+        if evidence["reasons"] != (["pending_round"] if ci else []):
             report["status"] = "fail"
             evidence["valid"] = False
 

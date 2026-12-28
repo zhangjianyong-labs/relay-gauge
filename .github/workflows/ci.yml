@@ -16,6 +16,10 @@ jobs:
   security:
     name: Security checks
     outputs:
+      base: ${{ steps.scope.outputs.base }}
+      stamp: ${{ steps.scope.outputs.stamp }}
+      scope: ${{ steps.scope.outcome }}
+      scan: ${{ steps.scan.outcome }}
       traffic: ${{ steps.scope.outputs.traffic || 'true' }}
       race: ${{ steps.scope.outputs.race || 'unknown' }}
     if: ${{ !github.event.deleted }}
@@ -30,9 +34,7 @@ jobs:
 
       - name: Select database traffic and race coverage
         id: scope
-        run: |
-          python3 -I scripts/test_manifest.py --traffic-scope >> "$GITHUB_OUTPUT"
-          python3 -I scripts/test_manifest.py --race-scope >> "$GITHUB_OUTPUT"
+        run: python3 -I -B scripts/ci_evidence.py scope >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Gitleaks CLI
         run: |
@@ -40,10 +42,12 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Check all commits pending for main and current files
+        id: scan
         env:
+          BASE_SHA: ${{ steps.scope.outputs.base }}
           HEAD_SHA: ${{ github.sha }}
         run: |
-          ./scripts/check-sensitive.sh range refs/remotes/origin/main "$HEAD_SHA"
+          ./scripts/check-sensitive.sh range "$BASE_SHA" "$HEAD_SHA"
           ./scripts/check-sensitive.sh working
 
   delivery:
@@ -51,6 +55,7 @@ jobs:
     name: Python delivery
     outputs:
       tests: ${{ steps.tests.outcome }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -67,11 +72,25 @@ jobs:
 
       - name: Verify and run all Python delivery suites
         id: tests
-        run: ./scripts/test.sh delivery
+        run: ./scripts/test.sh delivery --ci-role delivery --report "$RUNNER_TEMP/relaygauge-delivery.json"
+
+      - name: Upload test report
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-delivery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-delivery.json
+          if-no-files-found: error
+          retention-days: 14
 
   quick:
     needs: security
     name: Quick checks
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      deploy: ${{ steps.deploy.outcome }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -81,6 +100,7 @@ jobs:
           persist-credentials: false
 
       - name: Test local deployment with mock commands
+        id: deploy
         run: bash deploy/test-deploy-local.sh
 
       - name: Set up Go
@@ -96,7 +116,18 @@ jobs:
           package-manager-cache: false
 
       - name: Run quick suite
-        run: ./scripts/test.sh quick
+        id: tests
+        run: ./scripts/test.sh quick --ci-role quick --report "$RUNNER_TEMP/relaygauge-quick.json"
+
+      - name: Upload test report
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-quick-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-quick.json
+          if-no-files-found: error
+          retention-days: 14
 
   mysql:
     needs: security
@@ -108,16 +139,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
+      CI_MATRIX_SUITE: ${{ matrix.suite }}
       RUN_SUITE: >-
         ${{ matrix.suite == 'full' ||
             (matrix.suite == 'traffic' && needs.security.outputs.traffic != 'false') ||
             (matrix.suite == 'race' && needs.security.outputs.race != 'exempt') }}
     # Each row emits only its own result. Empty outputs are omitted by the runner.
     outputs:
-      full: ${{ matrix.suite == 'full' && steps.full.outcome == 'success' && steps.faults.outcome || '' }}
+      full: ${{ matrix.suite == 'full' && steps.full.outcome || '' }}
+      faults: ${{ matrix.suite == 'full' && steps.faults.outcome || '' }}
+      full_stamp: ${{ matrix.suite == 'full' && steps.identity.outputs.stamp || '' }}
+      full_artifact: ${{ matrix.suite == 'full' && steps.upload.outputs.artifact-id || '' }}
       traffic: ${{ matrix.suite == 'traffic' && steps.traffic.outcome || '' }}
-      race: ${{ matrix.suite == 'race' && steps.verify.outcome || '' }}
+      explain: ${{ matrix.suite == 'traffic' && steps.explain.outcome || '' }}
+      traffic_stamp: ${{ matrix.suite == 'traffic' && steps.identity.outputs.stamp || '' }}
+      traffic_artifact: ${{ matrix.suite == 'traffic' && steps.upload.outputs.artifact-id || '' }}
+      race: ${{ matrix.suite == 'race' && steps.race.outcome || '' }}
+      verify: ${{ matrix.suite == 'race' && steps.verify.outcome || '' }}
+      race_stamp: ${{ matrix.suite == 'race' && steps.identity.outputs.stamp || '' }}
+      race_artifact: ${{ matrix.suite == 'race' && steps.upload.outputs.artifact-id || '' }}
     steps:
+      - name: Record matrix identity
+        id: identity
+        run: |
+          echo "stamp=${GITHUB_WORKFLOW_REF}:${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:${GITHUB_JOB}:${CI_MATRIX_SUITE}" >> "$GITHUB_OUTPUT"
+
       - name: Check out source
         if: env.RUN_SUITE == 'true'
         uses: actions/checkout@v6
@@ -155,29 +201,29 @@ jobs:
       - name: Run full suite
         id: full
         if: matrix.suite == 'full'
-        run: ./scripts/test.sh full --parallel 4 --report "$RUNNER_TEMP/relaygauge-full.json"
+        run: ./scripts/test.sh full --parallel 4 --ci-role full --report "$RUNNER_TEMP/relaygauge-full.json"
 
       - name: Require real MySQL fault coverage
         id: faults
         if: matrix.suite == 'full'
-        run: python3 -I scripts/check_mysql_faults.py "$RUNNER_TEMP/relaygauge-full.json"
+        run: python3 -I -B scripts/ci_evidence.py full "$RUNNER_TEMP/relaygauge-full.json"
 
       - name: Check paired database traffic smoke report (${{ needs.security.outputs.traffic }})
         id: traffic
         if: matrix.suite == 'traffic' && env.RUN_SUITE == 'true'
         run: |
-          ./scripts/test.sh db-traffic --smoke --baseline HEAD --report "$RUNNER_TEMP/traffic.json"
-          python3 -I scripts/check_db_traffic.py --smoke "$RUNNER_TEMP/traffic.json" --markdown "$RUNNER_TEMP/traffic.md"
-          cat "$RUNNER_TEMP/traffic.md" >> "$GITHUB_STEP_SUMMARY"
+          ./scripts/test.sh db-traffic --smoke --baseline HEAD --ci-role traffic --report "$RUNNER_TEMP/relaygauge-traffic.json"
+          python3 -I -B scripts/ci_evidence.py traffic "$RUNNER_TEMP/relaygauge-traffic.json" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Explain traffic exemption
+        id: explain
         if: matrix.suite == 'traffic' && needs.security.outputs.traffic == 'false'
         run: echo "相对 main 的累计改动未命中数据库流量检查范围。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run full race suite
         id: race
         if: matrix.suite == 'race' && env.RUN_SUITE == 'true'
-        run: ./scripts/test.sh race --parallel 4 --formal --report "$RUNNER_TEMP/relaygauge-race.json"
+        run: ./scripts/test.sh race --parallel 4 --ci-role race --report "$RUNNER_TEMP/relaygauge-race.json"
 
       - name: Verify race (${{ needs.security.outputs.race }})
         id: verify
@@ -194,52 +240,96 @@ jobs:
             echo "缺少成功的完整竞态专项。" >&2
             exit 1
           fi
-          ./scripts/test.sh verify-report --mode race --parallel 4 --commit "$GITHUB_SHA" --require-mysql --report "$RUNNER_TEMP/relaygauge-race.json"
+          python3 -I -B scripts/ci_evidence.py race "$RUNNER_TEMP/relaygauge-race.json"
 
       - name: Upload test report
-        if: always() && env.RUN_SUITE == 'true' && matrix.suite != 'traffic'
+        id: upload
+        if: always() && env.RUN_SUITE == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: relaygauge-${{ matrix.suite }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/relaygauge-full.json
-            ${{ runner.temp }}/relaygauge-race.json
-          if-no-files-found: ignore
+          name: relaygauge-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-${{ matrix.suite }}.json
+          if-no-files-found: error
           retention-days: 14
 
-  # Keep the protected check name. A skipped dependency must not turn this check green.
   full:
-    needs: [security, delivery, mysql]
+    needs: [security, delivery, quick, mysql, browser_accept]
     if: ${{ always() && !github.event.deleted }}
     name: Full suite with isolated MySQL
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 10
+    env:
+      CI_NEEDS: ${{ toJSON(needs) }}
     steps:
+      - name: Check out source and commit range
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Require parallel suites
-        env:
-          SECURITY_RESULT: ${{ needs.security.result }}
-          DELIVERY_RESULT: ${{ needs.delivery.result }}
-          MYSQL_RESULT: ${{ needs.mysql.result }}
-          DELIVERY_TESTS: ${{ needs.delivery.outputs.tests }}
-          FULL_TESTS: ${{ needs.mysql.outputs.full }}
-          TRAFFIC_SCOPE: ${{ needs.security.outputs.traffic }}
-          TRAFFIC_TESTS: ${{ needs.mysql.outputs.traffic }}
-          RACE_VERIFIED: ${{ needs.mysql.outputs.race }}
-        run: |
-          test "$SECURITY_RESULT" = success
-          test "$DELIVERY_RESULT" = success
-          test "$MYSQL_RESULT" = success
-          test "$DELIVERY_TESTS" = success
-          test "$FULL_TESTS" = success
-          test "$RACE_VERIFIED" = success
-          case "$TRAFFIC_SCOPE:$TRAFFIC_TESTS" in
-            true:success|false:skipped) ;;
-            *) exit 1 ;;
-          esac
+        run: python3 -I -B scripts/ci_evidence.py require
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: false
+
+      - name: Download delivery report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.delivery.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.delivery.outputs.artifact }}
+
+      - name: Download quick report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.quick.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.quick.outputs.artifact }}
+
+      - name: Download accept report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.browser_accept.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.browser_accept.outputs.artifact }}
+
+      - name: Download full report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.mysql.outputs.full_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.full_artifact }}
+
+      - name: Download traffic report
+        if: needs.mysql.outputs.traffic_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.mysql.outputs.traffic_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.traffic_artifact }}
+
+      - name: Download race report
+        if: needs.mysql.outputs.race_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.mysql.outputs.race_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.race_artifact }}
+
+      - name: Verify same-round evidence
+        shell: bash
+        run: python3 -I -B scripts/ci_evidence.py round "$RUNNER_TEMP/evidence" | tee -a "$GITHUB_STEP_SUMMARY"
 
   browser_accept:
     needs: security
     name: Browser acceptance with isolated MySQL
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -274,13 +364,15 @@ jobs:
           echo "$RUNNER_TEMP/relaygauge-venv/bin" >> "$GITHUB_PATH"
 
       - name: Run browser acceptance suite
-        run: ./scripts/test.sh accept --report "$RUNNER_TEMP/relaygauge-accept.json"
+        id: tests
+        run: ./scripts/test.sh accept --ci-role accept --report "$RUNNER_TEMP/relaygauge-accept.json"
 
-      - name: Upload browser acceptance report
+      - name: Upload test report
+        id: upload
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: relaygauge-browser-accept-${{ github.run_id }}
+          name: relaygauge-accept-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/relaygauge-accept.json
           if-no-files-found: error
           retention-days: 14
