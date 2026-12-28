@@ -387,15 +387,21 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 func (s *store) initialize(ctx context.Context) error {
 	// Old ranking triggers keep queueing even without a worker. The application
 	// can see source columns but does not have (or need) TRIGGER privileges.
-	var marked bool
+	var marked, obsoleteDaily bool
 	if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns
  WHERE table_schema=DATABASE() AND column_name='ranking_changed' AND table_name IN
  ('codex_relay_requests','codex_relay_request_stations','codex_relay_request_details',
- 'codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates'))`).Scan(&marked); err != nil {
+ 'codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates')), EXISTS(
+ SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats'
+ GROUP BY table_name HAVING SUM(column_name='model' AND data_type='blob')<>1
+ OR SUM(column_name='data_crc' AND data_type='int' AND column_type LIKE '%unsigned')<>1)`).Scan(&marked, &obsoleteDaily); err != nil {
 		return err
 	}
 	if marked {
 		return errors.New("请先停写、备份并按部署文档退役旧排名触发器和标记列。")
+	}
+	if obsoleteDaily {
+		return errors.New("请先停写、备份并按部署文档升级日统计表。")
 	}
 
 	if err := s.initCodexQuality(ctx); err != nil {

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -24,20 +25,24 @@ import (
 // is lost. The rollback case models disconnect just before COMMIT.
 type requestFaultConnector struct {
 	driver.Connector
-	fault atomic.Int32
-	reads atomic.Int32
+	fault   atomic.Int32
+	reads   atomic.Int32
+	pending func() error
 }
 
 const (
 	loseAdmission int32 = iota + 1
 	loseCommit
 	loseBeforeCommit
+	delayCommit
+	failRecheck
 )
 
 type requestFaultConn struct {
 	dbtraffic.MySQLConn
 	faults   *requestFaultConnector
 	terminal bool
+	detached bool
 }
 
 func (f *requestFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -60,6 +65,9 @@ func (c *requestFaultConn) ExecContext(ctx context.Context, q string, args []dri
 func (c *requestFaultConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(q, "finish_id") {
 		c.faults.reads.Add(1)
+		if c.faults.fault.CompareAndSwap(failRecheck, 0) {
+			return nil, io.ErrUnexpectedEOF
+		}
 	}
 	return c.MySQLConn.QueryContext(ctx, q, args)
 }
@@ -77,7 +85,23 @@ type requestFaultTx struct {
 	c *requestFaultConn
 }
 
+func (c *requestFaultConn) Close() error {
+	if c.detached {
+		return nil
+	}
+	return c.MySQLConn.Close()
+}
+
 func (tx *requestFaultTx) Commit() error {
+	if tx.c.terminal && tx.c.faults.fault.CompareAndSwap(delayCommit, failRecheck) {
+		// The caller loses its connection but MySQL still owns the row lock.
+		tx.c.detached = true
+		tx.c.faults.pending = func() error {
+			defer tx.c.MySQLConn.Close()
+			return tx.Tx.Commit()
+		}
+		return driver.ErrBadConn
+	}
 	if tx.c.terminal && tx.c.faults.fault.CompareAndSwap(loseBeforeCommit, 0) {
 		if err := tx.Tx.Rollback(); err != nil {
 			return err
@@ -91,7 +115,8 @@ func (tx *requestFaultTx) Commit() error {
 	return err
 }
 
-func TestCodexRequestUncertainCommitMySQL(t *testing.T) {
+func faultWriter(t *testing.T) (*store, *requestFaultConnector, *sql.DB) {
+	t.Helper()
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
 	settings := preflightTestTarget(t, db)
@@ -106,12 +131,52 @@ func TestCodexRequestUncertainCommitMySQL(t *testing.T) {
 	}
 	faults := &requestFaultConnector{Connector: connector}
 	pool := sql.OpenDB(faults)
-	defer pool.Close()
+	t.Cleanup(func() { pool.Close() })
 	s, err := startTestStoreOnNode(t, pool, target, key, "writer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	t.Cleanup(s.close)
+	return s, faults, db
+}
+
+func TestGroupRankingsDailyPendingCommitMySQL(t *testing.T) {
+	s, faults, db := faultWriter(t)
+	now := time.Now().UTC()
+	day := beijingDay(now)
+	faults.fault.Store(delayCommit)
+	err := s.recordCodexRequest(responses.RequestRecord{ID: "delayed", StartedAt: now, FinishedAt: now, Status: "success"})
+	if err == nil || faults.pending == nil || faults.fault.Load() != 0 {
+		t.Fatal("expected unknown terminal and failed verification")
+	}
+	// Enter the same build barrier as midnight, without advancing the host clock.
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.daily.build(t.Context(), day, func() error { return s.computeDay(t.Context(), day, true) })
+	}()
+	defer func() {
+		if faults.pending != nil {
+			faults.pending()
+		}
+	}()
+	waitRankingBlocked(t, admin, "codex_relay_requests")
+	if err := faults.pending(); err != nil {
+		t.Fatal(err)
+	}
+	faults.pending = nil
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	if err := db.QueryRow("SELECT complete AND requests=1 FROM codex_daily_state JOIN codex_daily_stats USING(node_id,start_day)").Scan(&ok); err != nil || !ok {
+		t.Fatal("lost delayed terminal", err)
+	}
+}
+
+func TestCodexRequestUncertainCommitMySQL(t *testing.T) {
+	s, faults, db := faultWriter(t)
 	peer := secondRelayTestStore(t, db)
 	h := newHandler(s, false)
 	calls := 0

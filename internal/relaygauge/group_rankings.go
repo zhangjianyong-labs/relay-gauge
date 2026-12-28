@@ -432,7 +432,7 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 			costs[g.GroupID] = new(rankingPricing)
 		}
 	}
-	err := readPricing(ctx, tx, groupRankingCostsSQL, scope, args, nil, func(k dailyKey) *rankingPricing { return costs[k.Group] })
+	err := readPricing(ctx, tx, groupRankingCostsSQL, scope, args, false, func(k dailyKey) *rankingPricing { return costs[k.Group] })
 	if err != nil {
 		return err
 	}
@@ -444,24 +444,25 @@ func loadGroupRankingCosts(ctx context.Context, tx *sql.Tx, groups []groupRankin
 	return nil
 }
 
-func readPricing(ctx context.Context, tx *sql.Tx, joins, scope string, args []any, models []string, lookup func(dailyKey) *rankingPricing) error {
-	var dimensions, keys string
-	if models != nil {
+func readPricing(ctx context.Context, tx *sql.Tx, joins, scope string, args []any, daily bool, lookup func(dailyKey) *rankingPricing) error {
+	var dimensions string
+	if daily {
 		dimensions = "DATE_FORMAT(" + dailyDate + ",'%Y-%m-%d') start_day," + dailyOwner + " owner_id," + codexChannelStationID + " station,BINARY " + dailyProtocol + " protocol_key,"
-		keys = "start_day,owner_id,station,protocol_key,"
 	}
-	// A very large custom catalog can exceed the prepared parameter limit.
-	if len(models) > 4096 {
-		models = nil
-	}
-	prices, err := estimatePrices(ctx, tx, models...)
-	if err != nil {
-		return err
+	// Daily builds never bind the result to mutable cache prices. Only the
+	// independent detail comparison resolves those prices in this query.
+	var prices map[[2]string]priceRate
+	if !daily {
+		var err error
+		prices, err = estimatePrices(ctx, tx)
+		if err != nil {
+			return err
+		}
 	}
 	// Group only identical pricing inputs. Validate the single-request amount
 	// before applying multiplicity; never price a batch as one long prompt.
 	query := `WITH prices AS (
- SELECT ` + dimensions + ` r.group_id, BINARY IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) AS standard_cost, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
+ SELECT ` + dimensions + ` r.id, r.group_id, BINARY IF(r.node_id IS NULL,fees.standard_amount,r.standard_amount) AS standard_cost, IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) AS output_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
  BINARY r.model AS model_key, BINARY COALESCE(IF(r.node_id IS NULL,fees.price_version,r.price_version),'') AS version_key,
  IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) AS input_price_per_million, IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) AS output_price_per_million, IF(r.node_id IS NULL,fees.long_context,r.long_context) AS long_context,
  COALESCE(IF(r.node_id IS NULL,fees.long_context_threshold,r.long_context_threshold),0) AS threshold_tokens,
@@ -472,10 +473,16 @@ func readPricing(ctx context.Context, tx *sql.Tx, joins, scope string, args []an
  AND IF(r.node_id IS NULL,fees.input_price_per_million,r.input_price_per_million) IS NOT NULL AND IF(r.node_id IS NULL,fees.output_price_per_million,r.output_price_per_million) IS NOT NULL
  AND IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) IS NOT NULL AND IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) IS NOT NULL AND IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) IS NOT NULL
  AND COALESCE(IF(r.node_id IS NULL,u.input_status,r.input_status),'valid')='valid' AND COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status),'valid')='valid')
- SELECT ` + keys + ` group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
+`
+	if daily {
+		query += dailyPricingSQL
+	} else {
+		query += `
+ SELECT group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
- FROM prices GROUP BY ` + keys + ` group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
+ FROM prices GROUP BY group_id,standard_cost,input_tokens,output_tokens,cached_tokens,model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices`
+	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -484,23 +491,28 @@ func readPricing(ctx context.Context, tx *sql.Tx, joins, scope string, args []an
 
 	for rows.Next() {
 		var key dailyKey
-		var input, output, cached, count int64
+		var input, output, cached int64
 		var standard, version string
 		var basis []byte
 		snap := codexRequestCostSnapshot{Currency: "USD", CachedTokens: &cached}
 		var dest []any
-		if dimensions != "" {
-			dest = []any{&key.Day, &key.Node, &key.Station, &key.Protocol}
+		var batch pricingBatch
+		if daily {
+			dest = []any{&key.Day, &key.Node, &key.Station, &key.Protocol, &batch.verified, &batch.input, &batch.output, &batch.hits}
 		}
 		if err := rows.Scan(append(dest, &key.Group, &standard, &input, &output, &cached, &snap.Model, &version,
 			&snap.InputPricePerMillion, &snap.OutputPricePerMillion, &snap.LongContext, &snap.LongContextThreshold,
-			&snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis, &count)...); err != nil {
+			&snap.LongContextInputMultiplier, &snap.LongContextOutputMultiplier, &basis, &batch.count)...); err != nil {
 			return err
 		}
 		key.Model, key.Currency = snap.Model, "USD"
 		if cost := lookup(key); cost != nil {
-			rate := prices[[2]string{priceModel(snap.Model), version}]
-			cost.recordN(snap, &input, &output, &standard, basis, rate, count)
+			if daily {
+				batch.deferVersion = &version
+			} else {
+				batch.rate = prices[[2]string{priceModel(snap.Model), version}]
+			}
+			cost.recordBatch(snap, &input, &output, &standard, basis, &batch)
 		}
 	}
 	return rows.Err()
@@ -520,17 +532,43 @@ func rankingRatio(amount, standard *big.Rat) *float64 {
 // Only priceable requests contribute to this cache rate. The performance
 // cache metric has a different sample population and cannot be substituted.
 type rankingPricing struct {
-	Count, Input, Hits             int64
+	pricingTotals
+	Deferred []cacheTier `json:",omitempty"`
+}
+
+type cacheTier struct {
+	Version, BaseInput, BaseOutput string
+	Long                           bool
+	pricingTotals
+}
+
+type pricingTotals struct {
+	Count                          int64
+	Input, Hits                    big.Int
 	FullInput, CachedInput, Output big.Rat
 }
 
 func (p *rankingPricing) record(snap codexRequestCostSnapshot, input, output *int64, standard *string, raw []byte, rate priceRate) {
-	p.recordN(snap, input, output, standard, raw, rate, 1)
+	p.recordBatch(snap, input, output, standard, raw, &pricingBatch{rate: rate, count: 1})
 }
 
-func (p *rankingPricing) recordN(snap codexRequestCostSnapshot, input, output *int64, standard *string, raw []byte, rate priceRate, count int64) {
-	base, ok := requestDecimal(standard)
-	if !ok || base.Sign() <= 0 || snap.CachedTokens == nil || (snap.LongContext && snap.LongContextThreshold <= 0) {
+// A daily batch defers missing cache prices to the reader. Verified batches
+// already have exact token sums; all other rows represent identical inputs.
+type pricingBatch struct {
+	count               int64
+	verified            bool
+	input, output, hits sampleSum
+	deferVersion        *string
+	rate                priceRate
+}
+
+func (p *rankingPricing) recordBatch(snap codexRequestCostSnapshot, input, output *int64, standard *string, raw []byte, batch *pricingBatch) {
+	if !batch.verified {
+		if base, ok := requestDecimal(standard); !ok || base.Sign() <= 0 {
+			return
+		}
+	}
+	if snap.CachedTokens == nil || (snap.LongContext && snap.LongContextThreshold <= 0) {
 		return
 	}
 	var basis estimateBasis
@@ -538,7 +576,7 @@ func (p *rankingPricing) recordN(snap codexRequestCostSnapshot, input, output *i
 		snap.CachedPrice, snap.LongCachedPrice = basis.CachedPrice, basis.LongCachedPrice
 	}
 	// Even a zero-hit request needs the cache price for the 80% baseline.
-	if samePrice(&snap.InputPricePerMillion, rate.Input) && samePrice(&snap.OutputPricePerMillion, rate.Output) {
+	if rate := batch.rate; batch.deferVersion == nil && samePrice(&snap.InputPricePerMillion, rate.Input) && samePrice(&snap.OutputPricePerMillion, rate.Output) {
 		if snap.CachedPrice == "" {
 			snap.CachedPrice = rate.Cached
 		}
@@ -550,27 +588,51 @@ func (p *rankingPricing) recordN(snap codexRequestCostSnapshot, input, output *i
 	snap.GroupMultiplier = &one
 	result := estimateCodexRequestCost(snap, input, output)
 	b := result.Basis
-	if result.EstimateAmount == nil || b.Warning != "" || !samePrice(result.StandardAmount, *standard) || (*input > 0 && b.CachePrice == "") {
+	if result.EstimateAmount == nil || !batch.verified && !samePrice(result.StandardAmount, *standard) {
 		return
 	}
+	totals := &p.pricingTotals
+	if *input > 0 && b.CachePrice == "" {
+		if batch.deferVersion == nil || (!b.Long && snap.CachedPrice != "") || (b.Long && snap.LongCachedPrice != "") {
+			return
+		}
+		totals = p.pending(*batch.deferVersion, snap, b.Long)
+	}
+	if !batch.verified {
+		count := big.NewInt(batch.count)
+		batch.input.Mul(big.NewInt(*input), count)
+		batch.output.Mul(big.NewInt(*output), count)
+		batch.hits.Mul(big.NewInt(*snap.CachedTokens), count)
+	}
+	totals.add(b, batch)
+}
+
+func (p *rankingPricing) pending(version string, snap codexRequestCostSnapshot, long bool) *pricingTotals {
+	for i := range p.Deferred {
+		t := &p.Deferred[i]
+		if t.Version == version && t.BaseInput == snap.InputPricePerMillion && t.BaseOutput == snap.OutputPricePerMillion && t.Long == long {
+			return &t.pricingTotals
+		}
+	}
+	p.Deferred = append(p.Deferred, cacheTier{Version: version, BaseInput: snap.InputPricePerMillion, BaseOutput: snap.OutputPricePerMillion, Long: long})
+	return &p.Deferred[len(p.Deferred)-1].pricingTotals
+}
+
+func (p *pricingTotals) add(b estimateBasis, t *pricingBatch) {
 	// Keep unrounded price × tokens; the per-million scale cancels in the ratio.
-	add := func(sum *big.Rat, price string, tokens int64) {
-		if tokens == 0 {
+	add := func(sum *big.Rat, price string, tokens *sampleSum) {
+		if tokens.Sign() == 0 || price == "" {
 			return
 		}
 		v, _ := new(big.Rat).SetString(price)
-		v.Mul(v, big.NewRat(tokens, 1))
-		if count > 1 {
-			v.Mul(v, big.NewRat(count, 1))
-		}
-		sum.Add(sum, v)
+		sum.Add(sum, v.Mul(v, new(big.Rat).SetInt(&tokens.Int)))
 	}
-	add(&p.FullInput, b.InputPrice, *input)
-	add(&p.CachedInput, b.CachePrice, *input)
-	add(&p.Output, b.OutputPrice, *output)
-	p.Count += count
-	p.Input += *input * count
-	p.Hits += *snap.CachedTokens * count
+	add(&p.FullInput, b.InputPrice, &t.input)
+	add(&p.CachedInput, b.CachePrice, &t.input)
+	add(&p.Output, b.OutputPrice, &t.output)
+	p.Count += t.count
+	p.Input.Add(&p.Input, &t.input.Int)
+	p.Hits.Add(&p.Hits, &t.hits.Int)
 }
 
 func (p *rankingPricing) apply(g *groupRanking) {
@@ -583,8 +645,8 @@ func (p *rankingPricing) apply(g *groupRanking) {
 	}
 	baseline := big.NewRat(4, 5)
 	rate := baseline
-	if p.Input > 0 {
-		rate = big.NewRat(p.Hits, p.Input)
+	if p.Input.Sign() > 0 {
+		rate = new(big.Rat).SetFrac(&p.Hits, &p.Input)
 		r, _ := rate.Float64()
 		g.RankingCacheRate = &r
 	}
