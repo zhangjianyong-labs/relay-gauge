@@ -399,7 +399,6 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 		if err != nil {
 			return err
 		}
-		previous := append([]int64(nil), channels[model]...)
 		channels[model] = append([]int64(nil), groupIDs...)
 		if _, err := tx.ExecContext(ctx, "INSERT INTO codex_relay_settings (id) VALUES (1) ON DUPLICATE KEY UPDATE id = id"); err != nil {
 			return err
@@ -410,7 +409,7 @@ func (s *store) saveCodexModelChannels(model string, groupIDs []int64) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM codex_quality_pauses WHERE model=?`, model); err != nil {
 			return err
 		}
-		return invalidateProbeDemand(ctx, tx, previous, groupIDs)
+		return nil
 	})
 	if err == nil {
 		s.probes.invalidate(false)

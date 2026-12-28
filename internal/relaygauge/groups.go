@@ -270,11 +270,6 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 			station.Groups[index] = group.groupView
 		}
 		station.Model = station.Groups[0].Model
-		if input.ID != nil {
-			if err := invalidateProbeInputs(ctx, tx, station.ID); err != nil {
-				return err
-			}
-		}
 		return s.mirrorStationKey(ctx, tx, station.ID, savedGroups[0].apiKey)
 	})
 	if err == nil && input.ID != nil {
@@ -876,6 +871,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	}
 	for _, task := range tasks {
 		if automaticID != 0 {
+			s.setProbeDemand(task, true)
 			s.group.Go(func() { s.completeRun(task) })
 			continue
 		}

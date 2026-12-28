@@ -110,6 +110,7 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	post := qualityRelay(t, relay, func(host string) { calls = append(calls, host) })
 	check := func(want string) {
 		t.Helper()
+		configClient(t, relay)(syncURL, "{}", 200)
 		calls = nil
 		result := post()
 		if want == "primary" || want == "backup" {
@@ -128,7 +129,7 @@ func TestCodexRouteQualityMySQL(t *testing.T) {
 	check("primary")
 	if _, err := db.Exec(`INSERT INTO station_egress_settings
 		(node_id,station_id,mode,blocked,config_version,sequence_no,fingerprint,snapshot,due_at)
-		SELECT ?,station_id,'auto',1,1,0,'','{}',0 FROM station_groups WHERE id=?`, relay.nodeID, primary); err != nil {
+		SELECT ?,station_id,'fixed',1,1,0,'','{}',0 FROM station_groups WHERE id=?`, relay.nodeID, primary); err != nil {
 		t.Fatal(err)
 	}
 	check("backup")
@@ -215,6 +216,7 @@ func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
 		}
 	}
 	checkStatus("unreviewed", false)
+	configClient(t, relay)(syncURL, "{}", 200)
 	done := make(chan int, 1)
 	go func() { done <- post().Code }()
 	func() {
@@ -245,6 +247,7 @@ func TestCodexRouteQualityHistoryMySQL(t *testing.T) {
 		}
 		checkStatus("paused", true)
 	}()
+	configClient(t, relay)(syncURL, "{}", 200)
 	if <-done != 200 || post().Code != 503 {
 		t.Fatal("only new requests should be paused")
 	}
@@ -279,6 +282,7 @@ func TestCodexRouteQualitySharedPauseMySQL(t *testing.T) {
 	blockPelicanExit(t, database, relay, target)
 	paused := func(entry *store, want int) {
 		t.Helper()
+		configClient(t, entry)(syncURL, "{}", 200)
 		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
 		if response := post(); response.Code != 503 || !strings.Contains(response.Body.String(), "relay_quality_unavailable") {
 			t.Fatal("expected quality pause")
@@ -325,6 +329,7 @@ func TestCodexRouteQualityPauseNotificationMySQL(t *testing.T) {
 		t.Fatal("preview should not issue pause notifications")
 	}
 	for _, entry := range []*store{relay, admin} {
+		configClient(t, entry)(syncURL, "{}", 200)
 		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
 		for range 2 {
 			if response := post(); response.Code != 503 || !strings.Contains(response.Body.String(), "relay_quality_unavailable") {

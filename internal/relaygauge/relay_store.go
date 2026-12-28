@@ -592,7 +592,7 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 	}
 	var changed bool
 	err := s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
-		connection, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser)
+		_, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser)
 		if err != nil {
 			return err
 		}
@@ -624,9 +624,6 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 			}
 		}
 		changed = len(missing) > 0
-		if changed {
-			return invalidateProbeInputs(ctx, tx, connection.StationID)
-		}
 		return nil
 	})
 	if err == nil && changed {
@@ -1014,9 +1011,6 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 		var firstGroupID int64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM station_groups WHERE station_id = ? AND active = 1 ORDER BY position, id LIMIT 1`,
 			connection.StationID).Scan(&firstGroupID); err != nil {
-			return err
-		}
-		if err := invalidateProbeInputs(ctx, tx, connection.StationID); err != nil {
 			return err
 		}
 		if group.ID == firstGroupID {

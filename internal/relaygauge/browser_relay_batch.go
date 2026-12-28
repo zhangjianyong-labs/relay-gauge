@@ -220,9 +220,6 @@ func (s *store) reconcileBrowserRelayGroups(parent context.Context, connection r
 				LocalGroupID: binding.LocalGroupID, Kind: "group", Status: "unavailable", Message: "远端已下掉此分组。",
 			})
 		}
-		if len(missing) > 0 {
-			return invalidateProbeInputs(ctx, tx, current.StationID)
-		}
 		return nil
 	})
 	if err != nil {

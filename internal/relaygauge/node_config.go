@@ -109,6 +109,8 @@ func (s *store) currentConfig() (*nodeConfig, error) {
 }
 
 func (s *store) configView() (any, error) {
+	s.probes.mu.Lock()
+	defer s.probes.mu.Unlock()
 	c, err := s.currentConfig()
 	if errors.Is(err, errConfigPending) {
 		c = s.config.current.Load()
@@ -117,7 +119,14 @@ func (s *store) configView() (any, error) {
 	}
 	stations := make([]stationView, 0, len(c.stations))
 	for _, id := range slices.Sorted(maps.Keys(c.stations)) {
-		stations = append(stations, c.stations[id])
+		station := c.stations[id]
+		if site := s.probes.sites[id]; site != nil {
+			station.EgressMode, station.EgressNode, station.UseUpstreamProxy = site.Mode, "", false
+			if n := c.nodes[site.Current]; n != nil {
+				station.EgressNode, station.UseUpstreamProxy = n.Name, true
+			}
+		}
+		stations = append(stations, station)
 	}
 	return map[string]any{"stations": stations, "prompt": fixedPrompt, "config": c.catalogRevision, "node_config": c.status}, nil
 }
@@ -182,7 +191,7 @@ func (s *store) syncConfig(parent context.Context) error {
 		next.revision = previous.revision + 1
 		next.catalogRevision = previous.catalogRevision + 1
 	}
-	s.publishRouteConfig(previous, next)
+	s.publishConfig(next)
 	if previous != nil {
 		s.retireEndpoints(previous, next)
 		signalBackground(s.autoWake)
@@ -259,7 +268,7 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 	if !reflect.DeepEqual(current.stations, next.stations) {
 		next.catalogRevision++
 	}
-	s.publishRouteConfig(current, &next)
+	s.publishConfig(&next)
 	s.retireEndpoints(current, &next)
 	s.signalWorkbench()
 	return nil

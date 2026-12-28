@@ -319,10 +319,6 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	s.fingerprintPending = make(map[int64]fingerprintTask)
 	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
-	if err := s.markInterruptedProbes(); err != nil {
-		s.close()
-		return err
-	}
 	if dir != "" {
 		s.fingerprintCleanup = configureFingerprintRunner(s)
 		if err := s.bootstrapWorkspacePassword(dir); err != nil {
@@ -1380,6 +1376,9 @@ func (s *store) startRuns(stationIDs []int64) ([]int64, error) {
 }
 
 func (s *store) completeRun(task runTask) {
+	if task.automatic {
+		defer s.setProbeDemand(task, false)
+	}
 	var html string
 	var metrics openai.Metrics
 	runCtx, release := s.watchEndpoint(s.ctx, task.endpoint.EndpointID)

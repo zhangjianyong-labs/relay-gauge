@@ -36,8 +36,7 @@ func (s *store) authorizedEndpoint(ctx context.Context, tx *sql.Tx, stationID, e
 	if endpointID <= 0 {
 		return stationEndpoint{}, relaytransport.ErrNoRoute
 	}
-	// This is on the hot path for every request and sample. Bind the exact
-	// endpoint and account in a single snapshot, without reading siblings.
+	// Bind the exact endpoint and account in the caller's transaction.
 	row := tx.QueryRowContext(ctx, `SELECT `+endpointColumns+` FROM station_endpoints e
  WHERE e.station_id=? AND e.id=? AND e.enabled AND e.authorized AND e.verified
  AND NOT e.legacy_generation AND e.status<>'deleted'
@@ -52,8 +51,8 @@ func (s *store) authorizedEndpoint(ctx context.Context, tx *sql.Tx, stationID, e
 	return e, err
 }
 
-// Cancellation is a local fast path. Another instance can change permission
-// at any time; check SQL again before each send and before publishing results.
+// Cancellation is a local fast path. Probes still validate against the
+// published generation before sending and before accepting results.
 type endpointTaskSet struct {
 	mu    sync.Mutex
 	tasks map[int64]map[context.Context]context.CancelFunc

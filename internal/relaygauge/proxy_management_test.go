@@ -360,6 +360,11 @@ func TestBoundMissingProxyNodeFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	configClient(t, store)(syncURL, "{}", 200)
+	view, err := store.egressView()
+	if err != nil || len(view.Sites) != 1 || !view.Sites[0].Blocked || view.Sites[0].Mode != "fixed" {
+		t.Fatal("missing fixed proxy not shown as blocked")
+	}
 	if _, err := store.stationTransport(stationID, false); err == nil ||
 		(!errors.Is(err, relaytransport.ErrNoRoute) && !errors.Is(err, relaytransport.ErrProxyUnavailable)) {
 		t.Fatalf("missing bound proxy node transport error = %v", err)

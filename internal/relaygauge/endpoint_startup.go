@@ -92,7 +92,7 @@ func (s *store) checkCutover(ctx context.Context, tx *sql.Tx, c *endpointCutover
 	if err != nil || current == nil || !current.Expires.Equal(c.Expires) || !slices.Equal(current.Nodes, c.Nodes) {
 		return endpointNeedsReview
 	}
-	if err := endpointJobsDrained(ctx, tx); err != nil {
+	if err := s.endpointJobsDrained(ctx, tx); err != nil {
 		return endpointWaiting
 	}
 	return nil

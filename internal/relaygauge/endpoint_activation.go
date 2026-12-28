@@ -51,10 +51,10 @@ func (s *store) checkEndpointWorkers(ctx context.Context, tx *sql.Tx, in endpoin
 			return validationError("预期服务节点未全部就绪。")
 		}
 	}
-	return endpointJobsDrained(ctx, tx)
+	return s.endpointJobsDrained(ctx, tx)
 }
 
-func endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
+func (s *store) endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
 	if err := lockGenerationScheduler(ctx, tx); err != nil {
 		return err
 	}
@@ -69,12 +69,16 @@ func endpointJobsDrained(ctx context.Context, tx *sql.Tx) error {
 	var busy bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('queued','running')) OR
  EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE status IN ('queued','running')) OR
- EXISTS(SELECT 1 FROM codex_relay_requests WHERE status IN ('running','active')) OR
- EXISTS(SELECT 1 FROM station_egress_settings WHERE JSON_UNQUOTE(JSON_EXTRACT(CONVERT(snapshot USING utf8mb4),'$.probe.status'))='running')`).Scan(&busy)
+ EXISTS(SELECT 1 FROM codex_relay_requests WHERE status IN ('running','active'))`).Scan(&busy)
 	if err != nil {
 		return err
 	}
-	if busy {
+	// Progress in old snapshots is not a liveness signal. Other nodes must
+	// be drained by the operator before the cutover.
+	s.probes.mu.Lock()
+	probing := len(s.probes.jobs) != 0
+	s.probes.mu.Unlock()
+	if busy || probing {
 		return validationError("请等待旧请求、探测和检测任务排空。")
 	}
 	return nil
@@ -128,6 +132,9 @@ func migrateEgress(ctx context.Context, tx *sql.Tx, defaults map[int64]stationEn
 			if id == e.Current && route.Until != 0 {
 				e.Blocked = true
 			}
+		}
+		if e.Mode != "auto" && e.Blocked {
+			e.Locked = true // never clear an inherited pause on publication
 		}
 		if e.Mode == "auto" && ep.ProbeAllowed {
 			delay := int64(crc32.ChecksumIEEE([]byte(r.node))%60000) + (e.StationID%60000)*7919
@@ -265,7 +272,7 @@ func (s *store) changeEndpointFreeze(ctx context.Context, freeze bool) (endpoint
 			return endpointChanged
 		}
 		if freeze {
-			return endpointJobsDrained(ctx, tx)
+			return s.endpointJobsDrained(ctx, tx)
 		}
 		return nil
 	})

@@ -49,7 +49,7 @@ func TestSiteEgressRecheckMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		eps, err := s.stationEndpoints(ctx, tx, queued.StationID, true)
 		if err != nil {
 			return err
@@ -84,7 +84,7 @@ func TestSiteEgressStreamOnceMySQL(t *testing.T) {
 			t.Fatal("unexpected or replayable upstream")
 		}
 		// Change the authorization after the upstream accepted this attempt.
-		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 			eps, err := s.stationEndpoints(ctx, tx, station, true)
 			if err != nil {
 				return err
@@ -119,7 +119,7 @@ func TestSiteEgressJointLockMySQL(t *testing.T) {
 	s, key, station := setupJointRelay(t)
 	const host = "east.fixture.example"
 	var alternate stationEndpoint
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		eps, err := s.stationEndpoints(ctx, tx, station, true)
 		if err != nil {
 			return err
@@ -237,7 +237,7 @@ func TestSiteEgressJointLockMySQL(t *testing.T) {
 		t.Fatalf("proxy sends=%d status=%d", attempts.Load(), status)
 	}
 	alternate.Enabled = false
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error { return s.saveStationEndpoint(ctx, tx, &alternate) }); err != nil {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error { return s.saveStationEndpoint(ctx, tx, &alternate) }); err != nil {
 		t.Fatal(err)
 	}
 	h.responses.SetTransportOverride(relayTestTransport(func(*http.Request) (*http.Response, error) {

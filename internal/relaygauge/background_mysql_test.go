@@ -3,7 +3,6 @@ package relaygauge
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"fmt"
 	"io"
 	"net/http"
@@ -131,29 +130,27 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 			}
 			cost("change")
 			// Move just the next five-minute boundary into this short window.
-			var version int64
-			due := time.Now().Add(400 * time.Millisecond)
-			if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				e, err := s.readEgress(ctx, tx, id, true)
-				if err != nil {
-					return err
-				}
-				if d := time.Until(time.UnixMilli(e.Next)); d < 295*time.Second || d > 300*time.Second {
-					return fmt.Errorf("period after change: %v", d)
-				}
-				version = e.Version
-				e.Next = due.UnixMilli()
-				return s.writeEgress(ctx, tx, e)
-			}); err != nil {
+			view, err := s.egressView()
+			if err != nil {
 				t.Fatal(err)
 			}
-			s.probes.invalidate(false)
+			var current siteEgress
+			for _, site := range view.Sites {
+				if site.StationID == id {
+					current = site
+				}
+			}
+			if d := time.Until(time.UnixMilli(current.Next)); d < 295*time.Second || d > 300*time.Second {
+				t.Fatalf("period after change: %v", d)
+			}
+			due := time.Now().Add(400 * time.Millisecond)
+			armProbe(s, id, due)
 			wait(first + 2*round)
 			if late := time.Since(due); late < -time.Millisecond || late > time.Second || requests.Load() != first+2*round {
 				t.Fatalf("periodic refresh: offset=%v requests=%d", late, requests.Load())
 			}
 			cost("due")
-			s.observeTrip(trafficKey{station: id, version: version}, egressSnapshot{}, &routeTrip{status: 500}, false, 0)
+			s.observeTrip(trafficKey{station: id, version: current.Version}, egressSnapshot{selectionVersion: current.SelectionVersion}, &routeTrip{status: 500}, false, 0)
 			wait(first + 3*round)
 			if requests.Load() != first+3*round {
 				t.Fatal("early test should only affect failed station")

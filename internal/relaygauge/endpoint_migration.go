@@ -225,7 +225,7 @@ func matchEndpointPlan(plan, saved []stationEndpoint) bool {
 	return complete && matched == len(saved)
 }
 
-func checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bool, baselineMatches bool) error {
+func (s *store) checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bool, baselineMatches bool) error {
 	if active {
 		if !baselineMatches {
 			return validationError("原绑定或目标已变更，回退可能恢复已放弃的地址。")
@@ -237,7 +237,7 @@ func checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bool, baselin
 		if deleted {
 			return validationError("存在已放弃或重新添加的端点，旧版无法保留删除记录。")
 		}
-		if err := endpointJobsDrained(ctx, tx); err != nil {
+		if err := s.endpointJobsDrained(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -336,7 +336,7 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 			return endpointChanged
 		}
 		if rollback {
-			if err := checkEndpointRollback(ctx, tx, active, bytes.Equal(baseline, digest[:])); err != nil {
+			if err := s.checkEndpointRollback(ctx, tx, active, bytes.Equal(baseline, digest[:])); err != nil {
 				return err
 			}
 		}

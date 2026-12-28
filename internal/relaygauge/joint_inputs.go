@@ -1,15 +1,18 @@
 package relaygauge
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
+	"relaygauge/internal/proxysub"
 	"relaygauge/internal/routeprobe"
 )
 
@@ -71,6 +74,10 @@ func probeTargets(ctx context.Context, tx *sql.Tx, station int64, groups []probe
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return requiredTargets(groups, models, manual), nil
+}
+
+func requiredTargets(groups []probeGroup, models map[int64][]string, manual map[int64]string) []routeprobe.Target {
 	var targets []routeprobe.Target
 	anyRequired := false
 	for _, g := range groups {
@@ -84,47 +91,84 @@ func probeTargets(ctx context.Context, tx *sql.Tx, station int64, groups []probe
 			targets[i].Required = true
 		}
 	}
-	return targets, nil
+	return targets
 }
 
-func (s *store) jointInputs(ctx context.Context, tx *sql.Tx, id int64, lock bool, in *probeInputs, h hash.Hash) error {
-	if !in.joint {
-		return nil
-	}
-	list, err := s.stationEndpoints(ctx, tx, id, lock)
-	if err != nil {
-		return err
-	}
-	conn, account, err := s.endpointBinding(ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	in.endpoints = make(map[int64]stationEndpoint)
-	fmt.Fprintf(h, "|joint:%d:%q", conn, account)
-	in.targets, err = probeTargets(ctx, tx, id, in.groups, lock)
-	if err != nil {
-		return err
-	}
-	for _, t := range in.targets {
-		fmt.Fprintf(h, "|%d:%t:%q", t.ID, t.Required, t.Models)
-	}
-	// Keep demand identity separate from pool membership. An endpoint removal
-	// cannot by itself invalidate a recent, independently verified backup.
-	in.qualification = fmt.Sprintf("%x", h.Sum(nil))
-	for _, ep := range list {
-		if ep.Compatibility && ep.Enabled && ep.Authorized && ep.Verified && !ep.LegacyGeneration && ep.ConnectionID == conn && ep.AccountID == account {
-			in.compatibility = ep.ID
-			fmt.Fprintf(h, "|compatibility:%d", ep.ID)
-		}
-		if !ep.Enabled || !ep.Authorized || !ep.Verified || !ep.ProbeAllowed || ep.LegacyGeneration || ep.Compatibility || ep.ConnectionID != conn || ep.AccountID != account {
+func (c *nodeConfig) permitsEndpoint(ep stationEndpoint) bool {
+	conn := c.connections[ep.StationID]
+	return (c.phase == "active" || c.phase == "frozen") && ep.ID != 0 && ep.Enabled && ep.Authorized && ep.Verified && !ep.LegacyGeneration && ep.Status != "deleted" && ep.ConnectionID == conn.ID && ep.AccountID == conn.AccountID && (conn.ID == 0 || strings.TrimSpace(conn.AccountID) != "")
+}
+
+// Proxy IDs identify the transport, not its display name. Group credentials
+// contribute only their sealed version to the comparison identity.
+func (s *store) probeInputs(c *nodeConfig, id int64) probeInputs {
+	st := c.stations[id]
+	in := probeInputs{base: st.BaseURL, frozen: c.phase == "frozen", joint: c.phase == "active" || c.phase == "frozen", nodes: map[string]*proxysub.Node{routeprobe.Direct: nil}}
+	h := sha256.New()
+	fmt.Fprintf(h, "%q", in.base)
+	manual := map[int64]string{}
+	for _, gid := range groupOrder(st) {
+		g := c.groups[gid]
+		if !g.active || g.RelayUnavailable || g.key == "" || g.stationID != id {
 			continue
 		}
-		in.endpoints[ep.ID] = ep
-		// Display names and provenance are not part of route identity. A job
-		// still checks the endpoint revision before each send and at publication.
-		fmt.Fprintf(h, "|%d:%q", ep.ID, ep.BaseURL)
+		in.groups = append(in.groups, probeGroup{gid, g.Name, g.key, in.base})
+		manual[gid] = g.DefaultGenerationModel
+		if manual[gid] == "" {
+			manual[gid] = g.Model
+		}
 	}
-	return nil
+	slices.SortFunc(in.groups, func(a, b probeGroup) int { return cmp.Compare(a.id, b.id) })
+	for _, g := range in.groups {
+		fmt.Fprintf(h, "|%d:%x", g.id, c.groups[g.id].credential)
+	}
+	if in.joint {
+		conn := c.connections[id]
+		fmt.Fprintf(h, "|joint:%d:%q", conn.ID, conn.AccountID)
+		models := map[int64][]string{}
+		for model, ids := range c.channels {
+			for _, gid := range ids {
+				models[gid] = append(models[gid], model)
+			}
+		}
+		if c.auto.Enabled {
+			for _, target := range s.probes.demands {
+				if target.StationID == id {
+					models[target.GroupID] = append(models[target.GroupID], target.Model)
+				}
+			}
+		}
+		in.targets = requiredTargets(in.groups, models, manual)
+		in.endpoints = make(map[int64]stationEndpoint)
+		for _, t := range in.targets {
+			fmt.Fprintf(h, "|%d:%t:%q", t.ID, t.Required, t.Models)
+		}
+		// Keep demand identity separate from pool membership. An endpoint removal
+		// cannot by itself invalidate a recent, independently verified backup.
+		in.qualification = fmt.Sprintf("%x", h.Sum(nil))
+
+		for _, ep := range c.endpoints[id] {
+			if !c.permitsEndpoint(ep) {
+				continue
+			}
+			if ep.Compatibility {
+				in.compatibility = ep.ID
+				fmt.Fprintf(h, "|compatibility:%d", ep.ID)
+				continue
+			}
+			if !ep.ProbeAllowed {
+				continue
+			}
+			in.endpoints[ep.ID] = ep
+			fmt.Fprintf(h, "|%d:%q:%d", ep.ID, ep.BaseURL, ep.Version)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(c.nodes)) {
+		in.nodes[key] = c.nodes[key]
+		fmt.Fprintf(h, "|%s", key)
+	}
+	in.fingerprint = fmt.Sprintf("%x", h.Sum(nil))
+	return in
 }
 
 func (in probeInputs) required() int {
@@ -236,31 +280,4 @@ func fullyCovered(r *routeprobe.Route, targets []routeprobe.Target) bool {
 		}
 	}
 	return true
-}
-
-// Only membership matters to coverage. A reorder does not change the set
-// of models that must be confirmed, and unrelated stations stay asleep.
-func invalidateProbeDemand(ctx context.Context, tx *sql.Tx, before, after []int64) error {
-	var changed []int64
-	for _, id := range before {
-		if !slices.Contains(after, id) {
-			changed = append(changed, id)
-		}
-	}
-	for _, id := range after {
-		if !slices.Contains(before, id) {
-			changed = append(changed, id)
-		}
-	}
-	if len(changed) == 0 {
-		return nil
-	}
-	data, err := json.Marshal(changed)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE station_egress_settings e JOIN endpoint_migration m ON m.id=1 AND m.phase='active'
- JOIN station_groups g ON g.station_id=e.station_id JOIN JSON_TABLE(?, '$[*]' COLUMNS (gid BIGINT PATH '$')) d ON g.id=d.gid
- SET e.due_at=-1 WHERE e.mode='auto'`, string(data))
-	return err
 }

@@ -4,20 +4,23 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/proxysub"
+	"relaygauge/internal/relaytransport"
 )
 
-// Only the probe scheduler uses the metered connection. Fixture edits and
-// egressView observations use a separate connection to the same private schema.
+// Only the probe scheduler uses the metered connection. Fixture setup uses
+// a separate connection; live workbench reads are included in the measurement.
 func probeCostStores(t *testing.T) (*store, *store, *dbtraffic.Meter) {
 	t.Helper()
 	db := newTestDatabase(t)
@@ -89,113 +92,81 @@ func TestSiteProbeCostMySQL(t *testing.T) {
 				})
 			}
 			s.ctx = t.Context()
-			s.autoWake = make(chan struct{}, tc.sites)
+			if err := s.syncConfig(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			meter.Drain()
 			s.group.Add(1)
 			go s.scheduleProbes()
 			t.Cleanup(s.group.Wait)
 
-			// Each worker notifies auto after publication and requeue. Two sends
-			// through the one-slot wake channel fence the pending queue refresh.
-			settle := func(rounds int) {
-				t.Helper()
-				timeout := time.After(3 * time.Second)
-				for range rounds {
-					select {
-					case <-s.autoWake:
-					case <-timeout:
-						t.Fatal("probe did not finish")
-					}
-				}
-				for range 2 {
-					select {
-					case s.probes.wake <- struct{}{}:
-					case <-timeout:
-						t.Fatal("scheduler did not settle")
-					}
-				}
-			}
-
-			// Bound both active phases by group count, never by sites or wakes.
-			var maxSQL, maxChange, maxDue int64 = 28, 23000, 24000
-			if tc.groups == 6 {
-				maxSQL, maxChange, maxDue = 48, 41000, 52000
-			}
 			round := int64(3 * (1 + tc.groups))
-			settle(tc.sites)
-			if calls.Swap(0) != round*int64(tc.sites) {
-				t.Fatal("incomplete initial probes")
+			wait := func(seq int64, due time.Time) {
+				t.Helper()
+				for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					view, err := s.egressView()
+					if err != nil || len(view.Sites) != tc.sites {
+						t.Fatalf("egress sites=%d: %v", len(view.Sites), err)
+					}
+					done := 0
+					for _, e := range view.Sites {
+						want := int64(1)
+						if e.StationID == *input.ID {
+							want = seq
+						}
+						if e.Probe.Status != "waiting" || e.seq != want {
+							continue
+						}
+						checkProbeCostResult(t, e, want, tc.groups, due)
+						done++
+					}
+					if done == tc.sites {
+						return
+					}
+				}
+				t.Fatal("probe did not finish")
+			}
+			check := func(want, fresh int64) {
+				t.Helper()
+				got := meter.Drain().Total
+				n, f := calls.Swap(0), changed.Swap(0)
+				t.Logf("SQL=%d sent=%d received=%d requests=%d changed=%d", got.SQL, got.Sent, got.Received, n, f)
+				if got.SQL != 0 || got.Sent != 0 || got.Received != 0 || got.Failed != 0 || n != want || f != fresh {
+					t.Fatalf("expected %d probes (%d changed) and no database traffic", want, fresh)
+				}
+			}
+			wait(1, time.Time{})
+			check(round*int64(tc.sites), 0)
+			for range tc.wakes {
+				time.Sleep(120 * time.Millisecond / time.Duration(tc.wakes))
+				s.probes.wakeUp()
+			}
+			check(0, 0)
+			input.BaseURL = "https://changed.example.test/v1"
+			if _, err := s.saveStation(input); err != nil {
+				t.Fatal(err)
+			}
+			wait(2, time.Time{})
+			if calls.Swap(0) != round || changed.Swap(0) != round {
+				t.Fatal("expected a refresh of only the changed site")
 			}
 			meter.Drain()
-
-			var due time.Time
-			check := func(phase string, seq, maxBytes int64) {
-				t.Helper()
-				for range tc.wakes {
-					time.Sleep(120 * time.Millisecond / time.Duration(tc.wakes))
-					s.probes.wakeUp()
-				}
-				if seq > 1 {
-					settle(1)
-				} else {
-					settle(0)
-				}
-				got := meter.Drain().Total
-				n, fresh := calls.Swap(0), changed.Swap(0)
-				t.Logf("%s SQL=%d sent=%d received=%d bytes=%d requests=%d changed=%d", phase, got.SQL, got.Sent, got.Received, got.Sent+got.Received, n, fresh)
-				if seq > 1 {
-					if got.SQL > maxSQL || got.Sent+got.Received > maxBytes {
-						t.Fatalf("probe exceeded %d SQL or %d bytes", maxSQL, maxBytes)
-					}
-					if n != round || fresh != round || got.SQL == 0 || got.Sent == 0 || got.Received == 0 || got.Failed != 0 {
-						t.Fatal("expected one metered probe of the changed site")
-					}
-				} else if got.SQL != 0 || got.Sent != 0 || got.Received != 0 || n != 0 {
-					t.Fatal("not due: unexpected work")
-				}
-				view, err := fixture.egressView()
-				if err != nil || len(view.Sites) != tc.sites {
-					t.Fatalf("egress sites=%d: %v", len(view.Sites), err)
-				}
-				for _, e := range view.Sites {
-					want := int64(1)
-					if e.StationID == *input.ID {
-						want = seq
-					}
-					checkProbeCostResult(t, e, want, tc.groups, due)
-				}
-			}
-
-			check("not_due", 1, 0)
-			input.BaseURL = "https://changed.example.test/v1"
-			if _, err := fixture.saveStation(input); err != nil {
-				t.Fatal(err)
-			}
-			s.probes.invalidate(false)
-			check("change", 2, maxChange)
-
-			// Re-arm the real scheduler with a short deadline. Count the
-			// metadata refresh separately from the round triggered by time.
-			due = time.Now().Add(300 * time.Millisecond)
-			if err := fixture.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				e, err := fixture.readEgress(ctx, tx, *input.ID, true)
-				if err != nil {
-					return err
-				}
-				e.Next = due.UnixMilli()
-				return fixture.writeEgress(ctx, tx, e)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			s.probes.invalidate(false)
-			settle(0)
-			refresh := meter.Drain().Total
-			t.Logf("refresh SQL=%d sent=%d received=%d bytes=%d", refresh.SQL, refresh.Sent, refresh.Received, refresh.Sent+refresh.Received)
-			if refresh.SQL != 1 || refresh.Failed != 0 || refresh.Sent == 0 || refresh.Received == 0 || refresh.Sent+refresh.Received > 1000 || calls.Load() != 0 {
-				t.Fatal("expected one lightweight queue refresh")
-			}
-			check("due", 3, maxDue)
+			due := time.Now().Add(300 * time.Millisecond)
+			armProbe(s, *input.ID, due)
+			wait(3, due)
+			check(round, round)
 		})
 	}
+}
+
+// Advance only the fixture deadline, leaving real timers, dispatch, transport
+// and workbench observation in place.
+func armProbe(s *store, station int64, due time.Time) {
+	s.probes.mu.Lock()
+	s.probes.sites[station].Next = due.UnixMilli()
+	s.probes.sites[station].RegularUntil = due.UnixMilli()
+	s.probes.mu.Unlock()
+	s.probes.invalidate(false)
 }
 
 func checkProbeCostResult(t *testing.T, e siteEgress, want int64, groups int, due time.Time) {
@@ -218,5 +189,220 @@ func checkProbeCostResult(t *testing.T, e siteEgress, want int64, groups int, du
 	}
 	if want > 1 && e.Next-e.Probe.StartedAt != (5*time.Minute).Milliseconds() {
 		t.Fatal("lost five-minute cadence")
+	}
+}
+
+// Observe only the metered node's connection; a separate connection records
+// actual row updates, including accidental rewrites of the same selection.
+func TestJointChoiceCostMySQL(t *testing.T) {
+	owner, _, id := jointFixture(t)
+	cfg := preflightTestTarget(t, owner.db)
+	meter := new(dbtraffic.Meter)
+	cfg.meter = meter
+	pool, err := cfg.openPool(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	s, err := connectStore(t.Context(), pool, bytes.Repeat([]byte{73}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.conn.Close() })
+	if err := s.verifyDatabase(t.Context(), cfg.Target); err != nil {
+		t.Fatal(err)
+	}
+	var first, other stationEndpoint
+	if err := owner.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
+		list, err := owner.stationEndpoints(ctx, tx, id, true)
+		if err != nil {
+			return err
+		}
+		first, other = list[0], list[0]
+		other.ID, other.Default, other.BaseURL = 0, false, "https://other.fixture.example/v1"
+		return owner.saveStationEndpoint(ctx, tx, &other)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := selectUsageEndpoint(owner, id, first.BaseURL); err != nil {
+		t.Fatal(err)
+	}
+	s.nodeID = "probe-second"
+	s.probes.init()
+	s.ctx = t.Context()
+	s.endpointCheck = owner.endpointCheck
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var headers, catalogs, preferred atomic.Int64
+	preferred.Store(first.ID)
+	s.probes.transport = func(*proxysub.Node) http.RoundTripper {
+		return relayTestTransport(func(req *http.Request) (*http.Response, error) {
+			body := ""
+			if req.Header.Get("Authorization") == "" {
+				headers.Add(1)
+			} else {
+				catalogs.Add(1)
+				body = `{"data":[{"id":"gpt-5"}]}`
+				target := first.ID
+				if req.URL.Host == "other.fixture.example" {
+					target = other.ID
+				}
+				if target == preferred.Load() {
+					body = `{"data":[{"id":"gpt-5.5"}]}`
+				}
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+	}
+	if err := s.configureEgress(egressInput{StationID: id, Mode: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	admin := rankingTestAdmin(t, owner.db)
+	defer admin.Close()
+	for _, q := range []string{
+		"CREATE TABLE probe_writes(node_id CHAR(32),blocked BOOLEAN,endpoint BIGINT)",
+		"CREATE TRIGGER audit_choice AFTER UPDATE ON station_egress_settings FOR EACH ROW INSERT INTO probe_writes VALUES(NEW.node_id,NEW.blocked,JSON_EXTRACT(CONVERT(NEW.snapshot USING utf8mb4),'$.endpoint_id'))",
+	} {
+		if _, err := admin.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meter.Drain()
+	s.group.Add(1)
+	go s.scheduleProbes()
+	t.Cleanup(s.group.Wait)
+	round := func(want int64, changes int, stable bool) {
+		t.Helper()
+		for deadline := time.Now().Add(4 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			view, err := s.egressView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := view.Sites[0]
+			if headers.Load() >= 6 && !e.Probing && e.Probe.CompletedAt != 0 && e.Blocked == (want == 0) && (want == 0 || e.EndpointID == want) {
+				// Completion observation is in the same accounting window.
+				if snap, err := s.siteEgressNode(t.Context(), nil, id); err == nil {
+					if want == 0 || snap.endpointID != want {
+						t.Fatal("stale selected endpoint")
+					}
+					s.observeTrip(trafficKey{station: id, version: snap.version}, snap, &routeTrip{}, true, time.Millisecond)
+				} else if want != 0 {
+					t.Fatal(err)
+				}
+				var n, bad int
+				if err := admin.QueryRow("SELECT COUNT(*),COALESCE(SUM(node_id<>?),0) FROM probe_writes", s.nodeID).Scan(&n, &bad); err != nil {
+					t.Fatal(err)
+				}
+				if n > changes || bad != 0 {
+					t.Fatalf("unexpected writes=%d other=%d", n, bad)
+				}
+				if n == changes {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("selection not settled: want=%d writes=%d decision=%s blocked=%t endpoint=%d status=%s requests=%d/%d", want, changes, e.Decision, e.Blocked, e.EndpointID, e.Probe.Status, headers.Load(), catalogs.Load())
+			}
+		}
+		h, c := headers.Swap(0), catalogs.Swap(0)
+		got := meter.Drain().Total
+		if h != 6 || c < 6 || stable && (c != 6 || got.SQL != 0 || got.Sent+got.Received != 0) {
+			t.Fatalf("headers=%d catalogs=%d SQL=%d bytes=%d", h, c, got.SQL, got.Sent+got.Received)
+		}
+	}
+	round(first.ID, 0, true)
+	for _, tc := range []struct {
+		endpoint int64
+		changes  int
+		stable   bool
+	}{
+		{first.ID, 0, true}, {other.ID, 1, false}, {other.ID, 1, true}, {0, 2, false}, {0, 2, true}, {first.ID, 3, false},
+	} {
+		preferred.Store(tc.endpoint)
+		armProbe(s, id, time.Now().Add(100*time.Millisecond))
+		round(tc.endpoint, tc.changes, tc.stable)
+	}
+	var endpoint int64
+	if err := admin.QueryRow("SELECT JSON_EXTRACT(CONVERT(snapshot USING utf8mb4),'$.endpoint_id') FROM station_egress_settings WHERE node_id=? AND station_id=?", owner.nodeID, id).Scan(&endpoint); err != nil || endpoint != first.ID {
+		t.Fatal("peer selection changed")
+	}
+}
+
+// A completed request can invalidate the active route during measurement.
+// A failed checkpoint and a late success must not revive that selection.
+func TestSiteEgressFailedCheckpointMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	input := StationInput{Name: "blocked", BaseURL: "https://blocked.fixture.example/v1", Groups: []GroupInput{{Name: "sample", Model: "gpt-5", APIKey: "fixture", Multiplier: 1}}}
+	v, err := s.saveStation(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := v.(stationView).ID
+	held, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	var calls atomic.Int64
+	s.probes.transport = func(*proxysub.Node) http.RoundTripper {
+		return relayTestTransport(func(r *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 6 {
+				close(held)
+				<-release
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-5"}]}`))}, nil
+		})
+	}
+	if err := s.configureEgress(egressInput{StationID: id, Mode: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-held:
+	case <-time.After(4 * time.Second):
+		t.Fatal("expected last directory request")
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("CREATE TRIGGER refuse_choice BEFORE UPDATE ON station_egress_settings FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'"); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.siteEgressNode(t.Context(), nil, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		s.observeTrip(trafficKey{station: id, version: snap.version}, snap, &routeTrip{err: relaytransport.ErrUnavailable}, false, 0)
+	}
+	stored := func() bool {
+		t.Helper()
+		var blocked bool
+		if err := db.QueryRow("SELECT blocked FROM station_egress_settings WHERE node_id=? AND station_id=?", s.nodeID, id).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		return blocked
+	}
+	if stored() {
+		t.Fatal("failed checkpoint was committed")
+	}
+	if err := s.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec("DROP TRIGGER refuse_choice"); err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, err := s.siteEgressNode(t.Context(), nil, id); !errors.Is(err, relaytransport.ErrNoRoute) {
+			t.Fatal("old pair reactivated")
+		}
+		view, err := s.egressView()
+		if err != nil || !view.Sites[0].Blocked || view.Sites[0].Chosen {
+			t.Fatal("late result replaced the failed selection")
+		}
+		if stored() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("missing conditional retry")
+		}
 	}
 }

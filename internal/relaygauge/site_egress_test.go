@@ -2,6 +2,7 @@ package relaygauge
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,6 +148,7 @@ func TestSiteEgressHTTPMySQL(t *testing.T) {
 	if len(score.Groups) != 2 || score.Score != score.Groups[0].Score || !strings.Contains(score.Groups[1].Reason, "排除") {
 		t.Fatalf("group scores: %+v", score)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	if v, err := peer.egressView(); err != nil || v.Sites[0].Mode != "direct" || len(v.Sites[0].Routes) != 0 {
 		t.Fatal("shared database leaked selection")
 	}
@@ -219,11 +221,18 @@ func TestSiteEgressFingerprintTargetErrorsMySQL(t *testing.T) {
 	if err := s.recheckFingerprintTarget(ctx, tx, task); !errors.Is(err, endpointChanged) || !task.invalid.Load() {
 		t.Fatal("confirmed legacy binding mismatch must stop subsequent rounds")
 	}
-	task.invalid = new(atomic.Bool)
-	if _, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET authorized=0 WHERE id=?`, task.Route.endpointID); err != nil {
+	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.recheckFingerprintTarget(ctx, tx, task); !errors.Is(err, relaytransport.ErrNoRoute) || !task.invalid.Load() {
+	task.invalid = new(atomic.Bool)
+	if err := s.configTransaction(ctx, configStations, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET authorized=0 WHERE id=?`, task.Route.endpointID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error { return s.recheckFingerprintTarget(ctx, tx, task) })
+	if !errors.Is(err, relaytransport.ErrNoRoute) || !task.invalid.Load() {
 		t.Fatal("revoked endpoint must stop subsequent rounds")
 	}
 }
@@ -288,7 +297,7 @@ func TestSiteEgressNoRouteMySQL(t *testing.T) {
 		t.Fatal("stop did not cancel")
 	}
 	view, err := s.egressView()
-	if err != nil || len(view.Sites) != 1 || view.Sites[0].Probe.Status != "cancelled" || view.Sites[0].Probe.Reason != "管理员停用探测" {
+	if err != nil || len(view.Sites) != 1 || !view.Sites[0].Blocked || view.Sites[0].Probe.Status != "cancelled" || view.Sites[0].Probe.Reason != "管理员停用探测" {
 		t.Fatalf("cancelled probe status=%+v, err=%v", view.Sites, err)
 	}
 }
@@ -368,6 +377,7 @@ func TestSiteEgressFaultAttribution(t *testing.T) {
 				})
 			}}
 			j := &probeJob{ctx: t.Context(), current: "direct", inputs: probeInputs{base: "https://test.example/v1", nodes: map[string]*proxysub.Node{"direct": nil, "other": {Name: "alt"}}, groups: []probeGroup{{1, "a", "one", "https://test.example/v1"}, {2, "b", "two", "https://test.example/v1"}}}}
+			publishTestProbe(j)
 			out := scheduler.measure(j)
 			_, counted := out.health["other"]
 			if counted != tc.failed || out.routes["direct"].Score != 0 || !out.complete {

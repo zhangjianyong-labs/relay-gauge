@@ -17,11 +17,11 @@ import (
 	"relaygauge/internal/proxysub"
 )
 
-func jointFixture(t *testing.T) (*store, *store, int64) {
+func jointFixture(t *testing.T, extra ...string) (*store, *store, int64) {
 	t.Helper()
 	s, peer, db := testNodePair(t)
 	s.endpointCheck = func(context.Context, string) error { return nil }
-	group := saveCodexFixtureGroup(t, s, "joint", "gpt-5.5")
+	group := saveCodexFixtureGroup(t, s, "joint", append([]string{"gpt-5.5"}, extra...)...)
 	saveCodexRoutePassingWork(t, s, db, group, "gpt-5.5")
 	if err := s.saveCodexModelRoute("gpt-5.5", group); err != nil {
 		t.Fatal(err)
@@ -33,6 +33,7 @@ func jointFixture(t *testing.T) (*store, *store, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	return s, peer, report.Stations[0].StationID
 }
 
@@ -68,8 +69,10 @@ func TestJointBudgetHTTPMySQL(t *testing.T) {
 		}
 	}
 	setUnavailable(true)
+	configClient(t, s)(syncURL, "{}", 200)
 	call(false, 200, 0)
 	setUnavailable(false)
+	configClient(t, s)(syncURL, "{}", 200)
 	call(true, 200, 1)
 	call(true, 400, 0)
 	view, err := s.egressView()
@@ -147,8 +150,8 @@ func TestJointProbeMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(settings.Groups) != 1 || !slices.Contains(settings.Groups[0].Models, "gpt-5.5") || !slices.Contains(settings.Groups[0].Models, "gpt-5") {
-		t.Fatal("station must retain supported models from both directories")
+	if len(settings.Groups) != 1 || !slices.Contains(settings.Groups[0].Models, "gpt-5.5") || slices.Contains(settings.Groups[0].Models, "gpt-5") {
+		t.Fatal("sampling must not add models to the shared directory")
 	}
 
 	// Reducing the budget below two complete triples must not republish old
@@ -192,7 +195,7 @@ func TestJointProbeMySQL(t *testing.T) {
 func TestJointRevokeMySQL(t *testing.T) {
 	s, peer, station := jointFixture(t)
 	var first, second stationEndpoint
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		list, err := s.stationEndpoints(ctx, tx, station, true)
 		if err != nil {
 			return err
@@ -245,19 +248,15 @@ func TestJointRevokeMySQL(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	client, _, err := s.issueCodexKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	if err := peer.modifyEndpoint(t.Context(), endpointAction{Action: "revoke", StationID: station, ID: first.ID, Version: first.editVersion()}); err != nil {
 		t.Fatal(err)
 	}
-	revoked.Store(true)
-	up, err := s.responsesUpstream(client, "gpt-5.5")
-	if err != nil || up.EndpointID != second.ID {
-		t.Fatalf("peer revocation did not atomically promote the verified backup: %v", err)
+	if v, err := s.egressView(); err != nil || v.Sites[0].EndpointID != first.ID {
+		t.Fatal("peer change replaced local selection before sync")
 	}
-	s.probes.invalidate(false)
+	revoked.Store(true)
+	configClient(t, s)(syncURL, "{}", 200)
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -345,13 +344,13 @@ func TestJointRouteDemandMySQL(t *testing.T) {
 }
 
 func TestJointNewDemandMySQL(t *testing.T) {
-	s, _, station := jointFixture(t)
+	s, _, station := jointFixture(t, "gpt-6.3-astra")
 	client, _, err := s.issueCodexKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var alt stationEndpoint
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		list, err := s.stationEndpoints(ctx, tx, station, true)
 		if err != nil {
 			return err
@@ -415,8 +414,8 @@ func TestJointNewDemandMySQL(t *testing.T) {
 		}
 	}
 	e := wait(false)
-	if configVersion() != before+2 {
-		t.Fatal("expected one configuration change for enablement and one for the new directory")
+	if configVersion() != before+1 {
+		t.Fatal("sampling must not publish a workbench configuration change")
 	}
 	group := e.Routes[e.CurrentKey()].Groups[0].ID
 	const extra = "gpt-6.3-astra"

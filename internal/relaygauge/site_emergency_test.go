@@ -44,7 +44,7 @@ func TestSiteCombinationFailoverMySQL(t *testing.T) {
 	}
 	station := report.Stations[0]
 	alt := stationEndpoint{StationID: station.StationID, Name: "backup", BaseURL: "https://backup.fixture.example/v1", Sources: []string{"manual"}, Status: "ready", Enabled: true, Authorized: true, Verified: true, ProbeAllowed: true}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		conn, account, err := s.endpointBinding(ctx, tx, alt.StationID)
 		if err != nil {
 			return err

@@ -226,6 +226,7 @@ func TestEndpointMigrationExceptionsMySQL(t *testing.T) {
 			t.Fatal("generation exceptions missing")
 		}
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	prepared := call(`{"action":"prepare"}`, 200)
 	check(prepared)
 	// Stored settings of a stopped installation must survive a shared cutover.
