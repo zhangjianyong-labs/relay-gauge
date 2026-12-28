@@ -25,7 +25,9 @@ func (h *benchmarkHandler) getCodexPeriod(w http.ResponseWriter, r *http.Request
 	if query.Get("scope") == "current" {
 		node = h.workspace.nodeID
 	}
+	revision := h.workspace.workbench.requestRevision()
 	result, err := h.workspace.codexPeriod(r.Context(), node, period, query.Get("granularity"), query.Get("from"), query.Get("to"), time.Now())
+	result.RequestRevision = revision
 	writeStoreResult(w, http.StatusOK, result, err)
 }
 

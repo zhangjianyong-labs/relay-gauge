@@ -17,6 +17,7 @@ import (
 // One handler per service node. All active workspace sessions currently have
 // the same administrator permissions; never use a session token as a key.
 type workspaceReadCache struct {
+	monitor   *workbenchMonitor
 	mu        sync.Mutex
 	entries   map[workspaceReadKey]*list.Element
 	lru       list.List
@@ -138,9 +139,13 @@ func (c *workspaceReadCache) serve(w http.ResponseWriter, r *http.Request, next 
 		writeBody(w, http.StatusOK, workspaceJSON, body)
 		return
 	}
+	var revision uint64
+	if c.monitor != nil && (path == "/api/codex/overview/live" || path == "/api/codex/overview/period") {
+		revision = c.monitor.requestRevision()
+	}
 	flight := c.flights[key]
 	// A manual refresh can join another refresh, not an older ordinary read.
-	if flight == nil || ttl > 0 && !now.Before(flight.expires) || refresh && !flight.refresh {
+	if flight == nil || flight.revision != revision || ttl > 0 && !now.Before(flight.expires) || refresh && !flight.refresh {
 		if c.flights == nil {
 			c.flights = make(map[workspaceReadKey]*workspaceReadFlight)
 		}
@@ -148,7 +153,7 @@ func (c *workspaceReadCache) serve(w http.ResponseWriter, r *http.Request, next 
 		// stops the shared query; the store still enforces its own timeout.
 		ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 		flight = &workspaceReadFlight{
-			done: make(chan struct{}), cancel: cancel, refresh: refresh,
+			done: make(chan struct{}), cancel: cancel, refresh: refresh, revision: revision,
 			result: workspaceReadResponse{header: make(http.Header), requestID: logging.RequestIDFromWriter(w)},
 		}
 		if ttl > 0 {
@@ -190,6 +195,7 @@ func (c *workspaceReadCache) wait(w http.ResponseWriter, ctx context.Context, ke
 }
 
 type workspaceReadFlight struct {
+	revision   uint64
 	refresh    bool
 	expires    time.Time
 	done       chan struct{}

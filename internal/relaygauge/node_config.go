@@ -238,7 +238,7 @@ func (s *store) syncConfig(parent context.Context) error {
 		signalBackground(s.autoWake)
 		s.probes.invalidate(true)
 		s.wakeScheduler()
-		s.signalWorkbench()
+		s.signalPublishedConfig(previous, next)
 	}
 	return nil
 }
@@ -352,8 +352,19 @@ func (s *store) commitConfig(parent context.Context, apply func(context.Context,
 		s.observeFingerprintDecision(*settled)
 	}
 	s.retireEndpoints(current, &next)
-	s.signalWorkbench()
+	s.signalPublishedConfig(current, &next)
 	return nil
+}
+
+// The price list also changes without a check or backfill (e.g. reject).
+// Publish the topic with the existing config wake, after the new view is live.
+func (s *store) signalPublishedConfig(previous, next *nodeConfig) {
+	if previous.priceSchedule != next.priceSchedule || previous.priceProxy != next.priceProxy ||
+		!reflect.DeepEqual(previous.prices, next.prices) {
+		s.workbench.advance(&s.workbench.prices)
+		return
+	}
+	s.signalWorkbench()
 }
 
 func (s *store) confirmConfig(stamp [16]byte, fp *fingerprintWrite) bool {

@@ -48,6 +48,8 @@ type codexPeriodTrendBucket struct {
 }
 
 type codexPeriodResult struct {
+	RequestRevision uint64 `json:"request_revision"`
+
 	AsOf        time.Time                `json:"as_of"`
 	Period      string                   `json:"period"`
 	From        *time.Time               `json:"from"`

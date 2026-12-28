@@ -79,6 +79,66 @@ func TestOfficialPriceNodeMySQL(t *testing.T) {
 	check(second("", "", 200), "second")
 }
 
+func TestOfficialPriceEventsMySQL(t *testing.T) {
+	s, meter := meteredScheduler(t)
+	raw := `{"active":{"input":"8","output":"40"},"version":"first","status":"pending","candidate":{"input":"10","output":"40"},"candidate_id":"second"}`
+	if _, err := s.db.Exec("INSERT INTO official_model_prices(model,data) VALUES('gpt-fixture',?)", raw); err != nil {
+		t.Fatal(err)
+	}
+	configClient(t, s)(syncURL, "{}", 200)
+	write := priceClient(t, s)
+	read := historyReader(t, s)
+	revision := func() uint64 {
+		t.Helper()
+		var changes struct{ Prices uint64 }
+		read("/api/workbench/changes", false, 200, &changes)
+		return changes.Prices
+	}
+	check := func(action, body string, status int, delta uint64) {
+		t.Helper()
+		before := revision()
+		write(action, body, status)
+		if got := revision(); got != before+delta {
+			t.Errorf("%s: price revision %d, want %d", action, got, before+delta)
+		}
+	}
+	check("/reject", `{"model":"gpt-fixture","candidate_id":"second"}`, 200, 1)
+	check("/reject", `{"model":"gpt-fixture","candidate_id":"second"}`, 400, 0)
+	check("/schedule", `{"enabled":false,"time":"03:00"}`, 200, 1)
+	check("/schedule", `{"enabled":false,"time":"03:00"}`, 200, 0)
+	before := revision()
+	view, err := s.createProxyEndpoint(proxyEndpointInput{Name: "fixture", URL: "http://127.0.0.1:8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revision() != before {
+		t.Error("unbound proxy changed price revision")
+	}
+	binding := `{"proxy_node_id":"` + view.Nodes[0].ID + `","sync":false}`
+	check("/proxy", binding, 200, 1)
+	check("/proxy", binding, 200, 0)
+	meter.Drain()
+	var page struct {
+		Schedule priceSchedule
+		Proxy    priceProxyView
+		Prices   []modelPrice
+	}
+	revision()
+	read("/api/official-prices", false, 200, &page)
+	if got := meter.Drain().Total.SQL; got != 0 {
+		t.Fatalf("price event and list: %d SQL", got)
+	}
+	if page.Schedule.Enabled || page.Proxy.ID != view.Nodes[0].ID {
+		t.Fatal("other window did not see the published schedule and binding")
+	}
+	for _, p := range page.Prices {
+		if p.Model == "gpt-fixture" && p.Status == "rejected" && p.Version == "first" {
+			return
+		}
+	}
+	t.Fatal("other window did not see preserved price")
+}
+
 func TestOfficialPriceInFlightMySQL(t *testing.T) {
 	s, meter := meteredScheduler(t)
 	db := s.db
