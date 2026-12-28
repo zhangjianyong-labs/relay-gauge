@@ -184,9 +184,53 @@ func TestDetectionPendingConfigMySQL(t *testing.T) {
 	pending.status.Pending = true
 	owner.config.current.Store(&pending)
 	close(proceed)
-	_, result := fingerprintHistoryAt(t, peer, work, "error")
-	if len(result.Questions) != 1 || result.EstimateUSD == nil {
+	run, result := fingerprintHistoryAt(t, peer, work, "error")
+	if len(result.Questions) != 1 || result.EstimateUSD == nil || *result.EstimateUSD != "0.0005" {
 		t.Fatal("expected only the incurred cost of the first question")
+	}
+	var decision fingerprintDecision
+	if json.Unmarshal(run.Decision, &decision) != nil || decision.Verdict != "ignored" || len(result.Ranking) != 0 {
+		t.Fatal("an interrupted sample must not affect quality")
+	}
+	if !configClient(t, owner)(configURL, "", 200).Status.Pending {
+		t.Fatal("archiving a failed sample must not clear pending configuration")
+	}
+}
+
+func TestDetectionPendingConfigBackoffMySQL(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	owner, _, target, fault := reviewFaultFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		if err := task.authorize(ctx, 1); err != nil {
+			return fingerprintResult{}, err
+		}
+		close(started)
+		select {
+		case <-release:
+			return fingerprintResult{}, context.DeadlineExceeded
+		case <-ctx.Done():
+			return fingerprintResult{}, ctx.Err()
+		}
+	})
+	now := time.Now()
+	setPelicanTestClock(t, now, owner)
+	fault.loseTerminal.Store(true)
+	fault.afterTerminal = func() {}
+	if err := owner.recordCodexRequest(countBusinessRecord("pending-timeout", target)); err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintRequest(t, started)
+	pending := *owner.config.current.Load()
+	pending.status.Pending = true
+	owner.config.current.Store(&pending)
+	close(release)
+	waitReviewIdle(t, owner)
+	if fault.loseTerminal.Load() || !configClient(t, owner)(configURL, "", 200).Status.Pending {
+		t.Fatal("lost archive receipt must not settle the pending configuration")
+	}
+	configClient(t, owner)(syncURL, "{}", 200)
+	view := fpOverview(t, owner)
+	if len(view.Targets) != 1 || view.Targets[0].Failures != 1 || view.Targets[0].BackoffMS != now.Add(5*time.Minute).UnixMilli() || view.Targets[0].Successes != 1 {
+		t.Fatal("timeout during a pending config write must retain usage and apply technical backoff")
 	}
 }
 

@@ -366,7 +366,12 @@ func (s *store) observeFingerprintDecision(w fingerprintWrite) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	c, err := s.currentConfig()
-	if err != nil || !c.fingerprint.Enabled || w.cycle != c.fingerprintCycle || w.identity != c.fingerprintIdentity(w.target, s.fingerprintPackage.Version) {
+	// Only a technical backoff can use the last published snapshot while
+	// configuration is pending. It never authorizes work or affects quality.
+	if errors.Is(err, errConfigPending) && w.decision.Verdict == "error" {
+		c = s.config.current.Load()
+	}
+	if c == nil || !c.fingerprint.Enabled || w.cycle != c.fingerprintCycle || w.identity != c.fingerprintIdentity(w.target, s.fingerprintPackage.Version) {
 		return
 	}
 	k := detectionKey{w.target, true}

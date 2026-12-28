@@ -693,13 +693,20 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	}
 	var reasons []string
 	if automaticID == localPelicanDemand {
-		if c.auto.Enabled && c.auto.Generation == demand.generation && s.checkFingerprintOccupancy(k.GroupID, "") != nil {
-			return nil, errGroupRunActive
-		}
-		delete(s.detections.waiting, k)
 		if !c.auto.Enabled || c.auto.Generation != demand.generation {
+			delete(s.detections.waiting, k)
 			return nil, nil
 		}
+		// Count queued manual runs too: they have priority over automatic
+		// work. Freeze the route only once a slot is available, not while
+		// waiting. Releasing a slot wakes the scheduler.
+		if len(s.pendingTasks) >= s.pelicanSlots {
+			return nil, nil
+		}
+		if err := s.checkFingerprintOccupancy(k.GroupID, ""); err != nil {
+			return nil, err
+		}
+		delete(s.detections.waiting, k)
 		reasons = demand.reasons
 	}
 	var autoRetries int
