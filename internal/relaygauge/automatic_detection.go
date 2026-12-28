@@ -18,6 +18,15 @@ type detectionRules struct {
 	threshold          int64
 }
 
+func (c *nodeConfig) detectionRules(k detectionKey) detectionRules {
+	if k.fingerprint {
+		f := c.fingerprint
+		return detectionRules{f.ValidityMinutes, f.CooldownMinutes, int64(f.SuccessThreshold)}
+	}
+	p := c.auto
+	return detectionRules{p.ValidityMinutes, p.CooldownMinutes, int64(p.RequestThreshold)}
+}
+
 type detectionUsage struct {
 	identity  string
 	successes int64
@@ -39,19 +48,26 @@ func (u *detectionUsage) observe(r detectionRules, now time.Time, selected bool)
 	if now.Before(u.retryAt) {
 		return nil
 	}
-	elapsed := now.Sub(u.lastValid)
 	var reasons []string
 	if selected {
 		if u.lastValid.IsZero() {
 			reasons = append(reasons, "first")
-		} else if elapsed >= time.Duration(r.validity)*time.Minute {
+		} else if u.expired(r, now) {
 			reasons = append(reasons, "expired")
 		}
 	}
-	if u.successes >= r.threshold && elapsed >= time.Duration(r.cooldown)*time.Minute {
+	if u.countDue(r, now) {
 		reasons = append(reasons, "count")
 	}
 	return reasons
+}
+
+func (u *detectionUsage) expired(r detectionRules, at time.Time) bool {
+	return !u.lastValid.IsZero() && at.Sub(u.lastValid) >= time.Duration(r.validity)*time.Minute
+}
+
+func (u *detectionUsage) countDue(r detectionRules, at time.Time) bool {
+	return u.successes >= r.threshold && at.Sub(u.lastValid) >= time.Duration(r.cooldown)*time.Minute
 }
 
 func (u *detectionUsage) completed(now time.Time, covered int64) {
@@ -79,13 +95,16 @@ type detectionActivity struct {
 }
 
 type detectionDemand struct {
-	requestID    string
-	selected     bool
-	reasons      []string
-	at           time.Time
-	generation   uint64
-	submissionID string
-	retries      int
+	requestID string
+	selected  bool
+	reasons   []string
+	at        time.Time
+	// Revalidate each reason at its last qualifying use, not at slot
+	// release. Waiting longer must not turn idle time into a new use.
+	expiryUse, countUse time.Time
+	generation          uint64
+	submissionID        string
+	retries             int
 	fingerprintReview
 }
 
@@ -113,6 +132,39 @@ func (d detectionDemand) current(c *nodeConfig, k detectionKey, now time.Time) b
 		return d.fingerprintReview.current(c, k.detectionTarget, now)
 	}
 	return c.auto.Enabled && c.auto.Generation == d.generation
+}
+
+// Recheck under queueMu before admission, even when the group is still
+// occupied. Discarding a reason never consumes the accumulated successes.
+func (s *store) recheckDemand(c *nodeConfig, k detectionKey, d *detectionDemand) bool {
+	if !d.current(c, k, s.detections.now()) {
+		delete(s.detections.waiting, k)
+		return false
+	}
+	if !d.until.IsZero() {
+		return true
+	}
+	rules := c.detectionRules(k)
+	u := s.detections.usage[k]
+	before := len(d.reasons)
+	d.reasons = slices.DeleteFunc(d.reasons, func(reason string) bool {
+		switch reason {
+		case "expired":
+			return !u.expired(rules, d.expiryUse)
+		case "count":
+			return !u.countDue(rules, d.countUse)
+		}
+		return false
+	})
+	if len(d.reasons) != before {
+		if len(d.reasons) == 0 {
+			delete(s.detections.waiting, k)
+		} else {
+			s.detections.waiting[k] = *d
+		}
+		s.signalWorkbench()
+	}
+	return len(d.reasons) > 0
 }
 
 func (a *detectionActivity) now() time.Time {
@@ -150,7 +202,7 @@ func (s *store) observeAutomaticDetection(record responses.RequestRecord, select
 		u := s.detections.progress(key)
 		latest := c.judgments[c.groups[t.GroupID].qualityKey(t, "manual")]
 		pending := p.PendingLimit && (latest.Pending || u.lastWork > latest.LatestWorkID)
-		s.observeUsage(c, key, detectionRules{p.ValidityMinutes, p.CooldownMinutes, int64(p.RequestThreshold)}, record.ID, selected, pending, p.Generation)
+		s.observeUsage(c, key, record.ID, selected, pending, p.Generation)
 	}
 	f := c.fingerprint
 	pkg := s.fingerprintPackage
@@ -162,14 +214,14 @@ func (s *store) observeAutomaticDetection(record responses.RequestRecord, select
 			*u = detectionUsage{identity: identity}
 			delete(s.detections.waiting, key)
 		}
-		s.observeUsage(c, key, detectionRules{f.ValidityMinutes, f.CooldownMinutes, int64(f.SuccessThreshold)}, record.ID, selected, false, uint64(c.fingerprintCycle))
+		s.observeUsage(c, key, record.ID, selected, false, uint64(c.fingerprintCycle))
 	}
 }
 
-func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules, requestID string, selected, pending bool, generation uint64) {
+func (s *store) observeUsage(c *nodeConfig, k detectionKey, requestID string, selected, pending bool, generation uint64) {
 	now := s.detections.now()
 	u := s.detections.progress(k)
-	reasons := u.observe(rules, now, selected)
+	reasons := u.observe(c.detectionRules(k), now, selected)
 	if pending {
 		reasons = slices.DeleteFunc(reasons, func(reason string) bool { return reason == "count" })
 	}
@@ -181,6 +233,12 @@ func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules
 			return
 		}
 		for _, reason := range reasons {
+			switch reason {
+			case "count":
+				d.countUse = now
+			case "expired":
+				d.expiryUse = now
+			}
 			if !slices.Contains(d.reasons, reason) {
 				d.reasons = append(d.reasons, reason)
 				s.signalWorkbench()
@@ -201,7 +259,10 @@ func (s *store) observeUsage(c *nodeConfig, k detectionKey, rules detectionRules
 			}
 		}
 	}
-	s.detections.waiting[k] = detectionDemand{reasons: reasons, at: now, generation: generation, requestID: requestID, selected: selected}
+	s.detections.waiting[k] = detectionDemand{
+		reasons: reasons, at: now, countUse: now, expiryUse: now,
+		generation: generation, requestID: requestID, selected: selected,
+	}
 	s.signalWorkbench()
 	s.wakeScheduler()
 }
@@ -272,7 +333,10 @@ func (s *store) submitFingerprintDemand(k detectionKey) (err error) {
 	if err != nil {
 		return err
 	}
-	if !d.current(c, k, s.detections.now()) || !s.fingerprintPackage.supports(k.Model) || c.fingerprintIdentity(k.detectionTarget, s.fingerprintPackage.Version) != s.detections.progress(k).identity {
+	if !s.recheckDemand(c, k, &d) {
+		return nil
+	}
+	if !s.fingerprintPackage.supports(k.Model) || c.fingerprintIdentity(k.detectionTarget, s.fingerprintPackage.Version) != s.detections.progress(k).identity {
 		delete(s.detections.waiting, k)
 		return nil
 	}

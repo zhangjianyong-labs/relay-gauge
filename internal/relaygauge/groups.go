@@ -693,8 +693,7 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 	}
 	var reasons []string
 	if automaticID == localPelicanDemand {
-		if !c.auto.Enabled || c.auto.Generation != demand.generation {
-			delete(s.detections.waiting, k)
+		if !s.recheckDemand(c, k, &demand) {
 			return nil, nil
 		}
 		// Count queued manual runs too: they have priority over automatic
