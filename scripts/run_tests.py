@@ -33,7 +33,7 @@ from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts,
 from test_manifest import (CI_ROLES, BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
                            ENDPOINT_FILTER, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           browser_scenarios, self_test_cases, classify_go_path, framework_cases, go_packages, single_browser,
+                           browser_scenarios, self_test_cases, classify_go_path, framework_cases, go_command, go_packages, single_browser,
                            verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
@@ -684,12 +684,16 @@ def unexpected_skips(tests, mode="full", inputs=()):
 
 
 def run_go(args, env, selection, report):
-    timeout = "0" if args.mode == "serve" else "40m"
-    command = ["go", "test", "-json", "-trimpath", f"-timeout={timeout}", f"-parallel={args.parallel}"]
-    if args.mode != "quick" or report.get("formal"):
-        command.append("-count=1")
     if args.mode != "quick":
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
+    if "ci" in report and args.mode in ("quick", "full"):
+        import ci_go
+        if "go_review" in report["ci"] and not ci_go.reviewed_build(env):
+            raise RuntimeError("普通 Go 构建条件在计划确定后发生变化")
+        commands = ci_go.commands(report["ci"])
+        execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
+        return
+    command = go_command(args.mode, args.parallel, fresh=args.mode != "quick" or report.get("formal"))
     if args.mode == "race":
         command.extend(["-race", db_traffic.race_view_overlay(Path(env["TMPDIR"]).resolve())])
     if args.mode in ("serve", "accept"):
@@ -754,6 +758,8 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
                                 stderr=subprocess.DEVNULL if diagnostic else None,
                                 cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
         try:
+            if "go_commands" in report:
+                report["go_commands"].append(command)
             for event in go_events(proc, compiled_test in (TRAFFIC_WINDOW, TRAFFIC_VIEWS)):
                 test = event.get("Test", "")
                 if args.mode == "affected" and expected_seed and not test:
@@ -795,6 +801,10 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
     tests, phases, logs = {}, Counter(), defaultdict(list)
     diagnostic = args.mode == "mysql-repeat"
     report.update(shuffle_seeds={}, go_packages={}, go_started=[])
+    if "ci" in report and args.mode in ("quick", "full"):
+        report.update(go_commands=[], go_cached=[])
+        if "go_review" in report["ci"]:
+            report["go_subtests_started"] = []
     parallel = [int(arg.split("=")[1]) for arg in command if str(arg).startswith(("-parallel=", "-test.parallel="))]
     if len(parallel) == 1:
         report["go_parallel"] = parallel[0]
@@ -815,12 +825,20 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
             output = event.get("Output", "")
             if action == "run" and test and "/" not in test:
                 report["go_started"].append(name)
+            elif action == "run" and "/" in test and "go_subtests_started" in report:
+                report["go_subtests_started"].append(name)
             if not test and action in ("pass", "fail", "skip"):
+                if "ci" in report and package in report["go_packages"]:
+                    raise RuntimeError("Go 包重复结束，无法核实结果")
                 report["go_packages"][package] = action
+            if action == "build-fail" and "go_commands" in report:
+                raise RuntimeError("普通 Go 编译失败")
             if action == "build-output" and not diagnostic:
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
+                if "go_cached" in report and not test and "(cached)" in output:
+                    report["go_cached"].append(package)
                 if (env.get("RELAYGAUGE_TEST_SESSION") == "accept" and package == TRAFFIC_GO_PACKAGE
                         and test.partition("/")[0] == WORKSPACE):
                     browser = re.fullmatch(r"browser_passed ([a-z-]+) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())

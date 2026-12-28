@@ -99,6 +99,12 @@ ENDPOINT_FILTER = "^Test(Chat|Models)Endpoint$"
 CATALOG_FILTER = "Catalog|Capability|Astra|DisplayPartialReview"
 
 
+def go_command(mode, parallel, *, fresh):
+    timeout = "0" if mode == "serve" else "40m"
+    base = ["go", "test", "-json", "-trimpath", f"-timeout={timeout}", f"-parallel={parallel}"]
+    return base + (["-count=1"] if fresh else [])
+
+
 def go_packages(mode, selection):
     if mode == "affected":
         return selection["go_packages"]
@@ -161,7 +167,7 @@ def heavy_run(mode, selection):
 FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
-    "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
+    "scripts/ci_go.py", "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
     "scripts/runner_preflight.py", "scripts/runner_node.py",
     "scripts/run_python_suite.py",
     "testdata/db_traffic_views_test.go",
@@ -180,6 +186,11 @@ SELECTOR_SMOKE = {
     "AffectedSelectionTests.test_framework_paths_select_only_targeted_self_tests",
 }
 FRAMEWORK_CASES = {
+    "ci_go": ("DeliverySelectionTests.test_ci_go_requires_every_compiled_package",
+              "DeliverySelectionTests.test_ci_go_transfers_only_complete_reviewed_roots",
+              "DeliverySelectionTests.test_ci_go_rejects_incomplete_or_conflicting_evidence",
+              "DeliverySelectionTests.test_ci_go_review_drift_restores_full_subtree",
+              "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools"),
     "ci_evidence": ("DeliverySelectionTests.test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt",
                     "DeliverySelectionTests.test_ci_exempt_round_needs_fresh_evidence_after_rerun",
                     "DeliverySelectionTests.test_ci_scope_is_frozen_and_exemption_requires_same_round_steps",
@@ -358,8 +369,12 @@ def ci_plan(role):
         source = Snapshot("HEAD")
         files = {file: runner_node.declarations(file, source) for file in runner_node.files(source)}
         pending["node_tests"] = dict(source="quick", files=files)
-    return dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
+    plan = dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
                 suite=role if job == "mysql" else None, pending=pending)
+    if role in ("quick", "full"):
+        import ci_go
+        ci_go.assign(plan)
+    return plan
 
 
 def traffic_scope(base="refs/remotes/origin/main"):

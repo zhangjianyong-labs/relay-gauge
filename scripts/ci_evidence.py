@@ -141,6 +141,10 @@ def verify_round(ctx, needs, root):
                 lines.extend(f"    {file} {json.dumps(path, ensure_ascii=False)}"
                              for file, paths in files.items() for path in paths)
                 continue
+            if group == "go_cases":
+                import ci_go
+                lines.extend(ci_go.references(role, ref, actual["quick"]))
+                continue
             require(group == "orchestrator_tests" and ref == dict(source="delivery", cases=cases),
                     f"{role} 未直接引用 delivery 的完整实跑结果")
             lines.append(f"{role} → delivery：已核验 {group}，逐项见下方唯一实跑清单")

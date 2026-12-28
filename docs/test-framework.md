@@ -8,7 +8,7 @@
 
 ## 跨工作树编译复用
 
-常规 Go 测试、浏览器模拟上游和集成测试构建的当前工作台显式使用 `-trimpath`，不改全局 Go 设置。相同工具链、源码、依赖和构建条件下可以共享编译产物；切换开关会冷构建，不能据此保证容量上限。栈中 `relaygauge/internal/...` 去掉模块前缀后按仓库相对路径和行号定位。仅开发态 `quick` 保留原结果缓存策略；正式验收和其他常规回归仍使用 `-count=1`，按实际执行事件核验。
+常规 Go 测试、浏览器模拟上游和集成测试构建的当前工作台显式使用 `-trimpath`，不改全局 Go 设置。相同工具链、源码、依赖和构建条件下可以共享编译产物；切换开关会冷构建，不能据此保证容量上限。栈中 `relaygauge/internal/...` 去掉模块前缀后按仓库相对路径和行号定位。仅本机开发态 `quick` 保留原结果缓存策略；正式验收和其他常规回归仍使用 `-count=1`，按实际执行事件核验。
 
 ## 测试矩阵与覆盖审计
 
@@ -48,7 +48,7 @@
 
 - **日常本机** 默认 `./scripts/test.sh affected`。先用 `--dry-run` 预览，范围异常先查原因。只需调试一个浏览器行为时，用 `./scripts/test.sh accept --scenario review` 等单场景命令。
 - **扩大验证** `quick` 用于全局排查，`full` 用于全量故障复现或明确要求的验证。按需选择 `disk` 验证落盘、`race` 排查并发、完整 `accept` 排查跨场景问题。说明重型任务的原因和预期覆盖，不重复已委派的任务。
-- **CI**：推送到 `reg` 后，扫描通过后并行运行交付自测、快速检查、全量回归、数据库流量检查、竞态专项和浏览器验收。`quick` 独立提供全部 Node 和普通 Go 快速反馈；`MySQL / full` 引用同轮 Node 结果，独立执行数据库回归，汇总核对完整覆盖，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
+- **CI**：推送到 `reg` 后，扫描通过后并行运行交付自测、快速检查、全量回归、数据库流量检查、竞态专项和浏览器验收。`quick` 独立提供全部 Node 和普通 Go 快速反馈；`MySQL / full` 引用同轮 Node 和已证明等价的普通 Go 结果，独立执行其余 Go 与数据库回归；`full` 汇总核对完整覆盖，`browser_accept` 保证浏览器关键路径。合并条件见[持续集成](#持续集成)。
 
 临时 MySQL 优先使用 tmpfs，不可用时自动选择本轮私有磁盘临时目录；`disk` 强制私有磁盘。所有模型请求使用模拟上游。真实站点只允许独立授权的手动验收，不进入选测或 CI。
 
@@ -307,6 +307,12 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 **Node 注册约定**：在 `web/`、`browser-extension/` 顶层的 `*.test.cjs` 中用 `const { test } = require("node:test");` 或默认导入。顶层 `test("名称", …);` 从行首开始，名称用无转义的单引号或双引号字面量。块式箭头回调的开头和注册同行，独立一行以同缩进的 `});` 收尾；子项用父回调参数 `t`，每层缩进两格，写成 `await t.test("名称", …);`。数据驱动场景逐行显式注册、复用测试体，例如 `await t.test("changed account", check(data));`。不使用别名、动态拼名或循环注册。无法枚举时按报错的文件和行号修正，不单独维护用例清单。
 
+**普通 Go 归属** 仅 CI 的 Quick 与 MySQL / full 采用 [Go 等价清单](../scripts/ci_go.py)。Quick 仍跑原范围，两边都用 `-count=1`。仅在以下两项完整顶层用例仍符合审查条件时，MySQL / full 对 `relaygauge/internal/gptmodel` 单独下发锚定全名的 `-skip`，在 `ci.pending.go_cases` 逐项引用 Quick。其他包不加此过滤器。
+
+- `TestIsText` 对固定正反例逐一核对分类，可发现误收与漏收。`TestFilterTextPreservesInput` 核对固定列表筛选结果和输入副本，可发现改名、乱序、筛选错误与原地修改。两项均无子测试、外部夹具、并发或条件分支，只用标准库，不读数据库、时钟或环境。Quick/Full 的并行度 8/4、计时开关和 MySQL 会话差异不改变其路径和断言。`TestSelect`、`TestPreferAstra` 等仍由双方执行。
+- 用 Git 树绑定整个包（含测试入口和夹具），另绑定 `go.mod`、`go.sum`、Go 1.25.7、平台、构建参数与运行方式。变更后须人工复审；计划形成前不能证明仍等价则 Full 实跑，不按运行结果临时转交。计划形成后，工具链不符、缓存命中、父子路径开始或终态不全、重复、跳过、失败、额外子项和来源冲突均阻断。Quick 的条件跳过不能代替 Full 的数据库、迁移、故障或专项验证。
+- 各自和汇总均从干净签出用同版 Go 离线 `go list -find -trimpath` 枚举原范围编译包，逐包对照 `go_packages`，不从测试名反推。无测试文件的包也必须有编译后的 `skip` 记录；有测试文件的包即使全部转交仍须编译并得到 `pass`。汇总核对 `go_commands` 和 Quick 的完整实跑子树，列出来源与等价理由。
+
 `MySQL / full` 和 `browser_accept` 在 runner 上创建各自的私有 mysqld，使用随机库、随机账号、Unix socket、`--skip-networking` 和前后资源清单复核。`MySQL / full` 完成常规回归后用 `python3 -I -B scripts/ci_evidence.py full <报告文件>` 复核真实故障阶段、`mysql_faults` 三项清单、收割器生成的 `mysql_fault_evidence` 和清理结果。只返回零退出码、只写场景名、缺项、顺序或介质不符、退出状态异常、超时或清理未确认均不能通过。前两项由看护回收实例，`server_exit` 必须为 `null`；看护强杀时由收割器直接核对实例的强杀退出码。
 
 `Security checks` 按竞态清单检查自冻结的 `origin/main` 共同祖先以来的累计净变更，改名视为删除和新增。Go、SQL 或 Go 依赖变更为 `required`。仅清单内普通文档及可识别的 `web/` 顶层普通 CSS 可判为 `exempt`，在步骤摘要说明免测依据。其他、无变更或比较异常均为 `unknown`。除明确免测外，`MySQL / race` 运行 `race --parallel 4 --ci-role race`，核验同一提交的竞态实跑、版本检查点及隔离 MySQL。范围为 `internal/relaygauge` 和挂载的页面回放用例。交付检查核对执行和核验步骤，缺失或异常跳过均不放行。
@@ -329,7 +335,7 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 ### 测试成本与信号
 
-**[CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/507)（编排器自测和 Node 同轮核验已实施）** 本轮减少重复用例、重复执行和无效测试，不设耗时、降幅、资源用量或删减数量目标。Node 已由 Quick 统一实跑；普通 Go 转交由 #530 跟进。取舍依据见[规划 CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/503)。
+**[CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/507)（编排器自测、Node 和普通 Go 同轮核验已实施）** 本轮减少重复用例、重复执行和无效测试，不设耗时、降幅、资源用量或删减数量目标。取舍依据见[规划 CI 测试去重与无效用例清理](https://github.com/zhangjianyong66/relay-gauge/issues/503)。
 
 - [确定同一轮 CI 中哪些验证结果可以跨任务使用](https://github.com/zhangjianyong66/relay-gauge/issues/505#issuecomment-8144991873)规定，Security 扫描并判定范围后，各入口继续并行。仅 Python delivery 完整执行一次编排器自测，按全名记录 `orchestrator_started` 和 `orchestrator_passed`。其他任务独立验证自身环境和执行结果，未核实的引用标为待核验。
 - [确定 Quick 与 Full 必须分别提供哪些测试反馈](https://github.com/zhangjianyong66/relay-gauge/issues/504#issuecomment-8144509720)规定，Quick 执行全部 Node、原范围普通 Go 和模拟部署。MySQL / full 可引用 Node 和已证明等价的普通 Go 通过结果，独立执行其余回归。环境有差异或无法证明等价的用例保留原覆盖。

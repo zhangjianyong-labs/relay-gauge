@@ -1359,7 +1359,7 @@ runpy.run_path(sys.argv[0], init_globals=dict(First=First, Second=Second), run_n
                                 text=True, capture_output=True)
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(json.loads(failed.stdout), dict(started=names, passed=[]))
-        plan = test_manifest.ci_plan("quick")
+        plan = test_manifest.ci_plan("accept")
         self.assertTrue(set(expected) <= set(plan["pending"]["orchestrator_tests"]["cases"]))
 
     def test_framework_rejects_unexpected_skips(self):
@@ -1400,8 +1400,8 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.env["PATH"] = str(self.tools)
         scripts = self.repo / "scripts"
         scripts.mkdir()
-        for name in ("test.sh", "run_tests.py", "ci_evidence.py", "test_manifest.py", "check_mysql_faults.py", "exec_test_mysql.py",
-                     "db_traffic_pools.py", "test_db_traffic_pools.py",
+        for name in ("test.sh", "run_tests.py", "ci_go.py", "ci_evidence.py", "test_manifest.py", "check_mysql_faults.py",
+                     "exec_test_mysql.py", "db_traffic_pools.py", "test_db_traffic_pools.py",
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
                      "security_hooks.py", "test_mysql_lifecycle.py", "run_python_suite.py",
@@ -1504,7 +1504,86 @@ if __name__ == "__main__":
     print(json.dumps(dict(started=names, passed=names)))
 """)
 
-    def ci_reports(self, *, exempt=False):
+    def ci_go_source(self):
+        # 合成签出的审查数据只在临时仓库生效，不依赖真实项目将来的包内容或模块版本。
+        (self.repo / "go.mod").write_text("module relaygauge\n\ngo 1.25.7\n")
+        (self.repo / "go.sum").touch()
+        model = self.repo / "internal/gptmodel"
+        model.mkdir(parents=True)
+        (model / "model_test.go").write_text(
+            'package gptmodel\nimport "testing"\nfunc TestIsText(t *testing.T) { t.Run("alias", func(t *testing.T) {}) }\n'
+            'func TestFilterTextPreservesInput(t *testing.T) {}\n')
+        (self.repo / "cmd/example").mkdir(parents=True)
+        (self.repo / "cmd/example/main.go").write_text("package main\nfunc main() {}\n")
+        self.commit()
+        inputs = {path: self.git("rev-parse", "HEAD:" + path) for path in ("internal/gptmodel", "go.mod", "go.sum")}
+        with (self.repo / "scripts/ci_go.py").open("a") as module:
+            module.write(f"\nREVIEW_INPUTS = {inputs!r}\n")
+            module.write('CASES[PACKAGE + "/TestIsText"]["children"] = ["alias"]\n')
+
+    def ci_go_tools(self):
+        self.tool("mysql", "echo 0")
+        (self.tools / "go").write_text(f"#!{sys.executable}\n" + """
+import json, os, re, sys
+args = sys.argv[1:]
+if args == ["version"]:
+    print("go version go1.25.7 linux/amd64")
+elif args[0] == "list":
+    assert args[-1] == "./..."
+    print("relaygauge/internal/relaygauge pass")
+    print("relaygauge/internal/gptmodel pass")
+    print("relaygauge/cmd/example skip")
+elif args[0] == "env":
+    print(json.dumps(dict(GOVERSION="go1.25.7", GOOS="linux", GOARCH="amd64", GOAMD64="v1",
+                          GOFLAGS="", CGO_ENABLED="1", GOEXPERIMENT="", GOFIPS140="off", GOWORK="")))
+else:
+    quick = os.getenv("RELAYGAUGE_TEST_TIMINGS") != "1"
+    for package, names in (("internal/gptmodel", ["TestIsText", "TestFilterTextPreservesInput"]),
+                           ("internal/relaygauge", ["TestFirst", "TestLocalWorkspaceMySQL", "TestIsText"]),
+                           ("cmd/example", [])):
+        if "./..." not in args and "relaygauge/" + package not in args:
+            continue
+        def event(action, **data):
+            print(json.dumps(dict(Action=action, Package="relaygauge/" + package, **data)))
+        for name in names:
+            if "-skip" in args and re.search(args[args.index("-skip") + 1], name):
+                continue
+            event("run", Test=name)
+            if package == "internal/gptmodel" and name == "TestIsText":
+                event("run", Test=name + "/alias")
+                event("pass", Test=name + "/alias")
+            if name.endswith("MySQL") and quick:
+                event("output", Test=name, Output="run ./scripts/test.sh full for a disposable MySQL instance")
+                event("skip", Test=name)
+            else:
+                if name.endswith("MySQL"):
+                    for phase in ("create_database", "drop_database", "drop_user"):
+                        event("output", Test=name, Output="test_phase " + phase + " 10000")
+                event("pass", Test=name)
+        event("pass" if names else "skip")
+""")
+
+    def ci_go_full(self, report):
+        # 只运行合成 Go 阶段，数据库和工具全部为本地替身。
+        script = """
+import json, os, sys
+from types import SimpleNamespace
+sys.path.insert(0, "scripts")
+import run_tests, test_manifest
+report = dict(ci=test_manifest.ci_plan("full"))
+env = run_tests.test_environment(os.environ, "full")
+env.update(PELICAN_TEST_MYSQL_USER="fixture", PELICAN_TEST_MYSQL_PASSWORD="", PELICAN_TEST_MYSQL_SOCKET="")
+run_tests.run_go(SimpleNamespace(mode="full", parallel=4, shuffle=False), env, None, report)
+print(json.dumps(report))
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", script], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actual = json.loads(result.stdout.splitlines()[-1])
+        report["ci"].update(actual.pop("ci"))
+        report.update(actual)
+
+    def ci_reports(self, *, exempt=False, go=False):
         base = self.commit()
         self.git("update-ref", "refs/remotes/origin/main", base)
         self.ci_tests()
@@ -1515,7 +1594,7 @@ if __name__ == "__main__" and "--ci-results" not in sys.argv:
     from check_mysql_faults import REQUIRED_SELF_TESTS
     print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
 elif __name__ == "__main__":"""))
-        full = self.mysql_report(docs_only=exempt)
+        full = self.mysql_report(docs_only=exempt, go=go)
         commit = full["commit"]
         self.ci_environment("security", commit)
         result = self.ci_gate("scope")
@@ -1548,14 +1627,20 @@ elif __name__ == "__main__":"""))
             if role == "full":
                 record["ci"]["pending"]["node_tests"] = dict(
                     source="quick", files={"web/fixture.test.cjs": [["first"], ["second"]]})
+                record.update(go_cached=[], go_commands=[["go", "test", "-json", "-trimpath", "-timeout=40m",
+                                                         "-parallel=4", "-count=1", "./..."]])
             else:
+                del record["ci"]["go_packages"]
+                record["ci"].pop("go_review", None)
                 for key in ("mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
                     del record[key]
                 del record["preflight"]["node"]
             if role == "accept":
                 self.add_browser_evidence(record)
-                record["go_started"].remove(run_tests.evidence.GO_PREFIX + "TestFirst")
-                del record["tests"][run_tests.evidence.GO_PREFIX + "TestFirst"]
+                name = run_tests.evidence.GO_PREFIX + "TestLocalWorkspaceMySQL"
+                record["go_started"] = [name]
+                record["tests"] = {key: item for key, item in record["tests"].items() if key.startswith(name)}
+                record["go_packages"] = {"relaygauge/internal/relaygauge": "pass"}
             if role == "race":
                 record.update(race_started=record["go_started"])
                 record["preflight"].update(cgo=record["preflight"]["git"], cc=record["preflight"]["git"])
@@ -1567,6 +1652,8 @@ elif __name__ == "__main__":"""))
             record["planned_stages"].remove("orchestrator_tests")
             for key, field in (("stages", "name"), ("checkpoints", "point")):
                 record[key] = [item for item in record[key] if item[field] != "orchestrator_tests"]
+        if go:
+            self.ci_go_full(reports["full"])
         if not exempt:
             self.ci_traffic(reports["traffic"])
         return needs, reports
@@ -1619,20 +1706,24 @@ elif __name__ == "__main__":"""))
                 self.assertIn(role + " 免测", result.stdout)
             self.assertIn(needs["security"]["outputs"]["base"], result.stdout)
 
+    def ci_quick_round(self, needs, reports):
+        root = self.tools / "evidence"
+        for index, role in enumerate(("delivery", "quick", "accept", "full"), 11):
+            folder = root / str(index)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        return self.ci_gate("round", root, needs=needs)
+
     def test_ci_round_full_needs_direct_quick_node_results(self):
         needs, reports = self.ci_reports(exempt=True)
-        root = self.tools / "artifacts"
 
         def verify(ok, reason):
-            for index, role in enumerate(("delivery", "quick", "accept", "full"), 11):
-                folder = root / str(index)
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
-            result = self.ci_gate("round", root, needs=needs)
+            result = self.ci_quick_round(needs, reports)
             self.assertEqual(result.returncode == 0, ok, result.stdout)
             self.assertIn(reason, result.stdout)
             return result.stdout
 
+        self.assertNotIn("go_cases", reports["full"]["ci"]["pending"])
         self.assertIn("web/fixture.test.cjs", verify(True, "full → quick"))
         quick = reports["quick"]
         item, = quick["node_results"]
@@ -1880,6 +1971,142 @@ test('parent', async t => {
         self.assertIn("parent → child", result.stdout)
         self.assertNotIn("private-marker", result.stdout + json.dumps(report))
 
+    def test_ci_go_transfers_only_complete_reviewed_roots(self):
+        needs, reports = self.ci_reports(exempt=True, go=True)
+        full, quick = reports["full"], reports["quick"]
+        package = "relaygauge/internal/gptmodel"
+        roots = {package + "/TestIsText", package + "/TestFilterTextPreservesInput"}
+        self.assertEqual(roots | {package + "/TestIsText/alias"}, quick["tests"].keys() - full["tests"].keys())
+        self.assertIn(run_tests.evidence.GO_PREFIX + "TestIsText", full["tests"])
+        self.assertEqual(full["go_packages"][package], "pass")
+        self.assertEqual(full["go_packages"]["relaygauge/cmd/example"], "skip")
+        ref = full["ci"]["pending"]["go_cases"]
+        self.assertEqual(ref["source"], "quick")
+        self.assertEqual(set(ref["cases"]), roots)
+        result = self.ci_quick_round(needs, reports)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(full["ci"]["pending"]), {"orchestrator_tests", "node_tests", "go_cases"})
+        self.assertIn("full → delivery", result.stdout)
+        self.assertIn('web/fixture.test.cjs ["first"]', result.stdout)
+        self.assertIn("full → quick：" + package + "/TestIsText/alias", result.stdout)
+        for name in roots:
+            self.assertIn("full → quick：" + name, result.stdout)
+            self.assertIn(ref["cases"][name]["reason"], result.stdout)
+
+    def test_ci_go_rejects_incomplete_or_conflicting_evidence(self):
+        needs, reports = self.ci_reports(exempt=True, go=True)
+        quick, full = reports["quick"], reports["full"]
+        package = "relaygauge/internal/gptmodel"
+        parent = package + "/TestIsText"
+        child = parent + "/alias"
+
+        def reject(reason):
+            result = self.ci_quick_round(needs, reports)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(reason, result.stdout)
+
+        with patch.dict(quick, node_results=[]):
+            reject("web/fixture.test.cjs")
+        for missing in (parent, child):
+            with patch.dict(quick["tests"]):
+                del quick["tests"][missing]
+                reject(parent)
+        with patch.dict(quick["preflight"]["go"], version="1.25.8"):
+            reject("工具链")
+        with patch.dict(full["tests"], {parent: quick["tests"][parent]}):
+            reject(parent)
+        for status in ("skip", "fail"):
+            with patch.dict(quick["tests"][child], status=status):
+                reject(child)
+        with patch.dict(quick["tests"], {parent + "/extra": dict(status="pass", seconds=1)}):
+            reject(parent)
+        for starts in ([], [child, child]):
+            with patch.dict(quick, go_subtests_started=starts):
+                reject(parent)
+        with patch.dict(quick, go_started=quick["go_started"] + [parent]):
+            reject(parent)
+        with patch.dict(quick, go_cached=[package]):
+            reject("缓存")
+        with patch.dict(quick, go_commands=[["go", "test", "./..."]]):
+            reject("参数")
+        with patch.dict(full["go_packages"]):
+            del full["go_packages"][package]
+            reject(package)
+        with patch.dict(full["go_packages"], {"relaygauge/cmd/example": "fail"}):
+            reject("cmd/example")
+        with patch.dict(full["ci"]["pending"]["go_cases"], source="race"):
+            reject("full")
+
+    def test_ci_go_review_drift_restores_full_subtree(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="run", Test="TestIsText"),
+                         dict(Action="run", Test="TestLocalWorkspaceMySQL")])
+        self.ci_go_source()
+        self.ci_go_tools()
+        self.ci_tests()
+        self.commit()
+
+        def check(shared):
+            full = dict(ci={})
+            self.ci_go_full(full)
+            self.assertEqual("go_cases" in full["ci"]["pending"], shared)
+            for path in ("TestIsText", "TestIsText/alias", "TestFilterTextPreservesInput"):
+                self.assertEqual("relaygauge/internal/gptmodel/" + path in full["tests"], not shared)
+
+        check(True)
+        go = self.tools / "go"
+        default = go.read_text()
+        for old, new in (("go1.25.7", "go1.25.8"), ('GOFLAGS=""', 'GOFLAGS="-tags=extra"'),
+                         ('CGO_ENABLED="1"', 'CGO_ENABLED="0"'), ('GOWORK=""', 'GOWORK="example"'),
+                         ('print(json.dumps(dict(GOVERSION', 'sys.exit(1); print(json.dumps(dict(GOVERSION')):
+            with self.subTest(build=old):
+                go.write_text(default.replace(old, new))
+                check(False)
+        go.write_text(default)
+        for path in ("internal/gptmodel/model_test.go", "internal/gptmodel/new_test.go",
+                     "internal/gptmodel/testdata/new", "go.mod", "go.sum"):
+            with self.subTest(path=path):
+                target = self.repo / path
+                target.parent.mkdir(exist_ok=True)
+                original = target.read_bytes() if target.exists() else None
+                with target.open("a") as f:
+                    f.write("// changed\n")
+                self.commit()
+                check(False)
+                if original is None:
+                    target.unlink()
+                else:
+                    target.write_bytes(original)
+                self.commit()
+
+    def test_ci_go_requires_every_compiled_package(self):
+        self.ci_tests()
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        entry = self.repo / "cmd/example/main.go"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("package main\nfunc main() {}\n")
+        self.ci_environment("quick", self.commit())
+        go = self.tools / "go"
+        go.write_text(go.read_text().replace("relaygauge/internal/relaygauge pass",
+                                             "relaygauge/internal/relaygauge pass\nrelaygauge/cmd/example skip"))
+        args = ("quick", "--ci-role", "quick")
+        result, report = self.reported(*args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("relaygauge/cmd/example", str(report["evidence"]))
+        go.write_text(go.read_text() + """echo '{"Action":"skip","Package":"relaygauge/cmd/example"}'\n""")
+        result, report = self.reported(*args)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        go.write_text(go.read_text() + """echo '{"Action":"build-fail","ImportPath":"relaygauge/cmd/example"}'\n""")
+        failed, _ = self.reported(*args)
+        self.assertNotEqual(failed.returncode, 0)
+        for status in ("fail", "pass"):
+            with patch.dict(report["go_packages"], {"relaygauge/cmd/example": status}):
+                path = self.tools / "report.json"
+                path.write_text(json.dumps(report))
+                result = self.ci_gate("quick", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("relaygauge/cmd/example", result.stdout)
+
     def test_ci_quick_is_pending_not_formal_and_still_checks_tools(self):
         self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
                          dict(Action="pass")])
@@ -1897,6 +2124,16 @@ if __name__ == "__main__": raise SystemExit(1)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(report["ci"]["pending"], {"orchestrator_tests": dict(
             source="delivery", cases=["test_run_tests.Fixture.test_never_executed"])})
+        self.assertIn("-count=1", result.stdout)
+        self.assertEqual(report["go_cached"], [])
+        go = self.tools / "go"
+        clean = go.read_text()
+        cached_event = dict(Action="output", Package="relaygauge/internal/relaygauge",
+                            Output="ok    relaygauge/internal/relaygauge    (cached)")
+        go.write_text(clean + f"echo '{json.dumps(cached_event)}'\n")
+        cached, _ = self.reported(*args)
+        self.assertNotEqual(cached.returncode, 0)
+        go.write_text(clean)
         self.assertNotIn("orchestrator_tests", report["planned_stages"])
         self.assertNotIn("orchestrator_passed", report)
         self.assertFalse(report["evidence"]["valid"])
@@ -2454,6 +2691,7 @@ ok 2 - second
         data = "\n".join(json.dumps(dict(Package="relaygauge/internal/relaygauge", **item)) for item in events)
         self.tool("go", f'''if test "$1" = version; then echo 'go version go1.25.7 linux/amd64'; exit; fi
 if test "$*" = 'env GOWORK'; then echo "$GOWORK"; exit; fi
+if test "$1" = list; then echo 'relaygauge/internal/relaygauge pass'; exit; fi
 {checks}
 printf '%s\\n' '{data}' ''')
 
@@ -2909,7 +3147,7 @@ printf'''))
         report["tests"][run_tests.evidence.GO_PREFIX + other] = dict(status="pass", seconds=0)
         self.verify(report, "HEAD", code=1)
 
-    def mysql_report(self, extra=(), *, docs_only=False):
+    def mysql_report(self, extra=(), *, docs_only=False, go=False):
         name = "TestLocalWorkspaceMySQL"
         events = [dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
                   dict(Action="run", Test=name), dict(Action="output", Test=name,
@@ -2917,6 +3155,11 @@ printf'''))
         for test in extra:
             events.extend([dict(Action="run", Test=test), dict(Action="skip", Test=test)])
         self.go_fixture([*events, dict(Action="pass")])
+        if go:
+            self.ci_go_source()
+            self.ci_go_tools()
+            path = self.repo / "internal/relaygauge/fixture_test.go"
+            path.write_text(path.read_text() + "func TestIsText(t *testing.T) {}\n")
         (self.repo / "requirements.txt").write_text("playwright==1.66.1\n")
         if docs_only:
             self.git("update-ref", "refs/remotes/origin/main", self.commit())
