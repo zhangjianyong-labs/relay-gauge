@@ -56,5 +56,5 @@ Managed by mini-trellis. Edits outside this block are preserved.
 - **开发阶段**：优先定向验证，覆盖当前改动风险后即可结束本轮开发验证。
 - **集成验证**：扩大验证范围前先用 `./scripts/test.sh affected --dry-run` 预览选测范围。若明显超出预期，先排查原因。确认范围后运行 `./scripts/test.sh affected`。
 - **正式交付**：正式验收和追加 `full` 的条件见[推荐执行分工](docs/test-framework.md#推荐执行分工)。合并与 CI 验收按[持续集成](docs/test-framework.md#持续集成)区分目标分支；关单前后按[交付检查](docs/issue-check.md)核验。
-- 浏览器相关改动由 `affected` 自动运行整套 `accept`；`full` 不含浏览器。若 `affected` 已完成 `accept`，无需重复运行。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
+- 前端和浏览器相关改动由 `affected` 按需选择静态检查、定向用例或相关浏览器场景。`accept` 默认运行完整浏览器验收，`full` 不含浏览器。若 `affected` 已通过全部浏览器场景，本机无需重复运行整套 `accept`。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
 - 测试中的模型请求只走模拟上游。外部站点仅限另行授权的独立手动验收。真实 CLI 通过 `RELAYGAUGE_TEST_CODEX` 指定本机可执行程序运行 `full`。常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，真实在线价格仅限单独授权的指定 `go test` 用例。
