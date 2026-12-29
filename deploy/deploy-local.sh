@@ -156,10 +156,12 @@ run_upgrade() {
   local mode_bits target_json expected_db expected_server expected_database_id actual_target actual_server actual_db
   local request_columns request_names request_count request_node request_index ranking_columns ranking_triggers ranking_tables
   local daily_table daily_model daily_crc daily_crc_type status_active
-  local cutover_table cutover_ready cutover_rollback_epoch='' need_cutover_proof=false generated_cutover_proof=''
-  local cutover_proof_digest need_requests=false need_ranking=false need_daily=false digest archived_previous
+  local cutover_table cutover_ready cutover_rollback_epoch=''
+  local cutover_file="$config_dir/endpoint-upgrade.json"
+  local need_requests=false need_ranking=false need_daily=false digest archived_previous
+  local cutover_proof_digest=''
   local upgrade_marker="$target_dir/.relaygauge-upgrade-in-progress" marker_id service_state
-  local tool table column_present metadata
+  local tool table column_present
   local -a ranking_source_tables=()
 
   for tool in mysql python3 stat; do
@@ -168,7 +170,7 @@ run_upgrade() {
   [[ -n $migration_cnf ]] || fail '请在私有部署配置中设置 RELAYGAUGE_DB_MIGRATION_CNF，指向权限为 0600 的 MySQL 迁移账号配置文件。'
   [[ -f $migration_cnf && ! -L $migration_cnf && -r $migration_cnf ]] || fail '迁移账号配置必须是当前用户可读的普通文件，且不能是符号链接。'
   mode_bits=$(stat -c '%a' -- "$migration_cnf") || fail '无法核对迁移账号配置权限。'
-  (( (8#$mode_bits & 077) == 0 )) || fail '迁移账号配置不可允许组或其他用户访问；请设置为 0600。'
+  [[ $mode_bits == 600 ]] || fail '迁移账号配置权限必须严格为 0600。'
 
   target_json=$(python3 - "$config_dir/mysql.json" <<'PY'
 import json, sys
@@ -177,18 +179,23 @@ try:
         cfg = json.load(f)
     db = cfg["database"]
     server = cfg["expected_target"]["server_uuid"]
+    account = cfg["expected_target"]["account"]
     if not isinstance(db, str) or not db or any(c in db for c in "\t\r\n"):
         raise ValueError()
     if not isinstance(server, str) or not server or any(c in server for c in "\t\r\n"):
         raise ValueError()
+    if not isinstance(account, str) or not account or any(c in account for c in "\t\r\n"):
+        raise ValueError()
     print(db)
     print(server)
+    print(account)
 except Exception:
-    raise SystemExit("mysql.json 缺少有效的 database 或 expected_target.server_uuid")
+    raise SystemExit("mysql.json 缺少有效的 database、expected_target.server_uuid 或 account")
 PY
   ) || fail '无法读取 mysql.json 中的目标数据库身份。'
+  local -a target_info
   mapfile -t target_info <<<"$target_json"
-  [[ ${#target_info[@]} == 2 ]] || fail '无法读取预期数据库身份。'
+  [[ ${#target_info[@]} == 3 ]] || fail '无法读取预期数据库身份。'
   expected_db=${target_info[0]}
   expected_server=${target_info[1]}
   expected_database_id=$(python3 - "$config_dir/mysql.json" <<'PY'
@@ -205,14 +212,43 @@ PY
   ) || fail '无法读取 mysql.json 中的数据库身份编号。'
 
   migration_query() {
-    mysql --defaults-extra-file="$migration_cnf" --batch --skip-column-names --silent \
+    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --skip-column-names --silent \
       --database="$expected_db" --execute="$1"
   }
-  actual_target=$(migration_query 'SELECT CONCAT(@@server_uuid,CHAR(9),DATABASE())') ||
+  # Keep identity values in separate result columns. The mysql CLI escapes a
+  # literal tab embedded in CONCAT as `\t` in batch mode, so a concatenated
+  # field cannot be reliably split by Bash's tab-delimited read.
+  actual_target=$(migration_query 'SELECT @@server_uuid,DATABASE()') ||
     fail '迁移账号无法连接目标数据库；未停止服务或执行 DDL。'
   IFS=$'\t' read -r actual_server actual_db <<<"$actual_target"
   [[ ${actual_server,,} == ${expected_server,,} && $actual_db == "$expected_db" ]] ||
     fail '迁移账号连接的 MySQL 服务器或数据库与 mysql.json 预期不符；未停止服务或执行 DDL。'
+
+  # Require direct grants on this exact schema. A global grant, a role or a
+  # privilege on a similarly named database is not proof of this contract.
+  timing_phase 核验迁移账号权限
+  local grant_row migration_account grants
+  grant_row=$(migration_query "SELECT CURRENT_USER(), COALESCE((
+    SELECT GROUP_CONCAT(privilege_type ORDER BY privilege_type)
+    FROM information_schema.schema_privileges
+    WHERE grantee=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)),'@',QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))
+      AND BINARY table_schema=BINARY DATABASE()
+  ),'-')") || fail '无法读取目标库迁移授权；本次未执行停服或 DDL。'
+  IFS=$'\t' read -r migration_account grants <<<"$grant_row"
+  [[ $migration_account == ?*@?* && $migration_account != *@*@* && -n $grants && $grant_row != *$'\n'* ]] ||
+    fail '无法确认迁移账号与库级权限；本次未执行停服或 DDL。'
+  [[ $migration_account != "${target_info[2]}" ]] ||
+    fail '迁移配置正在复用应用账号；请改用独立迁移账号，不要给应用账号授予 ALTER。本次未执行停服或 DDL。'
+  require_grants() {
+    local privilege
+    local -a missing=()
+    for privilege in "$@"; do
+      [[ ,$grants, == *",$privilege,"* ]] || missing+=("$privilege")
+    done
+    (( ${#missing[@]} == 0 )) ||
+      fail "无法确认迁移账号在目标库的直接库级权限：${missing[*]}。本次未执行停服或 DDL。"
+  }
+  require_grants SELECT
 
   request_names=$(python3 - deploy/codex-requests-upgrade.sql <<'PY'
 import re, sys
@@ -232,8 +268,8 @@ PY
 
   # A first upgrade cannot have the database cutover row yet: the new runtime
   # writes it only after the schema is upgraded and its short-lived operator
-  # attestation is validated. Accept either a completed marker or a valid
-  # private attestation, so we do not strand a legacy database before startup.
+  # attestation is validated. A first cutover therefore requires a private
+  # attestation prepared by the operator; this script never signs one itself.
   cutover_table=$(migration_query "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='independent_node_cutover'") ||
     fail '无法核对节点切换状态；服务尚未停止。'
   case $cutover_table in
@@ -243,25 +279,44 @@ PY
       [[ $cutover_ready == 1 ]] || fail '数据库节点切换标记与当前目标不符；服务尚未停止或执行 DDL。'
       ;;
     0)
-      local cutover_file="$config_dir/endpoint-upgrade.json"
       if [[ -e $cutover_file || -L $cutover_file ]]; then
         [[ -f $cutover_file && ! -L $cutover_file && -r $cutover_file ]] ||
           fail '节点切换确认文件必须是当前用户可读的普通文件，且不能是符号链接。'
         mode_bits=$(stat -c '%a' -- "$cutover_file") || fail '无法核对节点切换确认文件权限。'
-        (( (8#$mode_bits & 077) == 0 )) || fail 'endpoint-upgrade.json 不可允许组或其他用户访问；请设置为 0600。'
-        cutover_rollback_epoch=$(python3 - "$cutover_file" "$expected_database_id" <<'PY'
-import datetime, json, re, sys
+        [[ $mode_bits == 600 ]] || fail 'endpoint-upgrade.json 权限必须严格为 0600。'
+        cutover_rollback_epoch=$(python3 - "$cutover_file" "$expected_database_id" "$config_dir" <<'PY'
+import datetime, json, os, re, stat, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
         c = json.load(f)
+    with open(os.path.join(sys.argv[3], "node-id"), encoding="ascii") as f:
+        current_node = f.read().strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", current_node):
+        raise ValueError()
+    expected_nodes = {current_node}
+    service_path = os.path.join(sys.argv[3], "service-nodes.json")
+    if os.path.exists(service_path):
+        if os.path.islink(service_path) or not os.path.isfile(service_path):
+            raise ValueError()
+        if stat.S_IMODE(os.stat(service_path).st_mode) & 0o077:
+            raise ValueError()
+        with open(service_path, encoding="utf-8") as f:
+            configured = json.load(f)
+        if not isinstance(configured, list):
+            raise ValueError()
+        for item in configured:
+            node = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(node, str) or not re.fullmatch(r"[0-9a-f]{32}", node):
+                raise ValueError()
+            expected_nodes.add(node)
     expires = datetime.datetime.fromisoformat(c["expires"].replace("Z", "+00:00"))
     now = datetime.datetime.now(datetime.timezone.utc)
     nodes = c["nodes"]
     if (c["database_id"] != sys.argv[2] or not c["old_fenced"] or
         not c["writes_blocked"] or not c["drained"] or
-        not isinstance(nodes, list) or not nodes or
-        any(not isinstance(n, str) or not n for n in nodes) or
-        len(set(nodes)) != len(nodes) or expires <= now or
+        not isinstance(nodes, list) or set(nodes) != expected_nodes or
+        any(not isinstance(n, str) or not re.fullmatch(r"[0-9a-f]{32}", n) for n in nodes) or
+        len(nodes) != len(expected_nodes) or expires <= now or
         expires - now > datetime.timedelta(hours=1)):
         raise ValueError()
     epoch = c.get("rollback_epoch", "")
@@ -269,11 +324,12 @@ try:
         raise ValueError()
     print(epoch)
 except Exception:
-    raise SystemExit("endpoint-upgrade.json 与当前目标不匹配或确认无效")
+    raise SystemExit("endpoint-upgrade.json 与当前目标或服务节点清单不匹配，或确认无效")
 PY
         ) || fail '首次节点切换确认无效；服务尚未停止或执行 DDL。'
+        cutover_proof_digest=$(hash_file "$cutover_file")
       else
-        need_cutover_proof=true
+        fail '首次节点切换必须先准备与目标数据库相符的 endpoint-upgrade.json；服务尚未停止或执行 DDL。'
       fi
       if [[ -n $cutover_rollback_epoch ]]; then
         local epoch_table epoch_matches
@@ -283,46 +339,41 @@ PY
         epoch_matches=$(migration_query "SELECT COUNT(*) FROM independent_cutover_epoch WHERE id=1 AND epoch='$cutover_rollback_epoch'") ||
           fail '无法核对节点切换回退轮次；服务尚未停止。'
         [[ $epoch_matches == 1 ]] || fail '节点切换确认的回退轮次已失效；服务尚未停止或执行 DDL。'
-      elif [[ $need_cutover_proof == true ]]; then
-        local epoch_table
-        epoch_table=$(migration_query "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='independent_cutover_epoch'") ||
-          fail '无法核对节点切换回退轮次；服务尚未停止。'
-        if [[ $epoch_table == 1 ]]; then
-          cutover_rollback_epoch=$(migration_query 'SELECT epoch FROM independent_cutover_epoch WHERE id=1') ||
-            fail '无法读取当前节点切换回退轮次；服务尚未停止。'
-          [[ $cutover_rollback_epoch =~ ^[0-9a-f]{32}$ ]] || fail '数据库节点切换回退轮次格式异常；服务尚未停止。'
-        elif [[ $epoch_table != 0 ]]; then
-          fail '数据库节点切换回退轮次状态异常；服务尚未停止。'
-        fi
       fi
       ;;
     *) fail '数据库节点切换标记状态异常；服务尚未停止或执行 DDL。' ;;
   esac
 
-  # One metadata snapshot. The only variable incorporated into the SQL is a
-  # database name already passed separately to mysql; identifiers are fixed.
-  local metadata
-  metadata=$(migration_query "SELECT
+  # One row per indexed column, not one row per index. Reuse the same
+  # ordered signature for preflight and verification after migration.
+  local metadata request_state_sql
+  request_state_sql="SELECT
  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name IN ($request_names)),
  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name='node_id'),
- (SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND index_name='codex_node_active'),
+ COALESCE((SELECT CONCAT(
+   MAX(CASE WHEN seq_in_index=1 THEN non_unique END), ':',
+   MAX(CASE WHEN seq_in_index=1 THEN index_type END), ':',
+   GROUP_CONCAT(CONCAT(seq_in_index, ':', COALESCE(column_name, '#expression'), ':', COALESCE(CAST(sub_part AS CHAR), '-'), ':', COALESCE(collation, '-')) ORDER BY seq_in_index SEPARATOR ';')
+ ) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND index_name='codex_node_active'),'none'),
+ (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name='status' AND column_type LIKE '%active%')"
+  metadata=$(migration_query "$request_state_sql,
  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name IN ('codex_relay_requests','codex_relay_request_stations','codex_relay_request_details','codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates') AND column_name='ranking_changed'),
  (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND LEFT(trigger_name,8)='ranking_'),
  (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='codex_daily_stats'),
  COALESCE((SELECT data_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats' AND column_name='model'),'none'),
  (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats' AND column_name='data_crc'),
- COALESCE((SELECT column_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats' AND column_name='data_crc'),'none'),
- (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name='status' AND column_type LIKE '%active%')") ||
+ COALESCE((SELECT column_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats' AND column_name='data_crc'),'none')") ||
     fail '无法读取目标数据库迁移前结构；服务尚未停止。'
-  IFS=$'\t' read -r request_count request_node request_index ranking_columns ranking_triggers daily_table daily_model daily_crc daily_crc_type status_active <<<"$metadata"
-  [[ $request_count =~ ^[0-9]+$ && $request_node =~ ^[0-9]+$ && $request_index =~ ^[0-9]+$ &&
+  IFS=$'\t' read -r request_count request_node request_index status_active ranking_columns ranking_triggers daily_table daily_model daily_crc daily_crc_type <<<"$metadata"
+  [[ $request_count =~ ^[0-9]+$ && $request_node =~ ^[0-9]+$ &&
      $ranking_columns =~ ^[0-9]+$ && $ranking_triggers =~ ^[0-9]+$ && $daily_table =~ ^[0-9]+$ &&
      $daily_crc =~ ^[0-9]+$ && $status_active =~ ^[0-9]+$ ]] || fail '目标数据库结构检查结果格式异常；服务尚未停止。'
 
   if (( request_node == 0 )); then
-    (( request_index == 0 )) || fail '请求表迁移状态不完整（缺 node_id 但索引已存在）；请先人工核对数据库。'
+    [[ $request_index == none && $request_count == 0 && $status_active == 0 ]] ||
+      fail '请求表迁移状态不完整；请先人工核对数据库。'
     need_requests=true
-  elif (( request_node == 1 && request_count >= request_columns && request_index == 1 && status_active == 1 )); then
+  elif [[ $request_node == 1 && $request_count == "$request_columns" && $request_index == '1:BTREE:1:node_id:-:A;2:status:-:A;3:id:-:A' && $status_active == 1 ]]; then
     : # Already upgraded.
   else
     fail '请求表处于部分迁移或结构不兼容状态；请先人工核对数据库。'
@@ -349,6 +400,12 @@ PY
     fail '日统计表处于部分迁移或结构不兼容状态；请先人工核对数据库。'
   fi
 
+  if [[ $need_requests == true || $need_ranking == true || $need_daily == true ]]; then
+    require_grants ALTER CREATE INSERT
+  fi
+  if [[ $need_ranking == true || $need_daily == true ]]; then require_grants UPDATE; fi
+  if [[ $need_ranking == true ]]; then require_grants TRIGGER; fi
+
   if [[ -e $upgrade_marker || -L $upgrade_marker ]]; then
     [[ -f $upgrade_marker && ! -L $upgrade_marker && $(<"$upgrade_marker") == "$expected_database_id" ]] ||
       fail '发现无法核实的升级状态标记；服务和数据库均未修改，请人工核对。'
@@ -367,62 +424,6 @@ PY
   verify_stop_target
   confirm_deploy '我已备份并验证数据库，已阻止所有旧版本节点写入且排空了在途工作；继续升级数据库并只启动新版？'
 
-  if [[ $need_cutover_proof == true ]]; then
-    timing_phase 准备本次节点切换确认
-    generated_cutover_proof="$config_dir/endpoint-upgrade.json"
-    python3 - "$config_dir" "$generated_cutover_proof" "$expected_database_id" "$cutover_rollback_epoch" <<'PY' ||
-import datetime, json, os, re, sys
-directory, destination, database_id, epoch = sys.argv[1:]
-try:
-    with open(os.path.join(directory, "node-id"), encoding="ascii") as f:
-        current = f.read().strip()
-    if not re.fullmatch(r"[0-9a-f]{32}", current):
-        raise ValueError("node-id 无效")
-    nodes = {current}
-    service_path = os.path.join(directory, "service-nodes.json")
-    if os.path.exists(service_path):
-        if os.path.islink(service_path) or not os.path.isfile(service_path):
-            raise ValueError("service-nodes.json 不是普通文件")
-        if os.stat(service_path).st_mode & 0o077:
-            raise ValueError("service-nodes.json 权限过宽")
-        with open(service_path, encoding="utf-8") as f:
-            configured = json.load(f)
-        if not isinstance(configured, list):
-            raise ValueError("service-nodes.json 格式无效")
-        for item in configured:
-            node = item.get("id") if isinstance(item, dict) else None
-            if not isinstance(node, str) or not re.fullmatch(r"[0-9a-f]{32}", node):
-                raise ValueError("服务节点 ID 无效")
-            nodes.add(node)
-    proof = {
-        "database_id": database_id,
-        "nodes": sorted(nodes),
-        "old_fenced": True,
-        "writes_blocked": True,
-        "drained": True,
-        "expires": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=50)).isoformat().replace("+00:00", "Z"),
-    }
-    if epoch:
-        proof["rollback_epoch"] = epoch
-    payload = (json.dumps(proof, separators=(",", ":")) + "\n").encode()
-    temporary = destination + ".tmp." + str(os.getpid())
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(fd, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.link(temporary, destination)
-    finally:
-        os.unlink(temporary)
-except Exception as exc:
-    raise SystemExit("无法安全生成本次节点切换确认：" + str(exc))
-PY
-      fail '节点切换确认生成失败；数据库和服务尚未修改。'
-    cutover_proof_digest=$(hash_file "$generated_cutover_proof")
-  fi
-
   digest=$(hash_file "$target")
   save_release "$target" "$digest"
   if [[ -f $previous_file && ! -L $previous_file ]]; then
@@ -438,17 +439,25 @@ PY
   timing_phase 停止本机旧服务
   if [[ $service_state != inactive && $service_state != failed ]]; then
     stop_local || fail '无法确认本机服务、进程及端口已停止；未执行 DDL。'
+  else
+    verify_stop_target
+    local listeners
+    listeners=$(ss -H -lnt "sport = :$RELAYGAUGE_LOCAL_PORT") || fail '无法核对续跑端口。'
+    [[ -z $listeners ]] || fail '续跑端口仍被占用；未执行 DDL。'
+    local process_status=0
+    pgrep -x relaygauge >/dev/null || process_status=$?
+    [[ $process_status == 1 ]] || fail '无法确认旧进程已退出；未执行 DDL。'
   fi
 
   if [[ $need_requests == true ]]; then
     timing_phase 升级请求表结构
-    mysql --defaults-extra-file="$migration_cnf" --batch --database="$expected_db" < deploy/codex-requests-upgrade.sql ||
+    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --database="$expected_db" < deploy/codex-requests-upgrade.sql ||
       fail '请求表 DDL 失败；服务保持停止，请核对数据库结构后再继续。'
   fi
   if [[ $need_ranking == true ]]; then
     timing_phase 退役旧排名结构
     awk '/^ALTER TABLE / { exit } { print }' deploy/ranking-retire.sql >"$work/ranking-retire-pre.sql"
-    mysql --defaults-extra-file="$migration_cnf" --batch --database="$expected_db" <"$work/ranking-retire-pre.sql" ||
+    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --database="$expected_db" <"$work/ranking-retire-pre.sql" ||
       fail '旧排名退役前置语句失败；服务保持停止，请核对数据库结构。'
     mapfile -t ranking_source_tables < <(sed -nE 's/^ALTER TABLE ([a-zA-Z_][a-zA-Z0-9_]*) DROP COLUMN ranking_changed, ALGORITHM=INSTANT;.*/\1/p' deploy/ranking-retire.sql)
     [[ ${#ranking_source_tables[@]} == 6 ]] || fail '旧排名迁移脚本的来源表清单异常；服务保持停止。'
@@ -465,42 +474,46 @@ PY
   fi
   if [[ $need_daily == true ]]; then
     timing_phase 升级日统计结构
-    mysql --defaults-extra-file="$migration_cnf" --batch --database="$expected_db" < deploy/ranking-daily-upgrade.sql ||
+    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --database="$expected_db" < deploy/ranking-daily-upgrade.sql ||
       fail '日统计 DDL 失败；服务保持停止，请核对数据库结构后再继续。'
   fi
 
   timing_phase 复核数据库结构
   local post_request_state post_requests post_node post_index post_status
   local post_ranking post_triggers post_daily
-  post_request_state=$(migration_query "SELECT CONCAT(
- (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name IN ($request_names)),CHAR(9),
- (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name='node_id'),CHAR(9),
- (SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND index_name='codex_node_active'),CHAR(9),
- (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name='status' AND column_type LIKE '%active%'))") || fail '无法复核请求表迁移结果；服务保持停止。'
+  post_request_state=$(migration_query "$request_state_sql") || fail '无法复核请求表迁移结果；服务保持停止。'
   IFS=$'\t' read -r post_requests post_node post_index post_status <<<"$post_request_state"
   post_ranking=$(migration_query "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name IN ('codex_relay_requests','codex_relay_request_stations','codex_relay_request_details','codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates') AND column_name='ranking_changed'") || fail '无法复核旧排名标记列；服务保持停止。'
   post_triggers=$(migration_query "SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND LEFT(trigger_name,8)='ranking_'") || fail '无法复核旧排名触发器；服务保持停止。'
   post_daily=$(migration_query "SELECT COUNT(*) FROM information_schema.tables t WHERE t.table_schema=DATABASE() AND t.table_name='codex_daily_stats' AND EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=t.table_schema AND c.table_name=t.table_name AND c.column_name='model' AND c.data_type='blob') AND EXISTS (SELECT 1 FROM information_schema.columns c WHERE c.table_schema=t.table_schema AND c.table_name=t.table_name AND c.column_name='data_crc' AND c.data_type='int' AND c.column_type LIKE '%unsigned')") || fail '无法复核日统计表结构；服务保持停止。'
-  [[ $post_requests == "$request_columns" && $post_node == 1 && $post_index == 1 && $post_status == 1 && $post_ranking == 0 && $post_triggers == 0 ]] ||
+  [[ $post_requests == "$request_columns" && $post_node == 1 && $post_index == '1:BTREE:1:node_id:-:A;2:status:-:A;3:id:-:A' && $post_status == 1 && $post_ranking == 0 && $post_triggers == 0 ]] ||
     fail '数据库升级后结构未达到预期；服务保持停止。'
   if (( daily_table == 1 )); then [[ $post_daily == 1 ]] || fail '日统计表升级后结构未达到预期；服务保持停止。'; fi
 
+  if [[ -n $cutover_proof_digest ]]; then
+    [[ -f $cutover_file && ! -L $cutover_file && $(hash_file "$cutover_file") == "$cutover_proof_digest" ]] ||
+      fail '节点切换确认在升级期间被修改或移除；服务保持停止，请重新核对隔离、停写和排空证明。'
+  fi
   timing_phase 安装新版程序
   install_binary "$work/relaygauge" "$(hash_file "$work/relaygauge")"
   if [[ -f $previous_file && ! -L $previous_file ]]; then
     mv -T -- "$previous_file" "$archived_previous"
   fi
   timing_phase 启动新版服务
-  systemctl --user start "$service" || fail '新版启动失败；服务保持停止，旧版本不会自动启动。'
+  if ! systemctl --user start "$service"; then
+    stop_local || fail '新版启动失败且无法确认服务已停止，请立即人工核对；旧版本不会自动启动。'
+    fail '新版启动失败；服务保持停止，旧版本不会自动启动。'
+  fi
   timing_phase 等待新版健康检查
   if ! wait_ready; then
-    stop_local || echo '无法确认失败的新版本已停止，请人工核对。' >&2
+    stop_local || fail '新版健康检查失败且无法确认服务已停止，请立即人工核对；旧版本不会自动启动。'
     fail '新版健康检查失败；服务保持停止，旧版本不会自动启动。'
   fi
-  if [[ -n $generated_cutover_proof ]]; then
-    [[ $(hash_file "$generated_cutover_proof") == "$cutover_proof_digest" ]] ||
-      fail '节点切换确认在启动期间被修改；新版已健康运行，请人工核对后移除确认文件。'
-    rm -f -- "$generated_cutover_proof"
+  if [[ -n $cutover_proof_digest ]]; then
+    if ! rm -f -- "$cutover_file"; then
+      stop_local || fail '新版已健康运行但节点切换确认清理失败且无法确认服务已停止，请立即人工核对。'
+      fail '新版已健康运行但节点切换确认清理失败；升级标记保留，请人工清理确认文件后再核对。'
+    fi
   fi
   rm -f -- "$upgrade_marker"
   echo '数据库升级和新版部署成功。数据库已变更；旧程序不可直接回滚，需先恢复兼容数据库备份。'
