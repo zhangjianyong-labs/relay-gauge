@@ -21,6 +21,35 @@ python3 -I -B scripts/db_traffic_527.py --verify "${REPORT_DIR:?}/relay-1-A.json
 
 单窗复核和跨窗比较都要在采集时冻结的工具提交上运行。原件的 `head`、`tree` 必须与本地 `HEAD` 及其树对象一致；六个检查点或所有原件彼此一致不能代替此项核对。复核旧件需回到对应的工具提交，不是切换到 A 或 B 的产品提交。无法核实版本时不作判定。校验和用于发现错版和误改，不能证明来源。
 
+## 数据库身份 SQL 归因旁证
+
+`docs/db-traffic-527-attribution.json` 是只读旁证，按正式 A 原件的 `run_id`、checksum、场景、arm、节点序号和原始计量行逐项绑定此前处于 `Stage=unattributed` 的数据库身份检查。验证器重新核对全部 18 份正式原件的 checksum/run ID、未归因行的完整覆盖（无遗漏、重复或额外映射）、诊断报告 checksum/SQL 字节指纹，以及冻结 A 提交中的 `checkConnection` 实际 SQL 与源码摘要。诊断报告 `formal=false`，仅作旁证，不替代正式窗口；sidecar 不改写原件，也不改变 `scripts/db_traffic_527_compare.py` 的 raw verdict。归因成本仍完整计入 T，不能扣除或转入业务 R。其他阶段仍标为未知业务的行不因本 sidecar 自动归因。
+
+在包含冻结 A 提交的仓库中，将原件和诊断报告保留在仓库外私有目录。按正式报告文件名顺序传入 18 个原件；诊断参数传入 sidecar 中引用的两份诊断报告：
+
+```bash
+REPORT_DIR=/path/to/private/formal-reports
+DIAGNOSTIC_DIR=/path/to/private/diagnostic-reports
+reports=(
+  "$REPORT_DIR/01-fault-A.json" "$REPORT_DIR/02-fault-B.json"
+  "$REPORT_DIR/03-quiet-A.json" "$REPORT_DIR/04-quiet-B.json"
+  "$REPORT_DIR/05-workspace-A.json" "$REPORT_DIR/06-workspace-B.json"
+  "$REPORT_DIR/07-relay-A.json" "$REPORT_DIR/08-relay-B.json"
+  "$REPORT_DIR/09-relay-B.json" "$REPORT_DIR/10-relay-A.json"
+  "$REPORT_DIR/11-relay-A.json" "$REPORT_DIR/12-relay-B.json"
+  "$REPORT_DIR/13-idle-A.json" "$REPORT_DIR/14-idle-B.json"
+  "$REPORT_DIR/15-idle-B.json" "$REPORT_DIR/16-idle-A.json"
+  "$REPORT_DIR/17-idle-A.json" "$REPORT_DIR/18-idle-B.json"
+)
+python3 -I -B scripts/db_traffic_527_attribution.py \
+  --repo . --sidecar docs/db-traffic-527-attribution.json \
+  --diagnostic "$DIAGNOSTIC_DIR/identity-query-diagnostic.json" \
+  --diagnostic "$DIAGNOSTIC_DIR/identity-relay-diagnostic.json" \
+  "${reports[@]}"
+```
+
+成功输出 `mapped_rows`、报告数及 `raw_verdict_overridden=false`；任何 checksum、绑定或覆盖不符均失败关闭。单元测试可用 `python3 -I -B testdata/db_traffic_527_attribution_check.py` 运行，仅使用标准库合成数据。idle 的身份 SQL 字节指纹是以 relay 诊断的每节点 11 次为基准按 6 倍关联到正式 idle 的每节点 66 次，并结合冻结源码和调度证据；没有 idle 独立堆栈诊断。因此这不是等价工作负载证明，不能将 idle 的数值挑战解释为达标，也不能清除原比较器的待复查结论。
+
 ## 固定输入和计时
 
 双节点共库，共 4 站，每站 2 端点和 3 必要组，每节点 200 个模拟代理并允许直连。按站再节点约隔 1 秒开启自动探测，8 个初轮全部提交后才预热 120 秒。计量期间不平移时钟或到期点。各场独立执行，两个节点共用每阶段的发令、停发及排空原点。
