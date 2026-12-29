@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export fixture
-unset RELAYGAUGE_SAFE_ROLLBACK_SHA256
+unset RELAYGAUGE_SAFE_ROLLBACK_SHA256 RELAYGAUGE_DB_MIGRATION_CNF
 fixture=$(mktemp -d)
 cleanup() {
   if [[ -s $fixture/pid ]]; then kill "$(cat "$fixture/pid")" 2>/dev/null || true; fi
@@ -17,6 +17,7 @@ RELAYGAUGE_LOCAL_TUNNEL_SERVICE=fixture-db-tunnel.service
 RELAYGAUGE_LOCAL_PORT=29100
 CONFIG
 touch "$fixture"/{mysql.json,master-key}
+printf '0123456789abcdef0123456789abcdef\n' >"$fixture/node-id"
 cat >"$fixture/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -67,6 +68,7 @@ printf 'relaygauge:estimate-only:v1' >>"$fixture/candidate"
 cp "$fixture/candidate" "$fixture/safe"
 printf 'baseline' >>"$fixture/safe"
 target="$fixture/relaygauge"
+printf 'relaygauge:multi-endpoint:v1' >>"$fixture/candidate"
 cp /bin/true "$target"
 releases="$fixture/.relaygauge-releases"
 previous="$releases/previous-good"
@@ -90,13 +92,13 @@ grep -Fq RELAYGAUGE_DB_MIGRATION_CNF "$fixture/log"
 # attestation must pass that gate; the intentionally incomplete schema reply
 # below stops before any service stop or DDL.
 cat >"$fixture/mysql.json" <<'JSON'
-{"database":"fixturedb","expected_target":{"server_uuid":"fixture-uuid","database_id":"0123456789abcdef0123456789abcdef"}}
+{"database":"fixturedb","expected_target":{"account":"app@localhost","server_uuid":"fixture-uuid","database_id":"0123456789abcdef0123456789abcdef"}}
 JSON
 printf '[client]\nuser=fixture\n' >"$fixture/migration.cnf"
 chmod 600 "$fixture/migration.cnf"
 expires=$(date -u -d '+10 minutes' +%Y-%m-%dT%H:%M:%SZ)
 cat >"$fixture/endpoint-upgrade.json" <<JSON
-{"database_id":"0123456789abcdef0123456789abcdef","nodes":["fixture-node"],"old_fenced":true,"writes_blocked":true,"drained":true,"expires":"$expires"}
+{"database_id":"0123456789abcdef0123456789abcdef","nodes":["0123456789abcdef0123456789abcdef"],"old_fenced":true,"writes_blocked":true,"drained":true,"expires":"$expires"}
 JSON
 chmod 600 "$fixture/endpoint-upgrade.json"
 export RELAYGAUGE_DB_MIGRATION_CNF="$fixture/migration.cnf"
@@ -105,17 +107,83 @@ cat >"$fixture/mysql" <<'MOCK'
 query=
 for arg in "$@"; do [[ $arg == --execute=* ]] && query=${arg#--execute=}; done
 case "$query" in
-  *'@@server_uuid'*) printf 'fixture-uuid\tfixturedb\n' ;;
-  *"table_name='independent_node_cutover'"*) echo 0 ;;
+  'SELECT @@server_uuid,DATABASE()') printf 'fixture-uuid\tfixturedb\n' ;;
+  *'CONCAT(@@server_uuid'*) echo 'identity query must return separate columns' >&2; exit 9 ;;
+  *'information_schema.schema_privileges'*) cat "$fixture/grants" ;;
+  *"table_name='independent_node_cutover'"*) [[ -e $fixture/cutover-ready ]] && echo 1 || echo 0 ;;
+  *'FROM independent_node_cutover'*) echo 1 ;;
+  *'GROUP_CONCAT(CONCAT(seq_in_index'*'ranking_changed'*)
+    if [[ -f $fixture/metadata ]]; then cat "$fixture/metadata"; else echo malformed; fi ;;
+  *'GROUP_CONCAT(CONCAT(seq_in_index'*)
+    printf '64\t1\t1:BTREE:1:node_id:-:A;2:status:-:A;3:id:-:A\t1\n' ;;
+  *'information_schema.tables'*'codex_cache_estimates'*) echo 6 ;;
+  *'information_schema.triggers'*|*'ranking_changed'*|*'codex_daily_stats'*) echo 0 ;;
+  '')
+    cat >>"$fixture/ddl"
+    [[ ! -e $fixture/fail-ddl ]] || exit 1
+    ;;
   *) echo malformed ;;
 esac
 MOCK
 chmod +x "$fixture/mysql"
+printf 'migrator@localhost\tSELECT\n' >"$fixture/grants"
 echo inactive >"$fixture/state"
 run 1 --upgrade
 grep -Fq '目标数据库结构检查结果格式异常' "$fixture/log"
 ! grep -Eq '首次节点切换确认无效|endpoint-upgrade.json' "$fixture/log"
 [[ $(cat "$fixture/state") == inactive ]]
+chmod 400 "$fixture/migration.cnf"
+run 1 --upgrade
+grep -Fq '迁移账号配置权限必须严格为 0600' "$fixture/log"
+chmod 600 "$fixture/migration.cnf"
+mv "$fixture/endpoint-upgrade.json" "$fixture/endpoint-upgrade.json.saved"
+run 1 --upgrade
+grep -Fq '必须先准备与目标数据库相符的 endpoint-upgrade.json' "$fixture/log"
+mv "$fixture/endpoint-upgrade.json.saved" "$fixture/endpoint-upgrade.json"
+# Reproduce a runtime grant set with CREATE but no ALTER. No stop, proof
+# creation or DDL is allowed, even when confirmation would be affirmative.
+printf '0\t0\tnone\t0\t6\t0\t0\tnone\t0\tnone\n' >"$fixture/metadata"
+for scenario in app ALTER TRIGGER; do
+  case $scenario in
+    app) printf 'app@localhost\tSELECT,ALTER,CREATE,INSERT,UPDATE,TRIGGER\n';;
+    ALTER) printf 'migrator@localhost\tSELECT,CREATE,INSERT,UPDATE,ALTER ROUTINE\n';;
+    TRIGGER) printf 'migrator@localhost\tSELECT,CREATE,INSERT,UPDATE,ALTER\n';;
+  esac >"$fixture/grants"
+  run 1 --upgrade
+  if [[ $scenario == app ]]; then grep -Fq '复用应用账号' "$fixture/log"
+  else grep -Fq "直接库级权限：$scenario" "$fixture/log"; fi
+  [[ ! -e $fixture/ddl && ! -e $fixture/.relaygauge-upgrade-in-progress ]]
+done
+printf 'migrator@localhost\tSELECT,CREATE,INSERT,UPDATE,ALTER,TRIGGER\n' >"$fixture/grants"
+printf '0123456789abcdef0123456789abcdef\n' >"$fixture/.relaygauge-upgrade-in-progress"
+printf '0\t0\tnone\t0\t0\t0\t0\tnone\t0\tnone\n' >"$fixture/metadata"
+printf 'y\n' | SHELL=/bin/bash script -qec './deploy/deploy-local.sh --upgrade' /dev/null >"$fixture/log" 2>&1 || { cat "$fixture/log"; exit 1; }
+cmp deploy/codex-requests-upgrade.sql "$fixture/ddl"
+[[ $(cat "$fixture/state") == active && ! -e $fixture/.relaygauge-upgrade-in-progress ]]
+# A DDL failure must leave the service stopped and the marker in place; a
+# subsequent run after the database issue is fixed must resume and clean up.
+expires=$(date -u -d '+10 minutes' +%Y-%m-%dT%H:%M:%SZ)
+cat >"$fixture/endpoint-upgrade.json" <<JSON
+{"database_id":"0123456789abcdef0123456789abcdef","nodes":["0123456789abcdef0123456789abcdef"],"old_fenced":true,"writes_blocked":true,"drained":true,"expires":"$expires"}
+JSON
+chmod 600 "$fixture/endpoint-upgrade.json"
+systemctl --user stop relaygauge.service
+: >"$fixture/port"
+printf '0\t0\tnone\t0\t0\t0\t0\tnone\t0\tnone\n' >"$fixture/metadata"
+printf '0123456789abcdef0123456789abcdef\n' >"$fixture/.relaygauge-upgrade-in-progress"
+touch "$fixture/fail-ddl"
+: >"$fixture/ddl"
+printf 'y\n' | SHELL=/bin/bash script -qec './deploy/deploy-local.sh --upgrade' /dev/null >"$fixture/log" 2>&1 && { cat "$fixture/log"; exit 1; }
+[[ $(cat "$fixture/state") == inactive && -s $fixture/.relaygauge-upgrade-in-progress ]]
+rm "$fixture/fail-ddl"
+printf 'y\n' | SHELL=/bin/bash script -qec './deploy/deploy-local.sh --upgrade' /dev/null >"$fixture/log" 2>&1 || { cat "$fixture/log"; exit 1; }
+[[ $(cat "$fixture/state") == active && ! -e $fixture/.relaygauge-upgrade-in-progress && ! -e $fixture/endpoint-upgrade.json ]]
+touch "$fixture/cutover-ready"
+printf '64\t1\t1:BTREE:1:node_id:-:A;2:status:-:A;3:id:-:A\t1\t0\t0\t0\tnone\t0\tnone\n' >"$fixture/metadata"
+run 1 --upgrade
+grep -Fq '交互终端' "$fixture/log" || { cat "$fixture/log"; exit 1; }
+systemctl --user stop relaygauge.service
+cp /bin/true "$target"
 unset RELAYGAUGE_DB_MIGRATION_CNF
 rm -f "$fixture/endpoint-upgrade.json"
 run 2 --bootstrap
@@ -150,7 +218,6 @@ run 1 --rollback
 run 1 --deploy
 cmp /bin/true "$target"
 printf 'relaygauge:multi-endpoint:v1 relaygauge:local-drain:v1' >>"$fixture/safe"
-printf 'relaygauge:multi-endpoint:v1' >>"$fixture/candidate"
 export RELAYGAUGE_SAFE_ROLLBACK_SHA256=$(sha256sum "$fixture/safe" | awk '{print $1}')
 mkdir -p "$releases/$RELAYGAUGE_SAFE_ROLLBACK_SHA256"
 cp "$fixture/safe" "$releases/$RELAYGAUGE_SAFE_ROLLBACK_SHA256/relaygauge"
