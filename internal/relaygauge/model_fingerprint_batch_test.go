@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
-
 	"relaygauge/internal/dbtraffic"
 )
 
@@ -156,7 +154,10 @@ func TestGenerationFingerprintBatchCancelAndHistoryMySQL(t *testing.T) {
 	if _, err := owner.startFingerprintBatch(in); !errors.Is(err, errGroupRunActive) {
 		t.Fatal("busy combination must not be resubmitted")
 	}
-	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID, GroupID: group, Model: mini}); err != nil {
+	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID}); err != sql.ErrNoRows {
+		t.Fatal("remote cancellation accepted")
+	}
+	if err := owner.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID, GroupID: group, Model: mini}); err != nil {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, batch.RunIDs[3], "success")
@@ -278,14 +279,15 @@ func TestGenerationFingerprintWholeBatchCancelAndRotatedKeyMySQL(t *testing.T) {
 	if _, err = db.ExecContext(t.Context(), `UPDATE station_group_secrets SET ciphertext=? WHERE group_id=?`, sealed, group); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: first.BatchID}); err != nil {
-			t.Fatal(err)
-		}
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: first.BatchID}); err != nil {
+		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, other.RunIDs[0], "error")
 	page, err := peer.fingerprintHistory(fingerprintHistoryQuery{GroupID: group})
-	if err != nil || len(page.Runs) != 4 || attempts.Load() != 2 || authorized.Load() != 1 {
+	if err != nil || len(page.Runs) != 4 || attempts.Load() != 1 || authorized.Load() != 1 {
 		t.Fatal("wrong number of attempted or authorized rounds")
 	}
 	for i, status := range []string{"error", "cancelled", "cancelled", "cancelled"} {
@@ -353,7 +355,7 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	}
 	defer pool.Close()
 	reader := &store{ctx: owner.ctx, db: pool, target: owner.target, cipher: owner.cipher,
-		instanceID: owner.instanceID, leaseConnectionID: owner.leaseConnectionID}
+		instanceID: owner.instanceID}
 	h := benchmarkHandler{store: reader, workspace: reader}
 	read := func(query string, status int, out any, wantSQL int64) {
 		t.Helper()
@@ -617,6 +619,8 @@ func testFingerprintEndpointChange(t *testing.T, change string) {
 	if err := selectUsageEndpoint(owner, target.StationID, selected); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
+	configClient(t, owner)(syncURL, "{}", 200)
 	var attempts atomic.Int32
 	owner.queueMu.Lock()
 	owner.fingerprintPackage = testFingerprintPackage()
@@ -658,6 +662,12 @@ func testFingerprintEndpointChange(t *testing.T, change string) {
 			if err := writer.modifyEndpoint(ctx, endpointAction{StationID: task.StationID, ID: task.endpoint.EndpointID, Version: view.Endpoints[1].Version, Action: "revoke"}); err != nil {
 				t.Error(err)
 				return result, err
+			}
+			if change == "peer" {
+				if err := owner.syncConfig(ctx); err != nil {
+					t.Error(err)
+					return result, err
+				}
 			}
 			if change == "local" {
 				if ctx.Err() == nil {
@@ -701,7 +711,7 @@ func checkFingerprintRouteLocks(t *testing.T, owner *store, db *sql.DB, task fin
 		if err := owner.recheckFingerprintTarget(ctx, tx, task); err != nil {
 			return err
 		}
-		// A concurrent change must serialize with the in-flight marker.
+		// Per-question authorization must not lock any shared route row.
 		other, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -712,10 +722,10 @@ func checkFingerprintRouteLocks(t *testing.T, owner *store, db *sql.DB, task fin
 			`SELECT station_id FROM station_egress_settings WHERE node_id=? AND station_id=? FOR UPDATE NOWAIT`: {owner.nodeID, task.StationID},
 		} {
 			var id int64
-			var conflict *mysql.MySQLError
+
 			err := other.QueryRowContext(ctx, query, args...).Scan(&id)
-			if !errors.As(err, &conflict) || conflict.Number != 3572 {
-				t.Errorf("send check did not protect %s: %v", query, err)
+			if err != nil {
+				t.Errorf("send check locked %s: %v", query, err)
 			}
 		}
 		return nil

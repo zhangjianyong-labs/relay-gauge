@@ -1,8 +1,6 @@
 package relaygauge
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 
@@ -34,18 +32,8 @@ func (h *benchmarkHandler) probeBudget(w http.ResponseWriter, data map[string]js
 	}
 	s := h.workspace
 	var estimate routeprobe.Estimate
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		e, err := s.readEgress(ctx, tx, in.Station, in.Save)
-		if err != nil {
-			return err
-		}
-		if e.Version != in.Version {
-			return endpointChanged
-		}
-		inputs, err := s.probeInputs(ctx, tx, in.Station, false)
-		if err != nil {
-			return err
-		}
+	err = s.editEgress(in.Station, in.Version, in.Save, func(e *siteEgress, c *nodeConfig) error {
+		inputs := s.probeInputs(c, in.Station)
 		if !inputs.joint || inputs.frozen {
 			return validationError("多端点探测尚未激活或已冻结。")
 		}
@@ -68,7 +56,7 @@ func (h *benchmarkHandler) probeBudget(w http.ResponseWriter, data map[string]js
 			e.Next = 0
 			e.Early = false
 		}
-		return s.writeEgress(ctx, tx, e)
+		return nil
 	})
 	if err == nil && in.Save {
 		s.probes.invalidate(false)

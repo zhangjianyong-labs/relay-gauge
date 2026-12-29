@@ -47,15 +47,19 @@
     result.classList.toggle("is-error", settings.last_result.includes("失败"));
   }
 
-  async function checkRemoval(id, conflict) {
+  async function checkRemoval(id, conflictVersion) {
     settings = null;
     message.textContent = "正在核对机器人设置…";
     try {
       const response = await request(endpoint);
       if (!current(id)) return;
+      if (conflictVersion && response.version === conflictVersion) {
+        message.textContent = "机器人配置已变化，本节点仍使用旧配置。请先同步配置，再重新打开通知设置。";
+        return;
+      }
       clear.checked = false; // 移除旧密钥的勾选不能沿用到新配置。
       showSettings(response);
-      const reason = conflict ? "机器人配置已变化" : "未收到移除结果";
+      const reason = conflictVersion ? "机器人配置已变化" : "未收到移除结果";
       message.textContent = reason + (settings.configured ? "，已刷新设置，请重新确认。" : "，当前未配置机器人。");
     } catch {
       if (current(id)) message.textContent = "无法核对机器人设置，请重新打开通知设置。";
@@ -80,7 +84,7 @@
       if (!current(id)) return;
       message.classList.add("is-error");
       if (data?.webhook === "" && (!error.status || error.status === 408 || error.status === 409 || error.status >= 500)) {
-        await checkRemoval(id, error.status === 409);
+        await checkRemoval(id, error.status === 409 ? data.version : null);
       } else {
         message.textContent = error.message;
       }
@@ -129,12 +133,12 @@
     const { signal } = removal;
     const confirmed = await confirmAction({
       title: "移除飞书机器人？",
-      description: "将删除已保存的机器人地址和签名密钥，停止向飞书群发送通知。订阅偏好仍会保留。",
+      description: "将删除已保存的机器人地址和签名密钥，本节点将停止推送。其他节点同步配置或重启后才会生效。订阅偏好仍会保留。",
       confirmText: "移除机器人", risk: "danger", signal,
     });
     removal = null;
     if (confirmed && !signal.aborted && current(id) && !remove.disabled && settings.version === version) {
-      await load(endpoint, { webhook: "", version }, "已移除机器人。");
+      await load(endpoint, { webhook: "", version }, "已移除机器人。请及时同步其他节点的配置。");
       if (current(id) && document.activeElement === document.body) {
         (remove.disabled ? webhook : remove).focus();
       }

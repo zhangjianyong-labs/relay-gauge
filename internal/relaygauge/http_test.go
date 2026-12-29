@@ -108,7 +108,7 @@ func (s *stubHTTPStore) loadDefaultGPTModel() (string, error) {
 	return s.defaultModel, nil
 }
 
-func (s *stubHTTPStore) saveDefaultGPTModel(model string) (string, error) {
+func (s *stubHTTPStore) saveDefaultGPTModel(model string, expected *string) (string, error) {
 	s.defaultModel = model
 	return model, nil
 }
@@ -132,7 +132,7 @@ func (s *stubHTTPStore) saveStationGenerationURL(stationID int64, baseURL string
 	return baseURL, nil
 }
 
-func (s *stubHTTPStore) saveGroupGPTModel(stationID, groupID int64, model string) (groupView, error) {
+func (s *stubHTTPStore) saveGroupGPTModel(stationID, groupID int64, model string, expected *string) (groupView, error) {
 	if stationID != 7 || groupID != 9 {
 		return groupView{}, validationError("指定分组不存在。")
 	}

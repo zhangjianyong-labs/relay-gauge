@@ -47,11 +47,11 @@ const (
 type httpStore interface {
 	state() (any, error)
 	loadDefaultGPTModel() (string, error)
-	saveDefaultGPTModel(string) (string, error)
+	saveDefaultGPTModel(string, *string) (string, error)
 	loadDetectionTimeoutSettings() (detectionTimeoutSettings, error)
 	saveDetectionTimeoutSettings(detectionTimeoutSettings) (detectionTimeoutSettings, error)
 	saveStationGenerationURL(int64, string) (string, error)
-	saveGroupGPTModel(int64, int64, string) (groupView, error)
+	saveGroupGPTModel(int64, int64, string, *string) (groupView, error)
 	refreshGroupModels(context.Context, modelsRequest) ([]string, error)
 	startRuns([]int64) ([]int64, error)
 	startGroupRuns([]RunTarget) ([]int64, error)
@@ -107,13 +107,13 @@ func newHandler(s *store, secureCookie bool) *benchmarkHandler {
 		sessions:       make(map[string]time.Time),
 	}
 	if s != nil {
+		h.readCache.monitor = &s.workbench
 		h.verifyLogin = s.verifyWorkspaceLogin
 		h.responses = responses.NewProxy(s.authorizeCodexKey, s.responsesUpstream, safeRelayTransport)
 		h.responses.SetRecorder(s.recordCodexRequest)
 		h.responses.SetLiveObserver(h.activeRequests.update)
 		if s.ctx != nil {
-			s.group.Add(1)
-			go h.dispatchFeishu()
+			s.feishu.once.Do(func() { s.group.Go(h.dispatchFeishu) })
 		}
 	}
 	return h
@@ -140,12 +140,7 @@ func (h *benchmarkHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/codex/routes":
 		h.codexRoutes(w, r)
 		return
-	case "/api/codex/quality":
-		h.codexQuality(w, r)
-		return
-	case "/api/codex/quality/override":
-		h.codexQualityOverride(w, r)
-		return
+
 	}
 
 	switch r.Method {
@@ -264,7 +259,7 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		h.streamCodexActiveRequests(w, r)
 	case "/api/codex/overview", "/api/codex/overview/minute":
 		h.getCodexOverview(w, r, path == "/api/codex/overview/minute")
-	case "/api/codex/overview/live", "/api/codex/overview/trend":
+	case "/api/codex/overview/rates", "/api/codex/overview/live", "/api/codex/overview/trend":
 		h.getCodexLive(w, r, path == "/api/codex/overview/trend")
 	case "/api/codex/overview/latency":
 		h.getCodexLatency(w, r)
@@ -286,7 +281,8 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		status := r.URL.Query().Get("status")
-		if status != "" && status != "error" {
+		if len(query["status"]) > 1 || status != "" && status != "error" && status != "running" ||
+			status == "running" && (query.Has("id") || query.Has("snapshot") || query.Get("summary") == "1") {
 			writeError(w, http.StatusBadRequest, "请求状态筛选无效。")
 			return
 		}
@@ -298,10 +294,12 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			h.getHistory(w, r, query, page, pageSize, offset)
 			return
 		}
-		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status == "error", query.Get("scope") == "current")
+		result, err := h.workspace.listCodexRequestsPage(r.Context(), page, pageSize, offset, status, query.Get("scope") == "current")
 		writeStoreResult(w, http.StatusOK, result, err)
 	case "/api/codex/channel-stats", "/api/codex/channel-requests", "/api/group-rankings/requests":
 		h.getCodexChannels(w, r)
+	case "/api/daily-stats":
+		h.dailyStats(w, r, nil)
 	case "/api/official-prices", "/api/official-prices/history":
 		h.getPrices(w, r)
 	case "/api/group-rankings":
@@ -316,6 +314,12 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 		h.feishuSettings(w, r, nil)
 	case "/api/notifications/browser":
 		h.browserNotifications(w, r)
+	case "/api/workbench/detections":
+		if h.workspace == nil {
+			writeError(w, 503, "检测状态暂不可用。")
+			return
+		}
+		writeStoreResult(w, http.StatusOK, h.workspace.localDetections(), nil)
 	case "/api/workbench/events":
 		h.workbenchEvents(w, r)
 	case "/api/workbench/changes", "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary", "/api/workbench/history", "/api/workbench/review":
@@ -395,6 +399,12 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusServiceUnavailable, "中转站连接暂不可用。")
 			return
 		}
+		if r.URL.Query().Get("history") == "1" {
+			if err := h.relay.refreshHistory(); err != nil {
+				writeStoreResult(w, http.StatusOK, nil, err)
+				return
+			}
+		}
 		result, err := h.relay.relaySyncStatus(r.URL.Query().Get("job_id"))
 		writeStoreResult(w, http.StatusOK, result, err)
 	default:
@@ -452,6 +462,19 @@ func (h *benchmarkHandler) getAuthenticated(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// Form submissions may carry the original value the page displayed.
+// Legacy clients still get the node-versus-database comparison.
+func takeExpected(data map[string]json.RawMessage) (*string, bool) {
+	raw, ok := data["expected"]
+	if !ok {
+		return nil, true
+	}
+	delete(data, "expected")
+	var value *string
+	err := json.Unmarshal(raw, &value)
+	return value, err == nil && value != nil
+}
+
 func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.EscapedPath()
 	token := sessionToken(r)
@@ -472,6 +495,23 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if path == "/api/workbench/sync-config" {
+		if h.workspace == nil {
+			writeStoreResult(w, 200, nil, errStoreUnavailable)
+			return
+		}
+		if len(data) != 0 {
+			writeError(w, 400, "同步配置不接受参数。")
+			return
+		}
+		if err := h.workspace.syncConfig(r.Context()); err != nil {
+			writeError(w, 503, err.Error())
+			return
+		}
+		result, err := h.workspace.configView()
+		writeStoreResult(w, 200, result, err)
+		return
+	}
 	if path == "/api/notifications/feishu" || path == "/api/notifications/feishu/test" {
 		h.feishuSettings(w, r, data)
 		return
@@ -480,20 +520,21 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		h.notificationSettings(w, data)
 		return
 	}
-	if path == "/api/codex/quality/recovery/restart" {
+	if path == "/api/workbench/quality/restore" {
 		if h.workspace == nil {
-			writeError(w, http.StatusServiceUnavailable, "恢复计划暂不可用。")
+			writeStoreResult(w, 200, nil, errStoreUnavailable)
 			return
 		}
-		var confirm bool
-		if json.Unmarshal(data["confirm"], &confirm) != nil || !confirm {
-			writeError(w, http.StatusBadRequest, "请确认重启恢复计划。")
+		var reason string
+		var revision int64
+		if json.Unmarshal(data["reason"], &reason) != nil || reason != "manual" && reason != "fingerprint" || json.Unmarshal(data["revision"], &revision) != nil || revision <= 0 {
+			writeError(w, 400, "请核对关闭原因与修订。")
 			return
 		}
-		delete(data, "confirm")
-		target, valid := readDetectionTarget(w, data)
-		if valid {
-			writeStoreResult(w, http.StatusOK, target, h.workspace.restartPelicanRecovery(target))
+		delete(data, "reason")
+		delete(data, "revision")
+		if target, ok := readDetectionTarget(w, data); ok {
+			writeStoreResult(w, 200, target, h.workspace.restoreQuality(target, reason, revision))
 		}
 		return
 	}
@@ -629,7 +670,9 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			result, err = h.relay.finishBrowserSync(input)
 		}
 		writeStoreResult(w, http.StatusOK, result, err)
-	case "/api/official-prices/proxy", "/api/official-prices/sync", "/api/official-prices/confirm", "/api/official-prices/reject":
+	case "/api/daily-stats/schedule", "/api/daily-stats/rebuild":
+		h.dailyStats(w, r, data)
+	case "/api/official-prices/backfill", "/api/official-prices/schedule", "/api/official-prices/proxy", "/api/official-prices/sync", "/api/official-prices/confirm", "/api/official-prices/reject":
 		h.priceAction(w, path, data)
 	case "/api/relay/access/verify", "/api/relay/access/save", "/api/relay/access/remove", "/api/relay/access/sync":
 		if h.relay == nil || h.relay.db == nil {
@@ -675,11 +718,12 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	case "/api/model-settings":
 		var model string
-		if len(data) != 1 || json.Unmarshal(data["default_model"], &model) != nil {
+		expected, ok := takeExpected(data)
+		if !ok || len(data) != 1 || json.Unmarshal(data["default_model"], &model) != nil {
 			writeError(w, http.StatusBadRequest, "默认模型设置无效。")
 			return
 		}
-		model, err := h.store.saveDefaultGPTModel(model)
+		model, err := h.store.saveDefaultGPTModel(model, expected)
 		writeStoreResult(w, http.StatusOK, map[string]string{"default_model": model}, err)
 	case "/api/detection-timeout-settings":
 		var input detectionTimeoutSettingsView
@@ -708,8 +752,6 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			name, message string
 			value, set    *bool
 		}{
-			{"auto_pelican_recovery_enabled", "请指定自动恢复检测开关。", &auto.RecoveryEnabled, &auto.recoverySet},
-			{"auto_pelican_pass_slowdown", "请指定连续过关降频开关。", &auto.PassSlowdown, &auto.passSlowdownSet},
 			{"auto_pelican_pending_limit", "请指定待评审限制开关。", &auto.PendingLimit, &auto.pendingLimitSet},
 			{"auto_pelican_enabled", "请指定自动鹈鹕测试开关。", &auto.Enabled, &auto.enabledSet},
 		} {
@@ -757,7 +799,7 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		}
 		if raw, ok := data["expected_auto_pelican"]; ok {
 			names := []string{"auto_pelican_enabled", "auto_pelican_validity_minutes", "auto_pelican_cooldown_minutes",
-				"auto_pelican_pass_slowdown", "auto_pelican_pending_limit", "auto_pelican_recovery_enabled", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
+				"auto_pelican_pending_limit", "auto_pelican_request_threshold", "auto_pelican_retry_count"}
 			var fields map[string]json.RawMessage
 			if expectedFields == 3 || json.Unmarshal(raw, &fields) != nil || len(fields) != len(names) || json.Unmarshal(raw, &auto.expected) != nil {
 				writeError(w, http.StatusBadRequest, "自动鹈鹕设置快照无效。")
@@ -878,16 +920,17 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 		saved, err := h.store.saveStationGenerationURL(stationID, *baseURL)
 		writeStoreResult(w, http.StatusOK, map[string]string{"generation_base_url": saved}, err)
 	case "/api/group-model":
+		expected, valid := takeExpected(data)
 		var input struct {
 			StationID int64  `json:"station_id"`
 			GroupID   int64  `json:"group_id"`
 			Model     string `json:"model"`
 		}
-		if body, err := json.Marshal(data); err != nil || len(data) != 3 || json.Unmarshal(body, &input) != nil {
+		if body, err := json.Marshal(data); !valid || err != nil || len(data) != 3 || json.Unmarshal(body, &input) != nil {
 			writeError(w, http.StatusBadRequest, "分组模型设置无效。")
 			return
 		}
-		group, err := h.store.saveGroupGPTModel(input.StationID, input.GroupID, input.Model)
+		group, err := h.store.saveGroupGPTModel(input.StationID, input.GroupID, input.Model, expected)
 		writeStoreResult(w, http.StatusOK, group, err)
 	case "/api/models":
 		h.models(w, r, data)
@@ -1025,6 +1068,19 @@ func (h *benchmarkHandler) post(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runPath, hasPrefix := strings.CutPrefix(path, "/api/runs/")
+		if raw, ok := strings.CutSuffix(runPath, "/cancel"); hasPrefix && ok && h.workspace != nil {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 || len(data) != 0 {
+				writeError(w, 400, "检测编号无效。")
+				return
+			}
+			if err = h.workspace.cancelGeneration(id); errors.Is(err, sql.ErrNoRows) {
+				writeError(w, 404, "本节点无可取消的任务。")
+				return
+			}
+			writeStoreResult(w, http.StatusAccepted, map[string]int64{"id": id}, err)
+			return
+		}
 		id, hasSuffix := strings.CutSuffix(runPath, "/judgment")
 		if hasPrefix && hasSuffix && strings.Trim(id, "0123456789") == "" {
 			h.saveJudgment(w, id, data)
@@ -1292,6 +1348,10 @@ func writeStoreResult(w http.ResponseWriter, status int, data any, err error) {
 		writeJSON(w, status, data)
 	case errors.Is(err, relaytransport.ErrNoRoute), errors.Is(err, relaytransport.ErrProxyUnavailable):
 		writeError(w, 503, err.Error())
+	case errors.Is(err, errConfigConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, errConfigPending):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, errHistoryChanged):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "history_changed"})
 	case errors.Is(err, errGroupRunActive):

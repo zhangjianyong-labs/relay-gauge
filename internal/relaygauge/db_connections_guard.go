@@ -25,6 +25,7 @@ type databaseGuard struct {
 	target       databaseTarget
 	cipher       cipher.AEAD
 	ordinary     chan struct{}
+	requestSpare chan struct{}
 	waitObserver func(string, time.Duration)
 }
 

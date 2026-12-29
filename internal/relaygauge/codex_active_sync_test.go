@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -123,5 +124,37 @@ func TestServiceNodeHistoryMySQL(t *testing.T) {
 	get("overview/minute?metric=rpm&minute="+now.Truncate(time.Minute).Format(time.RFC3339), &page)
 	if page.Total != 1 || page.Requests[0].ID != "success-a" {
 		t.Errorf("minute: %d", page.Total)
+	}
+}
+
+func TestCodexPeerTerminalHistoryMySQL(t *testing.T) {
+	a, b, _ := testNodePair(t)
+	local, peer := historyReader(t, a), historyReader(t, b)
+	const path = "/api/codex/requests?scope=all"
+	for i, status := range []string{"success", "error", "disconnected"} {
+		start := time.Now().UTC().Truncate(time.Microsecond).Add(time.Duration(i-4) * time.Second)
+		r := responses.RequestRecord{ID: "case-" + status, StartedAt: start, Status: "running", Model: "gpt-5", Protocol: "responses", StationID: 3, StationName: "station", GroupID: 8, GroupName: "group"}
+		if err := a.recordCodexRequest(r); err != nil {
+			t.Fatal(err)
+		}
+		var active codexRequestListResult
+		peer(path+"&status=running", true, 200, &active)
+		if len(active.Requests) != 1 || active.Requests[0].ID != r.ID || active.Requests[0].InstanceID != a.nodeID || active.Requests[0].StationID != nil {
+			t.Fatal("expected only the shared active base")
+		}
+		r.Status, r.FinishedAt = status, start.Add(100*time.Millisecond)
+		if err := a.recordCodexRequest(r); err != nil {
+			t.Fatal(err)
+		}
+		var here, there codexRequestListResult
+		local(path, true, 200, &here)
+		peer(path, true, 200, &there)
+		if len(there.Requests) != i+1 || !reflect.DeepEqual(here.Requests, there.Requests) {
+			t.Fatalf("peer terminal history differs after %s", status)
+		}
+		item := there.Requests[0]
+		if item.ID != r.ID || item.Status != status || item.FinishedAt == nil || item.Model != r.Model || item.StationID == nil || *item.StationID != r.StationID || item.GroupID != r.GroupID {
+			t.Fatalf("incomplete shared %s terminal", status)
+		}
 	}
 }

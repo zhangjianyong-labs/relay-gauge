@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"relaygauge/internal/relaytransport"
+	"github.com/go-sql-driver/mysql"
 )
 
 const (
@@ -47,30 +47,37 @@ type fingerprintCandidateMetadata struct {
 var fingerprintVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
 
 type fingerprintTask struct {
-	endpoint   endpointHistory
-	triggers   []string
-	cycle      int64
-	Package    fingerprintPackage
-	Parameters fingerprintParameters
-	Price      fingerprintPrice
-	runner     fingerprintRunner
-	ID         int64
-	WorkID     int64
-	StationID  int64
-	GroupID    int64
-	Model      string
-	BaseURL    string
-	APIKey     string
-	keyVersion [sha256.Size]byte
-	invalid    *atomic.Bool
-	Relay      bool
-	Route      egressSnapshot
-	Total      time.Duration
-	Idle       time.Duration
-	progress   func(fingerprintResult)
-	authorize  func(context.Context, int) error
-	ctx        context.Context
-	cancel     context.CancelFunc
+	live             fingerprintRunView
+	finishing        bool
+	stopReason       string
+	endpoint         endpointHistory
+	triggers         []string
+	review           fingerprintReview
+	covered          int64
+	cycle            int64
+	confidence       int
+	Package          fingerprintPackage
+	Parameters       fingerprintParameters
+	Price            fingerprintPrice
+	runner           fingerprintRunner
+	ID               int64
+	WorkID           int64
+	StationID        int64
+	GroupID          int64
+	Model            string
+	BaseURL          string
+	APIKey           string
+	keyVersion       [sha256.Size]byte
+	evidenceIdentity string
+	invalid          *atomic.Bool
+	Relay            bool
+	Route            egressSnapshot
+	Total            time.Duration
+	Idle             time.Duration
+	progress         func(fingerprintResult)
+	authorize        func(context.Context, int) error
+	ctx              context.Context
+	cancel           context.CancelFunc
 }
 
 type fingerprintRunView struct {
@@ -108,8 +115,6 @@ type fingerprintPackageView struct {
 	Digest     string                         `json:"digest,omitempty"`
 	Models     []fingerprintCandidateMetadata `json:"models,omitempty"`
 	Calibrated bool                           `json:"calibrated"`
-	Ready      int                            `json:"ready_nodes"`
-	Required   int                            `json:"required_nodes"`
 }
 
 type fingerprintRouteSnapshot struct {
@@ -172,8 +177,7 @@ func validFingerprintSubmissionID(value string) bool {
 	return err == nil
 }
 
-// Preflight and send authorization roll back on failure, and the sampler may
-// replace their errors. Remember only confirmed target loss, not a DB failure.
+// Keep target loss even if the sampler replaces the validation error.
 func (task fingerprintTask) invalidateTarget(err error) error {
 	if task.invalid != nil {
 		task.invalid.Store(true)
@@ -183,7 +187,7 @@ func (task fingerprintTask) invalidateTarget(err error) error {
 
 func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID int64, task *fingerprintTask, source *fingerprintRouteSnapshot, pinned *fingerprintTask) error {
 	var history []byte
-	if workID > 0 {
+	if workID > 0 && pinned == nil {
 		err := tx.QueryRowContext(ctx, `SELECT r.station_id,rg.group_id,r.model,
 			COALESCE(rd.egress_mode,''),COALESCE(rd.proxy_name,''),COALESCE(rd.node_name,''),COALESCE(ep.proxy_node_id,''),ep.snapshot
 			FROM runs r JOIN run_groups rg ON rg.run_id=r.id
@@ -198,125 +202,75 @@ func (s *store) loadFingerprintTarget(ctx context.Context, tx *sql.Tx, workID in
 			return err
 		}
 	}
-	var sealed []byte
-	var unavailable, relay bool
-	err := tx.QueryRowContext(ctx, `SELECT COALESCE(generation.base_url,s.base_url),sgs.ciphertext,
-		COALESCE(b.unavailable,0),b.group_id IS NOT NULL OR generation.base_url IS NOT NULL,
-		IF(b.group_id IS NULL,sg.multiplier,q.multiplier),
-		COALESCE(DATE_FORMAT(qt.updated_at,'%Y-%m-%dT%H:%i:%s.%fZ'),'')
-		FROM stations s JOIN station_groups sg ON s.id=sg.station_id
-		JOIN station_group_secrets sgs ON sgs.group_id=sg.id
-		LEFT JOIN relay_group_bindings b ON b.group_id=sg.id
-		LEFT JOIN relay_group_quotes q ON q.group_id=sg.id
-		LEFT JOIN relay_quote_times qt ON qt.group_id=q.group_id AND qt.multiplier=q.multiplier
-		LEFT JOIN station_generation_settings generation ON generation.station_id=s.id
-		WHERE s.id=? AND sg.id=? AND sg.active=1 FOR UPDATE`, task.StationID, task.GroupID).
-		Scan(&task.BaseURL, &sealed, &unavailable, &relay, &task.Price.Multiplier, &task.Price.QuoteUpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return task.invalidateTarget(validationError("指定分组不存在、已停用或缺少凭据。"))
-	}
-	if err != nil {
-		return err
-	}
-	if unavailable {
-		return task.invalidateTarget(errRelayGroupUnavailable)
-	}
-	if err := validateGPTModel(task.Model); err != nil {
-		return task.invalidateTarget(err)
-	}
 	if len(history) > 0 {
 		if err := json.Unmarshal(history, &source.endpointHistory); err != nil {
 			return err
 		}
 		source.Version = source.RouteVersion
 	}
-	task.APIKey, err = s.decryptGroupKey(task.GroupID, sealed)
+	c, err := s.currentConfig()
 	if err != nil {
-		return task.invalidateTarget(err)
+		return err
 	}
-	// Same-value sync preserves the ciphertext; rotating away and back does not.
-	task.keyVersion = credentialVersion(sealed)
 	task.WorkID = workID
-	if pinned == nil {
-		task.Route, err = s.siteEgressNode(ctx, tx, task.StationID)
-	} else {
-		if err := s.lockFingerprintRoute(ctx, tx, *pinned); err != nil {
-			return err
+	return s.freezeFingerprintTarget(c, task, pinned)
+}
+
+func (s *store) freezeFingerprintTarget(c *nodeConfig, task, pinned *fingerprintTask) error {
+	automatic := len(task.triggers) > 0
+	if automatic && (!c.fingerprint.Enabled || pinned != nil && pinned.cycle != c.fingerprintCycle) {
+		return context.Canceled
+	}
+	p, err := s.planDetection(c, task.StationID, task.GroupID, task.Model, automatic)
+	if err != nil {
+		return task.invalidateTarget(err)
+	}
+	if pinned != nil {
+		if err := pinned.Route.checkCurrent(p.route); err != nil {
+			return task.invalidateTarget(err)
 		}
-		task.Route = pinned.Route
-		err = s.recheckEgressTx(ctx, tx, task.StationID, task.Route)
+		if p.group.credential != pinned.keyVersion || p.base != pinned.BaseURL || p.safe != pinned.Relay || p.endpoint.EndpointID != pinned.endpoint.EndpointID || p.endpoint.EndpointVersion != pinned.endpoint.EndpointVersion {
+			return task.invalidateTarget(validationError(fingerprintTargetLost))
+		}
+		return nil
 	}
-	if errors.Is(err, relaytransport.ErrNoRoute) || errors.Is(err, relaytransport.ErrProxyUnavailable) {
-		return task.invalidateTarget(err)
+	task.BaseURL, task.APIKey, task.keyVersion = p.base, p.group.key, p.group.credential
+	task.Route, task.endpoint, task.Relay = p.route, p.endpoint, p.safe
+	task.Price = c.detectionPrice(task.GroupID, task.Model)
+	task.cycle, task.confidence = c.fingerprintCycle, c.fingerprint.ConfidencePercent
+	if !c.fingerprint.Enabled {
+		task.cycle = -1
+	} else if task.Package.supports(task.Model) {
+		task.evidenceIdentity = c.fingerprintIdentity(task.target(), task.Package.Version)
 	}
-	if err != nil {
-		return err
-	}
-	historyRoute, safe, err := s.detectionEndpoint(ctx, tx, task.StationID, task.Route, task.BaseURL, relay)
-	if errors.Is(err, endpointChanged) {
-		return task.invalidateTarget(err)
-	}
-	if err != nil {
-		return err
-	}
-	task.freezeRoute(task.Route, historyRoute, safe)
 	return nil
 }
 
-func (task *fingerprintTask) freezeRoute(route egressSnapshot, history endpointHistory, safe bool) {
-	task.Route, task.endpoint, task.Relay = route, history, safe
-	if route.endpointID != 0 {
-		task.BaseURL = history.EndpointURL
+// Match the identity of older evidence without reading the credential again.
+func (c *nodeConfig) fingerprintIdentity(t detectionTarget, version string) string {
+	station := c.stations[t.StationID]
+	base := station.BaseURL
+	if station.GenerationBaseURL != "" && (c.phase != "active" && c.phase != "frozen" || slices.ContainsFunc(c.endpoints[t.StationID], stationEndpoint.keepsLegacyDetection)) {
+		base = station.GenerationBaseURL
 	}
+	h := sha256.New()
+	h.Write([]byte(version + "\x00" + base + "\x00"))
+	h.Write(c.groups[t.GroupID].fingerprintSeal)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-// After locking the station and group, protect both the selected pair and a
-// possible legacy generation endpoint. Take current reads before the first
-// consistent read, in the same order as revocation. No lock spans network I/O.
-func (s *store) lockFingerprintRoute(ctx context.Context, tx *sql.Tx, task fingerprintTask) error {
-	if task.Route.endpointID == 0 {
-		return nil
+func (s *store) recheckFingerprintTarget(ctx context.Context, _ *sql.Tx, task fingerprintTask) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	// Read the version, not just an ID covered by a secondary index: changes
-	// to authorization must conflict on the primary record itself.
-	var count int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM station_endpoints
-		WHERE station_id=? AND ((id=? AND version=?) OR (id=? AND version=?)) FOR SHARE`,
-		task.StationID, task.Route.endpointID, task.Route.endpointVersion,
-		task.endpoint.EndpointID, task.endpoint.EndpointVersion).Scan(&count)
-	if err != nil {
-		return err
-	}
-	if count == 0 || count == 1 && task.Route.endpointID != task.endpoint.EndpointID {
-		return task.invalidateTarget(endpointChanged)
-	}
-	// Direct routing may follow the default with no saved node settings.
-	var version int64
-	err = tx.QueryRowContext(ctx, `SELECT config_version FROM station_egress_settings
-		WHERE node_id=? AND station_id=? FOR SHARE`, s.nodeID, task.StationID).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	if err == nil && version != task.Route.version {
-		return task.invalidateTarget(relaytransport.ErrNoRoute)
-	}
-	return err
-}
-
-func (s *store) recheckFingerprintTarget(ctx context.Context, tx *sql.Tx, task fingerprintTask) error {
 	if task.invalid != nil && task.invalid.Load() {
 		return validationError(fingerprintTargetLost)
 	}
-	current := fingerprintTask{StationID: task.StationID, GroupID: task.GroupID, Model: task.Model, invalid: task.invalid}
-	if err := s.loadFingerprintTarget(ctx, tx, task.WorkID, &current, &fingerprintRouteSnapshot{}, &task); err != nil {
+	c, err := s.currentConfig()
+	if err != nil {
 		return err
 	}
-	if current.StationID != task.StationID || current.GroupID != task.GroupID || current.Model != task.Model ||
-		current.BaseURL != task.BaseURL || current.Relay != task.Relay || current.keyVersion != task.keyVersion ||
-		current.endpoint.EndpointID != task.endpoint.EndpointID || current.endpoint.EndpointVersion != task.endpoint.EndpointVersion {
-		return task.invalidateTarget(validationError("模型指纹采样目标已失效。"))
-	}
-	return nil
+	return s.freezeFingerprintTarget(c, &task, &task)
 }
 
 func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, error) {
@@ -334,18 +288,15 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 	var task fingerprintTask
 	var runID int64
 	var created bool
+	lookup := func(ctx context.Context, tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT id,COALESCE(source_work_id,0) FROM model_fingerprint_runs WHERE submission_id=?`, submissionID).Scan(&runID, &task.WorkID)
+		if err == nil && task.WorkID != workID {
+			return validationError("提交编号已用于另一份作品。")
+		}
+		return err
+	}
 	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		err := tx.QueryRowContext(ctx, `SELECT id,COALESCE(source_work_id,0) FROM model_fingerprint_runs WHERE submission_id=?`, submissionID).
-			Scan(&runID, &task.WorkID)
-		if err == nil {
-			if task.WorkID != workID {
-				return validationError("提交编号已用于另一份作品。")
-			}
-			return nil
-		}
+		err := lookup(ctx, tx)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -364,7 +315,7 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		if err := s.loadFingerprintTarget(ctx, tx, workID, &task, &sourceRoute, nil); err != nil {
 			return err
 		}
-		if err := checkFingerprintOccupancy(ctx, tx, task.GroupID, ""); err != nil {
+		if err := s.checkFingerprintOccupancy(task.GroupID, ""); err != nil {
 			return err
 		}
 		if err := s.insertFingerprintRun(ctx, tx, &task, sourceRoute, submissionID, "workspace_admin"); err != nil {
@@ -373,30 +324,50 @@ func (s *store) startFingerprintRun(workID int64, submissionID string) (int64, e
 		runID, created = task.ID, true
 		return nil
 	})
+	if fingerprintSubmissionConflict(err) {
+		// The unique submission key, not a global queue lock, arbitrates
+		// simultaneous retries. Only the successful inserter may dispatch.
+		err = s.transaction(lookup)
+		created = false
+	}
 	if err != nil {
 		return 0, err
 	}
 	if created {
-		s.fingerprintPending[runID] = task
+		s.enqueueFingerprintLocked(task)
 		s.wakeScheduler()
 	}
 	return runID, nil
 }
 
+func fingerprintSubmissionConflict(err error) bool {
+	var duplicate *mysql.MySQLError
+	return errors.As(err, &duplicate) && duplicate.Number == 1062
+}
+
 // Empty model preserves the original work-preview conflict behaviour.
-func checkFingerprintOccupancy(ctx context.Context, tx *sql.Tx, groupID int64, model string) error {
-	var occupied bool
-	if err := tx.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM generation_jobs WHERE group_id=? AND phase IN ('queued','running')) OR
-			EXISTS(SELECT 1 FROM auto_pelican_targets WHERE group_id=? AND run_id IS NULL) OR
-			EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE group_id=? AND (?='' OR BINARY model=?) AND status IN ('queued','running'))`,
-		groupID, groupID, groupID, model, model).Scan(&occupied); err != nil {
-		return err
+func (s *store) checkFingerprintOccupancy(groupID int64, model string) error {
+	for _, task := range s.pendingTasks {
+		if task.groupID == groupID {
+			return errGroupRunActive
+		}
 	}
-	if occupied {
-		return errGroupRunActive
+	for _, task := range s.fingerprintPending {
+		if task.GroupID == groupID && (model == "" || model == task.Model) {
+			return errGroupRunActive
+		}
 	}
 	return nil
+}
+
+func (s *store) enqueueFingerprintLocked(task fingerprintTask) {
+	v := &task.live
+	v.ID, v.WorkID, v.StationID, v.GroupID, v.Model = task.ID, task.WorkID, task.StationID, task.GroupID, task.Model
+	v.PackageVersion = task.Package.Version
+	v.Status, v.CreatedAt = "queued", time.Now().UTC()
+	v.QueueMS, v.TotalMS, v.IdleMS = fingerprintQueueTimeout.Milliseconds(), task.Total.Milliseconds(), task.Idle.Milliseconds()
+	s.fingerprintPending[task.ID] = task
+	s.signalWorkbench()
 }
 
 func (pkg fingerprintPackage) samplingParameters() fingerprintParameters {
@@ -424,17 +395,6 @@ func (s *store) insertFingerprintRun(ctx context.Context, tx *sql.Tx, task *fing
 	if err != nil {
 		return err
 	}
-	var priceJSON sql.NullString
-	if err := tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(task.Model)).Scan(&priceJSON); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if priceJSON.Valid {
-		var official modelPrice
-		if err := json.Unmarshal([]byte(priceJSON.String), &official); err != nil {
-			return err
-		}
-		task.Price.Rate, task.Price.Version = official.Active, official.Version
-	}
 	price, err := json.Marshal(task.Price)
 	if err != nil {
 		return err
@@ -450,6 +410,7 @@ func (s *store) insertFingerprintRun(ctx context.Context, tx *sql.Tx, task *fing
 	if err != nil {
 		return err
 	}
+	task.live.Source = initiator
 	task.ID, err = result.LastInsertId()
 	if err != nil {
 		return err
@@ -466,276 +427,119 @@ func (s *store) cancelFingerprintRun(workID, runID int64) error {
 	if s.closed || s.ctx.Err() != nil {
 		return errStoreUnavailable
 	}
-	var status string
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		if err := tx.QueryRowContext(ctx, `SELECT status FROM model_fingerprint_runs WHERE id=? AND source_work_id=? FOR UPDATE`, runID, workID).Scan(&status); err != nil {
-			return err
-		}
-		switch status {
-		case "queued":
-			_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='模型指纹运行已取消。',finished_at=CURRENT_TIMESTAMP(3) WHERE id=? AND source_work_id=? AND status='queued'`, runID, workID)
-			return err
-		case "running":
-			_, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests (run_id) VALUES (?)`, runID)
-			return err
-		case "error", "success":
-			return nil
-		default:
-			return validationError("模型指纹运行状态无效。")
-		}
-	})
-	if err != nil {
-		return err
+	task, ok := s.fingerprintPending[runID]
+	if !ok || task.WorkID != workID || task.finishing {
+		return sql.ErrNoRows
 	}
-	if status == "queued" {
-		delete(s.fingerprintPending, runID)
-		s.wakeScheduler()
-	}
-	if cancel := s.fingerprintCancels[runID]; cancel != nil {
-		cancel()
-	}
+	s.stopFingerprintLocked(task, fingerprintCancelledReason)
 	return nil
 }
 
-// A cancellation may come from a peer for any subset of the local slots.
-// Deliver every committed cancellation independently of scheduler admission.
-// Caller holds queueMu so a finishing task cannot be replaced during the scan.
-func (s *store) cancelRequestedFingerprints() error {
-	if len(s.fingerprintCancels) == 0 {
-		return nil
+func (s *store) stopFingerprintLocked(task fingerprintTask, reason string) {
+	if task.finishing || task.stopReason != "" {
+		return
 	}
-	return s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		rows, err := c.QueryContext(ctx, `SELECT r.id FROM model_fingerprint_runs r
-            JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
-            WHERE r.accepted_instance=? AND r.status='running'`, s.instanceID)
-		if err != nil {
-			return err
+	if task.ctx != nil {
+		if task.ctx.Err() != nil {
+			return
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				return err
-			}
-			if cancel := s.fingerprintCancels[id]; cancel != nil {
-				cancel()
-			}
-		}
-		return rows.Err()
-	})
+		task.cancel()
+	}
+	task.live.CancelRequested = true
+	task.stopReason = reason
+	s.fingerprintPending[task.ID] = task
+	s.signalWorkbench()
+	s.wakeScheduler()
 }
 
-func (s *store) dispatchFingerprints(automaticDue bool) error {
+func (s *store) releaseFingerprints(ids []int64) {
+	s.queueMu.Lock()
+	for _, id := range ids {
+		delete(s.fingerprintPending, id)
+	}
+	s.queueMu.Unlock()
+	s.workbench.advance(&s.workbench.fingerprintResults)
+	s.wakeScheduler()
+}
+
+func (s *store) archiveQueuedFingerprints(ids []int64, reason string) {
+	defer s.releaseFingerprints(ids)
+	args := []any{reason, s.instanceID}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	for s.ctx.Err() == nil {
+		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error=?,finished_at=CURRENT_TIMESTAMP(3)
+ WHERE status='queued' AND accepted_instance=? AND id IN (`+strings.Repeat("?,", len(ids)-1)+"?)", args...)
+			return err
+		})
+		if err == nil {
+			return
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+const fingerprintReviewExpired = "疑似异常的复核依据已失效。"
+
+// Caller holds queueMu, including at the final authorization of each question.
+func (s *store) reviewExpiredLocked(task fingerprintTask) bool {
+	if task.review.until.IsZero() {
+		return false
+	}
+	c, err := s.currentConfig()
+	return err != nil || !c.fingerprint.Enabled || c.fingerprintCycle != task.cycle ||
+		!task.review.current(c, task.target(), s.detections.now()) ||
+		task.evidenceIdentity != c.fingerprintIdentity(task.target(), s.fingerprintPackage.Version)
+}
+
+func (s *store) authorizeFingerprintSend(ctx context.Context, task fingerprintTask, number int) error {
+	if err := s.checkDetectionTarget(ctx, task.endpoint, task.Relay); err != nil {
+		return err
+	}
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return nil
+	active, ok := s.fingerprintPending[task.ID]
+	if !ok || active.live.StartedAt == nil || active.finishing || active.stopReason != "" || ctx.Err() != nil {
+		return context.Canceled
 	}
-	if err := s.cancelRequestedFingerprints(); err != nil {
+	// The sampler checks the release before each question. Once we hold
+	// queueMu, revocations and cancellation cannot race this final target check.
+	if err := s.validateFingerprintTask(task); err != nil {
 		return err
 	}
-	if len(s.fingerprintPending) == 0 && !automaticDue {
-		return nil
+	if s.reviewExpiredLocked(task) {
+		return validationError(fingerprintReviewExpired)
 	}
-	var queuedOwned []int64
-	var task fingerprintTask
-	var deadline time.Time
-	verified := false
-	var notices fingerprintNotices
-	dispatch := func(ctx context.Context, tx *sql.Tx) error {
-		queuedOwned = nil
-		notices = fingerprintNotices{}
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
+	var report fingerprintResult
+	if len(active.live.Result) > 0 {
+		if err := json.Unmarshal(active.live.Result, &report); err != nil {
 			return err
 		}
-		if len(s.fingerprintPending) > 0 {
-			rows, err := tx.QueryContext(ctx, `SELECT id,TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) >= queue_timeout_ms*1000 FROM model_fingerprint_runs WHERE accepted_instance=? AND status='queued'`, s.instanceID)
-			if err != nil {
-				return err
-			}
-			var hasExpired bool
-			for rows.Next() {
-				var id int64
-				var expired bool
-				if err := rows.Scan(&id, &expired); err != nil {
-					rows.Close()
-					return err
-				}
-				if expired {
-					hasExpired = true
-					continue
-				}
-				queuedOwned = append(queuedOwned, id)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return err
-			}
-			if err := rows.Close(); err != nil {
-				return err
-			}
-			if hasExpired {
-				if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='模型指纹排队超时。',finished_at=CURRENT_TIMESTAMP(3)
-			WHERE status='queued' AND accepted_instance=? AND TIMESTAMPDIFF(MICROSECOND,created_at,CURRENT_TIMESTAMP(3)) >= queue_timeout_ms*1000`, s.instanceID); err != nil {
-					return err
-				}
-			}
-		}
-		started := time.Now()
-		var err error
-		task, err = s.pickFingerprint(ctx, tx, verified, &notices)
-		deadline = started.Add(task.Total)
-		return err
 	}
-	err := s.transaction(dispatch)
-	if errors.Is(err, errVerifyFingerprintCopy) && s.checkFingerprintCopy() {
-		verified = true
-		err = s.transaction(dispatch)
+	if number != len(report.Questions)+1 || number > len(fingerprintChallenges) || number > 1 && !report.Questions[number-2].Completed {
+		return validationError("采样题次已失效。")
 	}
-	if errors.Is(err, errFingerprintDayChanged) {
-		signalBackground(s.schedulerWake)
-		return nil
-	}
+	report.Questions = append(report.Questions, fingerprintQuestion{Number: number, Status: "in_flight"})
+	report.EstimateUSD = nil
+	data, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
-	if notices.created {
-		signalBackground(s.feishuWake)
-	}
-	queued := make(map[int64]bool, len(queuedOwned))
-	for _, id := range queuedOwned {
-		queued[id] = true
-	}
-	for id := range s.fingerprintPending {
-		if !queued[id] {
-			delete(s.fingerprintPending, id)
-		}
-	}
-	if task.ID == 0 {
-		return nil
-	}
-	delete(s.fingerprintPending, task.ID)
-	task.ctx, task.cancel = context.WithDeadline(s.ctx, deadline)
-	s.fingerprintCancels[task.ID] = task.cancel
-	s.group.Go(func() { s.executeFingerprint(task) })
-	signalBackground(s.schedulerWake)
+	active.live.Result = data
+	s.fingerprintPending[task.ID] = active
+	s.signalWorkbench()
 	return nil
-}
-
-func (s *store) authorizeFingerprintSend(runContext context.Context, task fingerprintTask, number int) error {
-	if err := s.checkDetectionTarget(runContext, task.endpoint, task.Relay); err != nil {
-		return err
-	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		var previous []byte
-		var cancelled, expired bool
-		if err := tx.QueryRowContext(ctx, `SELECT r.result_json,c.run_id IS NOT NULL,
-			TIMESTAMPDIFF(MICROSECOND,r.started_at,CURRENT_TIMESTAMP(3))>=r.total_timeout_ms*1000
-			FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id
-			WHERE r.id=? AND r.accepted_instance=? AND r.status='running' FOR UPDATE`, task.ID, s.instanceID).
-			Scan(&previous, &cancelled, &expired); err != nil {
-			return err
-		}
-		if cancelled {
-			return context.Canceled
-		}
-		if expired {
-			return context.DeadlineExceeded
-		}
-		if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
-			return err
-		}
-		if len(task.triggers) > 0 {
-			if err := s.authorizeAutomaticFingerprint(ctx, tx, task); err != nil {
-				return err
-			}
-		}
-		var result fingerprintResult
-		if len(previous) != 0 {
-			if err := json.Unmarshal(previous, &result); err != nil {
-				return err
-			}
-		}
-		if number != len(result.Questions)+1 || number > len(fingerprintChallenges) || number > 1 && !result.Questions[number-2].Completed {
-			return validationError("采样题次已失效。")
-		}
-		result.Questions = append(result.Questions, fingerprintQuestion{Number: number, Status: "in_flight"})
-		result.EstimateUSD = nil
-		payload, err := json.Marshal(result)
-		if err != nil {
-			return err
-		}
-		if err := runContext.Err(); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=? WHERE id=?`, payload, task.ID)
-		return err
-	})
-}
-
-// Judge the deadline at the first recorded cancellation, not at a delayed
-// report or instance cleanup. A cancellation at the deadline is too late.
-const fingerprintTerminalSQL = `c.run_id IS NOT NULL,
-	TIMESTAMPDIFF(MICROSECOND,r.started_at,COALESCE(c.created_at,CURRENT_TIMESTAMP(3))) >= r.total_timeout_ms*1000
-	FROM model_fingerprint_runs r LEFT JOIN model_fingerprint_cancel_requests c ON c.run_id=r.id`
-
-func fingerprintTerminalReason(fallback string, cancelRequested, expired bool) (reason string, cancelled bool) {
-	if expired {
-		return "模型指纹运行超时。", false
-	}
-	if cancelRequested {
-		return "模型指纹运行已取消。", true
-	}
-	return fallback, false
-}
-
-func interruptFingerprintRuns(ctx context.Context, tx *sql.Tx, instance string) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error='受理实例已停止，采样请求尚未发出。',
-		finished_at=CURRENT_TIMESTAMP(3) WHERE accepted_instance=? AND status='queued'`, instance); err != nil {
-		return err
-	}
-	for {
-		var id int64
-		var data []byte
-		var cancelRequested, expired bool
-		err := tx.QueryRowContext(ctx, `SELECT r.id,r.result_json,`+fingerprintTerminalSQL+`
-			WHERE r.accepted_instance=? AND r.status='running' LIMIT 1 FOR UPDATE`, instance).
-			Scan(&id, &data, &cancelRequested, &expired)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var result fingerprintResult
-		if len(data) > 0 {
-			if err := json.Unmarshal(data, &result); err != nil {
-				return err
-			}
-		}
-		result.interrupt()
-		payload, err := json.Marshal(result)
-		if err != nil {
-			return err
-		}
-		reason, cancelled := fingerprintTerminalReason(fingerprintInterrupted, cancelRequested, expired)
-		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status='error',error=?,result_json=?,finished_at=CURRENT_TIMESTAMP(3) WHERE id=? AND status='running'`, reason, payload, id)
-		if err != nil {
-			return err
-		}
-		if err := finishFingerprintDecision(ctx, tx, id, result, true, cancelled); err != nil {
-			return err
-		}
-	}
 }
 
 func (s *store) executeFingerprint(task fingerprintTask) {
+	defer s.releaseFingerprints([]int64{task.ID})
+	defer task.cancel()
 	ctx, release := s.watchEndpoint(task.ctx, task.endpoint.EndpointID)
 	defer release()
 	var invalid atomic.Bool
@@ -745,62 +549,92 @@ func (s *store) executeFingerprint(task fingerprintTask) {
 	task.authorize = func(runContext context.Context, number int) error {
 		return s.authorizeFingerprintSend(runContext, task, number)
 	}
-	task.progress = func(result fingerprintResult) {
-		data, err := json.Marshal(result)
-		if err == nil {
-			_ = s.updateFingerprintProgress(task.ID, data)
+	task.progress = func(report fingerprintResult) {
+		s.queueMu.Lock()
+		defer s.queueMu.Unlock()
+		current, ok := s.fingerprintPending[task.ID]
+		if !ok || current.finishing {
+			return
+		}
+		var previous fingerprintResult
+		if len(current.live.Result) > 0 && json.Unmarshal(current.live.Result, &previous) != nil {
+			return
+		}
+		report.Questions = mergeFingerprintQuestions(previous.Questions, report.Questions)
+		report.estimate(task.Price)
+		if data, err := json.Marshal(report); err == nil {
+			current.live.Result = data
+			s.fingerprintPending[task.ID] = current
+			s.signalWorkbench()
 		}
 	}
-	result, err := task.runner(ctx, task)
-	runErr := ctx.Err()
-	if runErr != nil {
-		// Only endpoint retirement cancels the watcher independently of the run.
-		if task.ctx.Err() == nil {
-			task.invalidateTarget(runErr)
+	var report fingerprintResult
+	err := s.recheckFingerprintTarget(ctx, nil, task)
+	if err == nil && !task.review.until.IsZero() {
+		s.queueMu.Lock()
+		if s.reviewExpiredLocked(task) {
+			err = validationError(fingerprintReviewExpired)
 		}
-		err = runErr
+		s.queueMu.Unlock()
 	}
-	task.cancel()
+	if err == nil {
+		report, err = task.runner(ctx, task)
+	}
+	// This is the sole arbitration point. Never let delayed progress, a late
+	// score or a second cancel modify an already sealed result.
 	s.queueMu.Lock()
-	delete(s.fingerprintCancels, task.ID)
+	current, ok := s.fingerprintPending[task.ID]
+	if !ok || s.ctx.Err() != nil {
+		s.queueMu.Unlock()
+		return
+	}
+	current.finishing = true
+	s.fingerprintPending[task.ID] = current
+	reason := current.stopReason
+	if reason == "" && s.reviewExpiredLocked(task) {
+		reason = fingerprintReviewExpired
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+		if task.ctx.Err() == nil {
+			task.invalidateTarget(err)
+		}
+		if errors.Is(task.ctx.Err(), context.DeadlineExceeded) {
+			reason = "模型指纹运行超时。"
+		}
+	}
+	if invalid.Load() && reason == "" {
+		reason = fingerprintTargetLost
+		for _, later := range s.fingerprintPending {
+			if later.live.BatchID == task.live.BatchID && later.live.Round > task.live.Round && later.target() == task.target() {
+				s.stopFingerprintLocked(later, reason)
+			}
+		}
+	}
 	s.queueMu.Unlock()
-	finish := fingerprintFinish{reason: result.finalize(task, err), targetInvalid: invalid.Load()}
-	if finish.targetInvalid {
-		finish.reason = fingerprintTargetLost
+	var previous fingerprintResult
+	if len(current.live.Result) > 0 {
+		_ = json.Unmarshal(current.live.Result, &previous)
 	}
-	data, err := json.Marshal(result)
-	if err != nil {
-		finish.reason = "模型指纹结果无效。"
-		data = nil
+	report.Questions = mergeFingerprintQuestions(previous.Questions, report.Questions)
+	if reason != "" {
+		err = errors.New(reason)
 	}
-	if s.ctx.Err() != nil {
-		finish.reason = fingerprintInterrupted
+	failure := report.finalize(task, err)
+	if reason == "" {
+		reason = failure
 	}
-	for s.saveFingerprintReport(task.ID, &finish, data) != nil {
+	var unconfirmedArchive time.Time
+	for s.saveFingerprintReport(task, reason, report, &unconfirmedArchive) != nil {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-time.After(time.Second):
 		}
 	}
-	s.wakeScheduler()
-	signalBackground(s.feishuWake)
 }
 
-func (s *store) updateFingerprintProgress(id int64, data []byte) error {
-	return s.saveFingerprintReport(id, nil, data)
-}
-
-func (s *store) finishFingerprintRun(id int64, reason string, data []byte) error {
-	return s.saveFingerprintReport(id, &fingerprintFinish{reason: reason}, data)
-}
-
-type fingerprintFinish struct {
-	reason        string
-	targetInvalid bool
-}
-
-func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOnly bool) []fingerprintQuestion {
+func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion) []fingerprintQuestion {
 	for index, question := range incoming {
 		number := question.Number
 		if number == 0 {
@@ -810,17 +644,15 @@ func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOn
 			continue
 		}
 		if number > len(previous) {
-			if !usageOnly {
-				previous = append(previous, question)
-			}
+			previous = append(previous, question)
 			continue
 		}
 		stored := &previous[number-1]
-		if !usageOnly && stored.Status == "in_flight" {
+		if stored.Status == "in_flight" {
 			*stored = question
 			continue
 		}
-		if !usageOnly && !stored.Completed && question.Sent {
+		if !stored.Completed && question.Sent {
 			stored.Status, stored.Completed, stored.Sent = question.Status, question.Completed, true
 			stored.Parsed, stored.Scoring, stored.DurationMS = question.Parsed, question.Scoring, question.DurationMS
 			stored.ReturnedModel, stored.ResponseModelMissing, stored.ResponseModelDiffers = question.ReturnedModel, question.ResponseModelMissing, question.ResponseModelDiffers
@@ -834,89 +666,113 @@ func mergeFingerprintQuestions(previous, incoming []fingerprintQuestion, usageOn
 	return previous
 }
 
-func (s *store) saveFingerprintReport(id int64, finish *fingerprintFinish, data []byte) error {
-	var report fingerprintResult
-	if len(data) != 0 {
-		if err := json.Unmarshal(data, &report); err != nil {
-			return err
-		}
+// A config stamp can be replaced by another node before we see COMMIT.
+// Retain only this round's proposed local effects, never the sampler or key.
+type fingerprintWrite struct {
+	target                detectionTarget
+	runID, cycle, covered int64
+	identity, status      string
+	at                    time.Time
+	decision              fingerprintDecision
+	progress              fingerprintProgress
+}
+
+// Called after configWitness or a terminal CAS waited out the writer. A queued row
+// permits another terminal CAS, not another upstream request.
+func (w *fingerprintWrite) committed(ctx context.Context, db workbenchReader, s *store) (bool, error) {
+	if s.instanceID == "" || s.nodeID == "" {
+		return false, errConfigPending
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		var current string
-		var previousJSON, priceJSON []byte
-		var cancelRequested, expired bool
-		if err := tx.QueryRowContext(ctx, `SELECT r.status,r.result_json,r.price_json,`+fingerprintTerminalSQL+`
-			WHERE r.id=? AND r.accepted_instance=? AND r.started_at IS NOT NULL FOR UPDATE`, id, s.instanceID).
-			Scan(&current, &previousJSON, &priceJSON, &cancelRequested, &expired); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			return err
-		}
-		if current == "success" || len(report.Questions) == 0 && (current != "running" || finish == nil) {
-			return nil
-		}
-		var previous fingerprintResult
-		if len(previousJSON) > 0 {
-			if err := json.Unmarshal(previousJSON, &previous); err != nil {
-				return err
-			}
-		}
-		var price fingerprintPrice
-		if err := json.Unmarshal(priceJSON, &price); err != nil {
-			return err
-		}
-		status, reason := "success", ""
-		if finish != nil {
-			reason = finish.reason
-		}
-		reason, cancelled := fingerprintTerminalReason(reason, cancelRequested, expired)
-		if reason != "" {
-			status = "error"
-		}
-		questions := mergeFingerprintQuestions(previous.Questions, report.Questions, current != "running")
-		if current != "running" {
-			report = previous
-		} else if finish == nil || reason != "" {
-			report.Ranking, report.Calibration, report.RequestedRank, report.RequestedMatch = nil, "", 0, ""
-		}
-		report.Questions = questions
-		if current == "running" && finish != nil && finish.reason == fingerprintInterrupted {
-			report.interrupt()
-		}
-		report.estimate(price)
-		payload, err := json.Marshal(report)
-		if err != nil {
-			return err
-		}
-		if current != "running" || finish == nil {
-			_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET result_json=? WHERE id=? AND status=? AND accepted_instance=?`, payload, id, current, s.instanceID)
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,finished_at=CURRENT_TIMESTAMP(3)
-			WHERE id=? AND status=? AND accepted_instance=?`, status, reason, payload, id, current, s.instanceID)
-		if err != nil {
-			return err
-		}
-		if finish.targetInvalid {
-			// Release the group and stop its remaining confirmed rounds atomically.
-			_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_batch_runs b
-				JOIN model_fingerprint_runs r ON r.id=b.run_id
-				JOIN model_fingerprint_batch_runs later ON later.batch_id=b.batch_id AND later.round_number>b.round_number
-				JOIN model_fingerprint_runs q ON q.id=later.run_id
-				SET q.status='error',q.error=?,q.finished_at=CURRENT_TIMESTAMP(3)
-				WHERE b.run_id=? AND q.status='queued' AND q.station_id=r.station_id AND q.group_id=r.group_id AND BINARY q.model=r.model`, fingerprintTargetLost, id)
-			if err != nil {
-				return err
-			}
-		}
-		if err = finishFingerprintDecision(ctx, tx, id, report, reason != "", cancelled); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM model_fingerprint_cancel_requests WHERE run_id=?`, id)
+	var queued, finished bool
+	err := db.QueryRowContext(ctx, `SELECT r.status='queued' AND r.started_at IS NULL AND r.finished_at IS NULL,
+ r.status=? AND r.finished_at IS NOT NULL AND e.decision->>'$.verdict'=?
+ AND e.decision->>'$.last_run_id'=CAST(r.id AS CHAR)
+ FROM model_fingerprint_runs r JOIN model_fingerprint_evidence e ON e.run_id=r.id
+ WHERE r.id=? AND r.accepted_instance=? AND BINARY JSON_EXTRACT(r.sampling_egress_json,'$.instance_id')=BINARY JSON_QUOTE(?)
+ AND r.station_id=? AND r.group_id=? AND BINARY r.model=? AND e.cycle=? AND BINARY e.identity_hash=?`,
+		w.status, w.decision.Verdict, w.runID, s.instanceID, s.nodeID, w.target.StationID, w.target.GroupID, w.target.Model, w.cycle, w.identity).Scan(&queued, &finished)
+	if err != nil {
+		return false, err
+	}
+	if !queued && !finished {
+		return false, errConfigPending
+	}
+	return finished, nil
+}
+
+func (s *store) saveFingerprintReport(task fingerprintTask, reason string, report fingerprintResult, unconfirmedArchive *time.Time) error {
+	status := "success"
+	if reason != "" {
+		status = "error"
+	}
+	payload, err := json.Marshal(report)
+	if err != nil {
 		return err
+	}
+	s.queueMu.Lock()
+	at := s.detections.now()
+	s.queueMu.Unlock()
+	w := fingerprintWrite{target: task.target(), runID: task.ID, cycle: task.cycle, covered: task.covered,
+		identity: task.evidenceIdentity, status: status, at: at}
+	writeResult := func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		result, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET status=?,error=NULLIF(?,''),result_json=?,started_at=FROM_UNIXTIME(?/1000),finished_at=CURRENT_TIMESTAMP(3)
+ WHERE id=? AND status='queued' AND accepted_instance=?`, status, reason, payload, task.live.StartedAt.UnixMilli(), task.ID, s.instanceID)
+		if err != nil {
+			return false, err
+		}
+		n, err := result.RowsAffected()
+		return n == 1, err
+	}
+	// Archive failures even while an unrelated configuration write is pending.
+	// Never replace this round's own pending commit witness or publish config.
+	c := s.config.current.Load()
+	unrelatedPending := c != nil && c.status.Pending && (c.fpWrite == nil || c.fpWrite.runID != task.ID)
+	if reason != "" && (unrelatedPending || !unconfirmedArchive.IsZero()) {
+		w.decision = fingerprintDecision{Verdict: "ignored", Triggers: task.triggers}
+		if len(task.triggers) > 0 && reason != fingerprintCancelledReason && reason != fingerprintReviewExpired {
+			w.decision.Verdict = "error"
+		}
+		var updated bool
+		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			updated, err = writeResult(ctx, tx)
+			// The CAS waits out a previous COMMIT. On a lost reply, verify
+			// that exact terminal row before applying local backoff once.
+			if err == nil && !updated && !unconfirmedArchive.IsZero() {
+				w.at = *unconfirmedArchive
+				updated, err = w.committed(ctx, tx, s)
+				return err
+			}
+			if err != nil || !updated {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE model_fingerprint_evidence SET started_day=?,
+ decision=JSON_SET(decision,'$.verdict',?,'$.reason','配置提交结果待核实','$.last_run_id',run_id)
+ WHERE run_id=?`, fingerprintDay(task.live.StartedAt.UnixMilli()), w.decision.Verdict, task.ID)
+			if err == nil && w.decision.Verdict == "error" {
+				*unconfirmedArchive = w.at
+			}
+			return err
+		})
+		if err == nil && updated && w.decision.Verdict == "error" {
+			s.observeFingerprintDecision(w)
+		}
+		return err
+	}
+	return s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+		if updated, err := writeResult(ctx, tx); err != nil || !updated {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE model_fingerprint_evidence SET started_day=? WHERE run_id=?", fingerprintDay(task.live.StartedAt.UnixMilli()), task.ID); err != nil {
+			return err
+		}
+		if err := next.finishFingerprintDecision(ctx, tx, task, report, reason, &w.decision); err != nil {
+			return err
+		}
+		if w.decision.Verdict != "ignored" {
+			w.progress = next.fpProgress[task.target()]
+			next.fpWrite = &w
+		}
+		return nil
 	})
 }

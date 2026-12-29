@@ -131,6 +131,14 @@ func (s *store) createRelayTables(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS relay_browser_quota (
 			origin_hash BINARY(32) PRIMARY KEY, state LONGBLOB NOT NULL
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS relay_node_sync_batch (
+			node_id VARBINARY(128) PRIMARY KEY, state LONGBLOB NOT NULL
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS relay_node_sync_progress (
+			node_id VARBINARY(128) NOT NULL, connection_id BIGINT NOT NULL,
+			expires_ms BIGINT NOT NULL, pending BOOLEAN NOT NULL, state LONGBLOB NOT NULL,
+			PRIMARY KEY(node_id, connection_id)
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS relay_browser_progress (
 			connection_id BIGINT PRIMARY KEY, expires_ms BIGINT NOT NULL, pending BOOLEAN NOT NULL, state LONGBLOB NOT NULL
 		) ENGINE=InnoDB`,
@@ -498,7 +506,7 @@ func (s *store) updateRelaySession(parent context.Context, id, revision int64, s
 }
 
 func (s *store) disconnectRelayConnection(parent context.Context, id int64) error {
-	return s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
+	return s.configTransaction(parent, configStations, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE relay_connections SET session_ciphertext = NULL, revision = revision + 1 WHERE id = ?`, id)
 		if err != nil {
 			return err
@@ -592,7 +600,7 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 	}
 	var changed bool
 	err := s.workbenchWrite(parent, configChanged, func(ctx context.Context, tx *sql.Tx) error {
-		connection, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser)
+		_, err := requireRelayConnectionMode(ctx, tx, connectionID, revision, browser)
 		if err != nil {
 			return err
 		}
@@ -624,9 +632,6 @@ func (s *store) syncRelayGroupsMode(parent context.Context, connectionID, revisi
 			}
 		}
 		changed = len(missing) > 0
-		if changed {
-			return invalidateProbeInputs(ctx, tx, connection.StationID)
-		}
 		return nil
 	})
 	if err == nil && changed {
@@ -721,10 +726,15 @@ func matchBrowserRelayGroup(ctx context.Context, tx *sql.Tx, connection relayCon
 				sameName++
 			}
 		}
-		if sameName == 1 {
+		if sameName != 1 {
+			return relayBinding{}, browserRelayGroupConflict
+		}
+		// A complete catalog and a unique name do not establish continuity.
+		if input.BrowserConfirmLocalGroupID == candidate.LocalGroupID ||
+			(owner == connection.ID && slices.Contains(input.BrowserSnapshotKeys, candidate.RemoteKeyID)) {
 			return candidate, nil
 		}
-		return relayBinding{}, browserRelayGroupConflict
+		return candidate, browserRelayGroupConflict
 	}
 	if owner == 0 {
 		if input.BrowserConfirmLocalGroupID == candidate.LocalGroupID {
@@ -832,6 +842,9 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			if err == nil && group.ID != input.LocalGroupID {
 				return browserRelayGroupConflict
 			}
+			if err == nil && binding.RemoteID != "" && binding.RemoteID != input.RemoteID {
+				err = aliasQualityGroup(ctx, tx, connection.StationID, group.ID, input.RemoteID)
+			}
 		} else {
 			group.ID, err = matchRelayGroup(ctx, tx, input, remoteHash)
 		}
@@ -839,6 +852,17 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			return err
 		}
 
+		// An unstable identifier can change with the remote name. Require an
+		// explicit mapping or an expressly separate group when closures exist.
+		if group.ID == 0 && !input.StableID && !input.CreateSeparate {
+			var closed bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM quality_closures WHERE station_id=? AND active=1)", connection.StationID).Scan(&closed); err != nil {
+				return err
+			}
+			if closed {
+				return relayMatchRequired
+			}
+		}
 		if input.catalog != nil && group.ID != input.catalog.group {
 			return relayConnectionChanged
 		}
@@ -847,13 +871,21 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			var currentModel string
 			var currentMultiplier float64
 			var stationID int64
-			err := tx.QueryRowContext(ctx, `SELECT station_id, model, position, multiplier FROM station_groups WHERE id = ? FOR UPDATE`, group.ID).
-				Scan(&stationID, &currentModel, &position, &currentMultiplier)
+			var localClosed bool
+			err := tx.QueryRowContext(ctx, `SELECT g.station_id, g.model, g.position, g.multiplier,
+				EXISTS(SELECT 1 FROM quality_closures q WHERE q.station_id=g.station_id
+					AND q.group_key=UNHEX(SHA2(CONCAT('local:',g.id),256)) AND q.active=1)
+				FROM station_groups g WHERE g.id = ? FOR UPDATE`, group.ID).
+				Scan(&stationID, &currentModel, &position, &currentMultiplier, &localClosed)
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && stationID != connection.StationID) {
 				return validationError("指定分组不属于该站点。")
 			}
 			if err != nil {
 				return err
+			}
+			// Rebinding a local identity must not orphan an active closure.
+			if input.StableID && localClosed {
+				return validationError("原分组存在尚未恢复的质量关闭，无法更改分组身份。请先核对原分组及关闭证据。")
 			}
 			if input.BrowserBatch && currentMultiplier != input.BrowserExpectedMultiplier {
 				return validationError("分组倍率已更改，请刷新后重新同步。")
@@ -1016,9 +1048,6 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 			connection.StationID).Scan(&firstGroupID); err != nil {
 			return err
 		}
-		if err := invalidateProbeInputs(ctx, tx, connection.StationID); err != nil {
-			return err
-		}
 		if group.ID == firstGroupID {
 			if _, err := tx.ExecContext(ctx, `UPDATE stations SET model = ? WHERE id = ?`, group.Model, connection.StationID); err != nil {
 				return err
@@ -1028,6 +1057,9 @@ func (s *store) saveRelayGroup(parent context.Context, input relayGroupInput) (g
 		return nil
 	})
 	if err == nil {
+		if !input.BrowserMultiplierMissing {
+			s.recordSyncQuote(input.ConnectionID, input.Revision)
+		}
 		s.probes.invalidate(false)
 		s.wakeScheduler()
 	}
@@ -1182,7 +1214,7 @@ func (s *store) completeRelayKeyOperation(parent context.Context, connectionID i
 func (s *store) clearRelayKeyOperation(parent context.Context, connectionID int64, operationID string) error {
 	return s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE relay_key_operations SET active_group_hash = NULL, status = 'cleared', key_ciphertext = NULL
-			WHERE connection_id = ? AND operation_id = ?`, connectionID, operationID)
+			WHERE connection_id = ? AND operation_id = ? AND status='unknown' AND remote_key_id=''`, connectionID, operationID)
 		return err
 	})
 }

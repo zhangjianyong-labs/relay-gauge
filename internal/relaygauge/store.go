@@ -20,24 +20,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"relaygauge/internal/logging"
 	"relaygauge/internal/openai"
 	"relaygauge/internal/relayprotocol"
 	"relaygauge/internal/validation"
 )
 
 const (
-	workerCount        = 4
-	storeTimeout       = 20 * time.Second
-	leaseInterval      = 30 * time.Second
-	leaseProbeAttempts = 3
-	leaseProbeTimeout  = 3 * time.Second
+	workerCount  = 4
+	storeTimeout = 20 * time.Second
 	// Legacy API keys only admit printable ASCII, so the marker cannot match one.
-	encryptedKey       = "[已加密]"
-	keyVersion         = 1
-	restartedMessage   = "服务重启时任务尚未完成。"
-	stoppedMessage     = "执行实例已停止"
-	instanceLockPrefix = "relaygauge:instance:"
+	encryptedKey = "[已加密]"
+	keyVersion   = 1
+
+	stoppedMessage = "执行实例已停止"
 )
 
 var errStoreUnavailable = errors.New("数据库会话已断开。")
@@ -88,8 +83,9 @@ type groupView struct {
 }
 
 type runView struct {
-	Endpoint    endpointHistory `json:"-"`
-	ProxyNodeID string          `json:"-"`
+	CancelRequested bool            `json:"cancel_requested,omitempty"`
+	Endpoint        endpointHistory `json:"-"`
+	ProxyNodeID     string          `json:"-"`
 
 	ID                int64   `json:"id"`
 	StationID         int64   `json:"station_id"`
@@ -113,9 +109,12 @@ type runView struct {
 	Status            string          `json:"status"`
 	Error             *string         `json:"error"`
 	Judgment          *string         `json:"judgment"`
+	JudgmentRevision  int64           `json:"judgment_revision"`
 	Metrics           *openai.Metrics `json:"metrics,omitempty"`
 	PelicanReasons    []string        `json:"pelican_reasons,omitempty"`
 	UpstreamRequestID string          `json:"-"`
+
+	Attempts []generationAttempt `json:"attempts,omitempty"`
 }
 
 type benchmarkState struct {
@@ -127,8 +126,13 @@ type benchmarkState struct {
 }
 
 type runTask struct {
+	live            runView
+	ctx             context.Context
+	cancel          context.CancelFunc
+	finishing       bool
 	endpoint        endpointHistory
 	credential      [32]byte
+	covered         int64
 	automatic       bool
 	id              int64
 	stationID       int64
@@ -147,13 +151,16 @@ type runTask struct {
 }
 
 type store struct {
-	endpointTasks     endpointTaskSet
-	workbench         workbenchMonitor
-	leaseConnectionID int64
-	cipher            cipher.AEAD
+	syncProgress  sync.Map // connection ID -> immutable browserProgressView
+	config        configPublisher
+	health        codexHealth
+	endpointTasks endpointTaskSet
+	workbench     workbenchMonitor
 
-	// Work transactions use the same physical MySQL connection as the named lock.
-	// Losing the lease cuts off writes and releases locks on in-flight requests.
+	cipher cipher.AEAD
+
+	// Work transactions stay on the same verified session. Losing it also
+	// cancels independent request sessions; never replay an unknown write.
 	connMu                sync.Mutex
 	conn                  *sql.Conn
 	db                    *sql.DB
@@ -168,34 +175,37 @@ type store struct {
 	guard                 *databaseGuard
 	target                databaseTarget
 	nodeID                string
+	rates                 codexRateWindow
 	serviceNodes          []serviceNode
 	instanceID            string
 	node                  string
-	leaseLost             chan struct{}
-	leaseWake             chan struct{}
-	leaseCheck            func(context.Context, *sql.Conn, string) (sql.NullBool, error)
-	discardLease          func(*sql.Conn)
-	ctx                   context.Context
-	cancel                context.CancelFunc
+	sessionLost           chan struct{}
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	queueMu                  sync.Mutex
+	pelicanSlots             int
+	fingerprintSlots         int
 	schedulerWake            chan struct{}
 	autoWake                 chan struct{}
-	reminderWake             chan struct{}
-	feishuWake               chan struct{}
+	feishu                   feishuDispatch
+	reviews                  reviewSchedule
 	rankingWake              chan struct{}
+	daily                    dailyRuntime
 	proxyWake                chan struct{}
+	detections               detectionActivity
 	pendingTasks             map[int64]runTask
 	fingerprintCleanup       func()
 	fingerprintPackage       fingerprintPackage
 	fingerprintVerifyMu      sync.Mutex
 	fingerprintCatalogMu     sync.RWMutex
 	fingerprintPending       map[int64]fingerprintTask
-	fingerprintCancels       map[int64]context.CancelFunc
 	fingerprintRunner        fingerprintRunner
 	closed                   bool
 	group                    sync.WaitGroup
 	closeOnce                sync.Once
+	quotes                   quoteRuntime
 	quoteHintMu              sync.Mutex
 	quoteHints               map[int64]quoteHint
 	proxyRefreshMu           sync.Mutex
@@ -205,7 +215,7 @@ type store struct {
 	speedJobs                map[string]string
 	proxySubscriptionFetcher func(context.Context, string) ([]byte, error)
 	priceWake                chan struct{}
-	nextEstimateSweep        time.Time
+	priceState               priceRuntime
 }
 
 func storeCipher(masterKey []byte) (cipher.AEAD, error) {
@@ -232,7 +242,7 @@ func connectStore(ctx context.Context, db *sql.DB, masterKey []byte) (*store, er
 		}
 		return nil, errors.New("无法连接 MySQL，请核对 socket、数据库名和授权账户。")
 	}
-	s := &store{conn: conn, db: db, cipher: aead, leaseLost: make(chan struct{})}
+	s := &store{conn: conn, db: db, rankingSummary: true, cipher: aead, sessionLost: make(chan struct{})}
 	if err := conn.Raw(func(raw any) error {
 		if c, ok := raw.(*guardedConn); ok {
 			s.guard = c.guard
@@ -265,6 +275,21 @@ func (s *store) acquireLock(ctx context.Context, name string, waitSeconds int) e
 }
 
 func (s *store) startWithConfig(ctx context.Context, database, dir string) error {
+	for name, limit := range map[string]*int{
+		"RELAYGAUGE_PELICAN_CONCURRENCY":     &s.pelicanSlots,
+		"RELAYGAUGE_FINGERPRINT_CONCURRENCY": &s.fingerprintSlots,
+	} {
+		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || n > 32 {
+				return errors.New(name + " 须为 1–32 的整数。")
+			}
+			*limit = n
+		}
+	}
+	if s.pelicanSlots == 0 {
+		s.pelicanSlots = workerCount
+	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
@@ -274,49 +299,49 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 	if s.node == "" {
 		s.node = s.instanceID
 	}
-	// Keep this run's lock on its work connection until shutdown or disconnect.
-	// A partially initialized session must release both locks, even on timeout.
-	if err := s.acquireLock(ctx, instanceLockPrefix+s.instanceID, 0); err != nil {
-		discardConnection(s.conn)
-		return err
-	}
-	if err := s.conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&s.leaseConnectionID); err != nil {
-		discardConnection(s.conn)
-		return err
-	}
 	initializationLock, err := s.lockInitialization(ctx, database)
+	var first bool
+	var proof *endpointCutover
+	if err == nil {
+		first, proof, err = s.startupCutover(ctx, dir)
+	}
 	if err == nil && dir != "" {
 		err = s.initializeEndpointMode(ctx)
 	}
 	if err == nil {
 		err = s.initialize(ctx)
 	}
+	// Legacy stores without an identity cannot claim any requests.
+	if err == nil && s.nodeID != "" {
+		if err = s.recoverCodexRequests(ctx); err == nil {
+			err = s.recoverDetections(ctx, true)
+		}
+	}
+	if err == nil && s.nodeID != "" {
+		err = s.loadCodexRates(ctx, time.Now().UTC())
+	}
 	if err == nil {
 		err = s.ensureLegacyProxyNode(ctx)
 	}
-	if err == nil {
-		err = releaseLock(ctx, s.conn, initializationLock)
+	if err == nil && first {
+		err = s.completeCutover(ctx, proof)
 	}
 	if err != nil {
 		discardConnection(s.conn)
 		return err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.leaseWake = make(chan struct{}, 1)
 	s.proxyWake = make(chan struct{}, 1)
 	s.priceWake = make(chan struct{}, 1)
 	s.rankingWake = make(chan struct{}, 1)
 	s.schedulerWake = make(chan struct{}, 1)
 	s.autoWake = make(chan struct{}, 1)
-	s.reminderWake = make(chan struct{}, 1)
-	s.feishuWake = make(chan struct{}, 1)
+	s.reviews.wake = make(chan struct{}, 1)
+	s.reviews.now = time.Now
+	s.feishu.wake = make(chan struct{}, 1)
 	s.pendingTasks = make(map[int64]runTask)
 	s.fingerprintPending = make(map[int64]fingerprintTask)
-	s.fingerprintCancels = make(map[int64]context.CancelFunc)
 	s.probes.init()
-	if err := s.markInterruptedProbes(); err != nil {
-		return err
-	}
 	if dir != "" {
 		s.fingerprintCleanup = configureFingerprintRunner(s)
 		if err := s.bootstrapWorkspacePassword(dir); err != nil {
@@ -328,31 +353,79 @@ func (s *store) startWithConfig(ctx context.Context, database, dir string) error
 			return err
 		}
 	}
-	if _, err := s.conn.ExecContext(ctx, `INSERT INTO endpoint_workers(node_id,instance_id) VALUES(?,?) ON DUPLICATE KEY UPDATE instance_id=VALUES(instance_id)`, s.nodeID, s.instanceID); err != nil {
+	if _, err := s.notificationSummary(); err != nil {
+		s.close()
+		return err
+	}
+	if err := s.syncConfig(ctx); err != nil {
+		s.close()
+		return err
+	}
+	if err := s.restoreDetectionTimes(ctx); err != nil {
+		s.close()
+		return err
+	}
+	if err := releaseLock(ctx, s.conn, initializationLock); err != nil {
 		s.close()
 		return err
 	}
 	if dir != "" {
 		s.startEndpointUpgrade(dir)
 	}
-	s.group.Add(4)
+	s.group.Add(3)
 	go s.scheduleProbes()
 	go s.scheduleGenerations()
-	s.group.Go(func() { runBackground(s.ctx, s.autoWake, s.autoPelicanTick) })
-	s.group.Go(func() { runBackground(s.ctx, s.reminderWake, s.reminderTick) })
-	s.group.Go(func() { runBackground(s.ctx, nil, s.instanceTick) })
+
+	s.group.Go(s.runReviewReminders)
 	go s.scheduleProxySubscriptions()
-	go s.watchLease()
+	if s.guard != nil {
+		s.group.Go(func() {
+			select {
+			case <-s.ctx.Done():
+			case <-s.guard.ctx.Done():
+				s.connMu.Lock()
+				defer s.connMu.Unlock()
+				s.stopSessionLocked("identity_mismatch")
+			}
+		})
+	}
 	return nil
 }
 
 func (s *store) initialize(ctx context.Context) error {
-	if err := s.initCodexQuality(ctx); err != nil {
+	// Old ranking triggers keep queueing even without a worker. The application
+	// can see source columns but does not have (or need) TRIGGER privileges.
+	var marked, obsoleteDaily bool
+	if err := s.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns
+ WHERE table_schema=DATABASE() AND column_name='ranking_changed' AND table_name IN
+ ('codex_relay_requests','codex_relay_request_stations','codex_relay_request_details',
+ 'codex_relay_request_usage','codex_relay_request_costs','codex_cache_estimates')), EXISTS(
+ SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_daily_stats'
+ GROUP BY table_name HAVING SUM(column_name='model' AND data_type='blob')<>1
+ OR SUM(column_name='data_crc' AND data_type='int' AND column_type LIKE '%unsigned')<>1)`).Scan(&marked, &obsoleteDaily); err != nil {
 		return err
 	}
+	if marked {
+		return errors.New("请先停写、备份并按部署文档退役旧排名触发器和标记列。")
+	}
+	if obsoleteDaily {
+		return errors.New("请先停写、备份并按部署文档升级日统计表。")
+	}
+
 	// Keep the existing TEXT column and store the larger authenticated ciphertext separately.
 	// Existing application grants can create the new table without ALTER permissions.
 	for _, query := range []string{
+		`CREATE TABLE IF NOT EXISTS independent_legacy_activity (
+ kind VARCHAR(16) CHARACTER SET ascii NOT NULL, record_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ marked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY(kind,record_id)
+ ) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS independent_cutover_epoch (
+			id TINYINT PRIMARY KEY, epoch CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS independent_node_cutover (
+			id TINYINT PRIMARY KEY, database_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS config_commit (id TINYINT PRIMARY KEY, stamp BINARY(16) NOT NULL) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS workbench_versions (
  id TINYINT NOT NULL PRIMARY KEY, config BIGINT NOT NULL DEFAULT 0,
  works BIGINT NOT NULL DEFAULT 0, reviews BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB`,
@@ -454,7 +527,7 @@ func (s *store) initialize(ctx context.Context) error {
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		egressDDL,
 		endpointDiscoveryDDL,
-		endpointDDL, endpointMigrationDDL, endpointWorkerDDL, staleCatalogDDL,
+		endpointDDL, endpointMigrationDDL, staleCatalogDDL,
 		endpointCatalogDDL,
 		`INSERT IGNORE INTO endpoint_migration (id,phase) VALUES(1,'legacy')`,
 		`CREATE TABLE IF NOT EXISTS station_proxy_bindings (
@@ -527,18 +600,6 @@ func (s *store) initialize(ctx context.Context) error {
 			model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
 			source_id BIGINT NOT NULL
 		) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS codex_model_route_health (
-			model VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-			group_id BIGINT NOT NULL,
-			failure_count INT UNSIGNED NOT NULL DEFAULT 0,
-			window_started_at DATETIME(6) NULL,
-			frozen_at DATETIME(6) NULL,
-			frozen_until DATETIME(6) NULL,
-			freeze_reason VARCHAR(64) NULL,
-			updated_at DATETIME(6) NOT NULL,
-			PRIMARY KEY (model, group_id),
-			KEY codex_model_route_health_frozen (frozen_until)
-		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS codex_relay_requests (
 			id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			model TEXT NOT NULL,
@@ -546,8 +607,27 @@ func (s *store) initialize(ctx context.Context) error {
 			group_name TEXT NOT NULL,
 			started_at DATETIME(6) NOT NULL,
 			finished_at DATETIME(6) NULL,
-			status ENUM('running', 'success', 'error', 'disconnected') NOT NULL,
+			status ENUM('running', 'success', 'error', 'disconnected', 'active') NOT NULL,
 			error TEXT NULL,
+			node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+			node TEXT, protocol VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+			finish_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+			codex_cli BOOLEAN NOT NULL DEFAULT FALSE, interrupted BOOLEAN NOT NULL DEFAULT FALSE,
+			station_id BIGINT, station_name TEXT, route_position INT UNSIGNED, auto_switched BOOLEAN, route_reason TEXT,
+			egress_mode VARCHAR(16), proxy_node_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin, proxy_name TEXT,
+			endpoint_id BIGINT, endpoint_name TEXT, endpoint_url TEXT, endpoint_version BIGINT, route_version BIGINT, selection_version BIGINT,
+			reasoning_effort TEXT, reasoning_captured BOOLEAN NOT NULL DEFAULT FALSE,
+			retry_group VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin, retry_attempt INT UNSIGNED,
+			tool_call_count INT UNSIGNED, tool_result_count INT UNSIGNED, continuity_status VARCHAR(32), failure_kind VARCHAR(32),
+			upstream_id VARBINARY(256), id_source VARCHAR(32), id_status VARCHAR(16), forwarding VARCHAR(16), http_status SMALLINT UNSIGNED,
+			first_byte_at DATETIME(6), input_tokens BIGINT, output_tokens BIGINT, total_tokens BIGINT, cached_tokens BIGINT,
+			input_status VARCHAR(16), cached_status VARCHAR(16), cost_amount TEXT, cost_unit TEXT,
+			connection_id BIGINT, provider VARCHAR(32), panel_origin TEXT, gateway_base_url TEXT, account_id_hash CHAR(64),
+			remote_group_id TEXT, remote_key_id TEXT, group_multiplier DECIMAL(18,8), quote_captured_at DATETIME(6),
+			currency VARCHAR(16), price_version VARCHAR(32), input_price_per_million DECIMAL(30,12), output_price_per_million DECIMAL(30,12),
+			long_context BOOLEAN, long_context_threshold BIGINT, long_context_input_multiplier DECIMAL(18,8), long_context_output_multiplier DECIMAL(18,8),
+			standard_amount TEXT, estimate_amount TEXT, estimate_reason VARCHAR(64), basis TEXT, calculated_at DATETIME(6),
+			KEY codex_node_active (node_id,status,id),
 			KEY codex_relay_requests_started (started_at),
 			KEY codex_relay_requests_status (status, started_at),
 			KEY codex_relay_requests_finished (status, finished_at)
@@ -665,7 +745,7 @@ func (s *store) initialize(ctx context.Context) error {
 			billing_id VARBINARY(256) NOT NULL,
 			KEY codex_billing_identity_request (request_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-		// Keep the early details schema readable during upgrades. New station snapshots use the stations table above.
+		// Legacy snapshots remain readable. New records carry node_id and all details inline.
 		`CREATE TABLE IF NOT EXISTS codex_relay_request_nodes (
  request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
  node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -714,10 +794,6 @@ func (s *store) initialize(ctx context.Context) error {
    model_key BINARY(32) GENERATED ALWAYS AS (UNHEX(SHA2(model,256))) STORED,
    state_json JSON NOT NULL, avoiding BOOLEAN NOT NULL, affecting_run_id BIGINT NOT NULL,
    due_ms BIGINT NOT NULL, UNIQUE KEY fingerprint_target(station_id,group_id,model_key),KEY fingerprint_due(due_ms)
-  ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_requests (
-   request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, cycle BIGINT NOT NULL, counted BOOLEAN NOT NULL DEFAULT 0,
-   FOREIGN KEY (request_id) REFERENCES codex_relay_requests(id) ON DELETE CASCADE
   ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS model_fingerprint_evidence (
    run_id BIGINT PRIMARY KEY, cycle BIGINT NOT NULL, identity_hash CHAR(64) CHARACTER SET ascii NOT NULL,
@@ -789,23 +865,6 @@ func (s *store) initialize(ctx context.Context) error {
             activated BOOLEAN NOT NULL DEFAULT FALSE,
             revoked BOOLEAN NOT NULL DEFAULT FALSE
         ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_active_nodes (
-            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
-        ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_builtin_ready (
-            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL
-        ) ENGINE=InnoDB`,
-		`CREATE TABLE IF NOT EXISTS model_fingerprint_ready (
-            node_id VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-            instance_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            version VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            rollback_vote BOOLEAN NOT NULL,
-            checked_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
-        ) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_settings (
             id TINYINT NOT NULL PRIMARY KEY,
             enabled BOOLEAN NOT NULL DEFAULT FALSE,
@@ -832,6 +891,12 @@ func (s *store) initialize(ctx context.Context) error {
 		`INSERT IGNORE INTO pelican_recovery_settings (id) VALUES (1)`,
 		pelicanProgressSchema,
 		pelicanRecoverySchema,
+		qualityClosureSchema,
+		`CREATE TABLE IF NOT EXISTS quality_group_aliases (
+			station_id BIGINT NOT NULL, remote_key BINARY(32) NOT NULL, group_key BINARY(32) NOT NULL,
+			PRIMARY KEY(station_id,remote_key)
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS quality_closure_upgrade (id TINYINT PRIMARY KEY) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS auto_pelican_request_settings (
 			id TINYINT NOT NULL PRIMARY KEY,
 			mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'time',
@@ -846,9 +911,12 @@ func (s *store) initialize(ctx context.Context) error {
 			enabled BOOLEAN NOT NULL,
 			events_json TEXT NOT NULL
 		) ENGINE=InnoDB`,
-		reviewReminderQueueSchema,
 		reviewReminderSettingsSchema,
 		`INSERT IGNORE INTO review_reminder_settings (id) VALUES (1)`,
+		`CREATE TABLE IF NOT EXISTS desktop_notification_cursors (
+			subscriber CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+			through_id BIGINT NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS desktop_notification_claims (
 			notification_id BIGINT NOT NULL PRIMARY KEY
 		) ENGINE=InnoDB`,
@@ -928,6 +996,9 @@ func (s *store) initialize(ctx context.Context) error {
 			judgment ENUM('pass', 'fail') NULL,
 			timed_out TINYINT(1) NOT NULL DEFAULT 0
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS run_judgment_revisions (
+			run_id BIGINT NOT NULL PRIMARY KEY, revision BIGINT NOT NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS run_generation_metrics (
 			run_id BIGINT NOT NULL PRIMARY KEY, started_at_ms BIGINT NOT NULL, last_output_at_ms BIGINT NULL, first_text_ms BIGINT NULL, duration_ms BIGINT NULL, character_count BIGINT NOT NULL, output_tokens BIGINT NULL, failure_kind VARCHAR(32) NOT NULL
 		) ENGINE=InnoDB`,
@@ -943,6 +1014,11 @@ func (s *store) initialize(ctx context.Context) error {
 		}
 	}
 
+	// The service account never needs ALTER. An old schema is not a safe
+	// fallback: the old recovery process could claim unlocked running rows.
+	if _, err := s.conn.ExecContext(ctx, "SELECT node_id,finish_id,calculated_at FROM codex_relay_requests LIMIT 0"); err != nil {
+		return fmt.Errorf("请先隔离旧版并检查中转记录迁移（deploy/codex-requests-upgrade.sql）: %w", err)
+	}
 	if err := s.initPrices(ctx); err != nil {
 		return err
 	}
@@ -962,43 +1038,7 @@ func (s *store) initialize(ctx context.Context) error {
 		if err := migratePelicanSettings(ctx, tx); err != nil {
 			return err
 		}
-		// Legacy runs have no owner. For newer runs, the session lock is the
-		// proof that their original worker can still commit a result.
-		interrupted, err := tx.ExecContext(ctx, `UPDATE runs LEFT JOIN run_owners ON run_owners.run_id = runs.id
-			SET runs.status = 'error', runs.html = NULL,
-				runs.error = IF(run_owners.run_id IS NULL, ?, ?)
-			WHERE runs.status = 'running' AND (run_owners.run_id IS NULL
-				OR IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), run_owners.instance_id)) = 1)`,
-			restartedMessage, stoppedMessage, instanceLockPrefix)
-		if err != nil {
-			return err
-		}
-		if n, err := interrupted.RowsAffected(); err != nil {
-			return err
-		} else if n > 0 {
-			if _, err := tx.ExecContext(ctx, worksChanged); err != nil {
-				return err
-			}
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE run_generation_metrics m JOIN runs r ON r.id = m.run_id
-			JOIN run_owners o ON o.run_id = r.id
-			SET m.duration_ms = GREATEST(0, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) - m.started_at_ms),
-				m.failure_kind = 'cancelled'
-			WHERE r.status = 'error' AND r.error IN (?, ?) AND m.duration_ms IS NULL
-				AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), o.instance_id)) = 1`,
-			restartedMessage, stoppedMessage, instanceLockPrefix)
-		if err != nil {
-			return err
-		}
-		if err := finishInterruptedPelicanRuns(ctx, tx, ""); err != nil {
-			return err
-		}
-		if err := notifyInterruptedRuns(ctx, tx, ""); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE generation_jobs JOIN runs ON runs.id = generation_jobs.run_id
-			SET phase = 'finished' WHERE phase <> 'finished' AND runs.status <> 'running'`)
-		return err
+		return migrateQualityClosures(ctx, tx)
 	})
 }
 
@@ -1091,14 +1131,17 @@ func (s *store) state() (any, error) {
 		if err := s.loadWorkbenchConfig(ctx, tx, &state, nil); err != nil {
 			return err
 		}
-		var err error
-		state.PelicanDemands, err = s.pendingPelicanDemands(ctx, tx, false)
-		if err != nil {
-			return err
-		}
-
 		return loadRunDetails(ctx, tx, &state, 0)
 	})
+	s.queueMu.Lock()
+	state.PelicanDemands = s.pendingPelicanDemands()
+	for i, run := range state.Runs {
+		if task, ok := s.pendingTasks[run.ID]; ok && run.Status == "running" {
+			state.Runs[i].Metrics = task.live.Metrics
+			state.Runs[i].Status = task.live.Status
+		}
+	}
+	s.queueMu.Unlock()
 	state.DetectionConclusions = detectionConclusions(state.Runs)
 	return state, err
 }
@@ -1202,15 +1245,15 @@ func (s *store) loadWorkbenchConfig(ctx context.Context, db workbenchReader, sta
 func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id int64) error {
 	query := `SELECT runs.id, runs.station_id, runs.station_name, run_groups.group_id,
 			run_groups.group_name, run_groups.multiplier, runs.model, runs.created_at,
-			CASE WHEN generation_jobs.phase = 'queued' THEN 'queued'
-				WHEN runs.status = 'error' AND run_detection.timed_out = 1 THEN 'timeout'
-			ELSE runs.status END, runs.error, run_detection.judgment, demand.reasons,
+			CASE WHEN runs.status = 'error' AND d.timed_out = 1 THEN 'timeout'
+			ELSE runs.status END, runs.error, d.judgment, ` + judgmentRevisionSQL + `, COALESCE(triggers.reasons,demand.reasons,IF(tr.reason IS NULL,NULL,JSON_ARRAY(tr.reason))),
 			m.started_at_ms, m.last_output_at_ms, m.first_text_ms, m.duration_ms,
 			COALESCE(m.character_count, 0), m.output_tokens, COALESCE(m.failure_kind, ''), ru.input_tokens, ru.cached_tokens, ru.total_tokens, COALESCE(upstream.request_id, ''), COALESCE(rd.automatic,0), COALESCE(rd.node_name,''), COALESCE(rd.egress_mode,''), COALESCE(rd.proxy_name,''), rd.price_json, ep.snapshot, COALESCE(ep.proxy_node_id,'')
 			FROM runs JOIN run_groups ON runs.id = run_groups.run_id
-			LEFT JOIN generation_jobs ON generation_jobs.run_id = runs.id
+			LEFT JOIN notification_trigger_sets triggers ON triggers.run_id=runs.id
+			LEFT JOIN notification_triggers tr ON tr.run_id=runs.id
 			LEFT JOIN pelican_demand_details demand ON demand.run_id = runs.id
-			LEFT JOIN run_detection ON run_detection.run_id = runs.id
+			LEFT JOIN run_detection d ON d.run_id = runs.id` + judgmentRevisionJoin + `
 			LEFT JOIN run_generation_metrics m ON m.run_id = runs.id
             LEFT JOIN run_generation_usage ru ON ru.run_id = runs.id
             LEFT JOIN run_generation_upstream_ids upstream ON upstream.run_id = runs.id
@@ -1240,7 +1283,7 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 		var endpointJSON []byte
 		var priceJSON sql.NullString
 		if err := runs.Scan(&item.ID, &item.StationID, &item.StationName, &item.GroupID, &item.GroupName, &item.Multiplier,
-			&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &reasons,
+			&item.Model, &item.CreatedAt, &item.Status, &item.Error, &item.Judgment, &item.JudgmentRevision, &reasons,
 			&started, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS,
 			&metrics.Characters, &metrics.OutputTokens, &metrics.FailureKind, &metrics.InputTokens, &metrics.CachedTokens, &metrics.TotalTokens, &item.UpstreamRequestID, &automatic, &item.NodeName, &item.EgressMode, &item.ProxyName, &priceJSON, &endpointJSON, &item.ProxyNodeID); err != nil {
 			return err
@@ -1262,13 +1305,19 @@ func loadRunDetails(ctx context.Context, tx *sql.Tx, state *benchmarkState, id i
 		if automatic.Valid {
 			item.Automatic = &automatic.Bool
 		}
+		var previous []openai.TokenUsage
 		if priceJSON.Valid {
-			var rate priceRate
-			if json.Unmarshal([]byte(priceJSON.String), &rate) == nil {
-				item.priceRate = &rate
+			var basis struct {
+				priceRate
+				Previous []openai.TokenUsage `json:"previous_usage"`
+			}
+			if json.Unmarshal([]byte(priceJSON.String), &basis) == nil {
+				item.priceRate, previous = &basis.priceRate, basis.Previous
 			}
 		}
-		if item.priceRate != nil && item.Metrics != nil && item.Metrics.InputTokens != nil && item.Metrics.OutputTokens != nil {
+		if len(previous) > 0 && item.Metrics != nil {
+			item.applyGenerationRetries(previous)
+		} else if item.priceRate != nil && item.Metrics != nil && item.Metrics.InputTokens != nil && item.Metrics.OutputTokens != nil {
 			quote := strconv.FormatFloat(item.Multiplier, 'f', -1, 64)
 			cache := item.Metrics.CachedTokens
 			if cache == nil {
@@ -1298,70 +1347,55 @@ func (s *store) startRuns(stationIDs []int64) ([]int64, error) {
 	if len(stationIDs) == 0 {
 		return nil, validationError("请选择至少一个有效站点。")
 	}
-	ids := make([]int64, 0, len(stationIDs))
-	arguments := make([]any, 0, len(stationIDs))
-	seen := make(map[int64]bool, len(stationIDs))
+	c, err := s.currentConfig()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int64]bool{}
+	targets := make([]RunTarget, 0, len(stationIDs))
 	for _, id := range stationIDs {
 		if id <= 0 {
 			return nil, validationError("请选择至少一个有效站点。")
 		}
-		if !seen[id] {
-			ids = append(ids, id)
-			arguments = append(arguments, id)
-			seen[id] = true
+		if seen[id] {
+			continue
 		}
-	}
-
-	targets := make([]RunTarget, 0, len(ids))
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		placeholders := strings.Repeat("?,", len(arguments)-1) + "?"
-		rows, err := tx.QueryContext(ctx, `SELECT station_id, id FROM station_groups
-			WHERE active = 1 AND station_id IN (`+placeholders+`) ORDER BY station_id, position, id`, arguments...)
-		if err != nil {
-			return err
+		seen[id] = true
+		groups := c.stations[id].Groups
+		if len(groups) == 0 {
+			return nil, validationError("指定站点不存在。")
 		}
-		firstGroups := make(map[int64]int64, len(ids))
-		for rows.Next() {
-			var stationID, groupID int64
-			if err := rows.Scan(&stationID, &groupID); err != nil {
-				rows.Close()
-				return err
-			}
-			if _, exists := firstGroups[stationID]; !exists {
-				firstGroups[stationID] = groupID
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(firstGroups) != len(ids) {
-			return validationError("指定站点不存在。")
-		}
-		for _, id := range ids {
-			targets = append(targets, RunTarget{StationID: id, GroupID: firstGroups[id]})
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		targets = append(targets, RunTarget{StationID: id, GroupID: groups[0].ID})
 	}
 	return s.startGroupRuns(targets)
 }
 
 func (s *store) completeRun(task runTask) {
+	if task.automatic {
+		defer s.setProbeDemand(task, false)
+	}
 	var html string
+	var err error
 	var metrics openai.Metrics
-	runCtx, release := s.watchEndpoint(s.ctx, task.endpoint.EndpointID)
+	defer func() {
+		task.cancel()
+		s.queueMu.Lock()
+		if task.automatic && metrics.FailureKind != "cancelled" && (err != nil || metrics.FailureKind == "save_failed") {
+			s.detections.progress(task.detectionKey()).failed(s.detections.now())
+		}
+		delete(s.pendingTasks, task.id)
+		s.queueMu.Unlock()
+		s.signalWorkbench()
+		s.wakeScheduler()
+	}()
+	runCtx, release := s.watchEndpoint(task.ctx, task.endpoint.EndpointID)
 	defer release()
-	err := s.checkDetectionTarget(runCtx, task.endpoint, task.relay)
+	err = runCtx.Err()
 	if err == nil {
-		err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			return s.recheckPelican(ctx, tx, task)
-		})
+		err = s.checkDetectionTarget(runCtx, task.endpoint, task.relay)
+	}
+	if err == nil {
+		err = s.recheckPelican(runCtx, nil, task)
 	}
 	if err != nil {
 		if !errors.Is(err, errRelayGroupUnavailable) {
@@ -1369,13 +1403,29 @@ func (s *store) completeRun(task runTask) {
 		}
 	} else {
 		html, metrics, err = s.generateWithProgress(runCtx, task)
-		for retry := 0; err != nil && retry < task.autoRetries && s.ctx.Err() == nil; retry++ {
+		for retry := 0; err != nil && retry < task.autoRetries && runCtx.Err() == nil; retry++ {
 			if s.checkDetectionTarget(runCtx, task.endpoint, task.relay) != nil || !s.prepareAutoPelicanRetry(task) {
 				break
 			}
+			previous := metrics
 			html, metrics, err = s.generateWithProgress(runCtx, task)
+			if metrics.StartedAtMS == 0 {
+				metrics = previous
+			} else if previous.StartedAtMS != 0 {
+				metrics.PreviousUsage = append(previous.PreviousUsage, previous.Usage())
+			}
 		}
 	}
+	s.queueMu.Lock()
+	if active, ok := s.pendingTasks[task.id]; ok {
+		active.finishing = true
+		s.pendingTasks[task.id] = active
+		if task.ctx.Err() != nil {
+			err = errors.New("鹈鹕检测已取消。")
+			metrics.FailureKind = "cancelled"
+		}
+	}
+	s.queueMu.Unlock()
 	status := "success"
 	var output, message any = html, nil
 	if err != nil {
@@ -1388,6 +1438,8 @@ func (s *store) completeRun(task runTask) {
 		}
 	}
 
+	var pendingNotice int64
+	var saveErr error
 	for _, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
 		if delay > 0 {
 			select {
@@ -1396,13 +1448,18 @@ func (s *store) completeRun(task runTask) {
 				return
 			}
 		}
-		if err := s.writeTaskRun(task, status, output, message, metrics); err == nil {
+		saveErr = s.persistTaskRun(task, status, output, message, metrics, &pendingNotice)
+		if saveErr == nil {
 			return
 		}
 	}
 	metrics.FailureKind = "save_failed"
-	if err := s.writeTaskRun(task, "error", nil, "保存运行结果失败，请重新生成。", metrics); err != nil {
-		slog.Error("generation.result_write_failed", "event", "generation.result_write_failed", "run_id", task.id, "error", err.Error())
+	// Never replace an unconfirmed terminal with a save failure.
+	if pendingNotice == 0 {
+		saveErr = s.writeTaskRun(task, "error", nil, "保存运行结果失败，请重新生成。", metrics)
+	}
+	if saveErr != nil {
+		slog.Error("generation.result_write_failed", "event", "generation.result_write_failed", "run_id", task.id, "error", saveErr.Error())
 	}
 }
 
@@ -1411,16 +1468,18 @@ func (s *store) writeRun(id int64, status string, html, message any, metrics ope
 }
 
 func (s *store) writeTaskRun(task runTask, status string, html, message any, metrics openai.Metrics) error {
+	var pendingNotice int64
+	return s.persistTaskRun(task, status, html, message, metrics, &pendingNotice)
+}
+
+func (s *store) persistTaskRun(task runTask, status string, html, message any, metrics openai.Metrics, pendingNotice *int64) error {
 	id := task.id
 	outcome := status
 	timedOut := status == "timeout"
 	if timedOut {
 		status = "error"
 	}
-	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
+	write := func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `UPDATE runs JOIN run_owners ON run_owners.run_id = runs.id
 			SET runs.status = ?, runs.error = ?, runs.html = ?
 			WHERE runs.id = ? AND runs.status = 'running' AND run_owners.instance_id = ?`,
@@ -1429,8 +1488,12 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 			return err
 		}
 		changed, err := result.RowsAffected()
-		if err != nil || changed == 0 {
+		if err != nil {
 			return err
+		}
+		if changed == 0 {
+			// Abort before workbenchWrite advances either revision.
+			return sql.ErrNoRows
 		}
 		if metrics.StartedAtMS != 0 {
 			if err := saveGenerationMetrics(ctx, tx, id, metrics); err != nil {
@@ -1442,27 +1505,76 @@ func (s *store) writeTaskRun(task runTask, status string, html, message any, met
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
-			VALUES ('detection', ?, ?)`, id, outcome); err != nil {
+		notice, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications (kind, source_id, outcome)
+			VALUES ('detection', ?, ?)`, id, outcome)
+		if err != nil {
 			return err
 		}
-		if outcome == "success" {
-			if err := scheduleReviewReminder(ctx, tx, id); err != nil {
-				return err
-			}
-		}
-		if err := s.finishDetection(ctx, tx, task, outcome); err != nil {
+		if err := savePelicanTriggers(ctx, tx, id, task.live.PelicanReasons); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE generation_jobs SET phase = 'finished' WHERE run_id = ?", id)
-		return err
-	})
-	if err == nil {
-		s.wakeScheduler()
-		signalBackground(s.reminderWake)
-		signalBackground(s.feishuWake)
+		noticeID, err := notice.LastInsertId()
+		if err != nil {
+			return err
+		}
+		*pendingNotice = noticeID
+		rememberNotificationID(ctx, noticeID)
+		return nil
 	}
-	return err
+	// Keep the original receipt across failed reads. Only a definite miss
+	// permits another conditional write; a confirmed commit needs no replay.
+	confirmed := false
+	if *pendingNotice == 0 {
+		err := s.workbenchWrite(context.Background(), worksChanged, write)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if *pendingNotice == 0 {
+			return err
+		}
+		confirmed = err == nil
+	}
+	if !confirmed {
+		if err := s.confirmTaskRun(id, *pendingNotice, status, outcome); err != nil {
+			if err == sql.ErrNoRows {
+				*pendingNotice = 0
+			}
+			return err
+		}
+		s.workbench.advance(&s.workbench.works)
+	}
+	*pendingNotice = 0
+	if outcome == "success" {
+		if task.groupID > 0 {
+			s.queueMu.Lock()
+			k := task.detectionKey()
+			u := s.detections.progress(k)
+			u.completed(s.detections.now(), task.covered)
+			u.lastWork = task.id
+			delete(s.detections.waiting, k)
+			s.queueMu.Unlock()
+		}
+		s.scheduleReviewReminder(task)
+	}
+	s.wakeScheduler()
+	return nil
+}
+
+// The notification ID was allocated by this exact terminal transaction.
+// A matching status alone could belong to a different completion.
+func (s *store) confirmTaskRun(id, noticeID int64, status, outcome string) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var found int64
+		if err := tx.QueryRowContext(ctx, `SELECT n.id FROM workspace_notifications n
+			JOIN runs r ON r.id=n.source_id JOIN run_owners o ON o.run_id=r.id
+			WHERE n.id=? AND n.kind='detection' AND n.source_id=? AND o.instance_id=?
+			AND r.status=? AND n.outcome=? FOR SHARE OF n`, noticeID, id, s.instanceID, status, outcome).Scan(&found); err != nil {
+			return err
+		}
+		rememberNotificationID(ctx, noticeID)
+		// A concurrent explicit refresh may already have counted this notice.
+		return refreshBell(ctx, tx, false)
+	})
 }
 
 func (s *store) preview(runID int64) (string, error) {
@@ -1478,7 +1590,7 @@ func (s *store) preview(runID int64) (string, error) {
 
 func (s *store) transaction(action func(context.Context, *sql.Tx) error) error {
 	return s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return inTransaction(ctx, conn, action)
+		return s.notifyingTransaction(ctx, conn, action)
 	})
 }
 
@@ -1507,114 +1619,36 @@ func (s *store) withConnection(action func(context.Context, *sql.Conn) error) er
 	cancel()
 	var invalid validationError
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.As(err, &invalid) {
-		// Startup migrations run before cancel is installed. Preserve their
-		// original database error instead of probing the run lease prematurely.
+		// A failed statement need not mean the dedicated session died. Check
+		// only after an error, never retry the operation or its COMMIT.
 		if s.cancel != nil {
-			s.checkLeaseLocked()
+			probe, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			if s.conn.PingContext(probe) != nil {
+				s.stopSessionLocked("connection_lost")
+			}
 		}
 	}
 	return err
 }
 
-func (s *store) lost() <-chan struct{} { return s.leaseLost }
+func (s *store) lost() <-chan struct{} { return s.sessionLost }
 
-func (s *store) watchLease() {
-	defer s.group.Done()
-	var rejected <-chan struct{}
-	if s.guard != nil {
-		rejected = s.guard.ctx.Done()
-	}
-	ticker := time.NewTicker(leaseInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-rejected:
-			s.connMu.Lock()
-			if s.conn != nil {
-				s.loseLeaseLocked("identity_mismatch", nil, 0)
-			}
-			s.connMu.Unlock()
-			return
-		case <-ticker.C:
-		case <-s.leaseWake:
-		}
-		s.connMu.Lock()
-		s.checkLeaseLocked()
-		s.connMu.Unlock()
-	}
-}
-
-func (s *store) checkLeaseLocked() {
+func (s *store) stopSessionLocked(reason string) {
 	if s.conn == nil {
 		return
 	}
-	probe := s.leaseCheck
-	if probe == nil {
-		probe = func(ctx context.Context, conn *sql.Conn, lockName string) (sql.NullBool, error) {
-			var owned sql.NullBool
-			err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?) = CONNECTION_ID()", lockName).Scan(&owned)
-			return owned, err
-		}
-	}
-	lockName := instanceLockPrefix + s.instanceID
-	var lastErr error
-	for attempt := 1; attempt <= leaseProbeAttempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), leaseProbeTimeout)
-		owned, err := probe(ctx, s.conn, lockName)
-		cancel()
-		if err == nil {
-			if owned.Valid && owned.Bool {
-				if attempt > 1 {
-					slog.Info("instance.lease_probe_recovered", "event", "instance.lease_probe_recovered", "attempts", attempt)
-				}
-				return
-			}
-			s.loseLeaseLocked("lock_not_owned", nil, attempt)
-			return
-		}
-		lastErr = err
-		if attempt == leaseProbeAttempts {
-			break
-		}
-		timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
-		if s.ctx != nil {
-			select {
-			case <-s.ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
-				return
-			case <-timer.C:
-			}
-		} else {
-			<-timer.C
-		}
-	}
-	s.loseLeaseLocked("probe_failed", lastErr, leaseProbeAttempts)
-}
-
-func (s *store) loseLeaseLocked(reason string, err error, attempts int) {
-	attrs := []any{"event", "instance.lease_lost", "reason", reason, "attempts", attempts}
-	if err != nil {
-		attrs = append(attrs, logging.ErrorAttrs(err)...)
-	}
-	slog.Error("instance.lease_lost", attrs...)
+	slog.Error("database.session_lost", "event", "database.session_lost", "reason", reason)
 	if s.guard != nil {
 		// Fail closed even for a station session or read borrowed before loss.
 		s.guard.stop(errStoreUnavailable)
 	}
-	if s.discardLease != nil {
-		s.discardLease(s.conn)
-	} else {
-		discardConnection(s.conn)
-	}
+	discardConnection(s.conn)
 	s.conn = nil
 	if s.cancel != nil {
 		s.cancel()
 	}
-	close(s.leaseLost)
+	close(s.sessionLost)
 }
 
 func (s *store) close() {
@@ -1639,12 +1673,7 @@ func (s *store) close() {
 		}
 		if s.conn != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
-			err := inTransaction(ctx, s.conn, func(ctx context.Context, tx *sql.Tx) error {
-				if err := lockGenerationScheduler(ctx, tx); err != nil {
-					return err
-				}
-				return failInstanceRuns(ctx, tx, s.instanceID)
-			})
+			err := s.recoverDetections(ctx, false)
 			if err != nil {
 				slog.Error("generation.interruption_write_failed", "event", "generation.interruption_write_failed", "error", err.Error())
 			}

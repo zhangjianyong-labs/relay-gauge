@@ -48,7 +48,7 @@ func TestEndpointDetectionHistoryMySQL(t *testing.T) {
 
 // Seed an already selected pair without scheduling network probes.
 func selectUsageEndpoint(s *store, station int64, base string) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.configTransaction(context.Background(), configStations|configEgress, func(ctx context.Context, tx *sql.Tx) error {
 		e, err := s.readEgress(ctx, tx, station, true)
 		if err != nil {
 			return err
@@ -189,11 +189,15 @@ func TestEndpointFingerprintSwitchMySQL(t *testing.T) {
 	const primary = "https://sample.fixture.example/v1"
 	const alternate = "https://sampling.fixture.example/v1"
 	first, second, db := testNodePair(t)
-	if _, err := db.Exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
+	if _, err := db.Exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"model":"gpt-5-mini","version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	target := recoveryRelay(t, first, primary, "sample", "gpt-5-mini")
 	activateTestEndpoints(t, first)
+	configClient(t, second)(syncURL, "{}", 200)
 	second.endpointCheck = first.endpointCheck
 	upstream := fingerprintUpstream{steps: make(chan fingerprintReply, 1)}
 	upstream.steps <- fingerprintReply{question: 1, count: 296, model: target.Model}
@@ -296,7 +300,14 @@ func TestEndpointRetryCredentialRotationMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	fixture := newRequestRetryFixture(t, entry, 1, 2, nil)
 	station := fixture.station(t, "rotate")
-	fixture.record(t, station, "gpt-5")
+	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
+	setPelicanTestRoutes(t, entry, target)
+	if err := entry.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.enqueueGenerationRuns([]RunTarget{{StationID: station.ID, GroupID: target.GroupID}}, target.Model, -1); err != nil {
+		t.Fatal(err)
+	}
 	fixture.waitRetries(t, 1)
 	for _, key := range []string{"replacement", "fixture"} {
 		if _, err := entry.saveStation(StationInput{ID: &station.ID, Name: station.Name, BaseURL: station.BaseURL, Model: "gpt-5", APIKey: key}); err != nil {
@@ -312,7 +323,6 @@ func TestEndpointRetryCredentialRotationMySQL(t *testing.T) {
 func TestEndpointClientModelsMySQL(t *testing.T) {
 	first, peer, db := testNodePair(t)
 	target := recoveryRelay(t, first, "https://shared.fixture.example/v1", "shared", qualityModel, "gpt-5-mini")
-	saveCodexRoutePassingWork(t, first, db, target.GroupID, qualityModel)
 	if err := first.saveCodexModelRoute(qualityModel, target.GroupID); err != nil {
 		t.Fatal(err)
 	}
@@ -329,20 +339,17 @@ func TestEndpointClientModelsMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	work := saveCodexRouteTestWork(t, db, target.GroupID, qualityModel, "2026-12-08T01:00:00Z")
-	if err := first.saveDetectionJudgment(work, "fail"); err != nil {
-		t.Fatal(err)
-	}
-	qualityAdmin(t, first, "strict", 200)
 	key, _, err := first.issueCodexKey()
 	if err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	mockRecoveryGeneration(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("unexpected catalog request")
 		w.WriteHeader(503)
 	})
-	for _, entry := range []*store{first, peer} {
+	check := func(entry *store, visible bool, code string) {
+		t.Helper()
 		h := newHandler(entry, false)
 		useQualityUpstream(h, func(string) { t.Error("unexpected forwarding") })
 		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
@@ -354,15 +361,32 @@ func TestEndpointClientModelsMySQL(t *testing.T) {
 		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &list) != nil {
 			t.Fatalf("models HTTP %d", res.Code)
 		}
-		if entry == first && (len(list.Models) != 1 || list.Models[0].Slug != qualityModel) || entry == peer && len(list.Models) != 0 {
-			t.Fatal("models not limited to saved routes with local technical availability")
+		if visible && (len(list.Models) != 1 || list.Models[0].Slug != qualityModel) || !visible && len(list.Models) != 0 {
+			t.Fatal("catalog must exclude locally unavailable or closed channels")
+		}
+		if visible {
+			return
 		}
 		req = newWebJSON("/v1/responses", `{"model":"gpt-5.5","input":[]}`)
 		req.Header.Set("Authorization", "Bearer "+key)
-		if result := callWeb(h, req, nil); result.Code != 503 {
+		if result := callWeb(h, req, nil); result.Code != 503 || !strings.Contains(result.Body.String(), code) {
 			t.Fatalf("expected forwarding rejection, HTTP %d", result.Code)
 		}
 	}
+	// The unreviewed model is listed only where its endpoint is available.
+	check(first, true, "")
+	check(peer, false, "relay_unavailable")
+	work := saveCodexRouteTestWork(t, db, target.GroupID, qualityModel, "2026-12-08T01:00:00Z")
+	if err := first.saveDetectionJudgment(work, "fail"); err != nil {
+		t.Fatal(err)
+	}
+	configClient(t, peer)(syncURL, "{}", 200)
+	check(first, false, "relay_quality_unavailable")
+	check(peer, false, "relay_unavailable")
+	restoreManualRoute(t, first, target.GroupID)
+	configClient(t, peer)(syncURL, "{}", 200)
+	check(first, true, "")
+	check(peer, false, "relay_unavailable")
 }
 
 func TestEndpointDetectionAdmissionMySQL(t *testing.T) {
@@ -417,7 +441,7 @@ func TestEndpointDetectionAdmissionMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, allowed := range []bool{false, true} {
-		if err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := entry.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 			list, err := entry.stationEndpoints(ctx, tx, manual.StationID, true)
 			if err != nil {
 				return err
@@ -429,9 +453,20 @@ func TestEndpointDetectionAdmissionMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	resume()
-	waitPelicanWorks(t, entry, workerCount+2, "success")
 	state, err := entry.state()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := state.(benchmarkState)
+	if len(waiting.Runs) != workerCount+1 || len(waiting.PelicanDemands) != 1 || waiting.PelicanDemands[0].detectionTarget != automatic || !slices.Equal(waiting.PelicanDemands[0].Reasons, []string{"first", "count"}) {
+		t.Fatal("full slots must leave one merged demand without creating an automatic run")
+	}
+	resume()
+	work := waitPelicanWorks(t, entry, workerCount+2, "success")
+	if work.Endpoint.EndpointURL != "https://new.fixture.example/v1" || !slices.Equal(work.PelicanReasons, []string{"first", "count"}) {
+		t.Fatal("automatic work must freeze the admitted endpoint and retain both triggers")
+	}
+	state, err = entry.state()
 	if err != nil {
 		t.Fatal(err)
 	}

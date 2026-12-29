@@ -23,7 +23,7 @@ var fingerprintNotificationTitles = map[string]string{
 	"fingerprint_budget":        "模型指纹 · 每日自动检测额度不足",
 	"fingerprint_unsupported":   "模型指纹 · 特征库不再收录该模型，恢复已暂停",
 	"fingerprint_released":      "模型指纹 · 已人工解除避让",
-	"fingerprint_paused":        "模型指纹 · 严格模式已暂停转发",
+	"fingerprint_paused":        "模型指纹 · 因质量问题已暂停转发",
 	"fingerprint_fallback":      "模型指纹 · 优先模式使用异常渠道兜底",
 	"fingerprint_grant_expired": "模型指纹 · 渠道临时放行已到期",
 }
@@ -35,10 +35,8 @@ func fingerprintNotificationKey(kind string, runID, nowMS int64) (string, int64,
 	if kind == "budget" {
 		return event, fingerprintDay(nowMS), nil
 	}
-	// A fallback keyed by an uncovered manual failure uses the negated
-	// work ID, never the fingerprint evidence of an unrelated candidate.
-	if kind == "fallback" && runID < 0 {
-		return event, runID, nil
+	if kind == "fallback" || kind == "grant_expired" {
+		return "", 0, validationError("历史指纹通知仅供查看。")
 	}
 	if fingerprintNotificationTitles[event] == "" || runID <= 0 {
 		return "", 0, validationError("指纹通知事件或检测编号无效。")
@@ -53,15 +51,6 @@ func notifyFingerprint(ctx context.Context, tx *sql.Tx, target detectionTarget, 
 			return err
 		}
 	}
-	var notices fingerprintNotices
-	return notices.publish(ctx, tx, target, kind, runID, nowMS)
-}
-
-// A scheduler pass can encounter many blocked combinations. Only wake the
-// subscriber after a committed insert, never on repeated deduplication hits.
-type fingerprintNotices struct{ created bool }
-
-func (n *fingerprintNotices) publish(ctx context.Context, tx *sql.Tx, target detectionTarget, kind string, runID, nowMS int64) error {
 	event, source, err := fingerprintNotificationKey(kind, runID, nowMS)
 	if err != nil {
 		return err
@@ -81,11 +70,11 @@ func (n *fingerprintNotices) publish(ctx context.Context, tx *sql.Tx, target det
 	if created, err := result.RowsAffected(); err != nil || created == 0 {
 		return err
 	}
-	n.created = true
 	id, err := result.LastInsertId()
 	if err != nil {
 		return err
 	}
+	rememberNotificationID(ctx, id)
 	if kind == "budget" {
 		_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_notifications
 			(notification_id,station_id,station_name,group_id,group_name,model) VALUES (?,0,'',0,'','')`, id)

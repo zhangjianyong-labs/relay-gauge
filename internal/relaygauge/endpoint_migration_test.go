@@ -16,18 +16,22 @@ import (
 	"relaygauge/internal/routeprobe"
 )
 
+func confirmedMigration(action string) string {
+	return `{"action":"` + action + `","old_stopped":true,"old_fenced":true,"writes_blocked":true,"drained":true}`
+}
+
 func activateTestEndpoints(t *testing.T, s *store) {
 	t.Helper()
 	s.endpointCheck = func(context.Context, string) error { return nil }
 	for _, action := range []string{"prepare", "activate"} {
-		if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WorkersReady: true}); err != nil {
+		if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
 func TestEndpointMigrationMySQL(t *testing.T) {
-	s, peer, db := testNodePair(t)
+	s, peer, _ := testNodePair(t)
 	groupID := saveCodexFixtureGroup(t, s, "primary", "gpt-5.5")
 	connections, err := s.listRelayConnections()
 	if err != nil {
@@ -75,22 +79,21 @@ func TestEndpointMigrationMySQL(t *testing.T) {
 	if len(view.Stations) != 1 || view.Stations[0].DefaultID != stableID || view.Stations[0].StaleCatalogs != 1 {
 		t.Fatal("prepared endpoint and old catalog missing from preview")
 	}
-	call(`{"action":"check_rollback"}`, 200)
+	call(`{"action":"check_rollback"}`, 400)
+	call(confirmedMigration("check_rollback"), 200)
 	call(`{"action":"activate"}`, 400)
 	activate := `{"action":"activate","old_stopped":true,"old_fenced":true,"workers_ready":true}`
-	s.serviceNodes = []serviceNode{{ID: s.nodeID}, {ID: "missing"}}
+	// The former readiness assertion is not evidence of a write stop.
 	call(activate, 400)
-	s.serviceNodes = []serviceNode{{ID: s.nodeID}, {ID: peer.nodeID}}
-	if _, err = db.Exec(`UPDATE relay_sync_batch SET state='{"Status":"running"}' WHERE id=1`); err != nil {
-		t.Fatal(err)
-	}
-	call(activate, 400)
-	if _, err = db.Exec(`UPDATE relay_sync_batch SET state='' WHERE id=1`); err != nil {
-		t.Fatal(err)
-	}
+	activate = confirmedMigration("activate")
+	s.serviceNodes = []serviceNode{{ID: s.nodeID}, {ID: "offline"}}
 	if view = call(activate, 200); view.Phase != "active" {
 		t.Fatal("activation not shared")
 	}
+	if err = peer.saveGroupModels(id, groupID, connections[0].BaseURL, "primary-secret", []string{"gpt-5.5"}); err != errConfigConflict {
+		t.Fatalf("未同步的目录保存应拒绝，得到 %v", err)
+	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	if err = peer.saveGroupModels(id, groupID, connections[0].BaseURL, "primary-secret", []string{"gpt-5.5"}); err != nil {
 		t.Fatal(err)
 	}
@@ -100,9 +103,9 @@ func TestEndpointMigrationMySQL(t *testing.T) {
 	if _, err = peer.saveStationGenerationURL(id, "https://new.fixture.example"); err == nil {
 		t.Fatal("legacy write bypassed endpoint authorization")
 	}
-	call(`{"action":"check_rollback"}`, 400)
-	call(`{"action":"freeze"}`, 200)
-	call(`{"action":"check_rollback"}`, 200)
+	call(confirmedMigration("check_rollback"), 400)
+	call(confirmedMigration("freeze"), 200)
+	call(confirmedMigration("check_rollback"), 200)
 	if err := peer.configureEgress(egressInput{StationID: id, Mode: "direct"}); err == nil {
 		t.Fatal("frozen peer accepted new routing configuration")
 	}
@@ -124,8 +127,8 @@ func TestEndpointMigrationMySQL(t *testing.T) {
 	if err := revoke(); err != nil {
 		t.Fatal(err)
 	}
-	call(`{"action":"freeze"}`, 200)
-	call(`{"action":"check_rollback"}`, 400)
+	call(confirmedMigration("freeze"), 200)
+	call(confirmedMigration("check_rollback"), 400)
 	if view = call("", 200); view.Phase != "frozen" {
 		t.Fatal("unsafe rollback did not stay frozen")
 	}
@@ -147,13 +150,17 @@ func TestEndpointMigrationMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	call(`{"action":"freeze"}`, 200)
-	call(`{"action":"check_rollback"}`, 400)
+	call(confirmedMigration("freeze"), 200)
+	call(confirmedMigration("check_rollback"), 400)
 }
 
 func migrationClient(t *testing.T, s *store) func(string, int) endpointMigrationReport {
 	t.Helper()
-	h := newHandler(s, false)
+	return migrationHandlerClient(t, newHandler(s, false))
+}
+
+func migrationHandlerClient(t *testing.T, h *benchmarkHandler) func(string, int) endpointMigrationReport {
+	t.Helper()
 	h.sessions["test"] = time.Now().Add(time.Hour)
 	return func(body string, want int) endpointMigrationReport {
 		t.Helper()
@@ -222,6 +229,7 @@ func TestEndpointMigrationExceptionsMySQL(t *testing.T) {
 			t.Fatal("generation exceptions missing")
 		}
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	prepared := call(`{"action":"prepare"}`, 200)
 	check(prepared)
 	// Stored settings of a stopped installation must survive a shared cutover.
@@ -230,8 +238,8 @@ func TestEndpointMigrationExceptionsMySQL(t *testing.T) {
 		exec(`INSERT INTO station_egress_settings(node_id,station_id,mode,current_proxy_node_id,blocked,config_version,sequence_no,due_at,fingerprint,snapshot)
    VALUES('offline',?,'auto','removed',0,1,1,0,'old','{"current":"direct"}')`, prepared.Stations[i].StationID)
 	}
-	call(`{"action":"check_rollback"}`, 400)
-	check(call(`{"action":"activate","old_stopped":true,"old_fenced":true,"workers_ready":true}`, 200))
+	call(confirmedMigration("check_rollback"), 400)
+	check(call(confirmedMigration("activate"), 200))
 	report := call("", 200)
 	check(report)
 	if err := peer.transaction(func(ctx context.Context, tx *sql.Tx) error {
@@ -296,7 +304,7 @@ func TestEndpointMigrationEgressMySQL(t *testing.T) {
 	s.endpointCheck = func(context.Context, string) error { return nil }
 	call := migrationClient(t, s)
 	call(`{"action":"prepare"}`, 200)
-	endpoint := call(`{"action":"activate","old_stopped":true,"old_fenced":true,"workers_ready":true}`, 200).Stations[0].DefaultID
+	endpoint := call(confirmedMigration("activate"), 200).Stations[0].DefaultID
 	view, err := s.egressView()
 	if err != nil {
 		t.Fatal(err)
@@ -319,13 +327,147 @@ func TestEndpointMigrationEgressMySQL(t *testing.T) {
 	if !pause || !e.Blocked || e.Mode != "direct" || e.Current != routeprobe.Direct || e.EndpointID != endpoint || e.Next != 0 {
 		t.Fatal("peer lost old pause or reused old qualification")
 	}
-	call(`{"action":"freeze"}`, 200)
-	call(`{"action":"check_rollback"}`, 200)
+	call(confirmedMigration("freeze"), 200)
+	call(confirmedMigration("check_rollback"), 200)
 	call(`{"action":"resume"}`, 200)
 	// A pause stored under a joint key is invisible to the legacy reader.
 	if _, err = db.Exec(`UPDATE station_egress_settings SET snapshot=JSON_SET(CONVERT(snapshot USING utf8mb4),'$.routes',JSON_OBJECT(?,JSON_OBJECT('until',?))) WHERE node_id=?`, fmt.Sprintf("direct@%d", endpoint), until, peer.nodeID); err != nil {
 		t.Fatal(err)
 	}
-	call(`{"action":"freeze"}`, 200)
-	call(`{"action":"check_rollback"}`, 400)
+	call(confirmedMigration("freeze"), 200)
+	call(confirmedMigration("check_rollback"), 400)
+}
+
+func TestEndpointMigrationLocalDrainMySQL(t *testing.T) {
+	s, peer, _ := testNodePair(t)
+	h := newHandler(s, false)
+	call := migrationHandlerClient(t, h)
+	call(`{"action":"prepare"}`, 200)
+	activate := confirmedMigration("activate")
+	h.activeRequests.requests["flight"] = codexRelayRequestView{}
+	call(activate, 400)
+	delete(h.activeRequests.requests, "flight")
+	station, err := h.relay.lockRelayStation(t.Context(), 7, false)
+	if err != nil || station == nil {
+		t.Fatal("local station admission")
+	}
+	call(activate, 400)
+	station.release()
+	lock, err := peer.namedLock(t.Context(), "endpoint-migration", "shared", false)
+	if err != nil || lock == nil {
+		t.Fatal("competing migration lock")
+	}
+	defer lock.release()
+	call(activate, 400)
+	lock.release()
+	call(activate, 200)
+}
+
+const legacyFingerprintInsert = `INSERT INTO model_fingerprint_runs(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,
+source_egress_json,sampling_egress_json,parameters_json,question_set_sha256,package_version,price_json,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,status)
+VALUES('task',1,1,'m','manual','old-process','','{}','{}','{}','','','{}',0,0,0,'queued')`
+
+func TestEndpointLegacyActivityMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := migrationClient(t, s)
+	call(`{"action":"prepare"}`, 200)
+	exec(`INSERT INTO codex_relay_requests (id,model,group_name,started_at,status) VALUES ('old','m','g',NOW(),'running')`)
+	exec(`INSERT INTO runs(station_id,station_name,base_url,model,created_at,status) VALUES(1,'s','','m','','running')`)
+	exec(legacyFingerprintInsert)
+	exec(`UPDATE relay_sync_batch SET state='{"Status":"running"}' WHERE id=1`)
+	call(`{"action":"activate","old_stopped":true,"old_fenced":true,"writes_blocked":true}`, 400)
+	activate := confirmedMigration("activate")
+	exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES('old',?)`, peer.nodeID)
+	call(activate, 400)
+	exec("DELETE FROM codex_relay_request_nodes WHERE request_id='old'")
+	exec("UPDATE codex_relay_requests SET status='active' WHERE id='old'")
+	call(activate, 400)
+	exec("UPDATE codex_relay_requests SET status='running' WHERE id='old'")
+	exec(`INSERT INTO run_endpoints(run_id,proxy_node_id,snapshot) SELECT id,'',JSON_OBJECT('instance_id',?) FROM runs`, peer.nodeID)
+	call(activate, 400)
+	exec("DELETE FROM run_endpoints")
+	exec("UPDATE model_fingerprint_runs SET sampling_egress_json=JSON_OBJECT('instance_id',?)", peer.nodeID)
+	call(activate, 400)
+	exec("UPDATE model_fingerprint_runs SET sampling_egress_json='{}'")
+	check := func(want int) {
+		t.Helper()
+		var marked, untouched int
+		err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM independent_legacy_activity),
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE id='old' AND status='running' AND node_id IS NULL AND finished_at IS NULL)
+ +(SELECT COUNT(*) FROM runs WHERE status='running')+(SELECT COUNT(*) FROM model_fingerprint_runs WHERE status='queued' AND finished_at IS NULL)
+ +(SELECT COUNT(*) FROM relay_sync_batch WHERE state='{"Status":"running"}')`).Scan(&marked, &untouched)
+		if err != nil || marked != want || untouched != 4 {
+			t.Fatalf("legacy activity: marked=%d want=%d untouched=%d err=%v", marked, want, untouched, err)
+		}
+	}
+	check(0)
+	call(activate, 200)
+	check(4)
+	call(`{"action":"freeze"}`, 400)
+	call(confirmedMigration("freeze"), 200)
+	exec(`INSERT INTO codex_relay_requests (id,model,group_name,started_at,status,node_id,protocol,node) VALUES ('new','m','g',NOW(),'active',?,'responses','peer')`, peer.nodeID)
+	call(confirmedMigration("check_rollback"), 400)
+	exec("UPDATE codex_relay_requests SET status='success',finished_at=NOW() WHERE id='new'")
+	call(confirmedMigration("check_rollback"), 400)
+	check(4)
+	if err := applyRequestRollback(t, db); err == nil {
+		t.Fatal("rollback handed marked activities to an incompatible reader")
+	}
+	check(4)
+	if len(preflightTestRows(t, db, "SELECT id FROM independent_node_cutover WHERE id=1")) != 1 ||
+		len(preflightTestRows(t, db, "SELECT id FROM codex_relay_requests WHERE id='new' AND node_id IS NOT NULL")) != 1 ||
+		len(preflightTestRows(t, db, "SELECT request_id FROM codex_relay_request_nodes")) != 0 {
+		t.Fatal("failed rollback changed cutover or request ownership")
+	}
+}
+
+func TestEndpointRollbackActivityMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	peer.close()
+	activateTestEndpoints(t, s)
+	call := migrationClient(t, s)
+	call(confirmedMigration("freeze"), 200)
+	exec := historyListWriter(t, db)
+	for _, tc := range []struct{ name, insert, reset string }{
+		{"unmarked", "INSERT INTO codex_relay_requests (id,model,group_name,started_at,status) VALUES ('old','m','g',NOW(),'running')", "DELETE FROM codex_relay_requests"},
+		{"pelican", "INSERT INTO runs(station_id,station_name,base_url,model,created_at,status) VALUES(1,'s','','m','','running')", "DELETE FROM runs"},
+		{"fingerprint", legacyFingerprintInsert, "DELETE FROM model_fingerprint_runs"},
+		{"progress", "INSERT INTO relay_browser_progress VALUES(1,0,1,'{}')", "DELETE FROM relay_browser_progress"},
+		{"sync", `UPDATE relay_sync_batch SET state='{"Status":"paused"}'`, "UPDATE relay_sync_batch SET state=''"},
+		{"unknown", `UPDATE relay_sync_batch SET state='{"status":"completed"}'`, "UPDATE relay_sync_batch SET state=''"},
+		{"invalid", "UPDATE relay_sync_batch SET state='invalid'", "UPDATE relay_sync_batch SET state=''"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := historyListWriter(t, db)
+			exec(tc.insert)
+			defer exec(tc.reset)
+			migrationClient(t, s)(confirmedMigration("check_rollback"), 400)
+			if applyRequestRollback(t, db) == nil {
+				t.Fatal("reverse SQL accepted legacy activity")
+			}
+		})
+	}
+	// The legacy encoder persisted Status, not the HTTP response's status.
+	const completed = `{"ID":"old","Status":"completed","StationResultsSaved":true,"Total":1,"Processed":1,"Active":[],"Pending":[]}`
+	checkpoint, err := json.Marshal(relayBatchCheckpoint{ID: "new", Total: 2, Processed: 1, Remaining: []int64{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec("UPDATE relay_sync_batch SET state=? WHERE id=1", completed)
+	exec("INSERT INTO relay_node_sync_batch VALUES ('node-b',?)", checkpoint)
+	exec("INSERT INTO relay_node_sync_progress VALUES ('node-b',1,0,1,'{}')")
+	call(confirmedMigration("check_rollback"), 200)
+	s.close()
+	rollbackRequestSnapshots(t, db)
+	var old, paused string
+	if err := db.QueryRow(`SELECT old.state,b.state FROM relay_sync_batch old CROSS JOIN relay_node_sync_batch b
+ WHERE old.id=1 AND b.node_id='node-b'`).Scan(&old, &paused); err != nil || old != completed || paused != string(checkpoint) {
+		t.Fatal("rollback changed completed or paused sync", err)
+	}
 }

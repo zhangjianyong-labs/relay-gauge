@@ -214,8 +214,6 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	handler := newHandler(store, secure)
 	handler.responses.SetTimeouts(relayIdle, relayTotal)
 	handler.responses.SetCapabilityProfile(os.Getenv("RELAYGAUGE_CODEX_CAPABILITY_PROFILE"))
-	store.group.Add(1)
-	go store.recoverCodexRequests()
 	base, interrupt := context.WithCancelCause(context.Background())
 	defer interrupt(nil)
 	server := &http.Server{
@@ -248,12 +246,6 @@ func warnLegacyFingerprintConfig() {
 
 func configureFingerprintRunner(s *store) func() {
 	warnLegacyFingerprintConfig()
-	// Register even when extraction or the isolated self-test fails. Other nodes
-	// must not mistake a failed upgrade for a smaller, healthy cluster.
-	if err := s.registerFingerprintNode(); err != nil {
-		slog.Warn("fingerprint.node_registration_failed", "event", "fingerprint.node_registration_failed")
-		return func() {}
-	}
 	dir, cleanup, err := dubiaspackage.ExtractBuiltin()
 	if err == nil {
 		err = s.verifyFingerprintBuiltin(fingerprintPackage{Directory: dir, Version: dubiaspackage.BuiltinVersion, Digest: dubiaspackage.BuiltinDigest})

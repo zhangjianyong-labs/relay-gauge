@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"time"
 )
 
@@ -44,61 +45,77 @@ func (s *store) startDetectionRun(target detectionTarget) ([]int64, error) {
 }
 
 func (s *store) saveGroupDefaultGenerationModel(target detectionTarget) error {
-	if err := validateGPTModel(target.Model); err != nil {
-		return err
-	}
-	return s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
-		var groupID int64
-		var unavailable bool
-		err := tx.QueryRowContext(ctx, `SELECT g.id, COALESCE(b.unavailable, 0) FROM station_groups g
-			LEFT JOIN relay_group_bindings b ON b.group_id = g.id
-			WHERE g.id = ? AND g.station_id = ? AND g.active = 1 FOR UPDATE`, target.GroupID, target.StationID).Scan(&groupID, &unavailable)
-		if errors.Is(err, sql.ErrNoRows) {
-			return validationError("指定分组不存在或已停用。")
-		}
-		if err != nil {
-			return err
-		}
-		if unavailable {
-			return errRelayGroupUnavailable
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO station_group_generation_settings (group_id, default_model)
-			VALUES (?, ?) ON DUPLICATE KEY UPDATE default_model = ?`, groupID, target.Model, target.Model)
-		return err
-	})
+	_, err := s.editGroupModel(target, true, nil)
+	return err
 }
 
 func validJudgment(judgment string) bool {
 	return judgment == "pass" || judgment == "fail"
 }
 
-func (s *store) saveDetectionJudgment(runID int64, judgment string) error {
+// Legacy judgments predate the revision table. Treat them as the first
+// decision, never as an unreviewed work eligible for a revision-zero write.
+const judgmentRevisionJoin = ` LEFT JOIN run_judgment_revisions jr ON jr.run_id=d.run_id `
+const judgmentRevisionSQL = `COALESCE(jr.revision,d.judgment IS NOT NULL)`
+
+var errJudgmentChanged = errors.New("该作品的判断已变化，请核对最新判断后再提交。")
+
+func (s *store) saveDetectionJudgmentAt(runID int64, judgment string, expected int64) (int64, error) {
+	var revision int64
 	if !validJudgment(judgment) {
-		return validationError("请选择过关或不过关。")
+		return 0, validationError("请选择过关或不过关。")
 	}
-	err := s.workbenchWrite(context.Background(), reviewsChanged, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.commitConfig(context.Background(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
 		if err := lockGenerationScheduler(ctx, tx); err != nil {
 			return err
 		}
 		var target detectionTarget
 		var previous sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT r.station_id,g.group_id,r.model,d.judgment FROM runs r
-			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id
+		if err := tx.QueryRowContext(ctx, `SELECT r.station_id,g.group_id,r.model,d.judgment,`+judgmentRevisionSQL+` FROM runs r
+			JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id`+judgmentRevisionJoin+`
 			WHERE r.id=? AND r.status='success' AND r.html IS NOT NULL FOR UPDATE`, runID).
-			Scan(&target.StationID, &target.GroupID, &target.Model, &previous); err != nil || previous.String == judgment {
+			Scan(&target.StationID, &target.GroupID, &target.Model, &previous, &revision); err != nil || previous.String == judgment {
+			return err
+		}
+		if expected != revision {
+			return errJudgmentChanged
+		}
+		revision++
+		if _, err := tx.ExecContext(ctx, `INSERT INTO run_judgment_revisions(run_id,revision) VALUES(?,?)
+			ON DUPLICATE KEY UPDATE revision=?`, runID, revision, revision); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, ?)
 			ON DUPLICATE KEY UPDATE judgment = ?`, runID, judgment, judgment); err != nil {
 			return err
 		}
-		return reviewPelicanRecovery(ctx, tx, target, runID, judgment)
+
+		// Publish only the effective verdict of this target. Reviewing an older
+		// work must not import a newer verdict from another node.
+		conclusions, err := routeJudgments(ctx, tx, target)
+		if err != nil {
+			return err
+		}
+		for k, v := range conclusions {
+			if v.JudgedRunID != nil && *v.JudgedRunID == runID {
+				next.judgments = maps.Clone(next.judgments)
+				next.judgments[k] = v
+				if judgment == "fail" {
+					if err := next.closeQuality(ctx, tx, k, target.GroupID, runID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if _, err = tx.ExecContext(ctx, reviewsChanged); err != nil {
+			return err
+		}
+		return refreshBell(ctx, tx, true)
 	})
 	if err == nil {
 		signalBackground(s.autoWake)
-		signalBackground(s.feishuWake)
 	}
-	return err
+	return revision, err
 }
 
 func parsePassedOnly(value string) (bool, error) {

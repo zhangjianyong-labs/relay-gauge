@@ -255,6 +255,7 @@ func TestSharedCodexRelayMySQL(t *testing.T) {
 			t.Fatal("reveal did not return the current client key and identifier")
 		}
 	}
+	benchB.call(t, http.MethodPost, syncURL, struct{}{}, http.StatusOK)
 	reveal(benchB, firstKey, firstID)
 	settings := benchB.call(t, http.MethodGet, "/api/codex/relay-settings", nil, http.StatusOK)
 	if bytes.Contains(settings, []byte(firstKey)) || !bytes.Contains(settings, []byte(firstID)) {
@@ -283,6 +284,7 @@ func TestSharedCodexRelayMySQL(t *testing.T) {
 		}
 	}
 	secondKey, secondID := issue(benchB)
+	benchA.call(t, http.MethodPost, syncURL, struct{}{}, http.StatusOK)
 	reveal(benchA, secondKey, secondID)
 	if firstKey == secondKey || firstID == secondID {
 		t.Fatal("rotation reused the old credential")
@@ -306,6 +308,7 @@ func TestSharedCodexRelayMySQL(t *testing.T) {
 	}
 	verifyDestination("group-a", "a")
 	benchA.call(t, http.MethodPost, "/api/codex/key/revoke", struct{}{}, http.StatusOK)
+	benchB.call(t, http.MethodPost, syncURL, struct{}{}, http.StatusOK)
 	benchB.call(t, http.MethodPost, "/api/codex/key/reveal", struct{}{}, http.StatusBadRequest)
 	close(release)
 	data, err := io.ReadAll(streamReader)

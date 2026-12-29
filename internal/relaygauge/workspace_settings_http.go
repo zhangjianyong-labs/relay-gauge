@@ -57,18 +57,19 @@ func (h *benchmarkHandler) updateCodexRelaySettings(w http.ResponseWriter, path 
 		err := h.workspace.saveCodexRelayGroup(groupID)
 		writeStoreResult(w, http.StatusOK, map[string]any{"group_id": groupID}, err)
 	case "/api/codex/key/issue", "/api/codex/key/reveal", "/api/codex/key/revoke":
-		if len(data) != 0 {
+		expected, valid := takeExpected(data)
+		if !valid || len(data) != 0 || path == "/api/codex/key/reveal" && expected != nil {
 			writeError(w, http.StatusBadRequest, "无效的 Key 管理请求。")
 			return
 		}
 		if path == "/api/codex/key/revoke" {
-			err := h.workspace.revokeCodexKey()
+			err := h.workspace.revokeCodexKeyIf(expected)
 			writeStoreResult(w, http.StatusOK, map[string]bool{"ok": true}, err)
 			return
 		}
 		readKey := h.workspace.revealCodexKey
 		if path == "/api/codex/key/issue" {
-			readKey = h.workspace.issueCodexKey
+			readKey = func() (string, string, error) { return h.workspace.issueCodexKeyIf(expected) }
 		}
 		key, keyID, err := readKey()
 		writeStoreResult(w, http.StatusOK, map[string]string{"client_key": key, "key_id": keyID}, err)

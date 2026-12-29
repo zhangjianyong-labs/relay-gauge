@@ -120,6 +120,10 @@ func (h *benchmarkHandler) getCodexChannels(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	requests := r.URL.Path != "/api/codex/channel-stats"
+	if requests && query.Has("period") {
+		writeError(w, 400, "下钻需要明确的渠道时间范围。")
+		return
+	}
 	if requests {
 		filter.before, err = parseCodexChannelCursor(query)
 		if err != nil {
@@ -127,7 +131,7 @@ func (h *benchmarkHandler) getCodexChannels(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	paged := !requests && (query.Has("page") || query.Has("page_size") || query.Has("minutes") || query.Has("snapshot"))
+	paged := !requests && (query.Has("page") || query.Has("page_size") || query.Has("minutes") || query.Has("period") || query.Has("snapshot"))
 	summary := requests && (query.Get("summary") == "1" || query.Has("snapshot"))
 	if paged || summary {
 		page, size, _, err := parseListPage(query)

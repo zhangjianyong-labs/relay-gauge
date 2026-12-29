@@ -126,6 +126,7 @@ func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	if err := store.bootstrapCodexRelay(dir); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	// The real proxy transport rejects loopback upstreams. Use the test transport for the two fixtures.
 	h.responses = responses.NewProxy(store.authorizeCodexKey, store.responsesUpstream, http.DefaultTransport)
 	h.responses.SetTransportOverride(http.DefaultTransport)
@@ -260,6 +261,7 @@ stream_max_retries = 0
 	if _, err := db.Exec("UPDATE relay_group_bindings SET unavailable=1 WHERE group_id=?", groupB); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	unavailable := read(request(http.MethodPost, "/v1/responses", clientKey, textBody), http.StatusServiceUnavailable)
 	var failure struct {
 		Error struct{ Code, Message string }

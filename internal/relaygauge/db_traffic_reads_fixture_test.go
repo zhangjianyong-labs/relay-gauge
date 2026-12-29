@@ -46,6 +46,10 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
 	if err := setup.initialize(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	setup.ctx = t.Context()
+	if err := setup.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	b := &readBenchmark{policy: policy, size: size, works: 40, config: preflightTestTarget(t, db)}
 	if size == 100000 {
 		b.works = 400
@@ -108,8 +112,6 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
  FROM nums JOIN station_groups g ON g.id=?+MOD(n-1,10)`, b.works, b.first)
 	exec(`INSERT INTO run_groups(run_id,group_id,group_name) SELECT id,?+MOD(id-1,10),station_name FROM runs`, b.first)
 	exec(`INSERT INTO run_detection(run_id,judgment) SELECT id,'pass' FROM runs`)
-	rankingMigration(t, db, "install")
-	exec(`UPDATE group_ranking_meta SET serving=1`)
 	b.config.meter = new(dbtraffic.Meter)
 	b.main, err = b.config.openRuntimePool(policy, key)
 	if err != nil {
@@ -121,16 +123,21 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.ranking.Close() })
-	drainRanking(t, b.ranking)
+	for _, node := range []string{"node-a", "node-b"} {
+		build := &store{db: db, rankingDB: b.ranking, target: target, nodeID: node, ctx: t.Context()}
+		if err := build.catchUpDays(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Do not let the million-row backfill age out the recent minute buckets.
 	b.anchor = time.Now().UTC().Truncate(time.Second)
 	insertBatch(0, 100, b.anchor)
-	drainRanking(t, b.ranking)
+
 	b.observer = newTrafficObserver(t)
 	return b
 }
 
-// Keep the normal database identity and instance lock checks. Install the
+// Keep the normal database identity checks. Install the
 // request lifetime after constructing the handler so it starts no background jobs.
 func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, func()) {
 	t.Helper()
@@ -143,24 +150,22 @@ func (b *readBenchmark) handler(t *testing.T, node string) (*benchmarkHandler, f
 		t.Fatal(err)
 	}
 	s.node, s.nodeID, s.instanceID = node, node, rand.Text()[:24]
-	if err := s.acquireLock(t.Context(), instanceLockPrefix+s.instanceID, 0); err != nil {
-		s.conn.Close()
-		t.Fatal(err)
-	}
-	if err := s.conn.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&s.leaseConnectionID); err != nil {
-		discardConnection(s.conn)
-		t.Fatal(err)
-	}
 	s.rankingDB, s.rankingSummary = b.ranking, true
 	s.selectiveReads = b.policy.BulkCompress == "selective"
 	s.allowPoolFallback = !b.policy.MainCompress && b.policy.BulkCompress != "off"
 	h := newHandler(s, false)
 	s.ctx, s.cancel = context.WithCancel(t.Context())
+	if err := s.syncConfig(t.Context()); err != nil {
+		discardConnection(s.conn)
+		t.Fatal(err)
+	}
+	if err := s.loadCodexRates(t.Context(), time.Now()); err != nil {
+		s.cancel()
+		discardConnection(s.conn)
+		t.Fatal(err)
+	}
 	return h, func() {
 		s.cancel()
-		if err := releaseLock(context.Background(), s.conn, instanceLockPrefix+s.instanceID); err != nil {
-			t.Error(err)
-		}
 		s.conn.Close()
 	}
 }

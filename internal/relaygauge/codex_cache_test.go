@@ -94,8 +94,8 @@ func TestCodexCacheStatsAndRequestsMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var inputState, cacheState string
-	if err := s.db.QueryRow(`SELECT input_status, cached_status FROM codex_relay_request_usage WHERE request_id = 'status-transition'`).Scan(&inputState, &cacheState); err != nil || inputState != "invalid" || cacheState != "invalid" {
-		t.Fatalf("missing usage update overwrote previously observed invalid status: %q / %q, %v", inputState, cacheState, err)
+	if err := s.db.QueryRow(`SELECT input_status IS NULL, cached_status IS NULL FROM codex_relay_requests WHERE id = 'status-transition'`).Scan(&inputState, &cacheState); err != nil || inputState != "1" || cacheState != "1" {
+		t.Fatalf("in-progress usage escaped to storage: %q / %q, %v", inputState, cacheState, err)
 	}
 
 	h := newHandler(s, false)

@@ -130,11 +130,15 @@ CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](t
 
 准备 `requirements.txt` 中固定版本的 Python Playwright 和配套 Chromium（CI 使用 `python3 -m playwright install --with-deps chromium`）。Ubuntu 26.04 需使用 Playwright 1.66 或更新版本；Playwright 1.65 起还需系统库 `libatomic1`。`accept` 使用隔离的浏览器配置、合成数据和模拟接口。Chromium 禁用外部域名解析，模拟官网页面和 API 由 Playwright 本地响应；若扩展新标签页在拦截器就绪前发起导航，只对核验过的预期地址重放模拟页面。工作台进程通过本轮[模拟上游](test-upstream.md)读取模型目录。
 
+单跑路线或指纹场景分别用 `./scripts/test.sh accept --scenario route`、`./scripts/test.sh accept --scenario fingerprint`。离线写入配置不会更新已启动节点的内存快照。路线夹具在创建和清理后都调用本节点的 `POST /api/workbench/sync-config`，并从工作台核对路由数量。指纹场景在读取模型目录和执行批次前同步工作台；工作台保存策略后，中转节点也要显式同步，重新登录不能替代同步。
+
+指纹场景的两个节点都用本轮构建的工作台程序执行特征库自检和评分。即使 `affected` 用 `-race` 运行 Go 验收用例，也不把带竞态检测的测试程序当作子进程。自检和评分各自仍限 5 秒，采样不自动重试。
+
 验收检查工作台 API、页面和正式扩展 ZIP，覆盖分组读取、重复读取与限流、首页在途请求状态、站点共享出口及刷新后的持久化。扩展故障注入和分项标准见[导入验收方案](browser-extension-import-acceptance.md)。缺少依赖或场景未执行时，不得用 Node 通过代替浏览器结果。
 
 `accept` 中的 `scripts/accept-desktop.py` 从临时工作台下载正式扩展 ZIP，使用独立 Chromium 配置和合成事件，模拟通知权限、桌面接收、点击与失败。检查订阅筛选、前台抑制、后台和页面关闭后提醒、异常定位、登录返回评审及撤权。真实系统弹窗和送达须另行授权人工检查，不属于自动验收结果。
 
-`accept-review.py` 用两个登录会话检查评审同步，还用浏览器内模拟的机器人设置接口检查移除确认，并覆盖键盘、嵌套、辅助技术语义和窄屏长内容。`TestLocalWorkspaceMySQL/QualityOverride` 单独运行 `accept-quality-override.py`，复用正式扩展与模拟桌面，在双入口验证机器人和补提醒设置、暂停通知、放行及恢复额度。该子测试的模型和飞书请求都由 Go 测试传输层本地响应，不要在日常工作台运行该脚本。核对报告时须看到该子测试通过，不能只看父测试；详见[自动鹈鹕验收清单](pelican-acceptance.md)。
+`accept-review.py` 用两个登录会话检查评审同步，还用浏览器内模拟的机器人设置接口检查移除确认，并覆盖键盘、嵌套、辅助技术语义和窄屏长内容。`TestLocalWorkspaceMySQL/QualityOverride` 单独运行 `accept-quality-override.py`，复用正式扩展与模拟桌面，沿用旧场景名，在双入口验证机器人和补提醒设置、重启继承关闭、暂停通知、取消及确认手动恢复。该子测试的模型和飞书请求都由 Go 测试传输层本地响应，不要在日常工作台运行该脚本。核对报告时须看到该子测试通过，不能只看父测试；详见[自动鹈鹕验收清单](pelican-acceptance.md)。
 
 ## 手动调试
 
@@ -158,7 +162,7 @@ CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](t
 
 ### 临时工作台
 
-只做一次性隔离调试时使用 `serve`，退出后不保留数据。
+只做一次性隔离调试时使用 `serve`。它不预置路线或指纹场景的夹具，退出后不保留数据。
 
 1. 运行 `./scripts/test.sh serve`，保持终端打开。启动输出提供本次**临时回环地址、workspace 目录和密码文件路径**。只从该文件读取登录密码，不在日志或报告中展示密码。
 2. 用独立浏览器配置打开输出的地址。需要扩展时，从本次工作台下载并加载 ZIP，来源须与临时地址一致。可用 CDP 检查页面、请求状态和刷新结果，不复用日常登录态或固定端口。复核首页统计时，按[首页夹具说明](codex-overview-fixtures.md)使用本次 workspace 目录构造并清理数据。

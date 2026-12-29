@@ -41,18 +41,18 @@ func queryCodexLatency(ctx context.Context, conn *sql.Conn, node, kind string, m
 	now = now.UTC().Truncate(time.Microsecond)
 	result := codexLatencyResult{AsOf: now, Kind: kind, Minutes: minutes, Requests: []codexLatencySample{}}
 	cutoff := now.Add(-time.Duration(minutes) * time.Minute)
-	condition := "d.first_byte_at >= r.started_at AND d.first_byte_at >= ? AND d.first_byte_at <= ?"
+	condition := "IF(r.node_id IS NULL,d.first_byte_at,r.first_byte_at) >= r.started_at AND IF(r.node_id IS NULL,d.first_byte_at,r.first_byte_at) >= ? AND IF(r.node_id IS NULL,d.first_byte_at,r.first_byte_at) <= ?"
 	value := codexRequestFirstByte
 	if kind == "duration" {
 		condition = "r.status = 'success' AND r.finished_at >= ? AND r.finished_at <= ? AND r.finished_at >= r.started_at"
 		value = codexRequestDuration
 	} else if kind == "output_tps" {
-		condition = codexTerminalSQL + " AND d.output_tokens >= 0 AND r.finished_at >= ? AND r.finished_at <= ? AND r.finished_at > r.started_at"
-		value = "d.output_tokens * 1000000e0 / " + codexRequestDuration
+		condition = codexTerminalSQL + " AND IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) >= 0 AND r.finished_at >= ? AND r.finished_at <= ? AND r.finished_at > r.started_at"
+		value = "IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) * 1000000e0 / " + codexRequestDuration
 	}
 	averageValue := "AVG((" + value + ")/1000e0) OVER ()"
 	if kind == "output_tps" {
-		averageValue = "SUM(d.output_tokens) OVER () * 1000000e0 / NULLIF(SUM(" + codexRequestDuration + ") OVER (), 0)"
+		averageValue = "SUM(IF(r.node_id IS NULL,d.output_tokens,r.output_tokens)) OVER () * 1000000e0 / NULLIF(SUM(" + codexRequestDuration + ") OVER (), 0)"
 	}
 	// Window functions cover the entire sample set before the display limit.
 	query := `SELECT r.id, r.model, DATE_FORMAT(r.started_at, '%Y-%m-%dT%H:%i:%s.%fZ'),

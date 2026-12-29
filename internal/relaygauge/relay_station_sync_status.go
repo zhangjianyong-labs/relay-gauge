@@ -102,24 +102,16 @@ func seedLegacyStationResults(ctx context.Context, tx *sql.Tx, job *relaySyncJob
 	if err != nil {
 		return err
 	}
-	names := map[string]int64{}
 	ids := map[int64]bool{}
 	for _, c := range connections {
 		ids[c.StationID] = true
-		if _, seen := names[c.Name]; seen {
-			names[c.Name] = 0
-		} else {
-			names[c.Name] = c.StationID
-		}
 	}
 	grouped := map[int64][]relaySyncResult{}
 	for _, r := range job.Results {
 		if r.Kind == "channel" || r.Status == "channel_pending" {
 			continue
 		}
-		if r.StationID == 0 {
-			r.StationID = names[r.StationName]
-		}
+
 		if ids[r.StationID] {
 			grouped[r.StationID] = append(grouped[r.StationID], r)
 		}

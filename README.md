@@ -16,7 +16,7 @@ RelayGauge 是一个可自部署的模型中转与质量检测工作台。你可
 | 模型检测 | 用同一道「鹈鹕骑自行车」题目生成 SVG 动画，跨分组对比，或回看同一模型的历史作品。 |
 | 模型指纹检测 | 用内置特征库独立检测、批量复测、查看历史，可开启自动检测与路由避让。 |
 | 分组比较 | 按模型和时段对比计算倍率、缓存命中率、首字耗时、输出速度和成功率。 |
-| 模型路由 | 为每个模型安排多个渠道，跳过冻结渠道，并按[全局质量策略](docs/codex-cli.md#全局质量策略)处理人工评审和已开启的指纹避让。 |
+| 模型路由 | 为每个模型安排多个渠道，跳过冻结及[因质量关闭](docs/codex-cli.md#质量关闭与手动恢复)的渠道。 |
 | 客户端接入 | 通过统一的 Base URL 和客户端 Key 转发 Responses 和 Chat Completions 请求。 |
 | 用量与费用 | 查看实时负载、请求趋势和单笔 Token 用量，按请求时的价格和分组报价估算费用。 |
 | 代理与线路 | 管理代理节点和[站点 API 端点](docs/relay-stations.md#多-api-端点与授权)，按模型覆盖和目录延迟选择直连或代理与端点的组合。 |
@@ -26,9 +26,10 @@ RelayGauge 是一个可自部署的模型中转与质量检测工作台。你可
 ```mermaid
 flowchart LR
     A[导入中转站] --> B[比较分组]
-    B --> C[生成作品]
+    B -->|直接配置| E[配置模型路由]
+    B -->|可选| C[生成作品]
     C --> D{人工评审}
-    D -->|过关| E[配置模型路由]
+    D -->|过关| E
     D -->|不过关| B
     E --> F[接入客户端]
     F --> G[查看用量与费用]
@@ -42,6 +43,8 @@ flowchart LR
 
 已有工作台时，直接打开工作台地址并输入访问密码。首次自部署需要 Go 1.25.7 或更高版本和 MySQL，按部署指南[构建程序](docs/deployment.md#构建)、[准备数据库](docs/deployment.md#准备数据库配置)，再[核对连接并启动](docs/deployment.md#核对连接并启动)。
 
+共库运行时，在管理员菜单选择[同步配置](docs/db-traffic.md#节点配置与手动同步)，查看当前节点和上次同步时间。保存只在本节点立即生效。**撤权延迟没有固定上限**，紧急变更请[逐节点处理](docs/deployment.md#紧急撤权与换密)。
+
 ### 2. 导入一个中转站
 
 打开「中转站」，按站点支持的方式选择一种接入。使用访问令牌时无需安装扩展。
@@ -54,13 +57,13 @@ flowchart LR
 
 使用扩展时，按提示授权并登录中转站官网，保持工作台和官网标签页打开。导入时，工作台会按站点能力复用或创建分组专用 Key，并用它核对可用模型。
 
-### 3. 检测并评审
+### 3. 检测并评审（可选）
 
 在「全部分组」比较目标模型的报价和性能，点击分组行末的「检测」，选择模型后点击「生成」。放大作品，检查鹈鹕和自行车的绘制效果、动画是否正常播放，再标记「过关」或「不过关」。[查看评审与复测流程](docs/relay-stations.md#手动检测与评审)
 
 ### 4. 配置模型路由
 
-在「模型与接入」点击「添加路由」，选择刚评审的模型。添加一个或多个可用且在该模型下已过关的分组，按优先级排序，点击「保存路由」。[管理已有路由](docs/codex-cli.md#管理已有路由)
+在「模型与接入」点击「添加路由」，选择目标模型。添加一个或多个支持该模型的可用分组，按转发顺序排序，点击「保存路由」。[管理已有路由](docs/codex-cli.md#管理已有路由)
 
 ### 5. 接入客户端并验证
 
@@ -76,7 +79,7 @@ flowchart LR
 | 任务 | 指南 |
 | --- | --- |
 | 维护站点 | [同步分组](docs/relay-stations.md#同步已导入的站点) · [排查导入失败](docs/relay-stations.md#导入失败与日志) · [代理与线路](docs/relay-stations.md#工作台设置与上游代理) |
-| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [模型指纹检测（内置特征库）](docs/relay-stations.md#模型指纹检测) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [恢复计划](docs/relay-stations.md#自动恢复计划) |
+| 比较与检测 | [倍率口径](docs/relay-stations.md#比较分组倍率) · [模型与生成设置](docs/relay-stations.md#模型与生成设置) · [模型指纹检测（内置特征库）](docs/relay-stations.md#模型指纹检测) · [自动鹈鹕测试](docs/relay-stations.md#自动鹈鹕测试) · [评审通知](docs/relay-stations.md#站内通知) · [手动恢复](docs/relay-stations.md#手动恢复) |
 | 配置 Codex | [思考强度与详细程度](docs/codex-cli.md#配置-gpt-63-astra-的推理强度) · [逐模型对照](docs/astra-capability-baseline.md#逐模型对照) · [恢复目录和退出高级模式](docs/codex-cli.md#排障恢复目录和退出高级模式) |
 | 分析请求 | [实时负载](docs/codex-cli.md#查看实时负载和分钟趋势) · [缓存指标](docs/codex-cli.md#查看缓存指标) · [渠道统计](docs/codex-cli.md#查看渠道统计) |
 | 核对费用 | [官方价目表](docs/request-billing.md#官方价目表) · [费用估算与排名](docs/request-billing.md) · [术语表](GLOSSARY.md) |
@@ -85,7 +88,7 @@ flowchart LR
 
 - **日常开发**：运行 `./scripts/dev.sh` 启动[独立工作台和 MySQL](docs/test-environment.md#日常开发服务)，不跑测试，按 `Ctrl+C` 停止并保留数据。网络策略与正式版相同，已启用的自动任务可能产生费用。
 - **构建与维护**：[部署指南](docs/deployment.md) · [服务日志](docs/logging.md) · [安全回滚](docs/billing-upgrade.md) · [旧版渠道与回退](docs/new-api-channels.md) · [共库升级演练](docs/shared-database-rehearsal.md)
-- **数据库流量**：查看[双节点隔离基线与复跑方法](docs/db-traffic.md)，区分 SQL 执行频率和数据库连接收发量。
+- **数据库流量**：查看[隔离基线](docs/db-traffic.md)、[双版本流量对照方法](docs/db-traffic-527.md)和[共库双节点验收清单](docs/shared-database-acceptance.md)。
 - **单例诊断**：用 `./scripts/test.sh mysql-repeat TestDBTrafficMySQL` [在私有 MySQL 复现单个测试](docs/mysql-test-environment.md#单用例隔离诊断)，可逐轮留证，不代替正式回归。
 - **开发与测试**：按[本机隔离测试说明](docs/test-environment.md)运行 `./scripts/test.sh affected`，按改动选测相关用例和浏览器场景，`--dry-run` 预览范围及缺口。各入口自动预检；加 `--preflight` [只检查依赖](docs/test-environment.md#环境预检)。同仓库关联工作树的[重型回归默认串行](docs/test-environment.md#重型回归协调)。需正式验收时用 `--formal` 和 `verify-report` [绑定与核验版本](docs/test-environment.md#正式验收与只读核验)。`./scripts/test.sh full` 不含交付专项和浏览器验收，CI 单独执行。单场景用 `./scripts/test.sh accept --scenario review`，整套用 `./scripts/test.sh accept`，手动调试用 `./scripts/test.sh serve`，结束按 `Ctrl+C` 清理。详见[测试框架](docs/test-framework.md)、[临时 MySQL](docs/mysql-test-environment.md)和[模拟上游](docs/test-upstream.md)。
 

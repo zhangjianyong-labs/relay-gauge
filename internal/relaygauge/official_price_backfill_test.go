@@ -51,6 +51,11 @@ func TestOfficialPriceBackfillPreservesSnapshotsMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,model,group_name,started_at,finished_at,status,input_tokens,output_tokens,group_multiplier)
+		VALUES ('inline','test',?,'fixture',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),'success',100000,10000,0.5),
+		       ('inline-no-quote','peer',?,'fixture',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),'success',200000,10000,NULL)`, model, model); err != nil {
+		t.Fatal(err)
+	}
 	run := func() int {
 		t.Helper()
 		n := 0
@@ -63,11 +68,18 @@ func TestOfficialPriceBackfillPreservesSnapshotsMySQL(t *testing.T) {
 		}
 		return n
 	}
-	if n := run(); n != 2 {
-		t.Fatalf("filled %d requests, want 2", n)
+	if n := run(); n != 4 {
+		t.Fatalf("filled %d requests, want 4", n)
 	}
 	if n := run(); n != 0 {
 		t.Fatalf("replay filled %d requests", n)
+	}
+	var inline bool
+	if err := db.QueryRow("SELECT standard_amount='1.2' AND estimate_amount='0.6' AND JSON_UNQUOTE(JSON_EXTRACT(basis,'$.amount'))='0.6' AND calculated_at IS NOT NULL FROM codex_relay_requests WHERE id='inline'").Scan(&inline); err != nil || !inline {
+		t.Fatal("inline backfill missing", err)
+	}
+	if err := db.QueryRow("SELECT standard_amount='2' AND estimate_amount IS NULL AND estimate_reason='group_quote_missing' FROM codex_relay_requests WHERE id='inline-no-quote'").Scan(&inline); err != nil || !inline {
+		t.Fatal("inline backfill changed unknown quote", err)
 	}
 	var standard string
 	var estimate, reason sql.NullString
@@ -89,7 +101,7 @@ func TestOfficialPriceBackfillPreservesSnapshotsMySQL(t *testing.T) {
 		}
 	}
 	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM official_price_backfills WHERE model=? AND kind='confirmed'`, model).Scan(&count); err != nil || count != 2 {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM official_price_backfills WHERE model=? AND kind='confirmed'`, model).Scan(&count); err != nil || count != 4 {
 		t.Fatalf("provenance count %d, %v", count, err)
 	}
 	var items []codexRelayRequestView

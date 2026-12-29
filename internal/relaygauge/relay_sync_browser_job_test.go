@@ -266,23 +266,15 @@ func TestRelayRateLimitCarriesRetryAfter(t *testing.T) {
 	}
 }
 
-func TestRelaySyncBrowserCooldownPersistsInSharedJobSnapshot(t *testing.T) {
+func TestRelaySyncBrowserCooldownInLocalView(t *testing.T) {
 	_, job := browserSyncTestJob()
 	defer stopRelaySyncBrowserTimers(job)
-	job.shared = true
+
 	job.clock = time.Now()
 	job.browser[12].cooldown = &relaySyncCooldown{RetryUntil: job.clock.Add(time.Minute).UnixMilli(), ProcessedGroups: 4, TotalGroups: 36, Recoveries: 2}
-	encoded, err := job.encodeShared()
-	if err != nil {
-		t.Fatal(err)
-	}
-	restored, err := loadSharedRelaySync(encoded, job.clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := restored.view()["active_stations"].([]relaySyncStation)[0].Cooldown; got == nil ||
+	if got := job.view()["active_stations"].([]relaySyncStation)[0].Cooldown; got == nil ||
 		got.ProcessedGroups != 4 || got.Recoveries != 2 {
-		t.Fatalf("restored cooldown = %+v", got)
+		t.Fatalf("local cooldown = %+v", got)
 	}
 }
 

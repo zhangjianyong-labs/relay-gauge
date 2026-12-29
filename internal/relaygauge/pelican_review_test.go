@@ -11,17 +11,15 @@ import (
 
 func TestPelicanReviewSettingsMySQL(t *testing.T) {
 	first, second, _ := testNodePair(t)
-	check := func(entry *store, fields string, slowdown, limit bool) {
-		t.Helper()
-		saved := autoSettingsAPI(t, entry, fields)
-		if saved["auto_pelican_pass_slowdown"] != slowdown || saved["auto_pelican_pending_limit"] != limit {
-			t.Fatalf("expected pass slowdown=%t and pending limit=%t", slowdown, limit)
-		}
+	saved := autoSettingsAPI(t, first, combinedPelicanFields)
+	if saved["auto_pelican_pass_slowdown"] != nil || saved["auto_pelican_pending_limit"] != true {
+		t.Fatal("unexpected review options")
 	}
-	check(first, "", true, true)
-	check(first, combinedPelicanFields+`,"auto_pelican_pass_slowdown":false`, false, true)
-	check(second, `,"auto_pelican_pending_limit":false`, false, false)
-	check(first, `,"auto_pelican_pass_slowdown":true`, true, false)
+	configClient(t, second)(syncURL, "{}", 200)
+	saved = autoSettingsAPI(t, second, `,"auto_pelican_pending_limit":false`)
+	if saved["auto_pelican_pending_limit"] != false {
+		t.Fatal("pending limit did not change")
+	}
 	settings, err := second.workspaceSettings()
 	if err != nil || !settings.Enabled || settings.RequestThreshold != 200 {
 		t.Fatalf("independent updates changed the schedule: %v", err)
@@ -34,7 +32,6 @@ func TestPelicanReviewSettingsMySQL(t *testing.T) {
 			t.Fatalf("invalid review switch %s accepted", field)
 		}
 	}
-	check(second, "", true, false)
 }
 
 func openReviewWorkspace(t *testing.T) func() *store {
@@ -114,7 +111,7 @@ func TestPelicanReviewPendingMySQL(t *testing.T) {
 	}
 }
 
-func TestPelicanReviewSlowdownMySQL(t *testing.T) {
+func TestPelicanReviewFixedThresholdMySQL(t *testing.T) {
 	open := openReviewWorkspace(t)
 	entry := open()
 	start := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
@@ -165,26 +162,10 @@ func TestPelicanReviewSlowdownMySQL(t *testing.T) {
 	entry.close()
 	entry = open()
 	at(30)
-	judge(generate(6, 2, "error"), "pass")
-	at(45)
-	judge(generate(7, 2, "success"), "pass")
-	at(60)
-	judge(generate(8, 2, "success"), "pass")
-	at(75)
-	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":4294967295`)
-	reviewBusinessRequest(t, entry, target, 200)
-	waitPelicanWorks(t, entry, 8, "success")
-	setCountThreshold(t, entry, 1)
-	judge(generate(9, 3, "success"), "pass")
-	at(90)
-	autoSettingsAPI(t, entry, `,"auto_pelican_pass_slowdown":false`)
-	pending := generate(10, 1, "success")
-	at(105)
-	reviewBusinessRequest(t, entry, target, 200)
-	waitPelicanWorks(t, entry, 10, "success")
-	autoSettingsAPI(t, entry, `,"auto_pelican_pass_slowdown":true,"auto_pelican_pending_limit":false`)
-	judge(generate(11, 3, "success"), "fail")
-	judge(pending, "pass")
+	for count := 6; count <= 11; count++ {
+		at(30 + 15*(count-6))
+		judge(generate(count, 1, "success"), "pass")
+	}
 	at(120)
 	generate(12, 1, "success")
 }

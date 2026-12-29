@@ -20,8 +20,8 @@ func (h *benchmarkHandler) codexRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		items, quality, err := h.workspace.codexRouteOverview()
-		writeStoreResult(w, http.StatusOK, map[string]any{"routes": items, "quality": quality}, err)
+		items, err := h.workspace.listResponsesRoutes()
+		writeStoreResult(w, http.StatusOK, map[string]any{"routes": items}, err)
 	case http.MethodPost, http.MethodDelete:
 		data, ok := readRequestJSON(w, r, maxJSONBytes)
 		if !ok {
@@ -37,7 +37,7 @@ func (h *benchmarkHandler) codexRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// A draft may contain groups that are not in the saved route yet. Read
-		// their retained avoidance records without writing or adding a save gate.
+		// their active quality closures without writing or adding a save gate.
 		if r.Method == http.MethodPost && data["preview"] != nil {
 			if len(data) != 3 || string(data["preview"]) != "true" || json.Unmarshal(data["channels"], &route.Channels) != nil || len(route.Channels) == 0 || validateGPTModel(route.Model) != nil {
 				writeError(w, http.StatusBadRequest, "请选择需要预览的模型和渠道。")

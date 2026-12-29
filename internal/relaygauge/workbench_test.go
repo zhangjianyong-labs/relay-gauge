@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -227,6 +226,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 		Runs                   []runView
 		Notifications          notificationSummary
 	}
+	if _, err := s.notificationSummary(); err != nil {
+		t.Fatal(err)
+	}
 	var before, after change
 	get("/api/workbench/changes", 200, &before)
 	if before.Config == 0 || len(before.Runs) != 0 || before.Notifications.Judged != 3 {
@@ -245,7 +247,8 @@ func TestWorkbenchMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ranking.Close()
-	reader := &store{db: pool, rankingDB: ranking, ctx: s.ctx, target: s.target, cipher: s.cipher, nodeID: s.nodeID, instanceID: s.instanceID, leaseConnectionID: s.leaseConnectionID}
+	reader := &store{db: pool, rankingDB: ranking, ctx: s.ctx, target: s.target, cipher: s.cipher, nodeID: s.nodeID, instanceID: s.instanceID}
+	reader.config.current.Store(s.config.current.Load())
 	measured := newHandler(nil, false)
 	measured.workspace = reader
 	session := &http.Cookie{Name: sessionCookie, Value: measured.createSession()}
@@ -262,6 +265,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 		counts := settings.meter.Drain().Total
 		size := counts.Sent + counts.Received
 		t.Logf("%s: SQL=%d sent=%d received=%d elapsed=%v", name, counts.SQL, counts.Sent, counts.Received, time.Since(start))
+		if limit == 0 && counts.SQL == 0 && size == 0 {
+			return 0
+		}
 		if counts.SQL == 0 || size <= 0 || size > limit {
 			t.Errorf("%s: unexpected database traffic: %d bytes", name, size)
 		}
@@ -274,7 +280,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	pageReads := []string{changes, "/api/workbench/config", "/api/workbench/filter", "/api/workbench/summary?groups=" + strings.Join(groupIDs, ","), "/api/group-rankings?period=7d&exclude_failed=true", "/api/runs/8/preview", "/api/runs/10/preview"}
 	measure("cold page", 100000, pageReads...)
-	measure("unchanged", 5000, changes)
+	measure("unchanged", 0, changes)
 	baseline := measure("warm page", 100000, pageReads...)
 
 	server := httptest.NewServer(h)
@@ -318,11 +324,10 @@ func TestWorkbenchMySQL(t *testing.T) {
 	exec(`INSERT INTO generation_jobs(group_id,run_id,instance_id,phase) VALUES(?,10,?,'running')`, other, s.instanceID)
 	exec(`INSERT INTO run_generation_metrics(run_id,started_at_ms,character_count,failure_kind) VALUES(10,1,32,'')`)
 	get("/api/workbench/changes", 200, &after)
-	if len(after.Runs) != 1 || after.Runs[0].ID != 10 || after.Runs[0].Metrics == nil || after.Runs[0].Metrics.Characters != 32 {
-		t.Fatal("missing progress")
+	if len(after.Runs) != 0 {
+		t.Fatal("legacy queue metrics leaked into local progress")
 	}
-
-	measure("progress", 10000, changes)
+	measure("progress", 0, changes)
 	exec(`INSERT INTO runs(id,station_id,station_name,base_url,model,created_at,status,html)
  WITH RECURSIVE n AS (SELECT 11 AS i UNION ALL SELECT i+1 FROM n WHERE i<310)
  SELECT i,?,'演示','','gpt-5.0','2025-12-01T00:00:00Z','success',REPEAT('x',4096) FROM n`, station.ID)
@@ -355,7 +360,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	startRead := func(ctx context.Context) <-chan int {
 		ch := make(chan int, 1)
 		go func() {
-			ch <- callWeb(measured, httptest.NewRequestWithContext(ctx, http.MethodGet, changes, nil), session).Code
+			ch <- callWeb(measured, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/workbench/filter", nil), session).Code
 		}()
 		return ch
 	}
@@ -384,11 +389,11 @@ func TestWorkbenchMySQL(t *testing.T) {
 		t.Fatal("one cancellation terminated another reader")
 	}
 	if counts := settings.meter.Drain().Total; counts.SQL != 2 {
-		t.Fatalf("shared change read used %d statements", counts.SQL)
+		t.Fatalf("shared filter read used %d statements", counts.SQL)
 	}
 
 	// Block the pool, not the work session. Canceling HTTP must unblock the
-	// reader without losing the lease or stopping future reads.
+	// reader without losing the work session or stopping future reads.
 	maxOpen := db.Stats().MaxOpenConnections
 	db.SetMaxIdleConns(0)
 	db.SetMaxOpenConns(1)
@@ -438,25 +443,24 @@ func TestWorkbenchMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Pin a snapshot, then advance the version on a separate connection.
+	// Pin a snapshot, then change a visible model on a separate connection.
 	disableAutocommit()
-	var old int64
-	if err := pool.QueryRow("SELECT works FROM workbench_versions WHERE id=1").Scan(&old); err != nil {
+	var old string
+	if err := pool.QueryRow("SELECT model FROM runs WHERE id=10").Scan(&old); err != nil {
 		t.Fatal(err)
 	}
-	exec(worksChanged)
-	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, changes, nil), session)
-	var latest change
-	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &latest) != nil || latest.Works != old+1 {
-		t.Errorf("changes: HTTP %d, got works=%d, want committed %d", resp.Code, latest.Works, old+1)
+	exec("UPDATE runs SET model='fresh-model' WHERE id=10")
+	resp := callWeb(measured, httptest.NewRequest(http.MethodGet, "/api/workbench/filter", nil), session)
+	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &filter) != nil || !slices.Contains(filter.Models, "fresh-model") {
+		t.Errorf("filter: HTTP %d, missing committed model", resp.Code)
 	}
 	if pool.Stats().OpenConnections != 0 {
-		t.Error("changes retained a session with autocommit disabled")
+		t.Error("filter retained a session with autocommit disabled")
 	}
 
 	// The identity SELECT itself starts an implicit transaction on these
 	// sessions. The reader must still be able to start its own snapshot.
-	for _, endpoint := range []string{"/api/workbench/config", path, "/api/workbench/review?id=7"} {
+	for _, endpoint := range []string{path, "/api/workbench/review?id=7"} {
 		disableAutocommit()
 		resp := callWeb(measured, httptest.NewRequest(http.MethodGet, endpoint, nil), session)
 		if resp.Code != 200 || pool.Stats().OpenConnections != 0 {
@@ -473,7 +477,7 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	defer offline.Close()
 	reader.rankingDB, reader.selectiveReads, reader.allowPoolFallback = offline, true, true
-	for _, endpoint := range []string{summaryPath, "/api/workbench/filter", "/api/workbench/config"} {
+	for _, endpoint := range []string{summaryPath, "/api/workbench/filter"} {
 		reader.fallbackUntil.Store(0)
 		disableAutocommit()
 		var original []byte
@@ -492,19 +496,9 @@ func TestWorkbenchMySQL(t *testing.T) {
 		get(path, 503, nil)
 		exec(`UPDATE relaygauge_database_identity SET key_check=?`, original)
 	}
-	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return releaseLock(ctx, conn, instanceLockPrefix+s.instanceID)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	get("/api/workbench/filter", 503, nil)
-	get(summaryPath, 503, nil)
-	get("/api/workbench/changes", 503, nil)
-	select {
-	case <-s.lost():
-	case <-time.After(time.Second):
-		t.Fatal("lost work lease must stop the instance")
-	}
+	get("/api/workbench/filter", 200, nil)
+	get(summaryPath, 200, nil)
+	get("/api/workbench/changes", 200, nil)
 }
 
 func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
@@ -529,13 +523,16 @@ func TestWorkbenchSummarySnapshotMySQL(t *testing.T) {
 		}
 		sample := b.config.meter.Drain()
 		t.Logf("%s: SQL=%d sent=%d received=%d", scene, sample.Total.SQL, sample.Total.Sent, sample.Total.Received)
+		if scene == "config" || scene == "unchanged" {
+			if sample.Total.SQL != 0 || sample.Total.Sent+sample.Total.Received != 0 {
+				t.Errorf("%s 不应访问数据库", scene)
+			}
+			return resp.Body.Bytes()
+		}
 		multi := scene == "works"
 		transaction := multi || fallback
 		if !transaction && sample.Total.SQL != 2 {
 			t.Errorf("%s: expected only session check and one snapshot query, got %d statements", scene, sample.Total.SQL)
-		}
-		if scene == "unchanged" && sample.Total.Sent+sample.Total.Received > 5000 {
-			t.Error("unchanged check exceeded 5 KB")
 		}
 		if multi && !fallback && sample.Total.SQL > 7 {
 			t.Errorf("%s: expected at most 7 statements on a normal session, got %d", scene, sample.Total.SQL)
@@ -628,7 +625,7 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 	exec(`INSERT INTO relay_connections(id,station_id,identity_hash,name,provider,panel_url,base_url,account_id)
  VALUES(1,1,REPEAT('x',32),'演示','newapi','https://panel.example/login','https://api.example','demo')`)
 	exec(`INSERT INTO station_generation_settings VALUES(1,'https://generate.example')`)
-	exec(`INSERT INTO proxy_nodes(id,node_id,name,type,server,port) VALUES('local',?,'本节点','http','proxy.example',80)`, s.nodeID)
+	exec(`INSERT INTO proxy_nodes(id,node_id,name,type,server,port,source_type,proxy_url) VALUES('local',?,'本节点','http','proxy.example',80,'external','http://proxy.example')`, s.nodeID)
 	exec(`INSERT INTO station_egress_settings(node_id,station_id,mode,current_proxy_node_id,blocked,config_version,sequence_no,due_at,fingerprint,snapshot)
  VALUES(?,1,'fixed','local',0,1,0,0,'','{}'),('other',1,'direct',NULL,0,1,0,0,'','{}')`, s.nodeID)
 	exec(`INSERT INTO station_groups(id,station_id,position,name,model,multiplier,active) VALUES
@@ -638,7 +635,13 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 	exec(`INSERT INTO station_group_generation_settings VALUES(2,'GPT-5.1')`)
 	exec(`INSERT INTO relay_group_bindings(group_id,connection_id,remote_id,remote_key_id,stable_id,unavailable)
  VALUES(1,1,'a','a',1,1),(2,1,'b','b',1,0),(3,1,'c','c',1,0)`)
-	exec(`INSERT INTO station_group_secrets VALUES (1,'synthetic'),(2,'synthetic'),(3,'synthetic')`)
+	for id := int64(1); id <= 3; id++ {
+		sealed, err := s.encryptGroupKey(id, "synthetic")
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec("INSERT INTO station_group_secrets VALUES (?,?)", id, sealed)
+	}
 	exec(`UPDATE workbench_versions SET config=42 WHERE id=1`)
 	want := []stationView{
 		{ID: 1, Name: "导入", BaseURL: "https://api.example", Model: "gpt-5.1", Imported: true, OfficialURL: "https://panel.example",
@@ -650,18 +653,20 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 			}},
 		{ID: 2, Name: "空站", BaseURL: "https://empty.example", Model: "gpt-5", EgressMode: "direct", Groups: []groupView{}},
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	config := get(path, 200)
-	if config.Config == nil || *config.Config != 42 || !reflect.DeepEqual(config.Stations, want) {
+	if config.Config == nil || *config.Config != 1 || !reflect.DeepEqual(config.Stations, want) {
 		t.Fatal("configuration changed station metadata, group order or model eligibility")
 	}
 	exec(`UPDATE station_group_models SET models_json='["other"]' WHERE group_id=2`)
+	configClient(t, s)(syncURL, "{}", 200)
 	want[0].Groups[0].Models = []string{}
 	want[0].Groups[0].CodexRoutable = false
 	if !reflect.DeepEqual(get(path, 200).Stations, want) {
 		t.Fatal("a bound group without a supported model must not be routable")
 	}
 	exec(`DELETE FROM workbench_versions WHERE id=1`)
-	get(path, 503)
+	get(path, 200)
 	if legacy := get("/api/state", 200); !reflect.DeepEqual(legacy.Stations, want) {
 		t.Fatal("legacy state must retain the full catalog without a version row")
 	}

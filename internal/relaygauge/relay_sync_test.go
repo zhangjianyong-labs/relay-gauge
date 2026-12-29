@@ -44,9 +44,10 @@ func (p *relaySyncTestProtocol) Models(ctx context.Context, key string) ([]strin
 }
 
 func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
-	db, sqlDB := openRelayTestStore(t)
+	db, peer, _ := testNodePair(t)
 	service := newRelayService(db)
-	other := newRelayService(secondRelayTestStore(t, sqlDB))
+	t.Setenv("RELAYGAUGE_SYNC_CONCURRENCY", "1")
+	other := newRelayService(peer)
 	started := make(chan int, 4)
 	var connections [4]relayConnection
 	var releases [4]chan struct{}
@@ -88,7 +89,15 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 		}
 		return protocol, nil
 	}
-	other.factory = service.factory
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	peerStarted := make(chan int, 4)
+	peerRelease := make(chan struct{})
+	other.factory = func(_, panel string) (relayprotocol.Protocol, error) {
+		p := protocols[panel].(*relaySyncTestProtocol)
+		return &relaySyncTestProtocol{relayScenario: &relayScenario{t: t, groups: p.groups, keys: p.keys, models: p.models}, started: peerStarted, release: peerRelease, done: t.Context().Done(), index: p.index}, nil
+	}
 	firstHandler := &benchmarkHandler{relay: service, sessions: map[string]time.Time{"first-tab": time.Now().Add(time.Hour)}}
 	secondHandler := &benchmarkHandler{relay: other, sessions: map[string]time.Time{"second-tab": time.Now().Add(time.Hour)}}
 	type syncStatus struct {
@@ -127,7 +136,7 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 	}
 	job := start("first-tab")
 	status := func() syncStatus {
-		return read(httptest.NewRequest(http.MethodGet, statusURL+"?job_id="+job.ID, nil), "second-tab")
+		return read(httptest.NewRequest(http.MethodGet, statusURL+"?job_id="+job.ID, nil), "first-tab")
 	}
 	waitForStarted := func() int {
 		t.Helper()
@@ -144,11 +153,24 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 	if !slices.Equal(first, []int{0, 1, 2}) {
 		t.Fatalf("first three stations = %v", first)
 	}
+	assertMemoryStatus(t, service, "running")
 	state := status()
 	if state.ID != job.ID || state.Processed != 0 || len(state.Active) != 3 {
 		t.Fatalf("observer did not discover job before clicking: %+v", state)
 	}
-	state = start("second-tab")
+	if got := read(httptest.NewRequest(http.MethodGet, statusURL, nil), "second-tab"); got.Status != "idle" {
+		t.Fatal("peer inherited another node’s batch")
+	}
+	peerJob := start("second-tab")
+	if peerJob.ID == job.ID || len(peerJob.Active) != 1 {
+		t.Fatal("peer did not get its own slot")
+	}
+	select {
+	case <-peerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer blocked by busy node")
+	}
+	state = start("first-tab")
 	if state.ID != job.ID || state.Status != "running" || state.Total != 4 || state.Processed != 0 || len(state.Active) != 3 || len(state.Results) != 0 {
 		t.Fatalf("repeated start or active progress = %+v", state)
 	}
@@ -159,12 +181,6 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 	}
 	if state.CurrentStation != state.Active[0].StationName || state.CurrentGroup != state.Active[0].GroupName {
 		t.Fatalf("legacy progress fields = %q, %q", state.CurrentStation, state.CurrentGroup)
-	}
-	if lock, err := other.lockRelayStation(t.Context(), connections[0].ID, false); lock != nil || err != nil {
-		if lock != nil {
-			lock.release()
-		}
-		t.Fatalf("another instance acquired the active station lock: %v", err)
 	}
 	select {
 	case next := <-started:
@@ -219,6 +235,13 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 		if i == 1 {
 			model, multiplier, wantKey, resultStatus = "gpt-5", 1, "fixture-original-key", "failed"
 		}
+		cfg, err := db.currentConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g := cfg.groups[groups[0].ID]; g.Model != model || g.Multiplier != multiplier || g.key != wantKey {
+			t.Errorf("station %d did not publish its local configuration", i)
+		}
 		if groups[0].Model != model || groups[0].Multiplier != multiplier || key != wantKey {
 			t.Errorf("persisted group for station %d = %+v, matching key = %v", i, groups[0], key == wantKey)
 		}
@@ -228,6 +251,8 @@ func TestRelaySyncManagementConcurrencyMySQL(t *testing.T) {
 			t.Errorf("missing %s result for station %d: %+v", resultStatus, i, state.Results)
 		}
 	}
+	close(peerRelease)
+	waitRelaySyncStatus(t, other, peerJob.ID, "completed")
 }
 
 func TestRelaySyncStationFailureLabelsConfirmedLoginExpiry(t *testing.T) {

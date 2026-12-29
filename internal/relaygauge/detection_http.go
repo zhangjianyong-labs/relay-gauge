@@ -20,6 +20,11 @@ func readDetectionTarget(w http.ResponseWriter, data map[string]json.RawMessage)
 }
 
 func (h *benchmarkHandler) saveDetectionDefaultModel(w http.ResponseWriter, data map[string]json.RawMessage) {
+	expected, valid := takeExpected(data)
+	if !valid {
+		writeError(w, 400, "分组原值无效。")
+		return
+	}
 	target, ok := readDetectionTarget(w, data)
 	if !ok {
 		return
@@ -28,7 +33,7 @@ func (h *benchmarkHandler) saveDetectionDefaultModel(w http.ResponseWriter, data
 		writeStoreResult(w, http.StatusOK, nil, errStoreUnavailable)
 		return
 	}
-	err := h.workspace.saveGroupDefaultGenerationModel(target)
+	_, err := h.workspace.editGroupModel(target, true, expected)
 	writeStoreResult(w, http.StatusOK, map[string]string{"default_generation_model": target.Model}, err)
 }
 
@@ -51,6 +56,14 @@ func (h *benchmarkHandler) saveJudgment(w http.ResponseWriter, rawID string, dat
 		writeError(w, http.StatusNotFound, "作品尚未生成或不存在。")
 		return
 	}
+	var expected int64
+	if raw, ok := data["judgment_revision"]; ok {
+		if string(raw) == "null" || json.Unmarshal(raw, &expected) != nil || expected < 0 {
+			writeError(w, http.StatusBadRequest, "判断修订无效。")
+			return
+		}
+		delete(data, "judgment_revision")
+	}
 	var judgment string
 	if len(data) != 1 || json.Unmarshal(data["judgment"], &judgment) != nil || !validJudgment(judgment) {
 		writeError(w, http.StatusBadRequest, "请选择过关或不过关。")
@@ -60,10 +73,14 @@ func (h *benchmarkHandler) saveJudgment(w http.ResponseWriter, rawID string, dat
 		writeStoreResult(w, http.StatusOK, nil, errStoreUnavailable)
 		return
 	}
-	err = h.workspace.saveDetectionJudgment(id, judgment)
+	revision, err := h.workspace.saveDetectionJudgmentAt(id, judgment, expected)
+	if errors.Is(err, errJudgmentChanged) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "作品尚未生成或不存在。")
 		return
 	}
-	writeStoreResult(w, http.StatusOK, map[string]string{"judgment": judgment}, err)
+	writeStoreResult(w, http.StatusOK, map[string]any{"judgment": judgment, "judgment_revision": revision}, err)
 }

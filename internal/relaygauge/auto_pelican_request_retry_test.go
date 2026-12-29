@@ -19,20 +19,17 @@ func TestAutoPelicanRequestRetriesPerModelMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	fixture := newRequestRetryFixture(t, entry, 4, 2, map[string]int{"gpt-5": 2, "gpt-5-nano": 1, "gpt-5.1": 1})
 	station := fixture.station(t, "shared")
+	fixture.route(t, station, "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1")
 	for range 4 {
 		fixture.record(t, station, "gpt-5", "gpt-5-mini", "gpt-5-nano")
 	}
 	fixture.waitRetries(t, 1)
+	// First use is enough even though the fourth model is below the count threshold.
 	fixture.record(t, station, "gpt-5.1", "gpt-5.1", "gpt-5.1")
 	close(fixture.release)
-	want := map[string]string{"gpt-5": "success", "gpt-5-mini": "error", "gpt-5-nano": "success"}
-	waitRequestRetryResults(t, entry, want)
-	if err := entry.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
+	want := map[string]string{"gpt-5": "success", "gpt-5-mini": "error", "gpt-5-nano": "success", "gpt-5.1": "success"}
 	waitRequestRetryResults(t, entry, want)
 	fixture.record(t, station, "gpt-5.1")
-	want["gpt-5.1"] = "success"
 	waitRequestRetryResults(t, entry, want)
 	fixture.checkCalls(t, map[string]int{"gpt-5": 2, "gpt-5-mini": 3, "gpt-5-nano": 1, "gpt-5.1": 1})
 }
@@ -49,17 +46,35 @@ func TestAutoPelicanRequestRetriesRespectSlotsAndDisableMySQL(t *testing.T) {
 	entry, _ := openRelayTestStore(t)
 	models := []string{"gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1", "gpt-5.2"}
 	fixture := newRequestRetryFixture(t, entry, 1, 2, nil)
-	for _, model := range models {
-		fixture.record(t, fixture.station(t, model), model)
+	stations := make([]stationView, len(models))
+	for i, model := range models {
+		stations[i] = fixture.station(t, model)
+		fixture.route(t, stations[i], model)
 	}
-	calls := fixture.waitRetries(t, 4)
+	for i, model := range models[:workerCount] {
+		fixture.record(t, stations[i], model)
+	}
+	calls := fixture.waitRetries(t, workerCount)
+
+	// Retries hold every slot. The next model has demand but no admitted run.
+	last := stations[workerCount]
+	target := detectionTarget{last.ID, last.Groups[0].ID, models[workerCount]}
+	fixture.record(t, last, target.Model)
+	local := entry.localDetections()
+	pending := local["pelican_demands"].([]pelicanDemand)
+	if len(local["runs"].([]runView)) != workerCount || len(pending) != 1 || pending[0].detectionTarget != target {
+		t.Fatal("a full retry queue must leave the last model waiting without creating a run")
+	}
 	want := make(map[string]string)
-	for model := range calls {
+	for _, model := range models[:workerCount] {
 		want[model] = "error"
 	}
 	autoSettingsAPI(t, entry, `,"auto_pelican_enabled":false`)
 	close(fixture.release)
 	waitRequestRetryResults(t, entry, want)
+	if len(entry.localDetections()["pelican_demands"].([]pelicanDemand)) != 0 {
+		t.Fatal("disabling automatic detection must discard outstanding demand")
+	}
 	fixture.checkCalls(t, calls)
 }
 
@@ -70,13 +85,11 @@ func TestAutoPelicanRequestRetryInterruptedMySQL(t *testing.T) {
 	station := fixture.station(t, "interruption")
 	fixture.record(t, station, "gpt-5")
 	fixture.waitRetries(t, 1)
-	if _, err := peer.startDetectionRun(detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"}); err != errGroupRunActive {
+	if _, err := entry.startDetectionRun(detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"}); err != errGroupRunActive {
 		t.Fatalf("group not occupied during retry: %v", err)
 	}
 	entry.close()
-	if err := peer.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
+	peer.wakeScheduler()
 	runs := waitRequestRetryResults(t, peer, map[string]string{"gpt-5": "error"})
 	if runs[0].Error == nil || *runs[0].Error != stoppedMessage {
 		t.Fatal("interrupted retry did not record the service stop")
@@ -176,7 +189,7 @@ func (fixture *requestRetryFixture) station(t *testing.T, name string) stationVi
 	return saved.(stationView)
 }
 
-func (fixture *requestRetryFixture) record(t *testing.T, station stationView, models ...string) {
+func (fixture *requestRetryFixture) route(t *testing.T, station stationView, models ...string) {
 	t.Helper()
 	for _, model := range models {
 		target := detectionTarget{station.ID, station.Groups[0].ID, model}
@@ -184,6 +197,13 @@ func (fixture *requestRetryFixture) record(t *testing.T, station stationView, mo
 			fixture.routes = append(fixture.routes, target)
 			setPelicanTestRoutes(t, fixture.entry, fixture.routes...)
 		}
+	}
+}
+
+func (fixture *requestRetryFixture) record(t *testing.T, station stationView, models ...string) {
+	t.Helper()
+	for _, model := range models {
+		fixture.route(t, station, model)
 		fixture.sequence++
 		now := time.Now().UTC()
 		err := fixture.entry.recordCodexRequest(responses.RequestRecord{ID: fmt.Sprintf("source-%d", fixture.sequence), CodexCLI: true,

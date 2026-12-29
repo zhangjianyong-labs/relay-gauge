@@ -1,12 +1,13 @@
 package relaygauge
 
 import (
-	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"relaygauge/internal/proxysub"
 )
@@ -42,53 +43,62 @@ func TestPriceFetchRequiresProxy(t *testing.T) {
 }
 
 func TestPriceProxyClaimsMySQL(t *testing.T) {
-	_, db := openRelayTestStore(t)
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	checkPriceClaims(t, tx)
-}
-
-func checkPriceClaims(t *testing.T, tx *sql.Tx) {
-	ctx := t.Context()
-	a, b := &store{nodeID: "price-a"}, &store{nodeID: "price-b"}
-	exec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := tx.Exec(q, args...); err != nil {
+	a, b, _ := testNodePair(t)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	for _, s := range []*store{a, b} {
+		attempts := make(chan bool, 2)
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts <- r.Method == http.MethodConnect && r.Host == "developers.openai.com:443"
+			<-release
+			w.WriteHeader(http.StatusProxyAuthRequired)
+		}))
+		t.Cleanup(proxy.Close)
+		view, err := s.createProxyEndpoint(proxyEndpointInput{Name: "fixture", URL: proxy.URL})
+		if err != nil {
 			t.Fatal(err)
 		}
+		call := priceClient(t, s)
+		// The first node can check manually with automation disabled. The
+		// second must retain its first retry after binding a new proxy.
+		if s == a {
+			call("/schedule", `{"enabled":false,"time":"03:00"}`, 200)
+		} else {
+			at := time.Now().UTC().Add(10 * time.Hour).Format("15:04")
+			call("/schedule", `{"enabled":true,"time":"`+at+`"}`, 200)
+		}
+		call("/proxy", `{"proxy_node_id":"`+view.Nodes[0].ID+`","sync":true}`, 200)
+		select {
+		case ok := <-attempts:
+			if !ok {
+				t.Fatal("unexpected price target")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing independent price check")
+		}
+		if !call("", "", 200).Running {
+			t.Fatal("missing local running state")
+		}
+		call("/sync", "{}", 400)
 	}
-	exec("UPDATE official_price_sync_runs SET lease_until=NULL, attempt=0, next_at=UTC_TIMESTAMP(6) WHERE id=1")
-	if c, err := a.claimPriceCheck(ctx, tx, false); err != nil || c != nil {
-		t.Fatal("unbound worker claimed task", err)
-	}
-	if _, err := b.claimPriceCheck(ctx, tx, true); err == nil {
-		t.Fatal("manual check without binding")
-	}
+	unblock()
 	for _, s := range []*store{a, b} {
-		exec(`INSERT INTO proxy_nodes(id,node_id,source_type,name,type,server,port,proxy_url) VALUES(?,?,'external','test','http-external','127.0.0.1',8080,'http://127.0.0.1:8080')`, s.nodeID, s.nodeID)
-		exec("INSERT INTO official_price_proxy_bindings(node_id,proxy_node_id) VALUES(?,?)", s.nodeID, s.nodeID)
-	}
-	first, err := a.claimPriceCheck(ctx, tx, false)
-	if err != nil || first == nil || first.transport == nil {
-		t.Fatal("no automatic check", err)
-	}
-	if c, err := b.claimPriceCheck(ctx, tx, false); err != nil || c != nil {
-		t.Fatal("second worker claimed leased task", err)
-	}
-	if _, err := b.claimPriceCheck(ctx, tx, true); err == nil {
-		t.Fatal("manual check displaced running check")
-	}
-	exec("UPDATE official_price_sync_runs SET lease_until=NULL,next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE id=1")
-	second, err := b.claimPriceCheck(ctx, tx, true)
-	if err != nil || second == nil || second.transport == nil || second.transport == first.transport {
-		t.Fatal("manual check did not use current node", err)
-	}
-	exec("UPDATE proxy_nodes SET available=0 WHERE id=?", b.nodeID)
-	exec("UPDATE official_price_sync_runs SET lease_until=NULL,next_at=UTC_TIMESTAMP(6) WHERE id=1")
-	if c, err := b.claimPriceCheck(ctx, tx, false); err != nil || c != nil {
-		t.Fatal("unavailable proxy claimed", err)
+		call := priceClient(t, s)
+		deadline := time.Now().Add(3 * time.Second)
+		page := call("", "", 200)
+		for page.Running && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			page = call("", "", 200)
+		}
+		if page.Running || page.Error == "" || s == a && page.Next != "" {
+			t.Fatal("unexpected status after failed manual check")
+		}
+		if s == b {
+			next, err := time.Parse(time.RFC3339Nano, page.Next)
+			if err != nil || time.Until(next) < 9*time.Minute || time.Until(next) > 10*time.Minute {
+				t.Fatal("first retry must be in ten minutes")
+			}
+		}
 	}
 }

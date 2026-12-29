@@ -1,66 +1,59 @@
 package relaygauge
 
 import (
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"math/big"
-	"time"
 )
 
 var errRankingPending = errors.New("ranking summary unavailable")
 
-// A null station denotes legacy requests whose group determines ownership.
-// Filtering active groups and pass judgments at read time keeps the facts independent of configuration.
-type rankingKey struct {
-	Group, Station int64
-	HasStation     bool
-	Model          string
+// SUM(BIGINT) is decimal in MySQL. Preserve it through JSON and merges;
+// convert to floating point only for the final display metric.
+type sampleSum struct{ big.Int }
+
+// JSON_EXTRACT converts integer literals beyond uint64 to doubles. Store
+// decimal strings so the channel projection is as exact as the full row.
+func (n sampleSum) MarshalJSON() ([]byte, error) { return json.Marshal(n.String()) }
+
+func (n *sampleSum) UnmarshalJSON(data []byte) error {
+	var v string
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	return n.Scan(v)
+}
+
+func (n *sampleSum) Scan(src any) error {
+	var v sql.NullString
+	if err := v.Scan(src); err != nil {
+		return err
+	}
+	if _, ok := n.SetString(v.String, 10); !ok {
+		return errRankingPending
+	}
+	return nil
+}
+
+func (n *sampleSum) value() float64 {
+	v, _ := n.Float64()
+	return v
 }
 
 type rankStats struct {
 	// Version this field with channelRowSQL; missing versions use live rows.
 	Stamp []byte `json:"s1,omitempty"`
 
-	Total, Success, Failed                                                    int64
-	Duration, Durations, First, Firsts, Output, Elapsed, Hits, Input, Samples int64
-	Pricing                                                                   rankingPricing
-}
-
-type rankFact struct {
-	Key   rankingKey
-	Start time.Time
-	Stats rankStats
-}
-
-type rankingHour map[string]*rankStats
-
-func (h rankingHour) add(f *rankFact, sign int64) error {
-	raw, err := json.Marshal(f.Key)
-	if err != nil {
-		return err
-	}
-	k := string(raw)
-	if h[k] == nil {
-		h[k] = new(rankStats)
-	}
-	a := h[k]
-	a.merge(&f.Stats, sign)
-	if a.Total < 0 {
-		return errRankingPending
-	}
-	if a.Total == 0 {
-		delete(h, k)
-	}
-	return nil
+	Total, Success, Failed                        int64
+	Durations, Firsts, Samples                    int64
+	Duration, First, Output, Elapsed, Hits, Input sampleSum
+	Pricing                                       rankingPricing
 }
 
 func (a *rankStats) merge(b *rankStats, sign int64) {
-	// BIT_XOR is its own inverse: removing a fact and adding its replacement
-	// works for an hourly batch and the read-side overlay alike. Old v2
-	// documents lack the stamp; never publish a partial digest for them.
+	// Merge disjoint populations with the same digest used by drill-down.
 	if a.Total == 0 {
 		a.Stamp = make([]byte, sha256.Size)
 	}
@@ -75,16 +68,20 @@ func (a *rankStats) merge(b *rankStats, sign int64) {
 	a.Success += sign * b.Success
 	a.Failed += sign * b.Failed
 	a.Pricing.Count += sign * b.Pricing.Count
-	a.Pricing.Input += sign * b.Pricing.Input
-	a.Pricing.Hits += sign * b.Pricing.Hits
-	a.Duration += sign * b.Duration
+	combine := (*big.Int).Add
+	if sign < 0 {
+		combine = (*big.Int).Sub
+	}
+	combine(&a.Pricing.Input, &a.Pricing.Input, &b.Pricing.Input)
+	combine(&a.Pricing.Hits, &a.Pricing.Hits, &b.Pricing.Hits)
+	combine(&a.Duration.Int, &a.Duration.Int, &b.Duration.Int)
 	a.Durations += sign * b.Durations
-	a.First += sign * b.First
+	combine(&a.First.Int, &a.First.Int, &b.First.Int)
 	a.Firsts += sign * b.Firsts
-	a.Output += sign * b.Output
-	a.Elapsed += sign * b.Elapsed
-	a.Hits += sign * b.Hits
-	a.Input += sign * b.Input
+	combine(&a.Output.Int, &a.Output.Int, &b.Output.Int)
+	combine(&a.Elapsed.Int, &a.Elapsed.Int, &b.Elapsed.Int)
+	combine(&a.Hits.Int, &a.Hits.Int, &b.Hits.Int)
+	combine(&a.Input.Int, &a.Input.Int, &b.Input.Int)
 	a.Samples += sign * b.Samples
 	add := (*big.Rat).Add
 	if sign < 0 {
@@ -96,156 +93,23 @@ func (a *rankStats) merge(b *rankStats, sign int64) {
 }
 
 func (a *rankStats) apply(g *groupRanking) error {
-	ratio := func(n, d int64, scale float64) *float64 {
+	ratio := func(n, d, scale float64) *float64 {
 		if d <= 0 {
 			return nil
 		}
-		v := float64(n) * scale / float64(d)
+		v := n * scale / d
 		return &v
 	}
 	g.Total = a.Total
-	g.SuccessRate = ratio(a.Success, a.Success+a.Failed, 1)
-	g.AvgDurationMS = ratio(a.Duration, a.Durations, 0.001)
-	g.AvgFirstByteMS = ratio(a.First, a.Firsts, 0.001)
-	g.OutputTPS = ratio(a.Output, a.Elapsed, 1e6)
-	g.CacheRate = ratio(a.Hits, a.Input, 1)
+	g.SuccessRate = ratio(float64(a.Success), float64(a.Success+a.Failed), 1)
+	g.AvgDurationMS = ratio(a.Duration.value(), float64(a.Durations), 0.001)
+	g.AvgFirstByteMS = ratio(a.First.value(), float64(a.Firsts), 0.001)
+	g.OutputTPS = ratio(a.Output.value(), a.Elapsed.value(), 1e6)
+	g.CacheRate = ratio(a.Hits.value(), a.Input.value(), 1)
 	g.CacheSamples = a.Samples
-	if a.Pricing.Count < 0 || a.Pricing.Hits < 0 || a.Pricing.Input < a.Pricing.Hits {
+	if a.Pricing.Count < 0 || a.Pricing.Hits.Sign() < 0 || a.Pricing.Input.Cmp(&a.Pricing.Hits) < 0 {
 		return errRankingPending
 	}
 	a.Pricing.apply(g)
 	return nil
-}
-
-// Both the worker and read-side overlay derive contributions from the same snapshot.
-const rankingChangesSQL = `SELECT /*+ NO_BNL(f,r,rs,d,u,fees,ce) */ q.request_id, f.data, r.started_at, r.group_id,
- COALESCE(rs.station_id,d.station_id) AS station_id, COALESCE(r.model,'') AS model, COALESCE(r.status,'') AS status,
- ` + codexRequestDuration + ` AS duration_us, ` + codexRequestFirstByte + ` AS first_byte_us,
- d.input_tokens,d.output_tokens,d.cached_tokens,u.input_status,u.cached_status,
- fees.standard_amount,fees.currency,
- COALESCE(fees.price_version,'') AS price_version, COALESCE(fees.input_price_per_million,'') AS input_price,
- COALESCE(fees.output_price_per_million,'') AS output_price, COALESCE(fees.long_context,0) AS long_ctx,
- COALESCE(fees.long_context_threshold,0) AS threshold, COALESCE(fees.long_context_input_multiplier,'') AS input_mult,
- COALESCE(fees.long_context_output_multiplier,'') AS output_mult, ce.basis,
- ` + channelRowSQL + ` AS stamp
- FROM (`
-const rankingChangesJoins = `) q
- LEFT JOIN group_ranking_facts f ON f.request_id=q.request_id
- LEFT JOIN codex_relay_requests r ON r.id=q.request_id
- LEFT JOIN codex_relay_request_stations rs ON rs.request_id=q.request_id
- LEFT JOIN codex_relay_request_details d ON d.request_id=q.request_id
- LEFT JOIN codex_relay_request_usage u ON u.request_id=q.request_id
- LEFT JOIN codex_relay_request_costs fees ON fees.request_id=q.request_id
- LEFT JOIN codex_cache_estimates ce ON ce.request_id=q.request_id`
-
-type rankChange struct {
-	id        string
-	old, next *rankFact
-}
-
-type rankingSource struct {
-	status, version                          string
-	input, output, cached, duration, first   sql.NullInt64
-	inputStatus, cacheStatus, standard, unit sql.NullString
-	snap                                     codexRequestCostSnapshot
-	basis                                    []byte
-}
-
-func (r *rankingSource) stats(a *rankStats, rate priceRate) {
-	a.Total = 1
-	if r.status == "success" {
-		a.Success = 1
-		if r.duration.Valid {
-			a.Duration = r.duration.Int64
-			a.Durations = 1
-		}
-		cacheValid := r.cacheStatus.String == "valid" || (!r.cacheStatus.Valid && r.cached.Valid && r.cached.Int64 >= 0)
-		cacheMissing := r.cacheStatus.String == "missing" || (!r.cacheStatus.Valid && !r.cached.Valid)
-		if r.input.Int64 > 0 && (!r.inputStatus.Valid || r.inputStatus.String == "valid") && (cacheValid || cacheMissing) {
-			a.Input = r.input.Int64
-			a.Samples = 1
-			if cacheValid {
-				a.Hits = r.cached.Int64
-			}
-		}
-	} else if r.status == "error" {
-		a.Failed = 1
-	}
-	if r.first.Valid {
-		a.First = r.first.Int64
-		a.Firsts = 1
-	}
-	if r.output.Valid && r.output.Int64 >= 0 && r.duration.Int64 > 0 {
-		a.Output = r.output.Int64
-		a.Elapsed = r.duration.Int64
-	}
-
-	in, out := nullableInt64Pointer(r.input), nullableInt64Pointer(r.output)
-	if a.Success == 0 || r.unit.String != "USD" || r.inputStatus.Valid && r.inputStatus.String != "valid" || r.cacheStatus.Valid && r.cacheStatus.String != "valid" {
-		return
-	}
-	r.snap.Currency, r.snap.CachedTokens = "USD", nullableInt64Pointer(r.cached)
-	a.Pricing.record(r.snap, in, out, nullableStringPointer(r.standard), r.basis, rate)
-}
-
-func rankingChanges(ctx context.Context, tx *sql.Tx, ids string, args ...any) ([]rankChange, error) {
-	rows, err := tx.QueryContext(ctx, rankingChangesSQL+ids+rankingChangesJoins, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var changes []rankChange
-	var sources []*rankingSource
-	needPrices := false
-	for rows.Next() {
-		var c rankChange
-		var raw []byte
-		var start sql.NullTime
-		var group, station sql.NullInt64
-		f, r := new(rankFact), new(rankingSource)
-		s := &r.snap
-		if err := rows.Scan(&c.id, &raw, &start, &group, &station, &f.Key.Model, &r.status, &r.duration, &r.first,
-			&r.input, &r.output, &r.cached, &r.inputStatus, &r.cacheStatus, &r.standard, &r.unit,
-			&r.version, &s.InputPricePerMillion, &s.OutputPricePerMillion, &s.LongContext, &s.LongContextThreshold,
-			&s.LongContextInputMultiplier, &s.LongContextOutputMultiplier, &r.basis, &f.Stats.Stamp); err != nil {
-			return nil, err
-		}
-		if raw != nil {
-			c.old = new(rankFact)
-			if err := json.Unmarshal(raw, c.old); err != nil {
-				return nil, err
-			}
-		}
-		if start.Valid && group.Valid {
-			f.Start, f.Key.Group = start.Time, group.Int64
-			f.Key.Station, f.Key.HasStation = station.Int64, station.Valid
-			c.next = f
-			s.Model = f.Key.Model
-			if r.input.Int64 > 0 && r.status == "success" {
-				var b estimateBasis
-				if json.Unmarshal(r.basis, &b) != nil || b.Version != 2 || b.CachedPrice == "" || (s.LongContext && b.LongCachedPrice == "") {
-					needPrices = true
-				}
-			}
-		}
-		changes = append(changes, c)
-		sources = append(sources, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	var rates map[[2]string]priceRate
-	if needPrices {
-		rates, err = estimatePrices(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for i, c := range changes {
-		if c.next != nil {
-			r := sources[i]
-			r.stats(&c.next.Stats, rates[[2]string{priceModel(r.snap.Model), r.version}])
-		}
-	}
-	return changes, nil
 }

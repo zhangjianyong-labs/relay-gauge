@@ -13,10 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
-
 	"relaygauge/internal/proxysub"
 	"relaygauge/internal/relaytransport"
+	"relaygauge/internal/responses"
 )
 
 func TestSiteEgressHTTPMySQL(t *testing.T) {
@@ -147,6 +146,7 @@ func TestSiteEgressHTTPMySQL(t *testing.T) {
 	if len(score.Groups) != 2 || score.Score != score.Groups[0].Score || !strings.Contains(score.Groups[1].Reason, "排除") {
 		t.Fatalf("group scores: %+v", score)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
 	if v, err := peer.egressView(); err != nil || v.Sites[0].Mode != "direct" || len(v.Sites[0].Routes) != 0 {
 		t.Fatal("shared database leaked selection")
 	}
@@ -158,7 +158,34 @@ func TestSiteEgressHTTPMySQL(t *testing.T) {
 	if got := config("", "", 0); len(got.Routes[node].Failures) != 2 {
 		t.Fatalf("expected two attributed failures: %+v", got.Routes[node])
 	}
-	call("/v1/responses", `{"model":"gpt-5.5"}`, 502)
+	// A different request can cause an automatic switch while this one is
+	// still queued. Only the new, qualified exit may receive the pending POST.
+	queued := responses.NewProxy(s.authorizeCodexKey, func(k, model string) (responses.Upstream, error) {
+		up, err := s.responsesUpstream(k, model)
+		if err != nil || up.ProxyNodeID != node {
+			t.Fatal("expected selected proxy")
+		}
+		call("/v1/responses", `{"model":"gpt-5.5"}`, 502)
+		return up, err
+	}, nil)
+	sends := 0
+	queued.SetTransportOverride(relayTestTransport(func(r *http.Request) (*http.Response, error) {
+		sends++
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"status":"completed","output":[]}`)), Request: r}, nil
+	}))
+	queued.SetRecorder(func(r responses.RequestRecord) error {
+		if r.WriteStep() == responses.RouteAfterAcceptance && (r.EgressMode != "direct" || r.ProxyNodeID != "") {
+			t.Fatal("queued request used the failed proxy")
+		}
+		return s.recordCodexRequest(r)
+	})
+	req = newWebJSON("/v1/responses", `{"model":"gpt-5.5"}`)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	queued.ServeHTTP(w, req)
+	if w.Code != 200 || sends != 1 || connects.Load() != 4 {
+		t.Fatal("automatic backup not used exactly once")
+	}
 	e := config("", "", 0)
 	if e.Current != "direct" || e.Routes[node].Until == 0 {
 		t.Fatal("did not select direct backup")
@@ -177,53 +204,34 @@ func TestSiteEgressFingerprintTargetErrorsMySQL(t *testing.T) {
 		t.Fatal("could not set legacy generation address")
 	}
 	activateTestEndpoints(t, s)
-	admin := rankingTestAdmin(t, db)
-	defer admin.Close()
 	ctx := t.Context()
-	tx, err := admin.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.syncConfig(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
 	task := fingerprintTask{StationID: target.StationID, GroupID: target.GroupID, Model: target.Model, invalid: new(atomic.Bool)}
-	if err := s.loadFingerprintTarget(ctx, tx, 0, &task, &fingerprintRouteSnapshot{}, nil); err != nil || task.Route.endpointID == 0 || task.endpoint.EndpointURL != legacy || task.endpoint.EndpointID == task.Route.endpointID {
+	if err := s.loadFingerprintTarget(ctx, nil, 0, &task, &fingerprintRouteSnapshot{}, nil); err != nil || task.Route.endpointID == 0 || task.endpoint.EndpointURL != legacy || task.endpoint.EndpointID == task.Route.endpointID {
 		t.Fatal("expected a valid selected route and a separate legacy detection endpoint")
 	}
-	// Shadow the binding table only in this session. Both lookups must surface
-	// the SQL error without turning it into evidence against the frozen target.
-	if _, err := tx.ExecContext(ctx, `CREATE TEMPORARY TABLE relay_connections (id BIGINT,station_id BIGINT)`); err != nil {
+	if _, err := db.ExecContext(ctx, "UPDATE station_endpoints SET account_id='changed' WHERE id=?", task.endpoint.EndpointID); err != nil {
 		t.Fatal(err)
 	}
-	checkFailure := func(err error) {
-		t.Helper()
-		var server *mysql.MySQLError
-		if !errors.As(err, &server) || server.Number != 1054 || errors.Is(err, relaytransport.ErrNoRoute) || errors.Is(err, endpointChanged) {
-			t.Error("binding read failure classified as target loss or original SQL error lost")
-		}
+	if err := s.recheckFingerprintTarget(ctx, nil, task); err != nil {
+		t.Fatal("unpublished account change leaked into local authorization")
 	}
-	checkFailure(s.recheckFingerprintTarget(ctx, tx, task))
-	if task.invalid.Load() {
-		t.Error("authorization read failure stopped subsequent rounds")
-	}
-	_, _, err = s.detectionEndpoint(ctx, tx, target.StationID, task.Route, legacy, true)
-	checkFailure(err)
-	if _, err := tx.ExecContext(ctx, `DROP TEMPORARY TABLE relay_connections`); err != nil {
+	if err := s.syncConfig(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.recheckFingerprintTarget(ctx, tx, task); err != nil {
-		t.Fatal("target did not recover after binding reads resumed")
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET account_id='changed' WHERE id=?`, task.endpoint.EndpointID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.recheckFingerprintTarget(ctx, tx, task); !errors.Is(err, endpointChanged) || !task.invalid.Load() {
-		t.Fatal("confirmed legacy binding mismatch must stop subsequent rounds")
+	if err := s.recheckFingerprintTarget(ctx, nil, task); !errors.Is(err, endpointChanged) || !task.invalid.Load() {
+		t.Fatal("published legacy binding mismatch must stop subsequent rounds")
 	}
 	task.invalid = new(atomic.Bool)
-	if _, err := tx.ExecContext(ctx, `UPDATE station_endpoints SET authorized=0 WHERE id=?`, task.Route.endpointID); err != nil {
+	if _, err := db.ExecContext(ctx, "UPDATE station_endpoints SET authorized=0 WHERE id=?", task.Route.endpointID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.recheckFingerprintTarget(ctx, tx, task); !errors.Is(err, relaytransport.ErrNoRoute) || !task.invalid.Load() {
+	if err := s.syncConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recheckFingerprintTarget(ctx, nil, task); !errors.Is(err, relaytransport.ErrNoRoute) || !task.invalid.Load() {
 		t.Fatal("revoked endpoint must stop subsequent rounds")
 	}
 }
@@ -288,7 +296,7 @@ func TestSiteEgressNoRouteMySQL(t *testing.T) {
 		t.Fatal("stop did not cancel")
 	}
 	view, err := s.egressView()
-	if err != nil || len(view.Sites) != 1 || view.Sites[0].Probe.Status != "cancelled" || view.Sites[0].Probe.Reason != "管理员停用探测" {
+	if err != nil || len(view.Sites) != 1 || !view.Sites[0].Blocked || view.Sites[0].Probe.Status != "cancelled" || view.Sites[0].Probe.Reason != "管理员停用探测" {
 		t.Fatalf("cancelled probe status=%+v, err=%v", view.Sites, err)
 	}
 }
@@ -368,6 +376,7 @@ func TestSiteEgressFaultAttribution(t *testing.T) {
 				})
 			}}
 			j := &probeJob{ctx: t.Context(), current: "direct", inputs: probeInputs{base: "https://test.example/v1", nodes: map[string]*proxysub.Node{"direct": nil, "other": {Name: "alt"}}, groups: []probeGroup{{1, "a", "one", "https://test.example/v1"}, {2, "b", "two", "https://test.example/v1"}}}}
+			publishTestProbe(j)
 			out := scheduler.measure(j)
 			_, counted := out.health["other"]
 			if counted != tc.failed || out.routes["direct"].Score != 0 || !out.complete {

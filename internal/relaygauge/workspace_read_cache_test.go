@@ -72,12 +72,12 @@ func TestWorkspaceReadCacheMySQL(t *testing.T) {
 	}
 	peer = &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	read(latencyReadPath, peer, 0)
-	group := saveCodexFixtureGroup(t, s, "read-cache", "gpt-5")
-	run := saveCodexRouteTestWork(t, db, group, "gpt-5", "2026-12-07T00:00:00Z")
+	group := saveCodexFixtureGroup(t, s, "read-cache", qualityModel)
+	run := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-07T00:00:00Z")
 	for i, post := range []*http.Request{
 		newWebJSON("/api/model-settings", `{"default_model":"gpt-5"}`),
 		newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", run), `{"judgment":"pass"}`),
-		newWebJSON("/api/codex/quality", `{"policy":"strict"}`),
+		newWebJSON("/api/codex/routes", fmt.Sprintf(`{"model":%q,"group_id":%d}`, qualityModel, group)),
 		newWebJSON("/api/notifications/reminder", `{"enabled":true,"interval_minutes":30}`),
 	} {
 		if i > 0 {
@@ -189,6 +189,39 @@ func TestWorkspaceReadSharedDespiteFirstCancellation(t *testing.T) {
 		requireSample(t, <-second, 1)
 		requireSample(t, overviewRead(&cache, r, overviewSample(3)), 1)
 	})
+}
+
+func TestWorkspaceOverviewRefreshAcrossCompletions(t *testing.T) {
+	for _, path := range []string{"/api/codex/overview/live?scope=current&minutes=5", "/api/codex/overview/period?scope=all&period=today"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &store{}
+				h := newHandler(s, false)
+				cache := &h.readCache
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.Header.Set("Cache-Control", "no-cache")
+				release := make(chan struct{})
+				old := pendingOverviewRead(cache, r, func(w http.ResponseWriter, r *http.Request) {
+					<-release
+					overviewSample(1)(w, r)
+				})
+				s.workbench.advance(&s.workbench.requests)
+				resume := make(chan struct{})
+				fresh := pendingOverviewRead(cache, r, func(w http.ResponseWriter, r *http.Request) {
+					<-resume
+					overviewSample(2)(w, r)
+				})
+				peer := pendingOverviewRead(cache, r, overviewSample(3))
+				close(resume)
+				synctest.Wait()
+				close(release)
+				requireSample(t, <-old, 1)
+				requireSample(t, <-fresh, 2)
+				requireSample(t, <-peer, 2)
+				requireSample(t, overviewRead(cache, httptest.NewRequest(http.MethodGet, path, nil), overviewSample(4)), 2)
+			})
+		})
+	}
 }
 
 func TestWorkspaceReadRefreshSupersedesPendingRead(t *testing.T) {

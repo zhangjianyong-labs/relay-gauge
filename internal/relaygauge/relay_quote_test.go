@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -31,6 +32,10 @@ func TestSaveRelayQuoteRefreshesTimeAndKeepsZero(t *testing.T) {
 	if changed {
 		t.Fatal("equal quote changed")
 	}
+	var count int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM relay_quote_times WHERE group_id=900001").Scan(&count); err != nil || count != 0 {
+		t.Fatal("未变报价不应补写时间", err)
+	}
 	changed, err = saveRelayQuote(context.Background(), tx, 12, 900001, .5, "manual")
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +44,7 @@ func TestSaveRelayQuoteRefreshesTimeAndKeepsZero(t *testing.T) {
 		t.Fatal("changed quote not recorded")
 	}
 	var value float64
-	if err = tx.QueryRow("SELECT multiplier FROM relay_group_quotes WHERE group_id=900001").Scan(&value); err != nil {
+	if err = tx.QueryRow("SELECT q.multiplier FROM relay_group_quotes q JOIN relay_quote_times t USING(group_id,multiplier) WHERE q.group_id=900001").Scan(&value); err != nil {
 		t.Fatal(err)
 	}
 	if value != .5 {
@@ -54,13 +59,7 @@ func TestQuoteCheckTransportsAndPausedSyncMySQL(t *testing.T) {
 	c := seedQuoteConnection(t, store, db)
 	setJob := func(status string) {
 		t.Helper()
-		state, err := json.Marshal(storedRelaySyncJob{ID: "batch", Status: status, Active: []relaySyncStation{{ConnectionID: c.ID}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec("UPDATE relay_sync_batch SET state=? WHERE id=1", state); err != nil {
-			t.Fatal(err)
-		}
+		s.syncJob = &relaySyncJob{ID: "batch", Status: status, active: []relaySyncStation{{ConnectionID: c.ID}}}
 	}
 	req := quoteRequest{ConnectionID: c.ID}
 	check := func(personal bool) quoteOutcome {
@@ -149,6 +148,7 @@ func TestQuoteCheckTransportsAndPausedSyncMySQL(t *testing.T) {
 	if _, err = db.Exec("INSERT INTO relay_newapi_access(connection_id,ciphertext,verified_ms) VALUES(?,?,1)", c.ID, sealed); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	mockPersonal(t, s, func(r *http.Request) (int, string) {
 		if r.Method != "GET" {
 			t.Errorf("unexpected method %s", r.Method)
@@ -163,6 +163,25 @@ func TestQuoteCheckTransportsAndPausedSyncMySQL(t *testing.T) {
 	})
 	if out = check(true); out.Task != nil || out.Verified != 1 || out.Changed != 1 {
 		t.Fatalf("server result %+v", out)
+	}
+	assertGroup(.035)
+
+	// Publishing a revocation after the account lookup must block the next
+	// request, not merely reject the result after sending the credential.
+	requests := 0
+	mockPersonal(t, s, func(r *http.Request) (int, string) {
+		requests++
+		if r.URL.Path != "/api/user/self" {
+			return 0, ""
+		}
+		if _, err := db.Exec("DELETE FROM relay_newapi_access WHERE connection_id=?", c.ID); err != nil {
+			t.Fatal(err)
+		}
+		configClient(t, store)(syncURL, "{}", 200)
+		return 200, `{"success":true,"data":{"id":42}}`
+	})
+	if _, err := s.startQuote(t.Context(), req, "workspace", true); err == nil || requests != 1 {
+		t.Fatal("核价中途撤销访问权限未阻止后续发送")
 	}
 	assertGroup(.035)
 }
@@ -213,6 +232,7 @@ func seedQuoteConnection(t *testing.T, store *store, db *sql.DB) relayConnection
 	if _, err := db.Exec(`INSERT INTO station_group_secrets (group_id, ciphertext) VALUES (?, ?)`, groupID, sealed); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	connection := relayConnection{ID: connectionID, StationID: stationID, Provider: provider, PanelURL: panelURL, BaseURL: baseURL, AccountID: accountID}
 	return connection
 }
@@ -229,9 +249,18 @@ func TestQuoteResponseEvidenceMySQL(t *testing.T) {
 	}
 	quote, amount := "1", "99"
 	now := time.Now().UTC().Add(-time.Minute)
-	if _, err := db.Exec(`INSERT INTO relay_quote_checks(connection_id,revision,checked_ms,due_ms,reason) VALUES(?,1,?,?,'sync')`, c.ID, now.Add(-time.Hour).UnixMilli(), now.UnixMilli()+quoteInterval); err != nil {
-		t.Fatal(err)
+	clock := now.Add(-time.Hour)
+	store.quotes.clock = func() time.Time { return clock }
+	start, err := service.startQuote(t.Context(), quoteRequest{ConnectionID: c.ID}, "workspace", false)
+	if err != nil || start.Task == nil {
+		t.Fatal("首次核价失败", err)
 	}
+	initial := 1.0
+	if out, err := service.finishQuote(t.Context(), quoteResult{ConnectionID: c.ID, TaskID: start.Task.TaskID, AccountID: c.AccountID, OfficialAccountID: "42",
+		Groups: []browserRelayGroup{{ID: "remote-group-7", OfficialID: "remote-group-7", Name: "group", Multiplier: &initial}}}, "workspace"); err != nil || out.Verified != 1 {
+		t.Fatal("初次核价未成功", err)
+	}
+	clock = now.Add(time.Minute)
 	snap := responses.CostSnapshot{Provider: c.Provider, StationID: c.StationID, ConnectionID: c.ID,
 		RemoteGroupID: "remote-group-7", AccountIDHash: hex.EncodeToString(identity[:]), QuoteCapturedAt: now, GroupMultiplier: &quote}
 	evidence := responses.QuoteEvidence{Verified: true, StationID: c.StationID, ConnectionID: c.ID, Provider: c.Provider,
@@ -291,7 +320,7 @@ func TestQuoteResponseEvidenceMySQL(t *testing.T) {
 	if err != nil || out.Changed != 1 {
 		t.Fatal("official confirmation failed", err)
 	}
-	if err := db.QueryRow("SELECT group_multiplier FROM codex_relay_request_costs WHERE request_id=?", fmt.Sprintf("evidence-%d", count)).Scan(&value); err != nil || value != 1 {
+	if err := db.QueryRow("SELECT group_multiplier FROM codex_relay_requests WHERE id=?", fmt.Sprintf("evidence-%d", count)).Scan(&value); err != nil || value != 1 {
 		t.Fatal("changed history", err)
 	}
 	states, err := store.quoteStatuses()
@@ -304,10 +333,153 @@ func TestQuoteResponseEvidenceMySQL(t *testing.T) {
 	if check() != nil {
 		t.Fatal("cooldown bypassed")
 	}
-	if _, err := db.Exec("UPDATE relay_quote_checks SET cooldown_ms=0 WHERE connection_id=?", c.ID); err != nil {
-		t.Fatal(err)
-	}
+	clock = clock.Add(30 * time.Minute)
 	if task := check(); task == nil || task.Reason != "deviation" {
 		t.Fatal("new hint lost during cooldown")
+	}
+}
+
+func TestQuoteWorkspaceNodesMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	c := seedQuoteConnection(t, a, db)
+	configClient(t, b)(syncURL, "{}", 200)
+	clock := time.Now()
+	a.quotes.clock = func() time.Time { return clock }
+	h := newHandler(a, false)
+	post := func(cookie *http.Cookie, path string, payload any, out any) {
+		t.Helper()
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := callWeb(h, newWebJSON("/api/relay/quotes/"+path, string(data)), cookie)
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), out) != nil {
+			t.Fatalf("核价接口 %s 返回 %d", path, res.Code)
+		}
+	}
+	if callWeb(h, newWebJSON("/api/relay/quotes/check", "{}"), nil).Code != 401 {
+		t.Fatal("未登录允许核价")
+	}
+	first := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	second := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	check := func(manual bool, wantChanges int) {
+		t.Helper()
+		req := quoteRequest{ConnectionID: c.ID}
+		if manual {
+			req.StationID = c.StationID
+		}
+		var start, duplicate, out quoteOutcome
+		post(first, "browser/claim", req, &start)
+		if start.Task == nil {
+			t.Fatal("未领取核价")
+		}
+		wantReason := "periodic"
+		if manual {
+			wantReason = "manual"
+		}
+		if start.Task.Reason != wantReason {
+			t.Fatalf("领取原因 %q，期望 %q", start.Task.Reason, wantReason)
+		}
+		post(second, "browser/claim", req, &duplicate)
+		if duplicate.Task != nil {
+			t.Fatal("多标签重复领取核价")
+		}
+		value := 0.5
+		post(first, "browser/finish", quoteResult{ConnectionID: c.ID, TaskID: start.Task.TaskID, AccountID: c.AccountID, OfficialAccountID: "42",
+			Groups: []browserRelayGroup{{ID: "remote-group-7", OfficialID: "remote-group-7", Name: "remote", Multiplier: &value}}}, &out)
+		if out.Verified != 1 || out.Changed != wantChanges {
+			t.Fatal("核价变更数量异常")
+		}
+	}
+	check(false, 1)
+	var statuses []quoteStatus
+	post(second, "check", quoteRequest{}, &statuses)
+	if len(statuses) != 1 || statuses[0].Ready || statuses[0].Due-statuses[0].Checked != quoteInterval {
+		t.Fatal("同节点未共享六小时间隔")
+	}
+	other, err := b.quoteStatuses()
+	if err != nil || len(other) != 1 || !other[0].Ready || other[0].Checked != 0 {
+		t.Fatal("其他节点不应共享核价时间", err)
+	}
+	peer := newRelayService(b)
+	claim, err := peer.startQuote(t.Context(), quoteRequest{ConnectionID: c.ID}, "peer", false)
+	if err != nil || claim.Task == nil {
+		t.Fatal("另一节点无法独立领取核价", err)
+	}
+	conflict := 0.75
+	_, err = peer.finishQuote(t.Context(), quoteResult{ConnectionID: c.ID, TaskID: claim.Task.TaskID, AccountID: c.AccountID, OfficialAccountID: "42",
+		Groups: []browserRelayGroup{{ID: "remote-group-7", OfficialID: "remote-group-7", Name: "remote", Multiplier: &conflict}}}, "peer")
+	if err != errConfigConflict {
+		t.Fatal("旧节点核价未拒绝冲突")
+	}
+	other, err = b.quoteStatuses()
+	if err != nil || len(other) != 1 || other[0].Failure != "config_conflict" {
+		t.Fatal("自动核价冲突未提示同步配置", err)
+	}
+	if configClient(t, a)(configURL, "", 200).Stations[0].Groups[0].Multiplier != 0.5 || configClient(t, b)(configURL, "", 200).Stations[0].Groups[0].Multiplier != 1 {
+		t.Fatal("倍率未在正确的服务节点生效")
+	}
+	timestamp := func() string {
+		t.Helper()
+		var at string
+		if err := db.QueryRow("SELECT CAST(updated_at AS CHAR) FROM relay_quote_times").Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	before := timestamp()
+	check(true, 0)
+	clock = clock.Add(6*time.Hour - time.Millisecond)
+	post(second, "check", quoteRequest{}, &statuses)
+	if len(statuses) != 1 || statuses[0].Ready {
+		t.Fatal("未满六小时再次核价")
+	}
+	clock = clock.Add(time.Millisecond)
+	check(false, 0)
+	if timestamp() != before {
+		t.Fatal("等值核价刷新了持久时间")
+	}
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM relay_quote_checks").Scan(&n); err != nil || n != 0 {
+		t.Fatal("核价时间或租约不应写库", err)
+	}
+}
+
+func TestQuoteAndSubscriptionIdleMySQL(t *testing.T) {
+	s, meter := meteredScheduler(t)
+	seedQuoteConnection(t, s, s.db)
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	s.proxySubscriptionFetcher = func(context.Context, string) ([]byte, error) {
+		return []byte("http://a.example:8080#A"), nil
+	}
+	for _, hours := range []int{0, 6} {
+		if _, err := s.createProxySubscription(t.Context(), proxySubscriptionInput{
+			Name: fmt.Sprintf("fixture-%d", hours), URL: "https://subscription.example/list", AutoRefreshHours: hours,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Let the startup and configuration writes settle before measuring idle wakes.
+	time.Sleep(500 * time.Millisecond)
+	if meter.Drain().Total.SQL == 0 {
+		t.Fatal("未计量到夹具 SQL")
+	}
+	for range 3 {
+		signalBackground(s.proxyWake)
+		for _, req := range []*http.Request{
+			newWebJSON("/api/relay/quotes/check", "{}"),
+			httptest.NewRequest(http.MethodGet, "/api/relay/quotes/status", nil),
+		} {
+			res := callWeb(h, req, cookie)
+			var statuses []quoteStatus
+			if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &statuses) != nil || len(statuses) != 1 {
+				t.Fatal("未返回本节点核价状态")
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := meter.Drain().Total; got.SQL != 0 {
+		t.Fatalf("工作台核价状态与未到期订阅执行了 %d 条 SQL", got.SQL)
 	}
 }

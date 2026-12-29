@@ -1133,7 +1133,7 @@ test("a paused browser lease keeps polling until active server stations finish",
   await app.context.readRelaySync();
   assert.equal(cells()[0].children[0].textContent, "更新成功");
   assert.equal(app.nodes.get("station-sync-error").hidden, true);
-  assert.equal(app.timers.filter(timer => !timer.cleared && timer.delay === 30000).length, 1);
+  assert.equal(app.timers.filter(timer => !timer.cleared && timer.delay === 30000).length, 0);
 });
 
 test("reading status never starts a browser executor and paused state exposes resume", async () => {
@@ -1768,7 +1768,7 @@ test("a long cooldown resumes the same manual run without repeating force-full",
   assert.equal(app.stationCalls.at(-1).results[0].status, "updated");
 });
 
-function retrySupport(target) {
+function legacyMissingKeyLookup(target) {
   return async () => {
     for (const supported of [true, false]) {
       const app = browser({
@@ -1789,15 +1789,16 @@ function retrySupport(target) {
       });
       const results = await app.run(undefined, target);
       const requests = app.extensionCalls.filter(item => item.action === "prepare");
-      assert.equal(requests.length, supported ? 1 : 0);
-      if (supported) assert.ok(requests[0].retry_missing && requests[0].recovery_only);
-      assert.match(results[0].message, supported ? /按原名补建/ : target === task ? /1\.10\.1/ : /1\.11\.2/);
+      assert.equal(requests.length, 1);
+      assert.ok(requests[0].recovery_only);
+      assert.equal(requests[0].retry_missing, undefined);
+      assert.match(results[0].message, /待核实/);
     }
   };
 }
 
-test("newapi retry keeps recovery_only and requires site-specific extension support", retrySupport(task));
-test("shuai retry keeps recovery_only and requires site-specific extension support", retrySupport(shuaiTask));
+test("newapi legacy missing-key plans are lookup only, regardless of extension version", legacyMissingKeyLookup(task));
+test("shuai legacy missing-key plans are lookup only, regardless of extension version", legacyMissingKeyLookup(shuaiTask));
 
 test("personal token import bypasses the extension and clears the password field", async () => {
   const app = browser({ extension });
@@ -1885,12 +1886,34 @@ test("a slow quote page can become ready after ten seconds, and always closes", 
   assert.equal(app.extensionCalls.at(-1).action, "batch_close");
 });
 
+test("quote status refreshes rankings only on a new multiplier change", async () => {
+  const window = {};
+  const calls = [];
+  let row = { ...task, checked_ms: 0, changed: 0 };
+  vm.runInNewContext(readFileSync(join(__dirname, "relay-quotes.js"), "utf8"), {
+    window, hasLoaded: false, workspaceDataPage: "groups", renderStationList() {},
+    rankingGroups: [], renderHistory() {}, request: async () => [row],
+    invalidateGroupRankings() { calls.push("invalidate"); },
+    async loadState() { calls.push("state"); },
+    async loadGroupRankings() { calls.push("groups"); },
+  });
+  await window.relaygaugeRefreshQuoteStatus();
+  row = { ...row, checked_ms: 1 };
+  await window.relaygaugeRefreshQuoteStatus();
+  assert.deepEqual(calls, []);
+  row = { ...row, checked_ms: 2, changed: 1 };
+  await window.relaygaugeRefreshQuoteStatus();
+  await window.relaygaugeRefreshQuoteStatus();
+  assert.deepEqual(calls, ["invalidate", "state", "groups"]);
+});
+
 test("quote check explains the failing step and names unverified groups in the station row", async () => {
   for (const [failure, expected] of [
     ["site_permission_denied", /官网拒绝/],
     ["device_verification_required", /设备验证/],
     ["not_ready", /页面.*加载/],
     ["site_timeout", /超时/],
+    ["config_conflict", /同步配置/],
     ["missing_quote", /福利组.*保留/],
   ]) {
     const window = { relaygaugeQuoteCapability: async () => true, relaygaugeReadQuotes: async () => listing() };

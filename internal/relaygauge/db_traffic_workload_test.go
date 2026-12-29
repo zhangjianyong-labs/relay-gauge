@@ -201,9 +201,11 @@ func newTrafficWorkloadWithPools(t *testing.T, meters [2]*dbtraffic.Meter, polic
 	work.seed(db)
 	for _, handler := range work.nodes {
 		storage := handler.workspace
-		storage.group.Add(2)
+		if err := storage.syncConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		storage.group.Add(1)
 		go storage.schedulePrices()
-		go storage.recoverCodexRequests()
 	}
 	return work
 }
@@ -310,7 +312,7 @@ type trafficSnapshot struct {
 func (work *trafficWorkload) snapshot() trafficSnapshot {
 	var snapshot trafficSnapshot
 	err := work.check.QueryRowContext(work.t.Context(), `SELECT
- (SELECT COUNT(*) FROM codex_relay_requests WHERE status<>'running' AND finished_at IS NOT NULL),
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status NOT IN ('running','active') AND finished_at IS NOT NULL),
  (SELECT COUNT(*) FROM codex_relay_requests WHERE status IN ('error','disconnected')),
  (SELECT COUNT(*) FROM codex_relay_billing),
  (SELECT COUNT(*) FROM codex_relay_billing WHERE status='matched'),
@@ -326,9 +328,9 @@ func (work *trafficWorkload) snapshot() trafficSnapshot {
 func (work *trafficWorkload) backlog() int {
 	var count int
 	err := work.check.QueryRowContext(work.t.Context(), `SELECT
- (SELECT COUNT(*) FROM codex_relay_requests WHERE status='running') +
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status IN ('running','active')) +
  (SELECT COUNT(*) FROM codex_relay_active_progress p WHERE NOT EXISTS
-   (SELECT 1 FROM codex_relay_requests r WHERE r.id=p.request_id AND r.status='running')) +
+   (SELECT 1 FROM codex_relay_requests r WHERE r.id=p.request_id AND r.status IN ('running','active'))) +
  (SELECT COUNT(*) FROM codex_relay_billing WHERE status IN ('pending','retrying')) +
  (SELECT COUNT(*) FROM generation_jobs WHERE phase<>'finished') +
  (SELECT COUNT(*) FROM auto_pelican_targets WHERE run_id IS NULL)`).Scan(&count)

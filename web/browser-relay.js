@@ -37,7 +37,7 @@
     retry_upgrade: "请更新并重新加载 1.10.1 或更高版本的扩展，再重试缺失的专用 Key。",
     key_duplicate: "官网存在多条同组同名专用 Key，请核对重复记录。",
     key_list_incomplete: "未能完整读取官网 Key 清单，暂时无法确认创建结果，请稍后重试。",
-    retry_uncertain: "已尝试按原名补建，官网尚未确认结果。本轮不会再次创建，请稍后重试。",
+    retry_uncertain: "专用 Key 创建结果待核实，已暂停创建，请稍后重新读取。",
     key_unavailable: "官网当前无法准备此组的专用 Key。",
     key_exists: "官网已出现同组专用 Key，请重试此组以重新核对。",
     key_pending: "官网尚未确认已创建的专用 Key。请重新读取分组。",
@@ -605,7 +605,7 @@
   }
 
   function retryCapabilities(hello) {
-    return { discovery: hello.endpoint_discovery === true, retryMissing: { newapi: hello.newapi_retry_missing === true, shuai: hello.shuai_retry_missing === true } };
+    return { discovery: hello.endpoint_discovery === true };
   }
 
   function discoveryEvidence(run, data) {
@@ -616,10 +616,6 @@
   }
 
   async function prepareRelayKey(site, account, row, draft, run, sendPrepare, readKeys) {
-    const retryMissing = (site === "newapi" || site === "shuai") && draft.retry_missing === true && draft.recovery_only && !draft.key_id;
-    if (retryMissing && !run.retryMissing?.[site]) {
-      throw bridgeError(site === "shuai" ? "shuai_retry_upgrade" : "retry_upgrade", "prepare");
-    }
     let recoveryOnly = Boolean(draft.recovery_only);
     if (site === "sub2api" && !run.proactive && !draft.key_id) {
       run.createIssued ??= new Set();
@@ -636,7 +632,6 @@
       ...(site === "neko" ? { secret: draft.api_key } : {
         ...(draft.key_id ? { key_id: draft.key_id } : {}),
         recovery_only: recoveryOnly,
-        ...(retryMissing ? { retry_missing: true } : {}),
       }),
     });
     const key = result.key;

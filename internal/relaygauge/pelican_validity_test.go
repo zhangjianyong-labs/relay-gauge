@@ -192,7 +192,9 @@ func TestPelicanValiditySettingsMySQL(t *testing.T) {
 	check(first, combinedPelicanFields, 120)
 	for _, minutes := range []int{5, 1440} {
 		check(first, fmt.Sprintf(`,"auto_pelican_validity_minutes":%d,"auto_pelican_cooldown_minutes":5`, minutes), float64(minutes))
+		configClient(t, second)(syncURL, "{}", 200)
 		check(second, `,"auto_pelican_retry_count":1`, float64(minutes))
+		configClient(t, first)(syncURL, "{}", 200)
 	}
 	handler := newHandler(second, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
@@ -208,6 +210,9 @@ func TestPelicanValiditySettingsMySQL(t *testing.T) {
 func setPelicanTestClock(t *testing.T, at time.Time, entries ...*store) {
 	t.Helper()
 	for _, entry := range entries {
+		entry.queueMu.Lock()
+		entry.detections.clock = func() time.Time { return at }
+		entry.queueMu.Unlock()
 		if err := entry.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 			_, err := conn.ExecContext(ctx, fmt.Sprintf("SET timestamp = %d", at.Unix()))
 			return err
@@ -250,9 +255,7 @@ func TestPelicanIdleExpiryWaitsForFirstRequestAt1500MySQL(t *testing.T) {
 	morning := waitPelicanWorks(t, entry, 1, "success")
 	for _, hour := range []time.Duration{10, 15} {
 		setPelicanTestClock(t, day.Add(hour*time.Hour), entry)
-		if err := entry.processAutoPelican(); err != nil {
-			t.Fatal(err)
-		}
+		entry.wakeScheduler()
 		if work := waitPelicanWorks(t, entry, 1, "success"); work.ID != morning.ID || calls.Load() != 1 {
 			t.Fatalf("%02d:00 without traffic: expected only the 08:00 generation", hour)
 		}
@@ -324,23 +327,30 @@ func TestPelicanRollingValidityMySQL(t *testing.T) {
 	second := open("second")
 	setPelicanTestClock(t, day.Add(10*time.Hour), first, second)
 	var requests sync.WaitGroup
-	for index := range 8 {
-		entry := []*store{first, second}[index%2]
-		requests.Go(func() { use(entry) })
+	for range 8 {
+		requests.Go(func() { use(first) })
 	}
 	requests.Wait()
-	work := waitPelicanWorks(t, second, 4, "success")
+	work := waitPelicanWorks(t, first, 4, "success")
 	if !slices.Equal(work.PelicanReasons, []string{"expired"}) || calls.Load() != 4 {
-		t.Fatal("simultaneous use should produce exactly one expired work")
+		t.Fatal("simultaneous local use should produce one expired work")
+	}
+	use(second)
+	if !slices.Equal(waitPelicanWorks(t, second, 5, "success").PelicanReasons, []string{"first"}) {
+		t.Fatal("peer inherited local validity")
 	}
 	afternoon := day.Add(15 * time.Hour)
 	setPelicanTestClock(t, afternoon, first, second)
-	if err := first.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
-	waitPelicanWorks(t, first, 4, "success")
+	first.wakeScheduler()
+	waitPelicanWorks(t, first, 5, "success")
 	use(second)
-	if !slices.Equal(waitPelicanWorks(t, first, 5, "success").PelicanReasons, []string{"expired"}) {
+	if !slices.Equal(waitPelicanWorks(t, first, 6, "success").PelicanReasons, []string{"expired"}) {
 		t.Fatal("idle expiration must wait for the next business request")
 	}
+}
+
+// Legacy workload fixtures simulate channel selection without an HTTP request.
+func (s *store) pelicanChannelSelected(target detectionTarget) error {
+	s.observeCodexSelection(responses.RequestRecord{StationID: target.StationID, GroupID: target.GroupID, Model: target.Model, CodexCLI: true})
+	return nil
 }

@@ -187,6 +187,7 @@ func TestSub2APIBrowserWorkflowMySQL(t *testing.T) {
 	service.syncJob = &relaySyncJob{ID: input.BatchJobID, Status: "running", browser: map[int64]*relaySyncBrowserWork{
 		input.ConnectionID: {task: relaySyncBrowserTask{ConnectionID: input.ConnectionID}, owner: input.BatchOwner, deadline: time.Now().Add(time.Minute)},
 	}}
+	leaseTestBatch(t, service)
 	group := input.Groups[0]
 	input.Groups, input.Keys, input.GroupIDs = []browserRelayGroup{}, []browserRelayKey{}, nil
 	input.PresentGroups, input.BlockedGroups = []browserRelayPresentGroup{}, []browserRelayBlockedGroup{}
@@ -329,6 +330,7 @@ func TestSub2APIGroupKeyModelsMySQL(t *testing.T) {
 	service.syncJob = &relaySyncJob{ID: input.BatchJobID, Status: "running", browser: map[int64]*relaySyncBrowserWork{
 		input.ConnectionID: {task: relaySyncBrowserTask{ConnectionID: input.ConnectionID}, owner: input.BatchOwner, deadline: time.Now().Add(time.Minute)},
 	}}
+	leaseTestBatch(t, service)
 	complete := true
 	input.CatalogComplete = &complete
 	input.PresentGroups = []browserRelayPresentGroup{
@@ -372,7 +374,7 @@ func TestPendingSub2APIKeyRetry(t *testing.T) {
 		recoveryOnly bool
 		wantError    bool
 	}{
-		{label: "recreate missing", provider: browserSub2APIProvider},
+		{label: "never recreate missing", provider: browserSub2APIProvider, recoveryOnly: true},
 		{label: "reuse existing", provider: browserSub2APIProvider, keys: []relayprotocol.Key{active}, keyID: active.ID},
 		{label: "disabled is present", provider: browserSub2APIProvider, keys: []relayprotocol.Key{disabled}, recoveryOnly: true},
 		{label: "ambiguous matches", provider: browserSub2APIProvider, keys: []relayprotocol.Key{active, disabled}, wantError: true},
@@ -463,8 +465,8 @@ func TestGenericBrowserRelayGatewayMySQL(t *testing.T) {
 		t.Fatalf("unexpected creation plan: %+v", prepared)
 	}
 	input.ConnectionID = prepared.ConnectionID
-	if retry := run("prepare"); len(retry.Create) != 1 || retry.Create[0].RecoveryOnly || retry.Create[0].Name != prepared.Create[0].Name {
-		t.Fatalf("missing Key should be retried using its original name: %+v", retry)
+	if retry := run("prepare"); len(retry.Create) != 1 || !retry.Create[0].RecoveryOnly || retry.Create[0].Name != prepared.Create[0].Name {
+		t.Fatalf("missing Key should only be reconciled using its original name: %+v", retry)
 	}
 	name := prepared.Create[0].Name
 	input.Keys = []browserRelayKey{{ID: "5", Name: name, GroupID: groupID, Usable: &usable}}

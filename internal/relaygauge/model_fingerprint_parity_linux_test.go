@@ -179,7 +179,7 @@ func queueParitySamples(upstream *fingerprintUpstream) {
 	}
 }
 
-func (relay *parityRelay) duringScore(t *testing.T, peer *store, work, id int64, dir, mode string) {
+func (relay *parityRelay) duringScore(t *testing.T, owner, peer *store, work, id int64, dir, mode string) {
 	t.Helper()
 	var pid int
 	for deadline := time.Now().Add(8 * time.Second); pid <= 1; time.Sleep(10 * time.Millisecond) {
@@ -196,7 +196,7 @@ func (relay *parityRelay) duringScore(t *testing.T, peer *store, work, id int64,
 	want := "error"
 	if mode == "cancel" {
 		want = "cancelled"
-		if err := peer.cancelFingerprintRun(work, id); err != nil {
+		if err := owner.cancelFingerprintRun(work, id); err != nil {
 			t.Fatal(err)
 		}
 	} else if err := os.WriteFile(dir+".release", nil, 0600); err != nil {
@@ -229,6 +229,9 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini',?),(?,?)`, prices, parityModel, prices); err != nil {
 				t.Fatal(err)
 			}
+			if err := owner.syncConfig(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			autoSettingsAPI(t, owner, combinedPelicanFields)
 			relay := newParityRelay(t, owner, db)
 			upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 3)}
@@ -246,7 +249,6 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			}
 			pkg := releaseFixtureWithCalibration(t, "parity", false)
 			for _, entry := range []*store{owner, peer} {
-				registerFingerprintNodes(t, entry)
 				if mode != "disabled" {
 					if err := entry.verifyFingerprintBuiltin(pkg); err != nil {
 						t.Fatal(err)
@@ -271,7 +273,7 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			case err != nil:
 				t.Fatal(err)
 			case fault:
-				relay.duringScore(t, peer, work, id, dir, mode)
+				relay.duringScore(t, owner, peer, work, id, dir, mode)
 			case mode == "healthy":
 				relay.send(t)
 				run, result := fingerprintHistoryAt(t, peer, work, "success")
@@ -309,14 +311,13 @@ func TestGenerationFingerprintAutomaticHTTPMySQL(t *testing.T) {
 	relay := newParityRelay(t, owner, db)
 	relay.samples.Store(true)
 	pkg := builtinFingerprintFixture(t)
-	registerFingerprintNodes(t, owner)
 	verifyBuiltinFixture(t, owner, pkg)
 	view := fpOverview(t, owner)
 	if view.Policy.Enabled || len(view.Targets) != 1 || !view.Targets[0].Supported || !view.Targets[0].Available {
 		t.Fatal("expected supported route")
 	}
 	view.Policy.Enabled = true
-	change, _ := json.Marshal(map[string]any{"confirmed": true, "policy": view.Policy, "paused_models": view.PausedModels})
+	change, _ := json.Marshal(map[string]any{"confirmed": true, "policy": view.Policy})
 	cookie := &http.Cookie{Name: sessionCookie, Value: relay.handler.createSession()}
 	for _, status := range []int{200, 400} {
 		res := callWeb(relay.handler, newWebJSON("/api/model-fingerprint/policy", string(change)), cookie)

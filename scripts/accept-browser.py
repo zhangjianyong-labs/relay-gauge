@@ -201,9 +201,13 @@ def check_fingerprint(context, width):
     assert start.inner_text() == "再次发起旁证"
     start.click()
     choices.nth(1).wait_for()
+    def finish_fingerprint():
+        page.evaluate("""receiveWorkbench({...workbenchSnapshot, fingerprints: [],
+            fingerprint_results: (workbenchSnapshot.fingerprint_results || 0) + 1})""")
+
     delay = True
     with page.expect_request(BASE + "api/model-fingerprint/runs?work_id=8"):
-        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        finish_fingerprint()
     find("#preview-pass").click()
     opened("gpt-5-nano")
     assert held
@@ -223,7 +227,7 @@ def check_fingerprint(context, width):
     start.click()
     choices.nth(2).wait_for()
     complete(history[-1], "delta")
-    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    finish_fingerprint()
     result.get_by_text("首位 · delta", exact=True).wait_for()
     assert "alpha" in choices.nth(1).inner_text() and "delta" in choices.nth(2).inner_text()
     choices.nth(1).click()

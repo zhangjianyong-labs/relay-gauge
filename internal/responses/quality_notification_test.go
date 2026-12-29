@@ -2,9 +2,9 @@ package responses_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,13 +17,14 @@ import (
 
 func TestQualityNotificationFailurePhase(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		lookupErr error
-		status    int
-		phase     string
+		name                string
+		lookupErr, finalErr error
+		status              int
+		phase               string
 	}{
-		{"fallback", nil, http.StatusOK, "notify_quality_fallback"},
-		{"paused", responses.ErrQualityUnavailable, http.StatusServiceUnavailable, "notify_quality_paused"},
+		{"unavailable", responses.ErrUnavailable, nil, http.StatusServiceUnavailable, "notify_route_unavailable"},
+		{"paused", responses.ErrQualityUnavailable, nil, http.StatusServiceUnavailable, "notify_quality_paused"},
+		{"paused_before_send", nil, responses.ErrQualityUnavailable, http.StatusServiceUnavailable, "notify_quality_paused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -33,18 +34,14 @@ func TestQualityNotificationFailurePhase(t *testing.T) {
 
 			failure := errors.New("synthetic notification detail")
 			proxy := responses.NewProxy(func(string) error { return nil }, func(_, _ string) (responses.Upstream, error) {
-				upstream := responses.Upstream{NotificationErr: failure}
-				if tc.lookupErr == nil {
-					upstream.BaseURL = "https://fixture.example/v1"
-					upstream.GroupID = 7
-				}
-				return upstream, tc.lookupErr
+				return responses.Upstream{
+					BaseURL:           "https://upstream.example/v1",
+					BeforeSend:        func(context.Context) error { return tc.finalErr },
+					NotifyUnavailable: func() error { return failure },
+				}, tc.lookupErr
 			}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": {"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"status":"completed"}`)),
-				}, nil
+				t.Fatal("unavailable route reached upstream")
+				return nil, nil
 			}))
 			var requestID string
 			proxy.SetRecorder(func(record responses.RequestRecord) error {

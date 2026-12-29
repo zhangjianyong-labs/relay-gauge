@@ -21,18 +21,42 @@ import (
 	"relaygauge/internal/responses"
 )
 
+const codexRequestLockPrefix = "relaygauge:request:"
+
+type secondaryFailureLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *secondaryFailureLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *secondaryFailureLog) snapshot() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return bytes.Clone(l.buf.Bytes())
+}
+
 func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 	check := func(t *testing.T, event, phase string, request func() int, status int) {
 		t.Helper()
 		previous := slog.Default()
-		var output bytes.Buffer
+		var output secondaryFailureLog
 		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 		defer slog.SetDefault(previous)
 		if code := request(); code != status {
 			t.Fatalf("unexpected business status %d", code)
 		}
+		lines := output.snapshot()
+		for deadline := time.Now().Add(3 * time.Second); !bytes.Contains(lines, []byte(event)) && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+			lines = output.snapshot()
+		}
 		var warning, completed string
-		for _, line := range bytes.Split(bytes.TrimSpace(output.Bytes()), []byte{'\n'}) {
+		for _, line := range bytes.Split(bytes.TrimSpace(lines), []byte{'\n'}) {
 			var fields map[string]any
 			if err := json.Unmarshal(line, &fields); err != nil {
 				t.Fatal(err)
@@ -47,7 +71,7 @@ func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 				if fields["storage_phase"] != phase || fields["error_type"] == nil || fields["error"] != nil {
 					t.Error("missing diagnostic metadata or exposed raw error")
 				}
-				if phase == "notify_quality_paused" && (fields["mysql_code"] == nil || fields["sqlstate"] == nil) {
+				if fields["mysql_code"] == nil || fields["sqlstate"] == nil {
 					t.Error("missing MySQL metadata")
 				}
 			}
@@ -58,20 +82,24 @@ func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 	}
 	t.Run("selection", func(t *testing.T) {
 		entry, database := openRelayTestStore(t)
-		if _, err := database.Exec(`DELETE FROM pelican_trigger_settings`); err != nil {
+		autoSettingsAPI(t, entry, combinedPelicanFields)
+		target := pelicanTestTarget(t, entry, nil)
+		admin := rankingTestAdmin(t, database)
+		defer admin.Close()
+		if _, err := admin.Exec(`ALTER TABLE runs ADD CONSTRAINT reject_running CHECK (status <> 'running')`); err != nil {
 			t.Fatal(err)
 		}
 		check(t, "codex.pelican_submit_failed", "pelican_channel_selected", func() int {
-			return pelicanBusinessRequest(entry, detectionTarget{1, 1, qualityModel}, true, func() int { return 400 })
+			return pelicanBusinessRequest(entry, target, true, func() int { return 400 })
 		}, 400)
 	})
 	t.Run("pause", func(t *testing.T) {
-		database := newTestDatabase(t)
-		enrollTestDatabase(t, database, bytes.Repeat([]byte{73}, 32))
-		if _, err := database.Exec(`CREATE TABLE codex_quality_pauses (model VARCHAR(255) PRIMARY KEY, source_id BIGINT CHECK (source_id<0))`); err != nil {
+		entry, database := openRelayTestStore(t)
+		admin := rankingTestAdmin(t, database)
+		defer admin.Close()
+		if _, err := admin.Exec(`ALTER TABLE codex_quality_pauses ADD CHECK (source_id<0)`); err != nil {
 			t.Fatal(err)
 		}
-		entry := secondRelayTestStore(t, database)
 		group := saveCodexFixtureGroup(t, entry, "primary", qualityModel)
 		saveCodexRoutePassingWork(t, entry, database, group, qualityModel)
 		if err := entry.saveCodexModelRoute(qualityModel, group); err != nil {
@@ -84,6 +112,40 @@ func TestCodexRequestSecondaryFailuresMySQL(t *testing.T) {
 		post := qualityRelay(t, entry, func(string) { t.Error("paused request reached upstream") })
 		check(t, "codex.quality_notification_failed", "notify_quality_paused", func() int { return post().Code }, 503)
 	})
+}
+
+func rollbackRequestSnapshots(t *testing.T, db *sql.DB) {
+	t.Helper()
+	if err := applyRequestRollback(t, db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func applyRequestRollback(t *testing.T, db *sql.DB) error {
+	t.Helper()
+	script, err := os.ReadFile("../../deploy/codex-requests-rollback.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	conn, err := admin.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, stmt := range strings.Split(string(script), ";") {
+		if strings.TrimSpace(stmt) == "" {
+			continue
+		}
+		if _, err := conn.ExecContext(t.Context(), stmt); err != nil {
+			if _, rollbackErr := conn.ExecContext(t.Context(), "ROLLBACK"); rollbackErr != nil {
+				t.Fatal(rollbackErr)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
@@ -113,7 +175,29 @@ func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 		}
 	}
 	writeLegacy("before-upgrade")
-	s, err := startTestStore(t, db, target, key)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	exec := historyListWriter(t, admin)
+	exec("CREATE TABLE backup_requests LIKE codex_relay_requests")
+	exec("INSERT INTO backup_requests SELECT * FROM codex_relay_requests")
+	if before, err := startTestUpgrade(t, db, target, key); err == nil {
+		before.close()
+		t.Fatal("unmigrated store started")
+	}
+	exec("INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES ('before-upgrade','legacy-node')")
+	exec("INSERT INTO codex_relay_request_details(request_id,protocol,node,station_id,input_tokens) VALUES ('before-upgrade','responses','legacy',112,123)")
+	upgrade, err := os.ReadFile("../../deploy/codex-requests-upgrade.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(string(upgrade))
+	exec("RENAME TABLE codex_relay_requests TO upgraded_requests, backup_requests TO codex_relay_requests")
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM codex_relay_requests WHERE id='before-upgrade' AND group_id=55").Scan(&count); err != nil || count != 1 {
+		t.Fatal("restore failed", err)
+	}
+	exec(string(upgrade))
+	s, err := startTestUpgrade(t, db, target, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +237,12 @@ func TestCodexRequestDetailsLegacySchemaMySQL(t *testing.T) {
 		t.Fatal("two stores share an instance identifier")
 	}
 	for _, item := range items[1:] {
+		if item.ID == "before-upgrade" {
+			if item.InstanceID != "legacy-node" || item.StationID == nil || *item.StationID != 112 || item.InputTokens == nil || *item.InputTokens != 123 || item.DurationMS == nil || *item.DurationMS != 7000 {
+				t.Fatal("migration lost legacy node, station or usage")
+			}
+			continue
+		}
 		if item.Protocol != nil || item.Node != nil || item.StationID != nil || item.StationName != nil || item.GroupID != 55 ||
 			item.GroupName != "旧线路" || item.DurationMS == nil || *item.DurationMS != 7000 ||
 			item.ReasoningEffortRecorded || item.ReasoningEffort != nil ||
@@ -193,13 +283,13 @@ func TestCodexRequestAttemptAuditMySQL(t *testing.T) {
 	var group, status string
 	var attempt, calls, results int
 	if err := db.QueryRow(`SELECT retry_group, retry_attempt, tool_call_count, tool_result_count, continuity_status
-		FROM codex_relay_request_attempts WHERE request_id='attempt-audit-1'`).Scan(&group, &attempt, &calls, &results, &status); err != nil {
+		FROM codex_relay_requests WHERE id='attempt-audit-1'`).Scan(&group, &attempt, &calls, &results, &status); err != nil {
 		t.Fatal(err)
 	}
 	if group != "sha256:fixture" || attempt != 1 || calls != 2 || results != 2 || status != "replayed_tool_history" {
 		t.Fatalf("attempt audit = group %q attempt %d calls %d results %d status %q", group, attempt, calls, results, status)
 	}
-	if err := db.QueryRow(`SELECT retry_attempt FROM codex_relay_request_attempts WHERE request_id='attempt-audit-2'`).Scan(&attempt); err != nil || attempt != 2 {
+	if err := db.QueryRow(`SELECT retry_attempt FROM codex_relay_requests WHERE id='attempt-audit-2'`).Scan(&attempt); err != nil || attempt != 2 {
 		t.Fatalf("second retry attempt = %d, error %v", attempt, err)
 	}
 	var attemptCount int
@@ -220,7 +310,7 @@ func TestCodexRequestAttemptAuditMySQL(t *testing.T) {
 
 func TestCodexRequestAttemptAuditConcurrentMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
+	s, peer, db := testNodePair(t)
 	const attempts = 8
 	started := time.Now().UTC()
 	errCh := make(chan error, attempts)
@@ -229,7 +319,8 @@ func TestCodexRequestAttemptAuditConcurrentMySQL(t *testing.T) {
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			errCh <- s.recordCodexRequest(responses.RequestRecord{
+			writer := []*store{s, peer}[index%2]
+			errCh <- writer.recordCodexRequest(responses.RequestRecord{
 				ID: fmt.Sprintf("concurrent-attempt-%d", index), Protocol: "responses", Model: "gpt-6.3-astra",
 				StartedAt: started, FinishedAt: started.Add(time.Second), Status: "success",
 				RetryGroup: "sha256:concurrent-fixture", RetryAttempt: 1,
@@ -246,7 +337,7 @@ func TestCodexRequestAttemptAuditConcurrentMySQL(t *testing.T) {
 	}
 	var count, distinct, highest int
 	if err := db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT retry_attempt), MAX(retry_attempt)
-		FROM codex_relay_request_attempts WHERE retry_group='sha256:concurrent-fixture'`).Scan(&count, &distinct, &highest); err != nil {
+		FROM codex_relay_requests WHERE retry_group='sha256:concurrent-fixture'`).Scan(&count, &distinct, &highest); err != nil {
 		t.Fatal(err)
 	}
 	if count != attempts || distinct != attempts || highest != attempts {
@@ -382,15 +473,12 @@ func TestCodexRequestDetailsSnapshotAndRetryMySQL(t *testing.T) {
 	items, err := s.listCodexRequests()
 	if err != nil || len(items) != 1 || items[0].Status != "running" || items[0].FinishedAt != nil ||
 		items[0].DurationMS != nil || items[0].FirstByteMS != nil || items[0].OutputTokens != nil || items[0].OutputTPS != nil ||
-		!items[0].ReasoningEffortRecorded || items[0].ReasoningEffort == nil || *items[0].ReasoningEffort != "low" {
+		items[0].ReasoningEffortRecorded || items[0].ReasoningEffort != nil || items[0].StationID != nil {
 		t.Fatalf("list running request: %v, error %v", items, err)
 	}
-	var legacyID int64
-	var legacyName string
-	if err := db.QueryRow(`SELECT station_id, station_name FROM codex_relay_request_stations
-		WHERE request_id = ?`, running.ID).Scan(&legacyID, &legacyName); err != nil ||
-		legacyID != upstream.StationID || legacyName != upstream.StationName {
-		t.Fatalf("old overview reader got station %d %q, error %v", legacyID, legacyName, err)
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM codex_relay_request_stations WHERE request_id=?", running.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("unexpected legacy write: %d %v", count, err)
 	}
 	firstByte := running
 	firstByte.FirstByteAt = started.Add(123456 * time.Microsecond)
@@ -456,7 +544,7 @@ func TestCodexRequestDetailsSnapshotAndRetryMySQL(t *testing.T) {
 		t.Fatalf("list requests after retries: got %d rows, error %v", len(items), err)
 	}
 	item := items[2]
-	if item.ID != running.ID || item.Status != "success" || item.StationID == nil || *item.StationID != upstream.StationID ||
+	if !item.ReasoningEffortRecorded || item.ReasoningEffort == nil || *item.ReasoningEffort != "low" || item.ID != running.ID || item.Status != "success" || item.StationID == nil || *item.StationID != upstream.StationID ||
 		item.StationName == nil || *item.StationName != "original" || item.GroupID != group || item.GroupName != "original" ||
 		item.FirstByteAt == nil || *item.FirstByteAt != "2026-12-03T00:00:00.123456Z" || item.FirstByteMS == nil || *item.FirstByteMS != 123.456 ||
 		item.DurationMS == nil || *item.DurationMS != 7000 || item.OutputTPS == nil || math.Abs(*item.OutputTPS-100.0/7) > 1e-9 ||
@@ -509,6 +597,7 @@ func TestCodexRequestEgressSnapshotMySQL(t *testing.T) {
 		VALUES (?, ?, 'external', '我的代理', 'http-external', '127.0.0.1', 8080, 'http://127.0.0.1:8080')`, proxyID, s.nodeID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if err := s.configureEgress(egressInput{StationID: direct.StationID, Mode: "fixed", ProxyID: proxyID}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,6 +615,7 @@ func TestCodexRequestEgressSnapshotMySQL(t *testing.T) {
 	if _, err := db.Exec(`UPDATE proxy_nodes SET available = FALSE WHERE id = ?`, proxyID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	unavailable, err := s.responsesUpstream(key, model)
 	if !errors.Is(err, relaytransport.ErrProxyUnavailable) || unavailable.EgressMode != "proxy" || unavailable.ProxyName != "我的代理" {
 		t.Fatalf("unavailable proxy snapshot = mode %q, name %q, error %v", unavailable.EgressMode, unavailable.ProxyName, err)
@@ -572,8 +662,7 @@ func TestCodexRequestDetailsWriteIsAtomicMySQL(t *testing.T) {
 	}
 }
 
-// The lock belongs to the processing connection. A replayed running update and a
-// failed final write must both leave the live count correct.
+// Neither admission nor a failed final write acquires the old per-request lock.
 func TestCodexRequestProcessingLockMySQL(t *testing.T) {
 	s, db := openRelayTestStore(t)
 	rec := responses.RequestRecord{ID: "processing-lock", Protocol: "responses", StartedAt: time.Now().UTC(), Status: "running"}
@@ -592,7 +681,7 @@ func TestCodexRequestProcessingLockMySQL(t *testing.T) {
 		}
 	}
 	write()
-	check(1)
+	check(0)
 	rec.Model = "gpt-5"
 	write()
 	write()
@@ -608,7 +697,7 @@ func TestCodexRequestProcessingLockMySQL(t *testing.T) {
 	check(0)
 	rec.ID = "failed-final-write"
 	write()
-	check(1)
+	check(0)
 	rec.Status, rec.FinishedAt, rec.Protocol = "success", time.Now().UTC(), strings.Repeat("x", 33)
 	if err := s.recordCodexRequest(rec); err == nil {
 		t.Fatal("expected final write to fail")
@@ -619,30 +708,10 @@ func TestCodexRequestProcessingLockMySQL(t *testing.T) {
 	check(0)
 	rec.ID, rec.Status, rec.FinishedAt, rec.Protocol = "interrupted", "running", time.Time{}, "responses"
 	write()
-	check(1)
-	s.close()
-	waitForRequestUnlock(t, db, rec.ID)
 	check(0)
-}
+	s.close()
 
-// Closing the client socket returns before MySQL has necessarily processed
-// the disconnect. Observe the lock without taking it or changing its owner.
-func waitForRequestUnlock(t *testing.T, db *sql.DB, requestID string) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	for {
-		var released bool
-		err := db.QueryRowContext(ctx, "SELECT IS_FREE_LOCK(CONCAT(?, LEFT(SHA2(?, 256), 40)))",
-			codexRequestLockPrefix, requestID).Scan(&released)
-		if err != nil {
-			t.Fatalf("waiting for request %q lock release: %v", requestID, err)
-		}
-		if released {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	check(0)
 }
 
 func TestCodexRequestDetailsSnapshotRetryMySQL(t *testing.T) {

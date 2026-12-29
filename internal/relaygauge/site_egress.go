@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/url"
 	"slices"
 	"time"
@@ -43,19 +44,19 @@ type siteEgress struct {
 	Probing             bool   `json:"probing"`
 	seq                 int64
 	fingerprint         string
+	proxyName           string // Audit label only; a disabled proxy is not in nodeConfig.nodes.
 	writeTx             *sql.Tx
-	inputsChanged       bool
 }
 
 func (s *store) readEgress(ctx context.Context, tx *sql.Tx, id int64, lock bool) (siteEgress, error) {
 	e := siteEgress{StationID: id, Mode: "direct", State: routeprobe.State{Current: routeprobe.Direct, Routes: map[string]*routeprobe.Route{}}}
-	// Progress writes lock the rollback barrier with the row. Read-only
+	// Configuration writes lock the rollback barrier with the row. Read-only
 	// consumers also need the original binding columns for older snapshots.
 	var writable, blocked bool
 	var proxy sql.NullString
 	var data []byte
-	query := `SELECT mode,config_version,sequence_no,fingerprint,snapshot,due_at<0,`
-	fields := []any{&e.Mode, &e.Version, &e.seq, &e.fingerprint, &data, &e.inputsChanged}
+	query := `SELECT mode,config_version,sequence_no,fingerprint,snapshot,`
+	fields := []any{&e.Mode, &e.Version, &e.seq, &e.fingerprint, &data}
 	const from = ` FROM station_egress_settings WHERE node_id=? AND station_id=?`
 	if lock {
 		query += `(SELECT phase<>'frozen' FROM endpoint_migration WHERE id=1 FOR SHARE) AS writable` + from + ` FOR UPDATE`
@@ -109,29 +110,10 @@ func writeNodeEgress(ctx context.Context, tx *sql.Tx, node string, e siteEgress)
 	if err != nil {
 		return err
 	}
-	due := e.Next
-	if e.Probe.Status == "compatibility" {
-		due = 1<<63 - 1 // Only an explicit invalidation should wake a compatibility site.
-	} else if e.EndpointID != 0 && !e.Probe.AwaitingMigrationProbe() {
-		if e.Early {
-			due = 0
-		} else if e.EmergencyDue >= 0 {
-			due = min(due, e.EmergencyDue)
-		}
-	} else if e.EndpointID == 0 {
-		for _, r := range e.Routes {
-			if r.Until > 0 && r.Until < due {
-				due = r.Until
-			}
-		}
-	}
-	// Progress/traffic writes must not consume a pending configuration change.
-	if e.inputsChanged && e.Mode == "auto" {
-		due = -1
-	}
+	// Keep the legacy deadline column for migration; scheduling is local.
 	_, err = tx.ExecContext(ctx, `INSERT INTO station_egress_settings(node_id,station_id,mode,current_proxy_node_id,blocked,config_version,sequence_no,due_at,fingerprint,snapshot)
  VALUES(?,?,?,NULLIF(?,'direct'),?,?,?,?,?,?) ON DUPLICATE KEY UPDATE mode=VALUES(mode),current_proxy_node_id=VALUES(current_proxy_node_id),blocked=VALUES(blocked),config_version=VALUES(config_version),sequence_no=VALUES(sequence_no),due_at=VALUES(due_at),fingerprint=VALUES(fingerprint),snapshot=VALUES(snapshot)`,
-		node, e.StationID, e.Mode, e.Current, e.Blocked, e.Version, e.seq, due, e.fingerprint, data)
+		node, e.StationID, e.Mode, e.Current, e.Blocked, e.Version, e.seq, e.Next, e.fingerprint, data)
 	return err
 }
 
@@ -142,33 +124,59 @@ type egressInput struct {
 	Version   int64  `json:"config_version"`
 }
 
+// The local generation and the actual pair are stable until commit. Store a
+// compact restart record; only the local publisher receives the live copy.
+func (s *store) editEgress(id, version int64, save bool, edit func(*siteEgress, *nodeConfig) error) error {
+	apply := func(ctx context.Context, tx *sql.Tx, c *nodeConfig) error {
+		s.probes.mu.Lock()
+		site := s.probes.sites[id]
+		if site == nil {
+			s.probes.mu.Unlock()
+			return validationError("指定站点不存在。")
+		}
+		e := site.clone()
+		s.probes.mu.Unlock()
+		if version != e.Version {
+			return validationError("出站配置已更改，请刷新后重试。")
+		}
+		if err := edit(&e, c); err != nil {
+			return err
+		}
+		if !save || e.Version == version {
+			return nil
+		}
+		if err := s.writeEgress(ctx, tx, e.checkpoint()); err != nil {
+			return err
+		}
+		c.egress = maps.Clone(c.egress)
+		c.egress[id] = e
+		_, err := tx.ExecContext(ctx, configChanged)
+		return err
+	}
+	if save {
+		return s.commitConfig(context.Background(), apply)
+	}
+	s.config.mu.Lock()
+	defer s.config.mu.Unlock()
+	c, err := s.currentConfig()
+	if err != nil {
+		return err
+	}
+	return apply(context.Background(), nil, c)
+}
+
 func (s *store) configureEgress(in egressInput) error {
 	if in.StationID <= 0 || (in.Mode == "fixed") != (in.ProxyID != "") {
 		return validationError("请选择有效站点和出站方式。")
 	}
-	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
-		var base string
-		if err := tx.QueryRowContext(ctx, `SELECT base_url FROM stations WHERE id=? FOR UPDATE`, in.StationID).Scan(&base); err == sql.ErrNoRows {
-			return validationError("指定站点不存在。")
-		} else if err != nil {
-			return err
-		}
-		e, err := s.readEgress(ctx, tx, in.StationID, true)
-		if err != nil {
-			return err
-		}
-		if in.Version != e.Version {
-			return validationError("出站配置已更改，请刷新后重试。")
-		}
-		active, err := s.endpointsActive(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if active {
-			return s.configureJointEgress(ctx, tx, e, in.Mode, time.Now())
+	err := s.editEgress(in.StationID, in.Version, true, func(e *siteEgress, c *nodeConfig) error {
+		base := c.stations[in.StationID].BaseURL
+		if c.phase == "active" || c.phase == "frozen" {
+			return s.configureJointEgress(c, e, in.Mode, time.Now())
 		}
 		now, old := time.Now(), e.Current
 		wasAuto := e.Mode == "auto"
+		stoppedBlocked := in.Mode == "stop" && e.Blocked
 		switch in.Mode {
 		case "auto":
 			u, err := url.Parse(base)
@@ -187,8 +195,8 @@ func (s *store) configureEgress(in egressInput) error {
 				in.Mode = "fixed"
 			}
 		case "fixed":
-			n, err := s.loadProxyNodeByID(ctx, tx, in.ProxyID)
-			if err != nil || n.ID != in.ProxyID {
+			n := c.nodes[in.ProxyID]
+			if n == nil || n.ID != in.ProxyID {
 				return validationError("指定代理节点不存在或已不可用。")
 			}
 			e.Current = n.ID
@@ -204,9 +212,12 @@ func (s *store) configureEgress(in egressInput) error {
 		if old != e.Current {
 			e.Log(now, e.Name(old)+" → "+e.Name(e.Current)+" · 管理员指定")
 		}
-		e.State = routeprobe.State{EndpointID: e.EndpointID, Current: e.Current, Routes: map[string]*routeprobe.Route{}, History: e.History}
+		// Stopping a failed route pins the failure too. Only an explicit
+		// new binding or an automatic recovery may reopen it.
+		e.State = routeprobe.State{EndpointID: e.EndpointID, Current: e.Current, Routes: map[string]*routeprobe.Route{}, History: e.History,
+			SelectionVersion: e.SelectionVersion, Blocked: stoppedBlocked, Locked: stoppedBlocked}
 		if in.Mode == "fixed" {
-			e.Routes[in.ProxyID] = &routeprobe.Route{}
+			e.Routes[e.Current] = &routeprobe.Route{}
 		}
 		e.Version++
 		e.Mode = in.Mode
@@ -218,15 +229,12 @@ func (s *store) configureEgress(in egressInput) error {
 		}
 		e.fingerprint = ""
 		if e.Mode == "auto" {
-			inputs, err := s.probeInputs(ctx, tx, e.StationID, false)
-			if err != nil {
-				return err
-			}
+			inputs := s.probeInputs(c, e.StationID)
 			e.resetInputs(inputs, now)
 			nowMS := now.UnixMilli()
 			e.Probe = routeprobe.ProbeStatus{Status: "running", Phase: "准备候选", StartedAt: nowMS, UpdatedAt: nowMS, Total: len(inputs.nodes)}
 		}
-		return s.writeEgress(ctx, tx, e)
+		return nil
 	})
 	if err == nil {
 		s.probes.invalidate(false)
@@ -235,9 +243,9 @@ func (s *store) configureEgress(in egressInput) error {
 	return err
 }
 
-// Stop pins the actual pair under the same row lock as probe publication.
+// Stop pins the actual pair under the same local lock as probe publication.
 // Health, emergency limits and the last comparison survive mode changes.
-func (s *store) configureJointEgress(ctx context.Context, tx *sql.Tx, e siteEgress, mode string, now time.Time) error {
+func (s *store) configureJointEgress(c *nodeConfig, e *siteEgress, mode string, now time.Time) error {
 	ms := now.UnixMilli()
 	switch mode {
 	case "stop":
@@ -256,10 +264,7 @@ func (s *store) configureJointEgress(ctx context.Context, tx *sql.Tx, e siteEgre
 		if e.Mode == "auto" {
 			return nil
 		}
-		inputs, err := s.probeInputs(ctx, tx, e.StationID, false)
-		if err != nil {
-			return err
-		}
+		inputs := s.probeInputs(c, e.StationID)
 		if inputs.frozen || len(inputs.endpoints) == 0 {
 			return validationError("当前没有允许探测的已验证端点，或迁移已冻结。")
 		}
@@ -273,80 +278,35 @@ func (s *store) configureJointEgress(ctx context.Context, tx *sql.Tx, e siteEgre
 		return validationError("联合选优仅支持开启探测或锁定实际组合。")
 	}
 	e.Version++
-	return s.writeEgress(ctx, tx, e)
+	return nil
 }
 
 func (s *store) updateProbeProgress(station, version, seq int64, phase string, done, total int) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		e, err := s.readEgress(ctx, tx, station, true)
-		if err != nil {
-			return err
-		}
-		if e.Mode != "auto" || e.Version != version || e.seq != seq || e.Probe.Status != "running" {
-			return nil
-		}
+	p := &s.probes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.sites[station]
+	if e != nil && e.Mode == "auto" && e.Version == version && e.seq == seq && e.Probe.Status == "running" {
 		e.Probe.Phase, e.Probe.Done, e.Probe.Total = phase, done, total
 		e.Probe.UpdatedAt = time.Now().UnixMilli()
-		return s.writeEgress(ctx, tx, e)
-	})
+	}
+	return nil
 }
 
 func (s *store) markProbeStatus(j *probeJob, status, reason string) error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		e, err := s.readEgress(ctx, tx, j.station, true)
-		if err != nil {
-			return err
-		}
-		if e.Mode != "auto" || e.Version != j.version || e.seq != j.seq {
-			return nil
-		}
+	p := &s.probes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.sites[j.station]
+	if e != nil && e.Mode == "auto" && e.Version == j.version && e.seq == j.seq {
 		e.Probe.Status = status
 		e.Probe.UpdatedAt = time.Now().UnixMilli()
 		e.Probe.Reason = reason
 		if status == "failed" {
 			e.Probe.Error = reason
 		}
-		return s.writeEgress(ctx, tx, e)
-	})
-}
-
-func (s *store) markInterruptedProbes() error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT station_id FROM station_egress_settings WHERE node_id=? AND mode='auto'`, s.nodeID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		var stations []int64
-		for rows.Next() {
-			var station int64
-			if err := rows.Scan(&station); err != nil {
-				return err
-			}
-			stations = append(stations, station)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, station := range stations {
-			e, err := s.readEgress(ctx, tx, station, true)
-			if err != nil {
-				return err
-			}
-			if e.Probe.Status != "running" {
-				continue
-			}
-			e.Probe.Status = "cancelled"
-			e.Probe.Phase = "已中断"
-			e.Probe.UpdatedAt = time.Now().UnixMilli()
-			e.Probe.Reason = "服务重启导致任务中断"
-			e.Next = 0
-			if err := s.writeEgress(ctx, tx, e); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s egressSnapshot) allowsModel(group int64, model string) bool {
@@ -366,10 +326,31 @@ type egressSnapshot struct {
 }
 
 func (s *store) siteEgressNode(ctx context.Context, tx *sql.Tx, station int64) (egressSnapshot, error) {
-	e, err := s.readEgress(ctx, tx, station, false)
+	if err := ctx.Err(); err != nil {
+		return egressSnapshot{}, err
+	}
+	c, err := s.currentConfig()
 	if err != nil {
 		return egressSnapshot{}, err
 	}
+	return s.configEgressNode(c, station)
+}
+
+func (s *store) configEgressNode(c *nodeConfig, station int64) (egressSnapshot, error) {
+	p := &s.probes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current, err := s.currentConfig()
+	if err != nil {
+		return egressSnapshot{}, err
+	}
+	if c != current || p.sites[station] == nil {
+		return egressSnapshot{}, relaytransport.ErrNoRoute
+	}
+	return c.routeSnapshot(p.sites[station].siteEgress)
+}
+
+func (c *nodeConfig) routeSnapshot(e siteEgress) (egressSnapshot, error) {
 	snap := egressSnapshot{auto: e.Mode == "auto", version: e.Version, selectionVersion: e.SelectionVersion, endpointID: e.EndpointID, routeKey: e.CurrentKey()}
 	if e.Current != routeprobe.Direct {
 		snap.id = e.Current
@@ -378,9 +359,9 @@ func (s *store) siteEgressNode(ctx context.Context, tx *sql.Tx, station int64) (
 		return snap, relaytransport.ErrNoRoute
 	}
 	if e.EndpointID != 0 {
-		endpoint, err := s.authorizedEndpoint(ctx, tx, station, e.EndpointID)
-		if err != nil {
-			return snap, err
+		endpoint, ok := c.endpoint(e.StationID, e.EndpointID)
+		if !ok {
+			return snap, relaytransport.ErrNoRoute
 		}
 		snap.endpointVersion, snap.baseURL, snap.endpointName, snap.connectionID = endpoint.Version, endpoint.BaseURL, endpoint.Name, endpoint.ConnectionID
 		if snap.endpointName == "" {
@@ -396,34 +377,21 @@ func (s *store) siteEgressNode(ctx context.Context, tx *sql.Tx, station int64) (
 		if r != nil && (r.Until != 0 || r.Removed || r.PendingCoverage || r.Missing) {
 			return snap, relaytransport.ErrNoRoute
 		}
-	} else if active, err := s.endpointsActive(ctx, tx); err != nil {
-		return snap, err
-	} else if active {
+	} else if c.phase == "active" || c.phase == "frozen" {
 		return snap, relaytransport.ErrNoRoute
 	}
 	if snap.id != "" {
-		snap.node, err = s.loadProxyNodeByID(ctx, tx, snap.id)
-		if err != nil {
-			if errors.Is(err, relaytransport.ErrProxyUnavailable) {
-				// Retain the configured name for failed requests, never the node.
-				_ = tx.QueryRowContext(ctx, `SELECT name FROM proxy_nodes WHERE node_id=? AND id=?`, s.nodeID, snap.id).Scan(&snap.name)
-			}
-			if (snap.auto || e.EndpointID != 0) && errors.Is(err, relaytransport.ErrProxyUnavailable) {
-				return snap, relaytransport.ErrNoRoute
-			}
-			return snap, err
+		snap.node = copyProbeNode(c.nodes[snap.id])
+		if snap.node == nil {
+			return snap, relaytransport.ErrNoRoute
 		}
 		snap.name = snap.node.Name
 	}
 	return snap, nil
 }
 
-// Re-open a short snapshot just before sending. Never hold this transaction
-// across the upstream request, nor replace a stale snapshot with another route.
 func (s *store) recheckEgress(ctx context.Context, station int64, snap egressSnapshot) error {
-	return s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return s.recheckEgressTx(ctx, tx, station, snap)
-	})
+	return s.recheckEgressTx(ctx, nil, station, snap)
 }
 
 func (s *store) recheckEgressTx(ctx context.Context, tx *sql.Tx, station int64, snap egressSnapshot) error {
@@ -452,57 +420,4 @@ type egressView struct {
 	Sites []siteEgress    `json:"sites"`
 	Nodes []proxyNodeView `json:"nodes"`
 	Node  string          `json:"node"`
-}
-
-func (s *store) egressView() (egressView, error) {
-	m, err := s.proxyManagement()
-	if err != nil {
-		return egressView{}, err
-	}
-	v := egressView{Sites: []siteEgress{}, Nodes: m.Nodes, Node: s.node + " · " + shortNodeID(s.nodeID)}
-	names := map[string]string{routeprobe.Direct: "直连"}
-	for _, n := range m.Nodes {
-		if n.Available {
-			names[n.ID] = n.Name
-		}
-	}
-	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		active, err := s.endpointsActive(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, b := range m.Bindings {
-			e, err := s.readEgress(ctx, tx, b.StationID, false)
-			if err != nil {
-				return err
-			}
-			e.Prune(time.Now())
-			e.StationName = b.StationName
-			if _, ok := names[e.Current]; !ok {
-				e.Blocked = true
-			}
-			// Enabling auto mode resets Next to zero and wakes the scheduler. Keep
-			// this short hand-off window visible as probing so the API does not
-			// briefly report an enabled site as idle before the worker claims it.
-			e.Probing = e.Mode == "auto" && e.Probe.Status != "compatibility" && (e.Next == 0 || s.probes.running(e.StationID, e.Version))
-			cutoff := time.Now().Add(-2 * time.Minute).UnixMilli()
-			for id, r := range e.Routes {
-				r.Failures = slices.DeleteFunc(r.Failures, func(stamp int64) bool { return stamp < cutoff })
-				node, _ := routeprobe.SplitRouteKey(id)
-				if name, ok := names[node]; ok {
-					r.Name = name
-				} else if !r.Removed {
-					delete(e.Routes, id)
-				}
-			}
-			if active {
-				if err := s.populateEgressView(ctx, tx, &e, time.Now()); err != nil {
-					return err
-				}
-			}
-			v.Sites = append(v.Sites, e)
-		}
-		return nil
-	})
-	return v, err
 }

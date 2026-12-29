@@ -42,6 +42,8 @@ function readRankingPageSize() {
 let rankingPageSize = readRankingPageSize();
 const historyGroups = new Map();
 const pendingGenerations = new Map();
+const pendingCancellations = new Map();
+let cancellationNotice;
 
 let runs = [];
 let pelicanDemands = [];
@@ -76,12 +78,13 @@ let groupDetectionFilter = null;
 let pollTimer;
 let workspaceDataPage = "overview";
 let stateReadPromise;
-let statePage, stateController, workbenchEvents, eventTimer;
+let statePage, stateController, workbenchEvents, eventTimer, workbenchSnapshot;
 let configVersion, workVersions, historyVersion = 0;
 let summaryKey, summaryRequest, detailRequest;
 let retrySummary = false;
 let groupHistoryVersions = new Map();
 let resumeGroups = false;
+let reenterGroups = false;
 let groupConclusions = new Map();
 let workFilter = { failed: [], models: [], archived: [] };
 let stateRequestNumber = 0;
@@ -252,11 +255,11 @@ async function endpointMigration(action) {
   const list = byId("endpoint-migration-list");
   if (actions.dataset.busy) return;
   const input = action ? { action } : undefined;
-  if (action === "activate") {
-    if (!window.confirm("确认旧版已全部停机并隔离、无法重新接入，所有预期实例与后台执行者均已就绪，旧任务已排空？激活将切换共库全部实例，异常入口可能停止服务。")) return;
-    Object.assign(input, { old_stopped: true, old_fenced: true, workers_ready: true });
+  if (["activate", "freeze", "check_rollback"].includes(action)) {
+    const effect = { activate: "激活将切换全部节点，异常入口可能停止服务。", freeze: "将冻结全部节点的端点和线路配置，直至恢复写入。", check_rollback: "仅核对程序回退条件，不执行回退。" };
+    if (!window.confirm(`${effect[action]}确认旧版已停齐且无法重新接入，所有节点均已禁止新写并排空在途工作（含后台任务）？`)) return;
+    Object.assign(input, { old_stopped: true, old_fenced: true, writes_blocked: true, drained: true });
   }
-  if (action === "freeze" && !window.confirm("确认已停止新流量？将冻结所有实例的端点与线路配置，直至恢复写入。")) return;
   actions.dataset.busy = "1";
   actions.replaceChildren();
   list.replaceChildren();
@@ -350,7 +353,8 @@ function gptCandidates(models) {
   return Array.isArray(models) ? [...new Set(models.filter(isGPTModel))] : [];
 }
 
-function showActionMessage(message, isError = false) {
+function showActionMessage(message, isError = false, cancellation) {
+  cancellationNotice = cancellation;
   const node = byId("action-message");
   node.textContent = message;
   node.classList.toggle("is-error", isError);
@@ -522,7 +526,7 @@ async function runRelayBrowserSync(state, pageOwner, startSignal) {
   const stations = new Map();
   try {
     while (!signal.aborted && relaySyncState?.job_id === run.job_id && relaySyncState.status === "running") {
-      if (stations.size >= (parallel ? 3 : 1)) {
+      if (stations.size >= (parallel ? (state.concurrency || 3) : 1)) {
         await Promise.race(stations.values());
         continue;
       }
@@ -554,8 +558,7 @@ async function runRelayBrowserSync(state, pageOwner, startSignal) {
 }
 
 function scheduleRelaySyncRead(state) {
-  const page = typeof workspaceDataPage === "undefined" ? "stations" : workspaceDataPage;
-  const delay = relaySyncHasActiveWork(state) || Object.values(state?.browser_stations || {}).some(item => item.running) ? 1200 : page === "stations" ? 30000 : 0;
+  const delay = relaySyncHasActiveWork(state) || Object.values(state?.browser_stations || {}).some(item => item.running) ? 1200 : 0;
   window.clearTimeout(relaySyncTimer);
   if (!delay || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
   relaySyncTimer = window.setTimeout(() => void readRelaySync(), delay);
@@ -566,10 +569,11 @@ function setWorkspaceDataPage(page) {
   if (leftGroups) {
     linkedGroupKey = undefined;
     clearNotificationHistory();
-    pauseWorkbench();
+    pauseGroupReads();
+    reenterGroups = true;
   }
   workspaceDataPage = page;
-  if (leftGroups) window.relaygaugeBellUpdate?.();
+  watchWorkbench();
   if (page === "stations") {
     renderStationList();
     void window.relaygaugeDetectExtension?.();
@@ -579,17 +583,17 @@ function setWorkspaceDataPage(page) {
     if (document.visibilityState !== "hidden") void loadState();
   }
   if (page === "stations" || relaySyncHasActiveWork(relaySyncState)) {
-    if (document.visibilityState !== "hidden") void readRelaySync();
+    if (document.visibilityState !== "hidden") void readRelaySync(page === "stations");
   } else {
     window.clearTimeout(relaySyncTimer);
   }
 }
 
-async function readRelaySync() {
+async function readRelaySync(history = false) {
   const readNumber = ++relaySyncReadNumber;
   window.clearTimeout(relaySyncTimer);
   try {
-    const state = await request("/api/relay/sync/status");
+    const state = await request(history === true ? "/api/relay/sync/status?history=1" : "/api/relay/sync/status");
     if (readNumber !== relaySyncReadNumber) return;
     const refresh = applyRelaySyncState(state);
     scheduleRelaySyncRead(state);
@@ -1138,7 +1142,11 @@ async function saveGenerationDefault(row) {
   showGenerationFeedback(row, "");
   renderGenerationControls(row);
   try {
-    const saved = await request("/api/detection/default-model", row.target);
+    const configured = row.configured;
+    const saved = await request("/api/detection/default-model", {
+      ...row.target, expected: configured.default_generation_model || "",
+    });
+    if (row.configured !== configured) return;
     row.configured.default_generation_model = saved.default_generation_model;
     row.selection = undefined;
     showGenerationFeedback(row, "已保存分组默认模型。");
@@ -1673,6 +1681,40 @@ function loadPageSummary(ids, refresh) {
   });
 }
 
+async function cancelGeneration(id, button) {
+  if (!watchingGroups() || !button.isConnected || button.disabled || pendingCancellations.has(id)) return;
+  const pending = { id, refreshFrom: Infinity };
+  showActionMessage("", false, pending);
+  pendingCancellations.set(id, pending);
+  button.disabled = true;
+  button.textContent = "正在取消";
+  try {
+    await request(`/api/runs/${id}/cancel`, {});
+  } catch (error) {
+    if (pendingCancellations.get(id) !== pending) return;
+    // A lost response does not imply rejection. Unlock only after a fresh
+    // local snapshot; if that fails, the next group read will reconcile it.
+    pending.refreshFrom = stateRequestNumber + 1;
+    pending.error = error.message;
+    if (watchingGroups()) await loadState({ changed: true });
+  }
+}
+
+function reconcileCancellations(active, requestNumber) {
+  if (!pendingCancellations.size && !cancellationNotice) return false;
+  const cancellable = new Set(active.filter(run => !run.cancel_requested).map(run => run.id));
+  if (cancellationNotice && !cancellable.has(cancellationNotice.id)) showActionMessage("");
+  const previous = pendingCancellations.size;
+  for (const [id, pending] of pendingCancellations) {
+    if (cancellable.has(id)) {
+      if (requestNumber < pending.refreshFrom) continue;
+      if (cancellationNotice === pending) showActionMessage(`任务 #${id} 取消未确认。${pending.error}`, true, pending);
+    }
+    pendingCancellations.delete(id);
+  }
+  return previous !== pendingCancellations.size;
+}
+
 function renderHistory(refresh = false) {
   // Never synthesize a replacement page from configuration while the server
   // is resolving membership. Keep mounted rows for scroll/focus restoration.
@@ -1822,17 +1864,28 @@ function renderHistory(refresh = false) {
     if (run && !active.has(run.group_id) && ["accepted", "submitting"].includes(run.status)) active.set(run.group_id, run);
   }
   const summary = byId("history-progress-summary");
-  const progressLabels = [...active.values()].map((run) => `${runTitle(run)} · ${run.model} · ${statusNames[run.status] || run.status}`);
+  const jobs = [...active.values()].map(run => {
+    const item = element("li", "", `${runTitle(run)} · ${run.model} · ${statusNames[run.status] || run.status}`);
+    if (run.id && activeRunStatuses.has(run.status)) {
+      const cancelling = run.cancel_requested || pendingCancellations.has(run.id);
+      const cancel = element("button", "button button-quiet button-small", cancelling ? "正在取消" : "取消");
+      cancel.type = "button";
+      cancel.disabled = Boolean(cancelling);
+      cancel.addEventListener("click", () => cancelGeneration(run.id, cancel));
+      item.append(cancel);
+    }
+    return item;
+  });
   for (const demand of pelicanDemands) {
     const group = directory.get(historyGroupKey(demand));
     const title = group ? runTitle(group) : `分组 #${demand.group_id}`;
-    progressLabels.push([title, demand.model, "待测", pelicanReasonLabel(demand.reasons)].filter(Boolean).join(" · "));
+    jobs.push(element("li", "", [title, demand.model, "待测", pelicanReasonLabel(demand.reasons)].filter(Boolean).join(" · ")));
   }
   const queued = [...active.values()].filter((run) => ["accepted", "submitting", "queued"].includes(run.status)).length;
   const running = [...active.values()].filter((run) => run.status === "running").length;
   summary.textContent = [pelicanDemands.length && `${pelicanDemands.length} 个组合待测`, queued && `${queued} 个任务排队中`, running && `${running} 个任务生成中`].filter(Boolean).join(" · ");
-  byId("detection-job-list").replaceChildren(...progressLabels.map((label) => element("li", "", label)));
-  progress.hidden = progressLabels.length === 0;
+  byId("detection-job-list").replaceChildren(...jobs);
+  progress.hidden = jobs.length === 0;
   detectionView?.render();
 }
 
@@ -2492,7 +2545,39 @@ function applyStationFilters() {
   byId("station-list-empty").hidden = visible > 0;
 }
 
+function renderNodeConfig(status) {
+  if (!status) return;
+  const time = new Date(status.last_sync).toLocaleString();
+  byId("config-sync-status").textContent = `当前节点：${status.node} · 上次成功同步：${time}`;
+  if (status.error) byId("config-sync-result").textContent = status.error;
+}
+
+byId("config-sync-open").addEventListener("click", () => {
+  byId("sidebar-profile").open = false;
+  byId("config-sync-dialog").showModal();
+});
+byId("config-sync-close").addEventListener("click", () => byId("config-sync-dialog").close());
+byId("config-sync").addEventListener("click", async () => {
+  const button = byId("config-sync");
+  if (button.disabled) return;
+  button.disabled = true;
+  const result = byId("config-sync-result");
+  result.textContent = "正在同步配置…";
+  try {
+    const data = await request("/api/workbench/sync-config", {});
+    renderNodeConfig(data.node_config);
+    result.textContent = "当前节点已同步。";
+    await loadState({ force: true });
+    refreshCodexRelayView?.(true);
+  } catch (error) {
+    result.textContent = `同步未确认：${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function renderState(data) {
+  renderNodeConfig(data.node_config);
   const initial = !hasLoaded;
   const changed = initial || JSON.stringify(stations) !== JSON.stringify(data.stations);
   hasLoaded = true;
@@ -2513,33 +2598,73 @@ function watchingGroups() {
   return workspaceDataPage === "groups" && document.visibilityState !== "hidden";
 }
 
-function pauseWorkbench() {
+function pauseGroupReads() {
+  if (cancellationNotice) showActionMessage("");
   resumeGroups = true;
   rankingCompleted = undefined;
   cancelPageWorks();
   window.clearTimeout(pollTimer);
-  window.clearTimeout(eventTimer);
-  workbenchEvents?.close();
-  workbenchEvents = undefined;
   stateController?.abort();
   stateReadPromise = undefined;
   if (rankingRead) invalidateGroupRankings();
 }
 
+function pauseWorkbench() {
+  pauseGroupReads();
+  window.clearTimeout(eventTimer);
+  eventTimer = undefined;
+  workbenchEvents?.close();
+  workbenchEvents = undefined;
+}
+
+function receiveWorkbench(data, force = false) {
+  const previous = workbenchSnapshot;
+  workbenchSnapshot = data;
+  const reviewed = (data.reviews ?? 0) !== (previous?.reviews ?? 0);
+  if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications, { reviewed });
+  const refreshNavigation = watchingGroups() && previous && (force || data.works !== previous.works);
+  if (reviewed || refreshNavigation) detectionView?.refresh();
+  const finished = (data.fingerprint_results ?? 0) !== (previous?.fingerprint_results ?? 0);
+  const progress = finished || JSON.stringify(previous?.fingerprints) !== JSON.stringify(data.fingerprints);
+  if (progress) detectionView?.progress(data.fingerprints ?? [], finished);
+  window.relaygaugeWorkbenchChanged?.(data, previous, progress, finished);
+}
+
+// All visible pages share one stream. Coalesce bursts without postponing
+// the first read; remember changes received while that read is in flight.
 function watchWorkbench() {
-  if (workbenchEvents || typeof EventSource === "undefined") return;
+  if (workbenchEvents || typeof EventSource === "undefined" || document.visibilityState === "hidden") return;
   const stream = new EventSource("/api/workbench/events");
   workbenchEvents = stream;
-  function changed(event) {
-    if (stream !== workbenchEvents || !watchingGroups()) return;
-    window.clearTimeout(eventTimer);
+  let wanted, reading = false;
+  function schedule() {
+    if (reading || eventTimer !== undefined || wanted === workbenchSnapshot?.revision) return;
     eventTimer = window.setTimeout(async () => {
-      await stateReadPromise;
-      if (stream === workbenchEvents && watchingGroups() && (!workVersions || workVersions.revision < Number(event.data))) void loadState();
+      eventTimer = undefined;
+      reading = true;
+      const target = wanted;
+      try {
+        await stateReadPromise;
+        if (stream !== workbenchEvents || wanted === workbenchSnapshot?.revision) return;
+        if (watchingGroups()) await loadState();
+        else {
+          const data = await request("/api/workbench/changes");
+          if (stream === workbenchEvents && !watchingGroups()) receiveWorkbench(data);
+        }
+      } catch {
+        // A later heartbeat retries a missed memory snapshot.
+      } finally {
+        reading = false;
+        if (stream === workbenchEvents && wanted !== target) schedule();
+      }
     }, 100);
   }
-  stream.addEventListener("change", changed);
-  stream.addEventListener("ready", changed);
+  function changed(event) {
+    if (stream !== workbenchEvents) return;
+    wanted = Number(event.data);
+    schedule();
+  }
+  for (const name of ["ready", "change", "heartbeat"]) stream.addEventListener(name, changed);
 }
 
 function loadState({ changed = false, force = false } = {}) {
@@ -2566,12 +2691,12 @@ async function loadStateOnce(signal, force) {
       watchWorkbench();
       const data = await request("/api/workbench/changes", undefined, { signal, refresh: force });
       if (signal.aborted || !watchingGroups()) return;
-      if (data.notifications) window.relaygaugeBellUpdate?.(data.notifications);
+      receiveWorkbench(data, force);
       const previous = workVersions;
       const configChanged = force || data.config !== previous?.config;
       const reviewChanged = force || data.reviews !== previous?.reviews;
       const worksChanged = force || data.works !== previous?.works;
-      const refresh = configChanged || reviewChanged || worksChanged;
+      const refresh = reenterGroups || configChanged || reviewChanged || worksChanged;
       const linked = !force && notificationGroup?.group_id;
       const filterPath = linked ? `/api/workbench/filter?history_group=${linked}` : "/api/workbench/filter";
       const [config, filter] = await Promise.all([
@@ -2581,6 +2706,7 @@ async function loadStateOnce(signal, force) {
       if (signal.aborted || !watchingGroups()) return;
       if (config) renderState(config);
       if (filter) workFilter = {failed: filter.failed, models: filter.models || [], archived: filter.archived || []};
+      reenterGroups = false;
       workVersions = data;
       if (refresh) historyVersion++;
       if (force) groupHistoryVersions.clear();
@@ -2598,10 +2724,12 @@ async function loadStateOnce(signal, force) {
         pendingGenerations.delete(groupId);
         submitted = true;
       }
+      if (reconcileCancellations(data.runs, requestNumber)) submitted = true;
       runs = [...data.runs, ...runs.filter(run => !activeRunStatuses.has(run.status))].sort(compareRunsNewestFirst);
       activeGenerationGroups = new Set(data.runs.map(run => run.group_id));
       pelicanDemands = data.pelican_demands ?? [];
-      if (resumeGroups || refresh || submitted || retrySummary || JSON.stringify(previous) !== JSON.stringify(data)) {
+      if (resumeGroups || refresh || submitted || retrySummary || JSON.stringify(previous?.runs) !== JSON.stringify(data.runs) ||
+          JSON.stringify(previous?.pelican_demands) !== JSON.stringify(data.pelican_demands)) {
         resumeGroups = false;
         renderHistory(force);
       }
@@ -2612,7 +2740,6 @@ async function loadStateOnce(signal, force) {
           }
         }
       }
-      if (previous && (reviewChanged || worksChanged)) detectionView?.refresh();
     }
     byId("loading-status").textContent = "";
     byId("load-notice").hidden = true;
@@ -2805,6 +2932,7 @@ async function showDefaultModel() {
   try {
     const result = await request("/api/model-settings");
     defaultModelInput.value = result.default_model;
+    defaultModelInput.defaultValue = result.default_model;
     defaultModelInput.disabled = saveDefaultModel.disabled = false;
     if (defaultModelDialog.open) defaultModelInput.focus();
   } catch (error) {
@@ -2819,7 +2947,7 @@ defaultModelForm.addEventListener("submit", async (event) => {
   saveDefaultModel.disabled = true;
   defaultModelStatus.hidden = true;
   try {
-    const result = await request("/api/model-settings", { default_model: defaultModelInput.value });
+    const result = await request("/api/model-settings", { default_model: defaultModelInput.value, expected: defaultModelInput.defaultValue });
     defaultModelDialog.close();
     showActionMessage(`全局默认模型已设为 ${result.default_model}。`);
   } catch (error) {
@@ -2912,6 +3040,7 @@ window.addEventListener("pagehide", pauseWorkbench);
 document.addEventListener("visibilitychange", () => {
   refreshStationTimes();
   if (document.visibilityState === "visible") {
+    watchWorkbench();
     if (workspaceDataPage === "overview" || workspaceDataPage === "stations" || workspaceDataPage === "groups") void loadState();
     if (workspaceDataPage === "stations" || relaySyncHasActiveWork(relaySyncState)) void readRelaySync();
     if (rankingQuery && rankingGroups === null && watchingGroups()) void loadGroupRankings();
@@ -2920,4 +3049,5 @@ document.addEventListener("visibilitychange", () => {
     window.clearTimeout(relaySyncTimer);
   }
 });
+watchWorkbench();
 loadState();

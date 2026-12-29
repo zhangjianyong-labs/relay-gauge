@@ -286,7 +286,7 @@ func TestPersonalEndpointReviewMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	for deadline := time.Now().Add(25 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		state, err := s.sharedRelaySyncStatus("")
+		state, err := s.relaySyncStatus("")
 		if err != nil {
 			t.Fatal(err)
 		}

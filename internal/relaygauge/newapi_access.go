@@ -76,8 +76,8 @@ func (s *store) personalSession(ctx context.Context, c relayConnection) (session
 }
 
 func (s *store) accessIssue(ctx context.Context, c relayConnection, issue string) error {
-	return s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, "UPDATE "+accessTable(c.Provider)+" SET issue=? WHERE connection_id=?", issue, c.ID)
+	return s.configTransaction(ctx, configStations, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE "+accessTable(c.Provider)+" a JOIN relay_connections c ON c.id=a.connection_id SET a.issue=? WHERE c.id=? AND c.revision=?", issue, c.ID, c.Revision)
 		return err
 	})
 }
@@ -169,6 +169,9 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 	if !nexo && (in.ReuseOnly || strings.HasPrefix(strings.TrimSpace(in.Token), "nexo_pat_")) {
 		return nil, validationError("请选择 NexoToken 全局访问令牌接入方式。")
 	}
+	if err := s.checkSyncConnection(c); err != nil {
+		return nil, err
+	}
 	table := accessTable(c.Provider)
 	var session *relayprotocol.Session
 	if action != "remove" && action != "sync" {
@@ -187,7 +190,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		if session == nil {
 			return nil, validationError("请输入 New API 个人访问令牌，不能使用模型 API Key。")
 		}
-		ctx = s.db.pacePersonal(ctx, c.PanelURL)
+		ctx = s.db.pacePersonalChecked(ctx, c.PanelURL, func() error { return s.checkSyncConnection(c) })
 		api, err := s.accessProtocol(c)
 		if err != nil {
 			return nil, err
@@ -199,10 +202,10 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 				}
 			}
 			if action == "verify" && token == "" && (errors.Is(cause, relayprotocol.ErrUnauthorized) || errors.Is(cause, relayprotocol.ErrRejected)) {
-				if e := s.db.transaction(func(ctx context.Context, tx *sql.Tx) error {
-					_, e := tx.ExecContext(ctx, "UPDATE "+table+" a JOIN relay_connections c ON c.id=a.connection_id SET a.issue=? WHERE c.id=? AND c.revision=?", stage, c.ID, c.Revision)
+				if e := s.db.accessIssue(ctx, c, stage); e != nil {
 					return e
-				}); e != nil {
+				}
+				if e := s.refreshHistory(); e != nil {
 					return e
 				}
 			}
@@ -271,7 +274,11 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		}
 	}
 	deferred := false
-	err = s.changeSharedRelaySyncContext(ctx, func(ctx context.Context, tx *sql.Tx, job *relaySyncJob) error {
+	var resetID int64
+	if action == "sync" && in.Force {
+		resetID = c.ID
+	}
+	err = s.changeAccessSync(ctx, action, resetID, func(ctx context.Context, tx *sql.Tx, job *relaySyncJob) error {
 		current, err := requireRelayConnectionMode(ctx, tx, c.ID, c.Revision, true)
 		if err != nil {
 			return err
@@ -280,11 +287,6 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 			return relayConnectionChanged
 		}
 		if action == "verify" {
-			if nexo {
-				if _, err = tx.ExecContext(ctx, "UPDATE relay_quote_checks SET failure='', cooldown_ms=0,due_ms=0 WHERE connection_id=? AND failure='token'", c.ID); err != nil {
-					return err
-				}
-			}
 			_, err = tx.ExecContext(ctx, "UPDATE "+table+" SET verified_ms=?,issue=IF(issue IN ('个人资料 · 查看','用量 · 查看','API 密钥 · 查看'),'',issue) WHERE connection_id=?", time.Now().UnixMilli(), c.ID)
 			return err
 		}
@@ -292,13 +294,12 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 			return validationError("该站点正在同步，请完成后重试。")
 		}
 		if action == "sync" {
-			return s.queueAccess(ctx, tx, job, c, in.Force)
+			return s.queueAccess(ctx, tx, job, c)
 		}
 		if action == "remove" {
 			if i := slices.IndexFunc(job.pending, func(p relayConnection) bool { return p.ID == c.ID }); i >= 0 {
 				job.pending = slices.Delete(job.pending, i, i+1)
 				job.Total--
-				s.startQueuedRelaySync(job)
 			}
 			_, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE connection_id=?", c.ID)
 		} else {
@@ -320,13 +321,8 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 		if _, err = tx.ExecContext(ctx, "UPDATE relay_connections SET revision=revision+1 WHERE id=?", c.ID); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "DELETE FROM relay_browser_progress WHERE connection_id=? AND NOT pending", c.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM relay_node_sync_progress WHERE node_id=? AND connection_id=? AND NOT pending", s.db.nodeID, c.ID); err != nil {
 			return err
-		}
-		if nexo {
-			if _, err = tx.ExecContext(ctx, "UPDATE relay_quote_checks SET failure='', due_ms=0,cooldown_ms=0,task_id='',lease_ms=0 WHERE connection_id=?", c.ID); err != nil {
-				return err
-			}
 		}
 		if action == "save" {
 			c.Revision++
@@ -340,7 +336,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 				}
 				return nil
 			}
-			return s.queueAccess(ctx, tx, job, c, false)
+			return s.queueAccess(ctx, tx, job, c)
 		}
 		return nil
 	})
@@ -356,7 +352,7 @@ func (s *relayService) accessAction(ctx context.Context, action string, in acces
 
 // Single imports share the workspace execution slots. Persist the credential,
 // revision and queue entry atomically, before dispatching remote work.
-func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySyncJob, c relayConnection, force bool) error {
+func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySyncJob, c relayConnection) error {
 	var issue string
 	if err := tx.QueryRowContext(ctx, "SELECT issue FROM "+accessTable(c.Provider)+" WHERE connection_id=?", c.ID).Scan(&issue); err != nil {
 		return validationError("请先保存访问令牌。")
@@ -372,29 +368,23 @@ func (s *relayService) queueAccess(ctx context.Context, tx *sql.Tx, job *relaySy
 		if _, err := rand.Read(id[:]); err != nil {
 			return err
 		}
-		*job = relaySyncJob{ID: hex.EncodeToString(id[:]), Status: "running", UpdatedAt: job.now(), clock: job.clock, shared: true, serverOwners: map[int64]string{}, Results: []relaySyncResult{}}
+		*job = relaySyncJob{ID: hex.EncodeToString(id[:]), Status: "running", UpdatedAt: job.now(), Results: []relaySyncResult{}}
 	}
 	if job.RetryStationID != 0 {
 		return validationError("请等待本次重试结束。")
 	}
 	c.Session = nil
 	c.Personal = true
-	if force {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM relay_browser_progress WHERE connection_id=?", c.ID); err != nil {
-			return err
-		}
-	}
 	if i := slices.IndexFunc(job.pending, func(p relayConnection) bool { return p.ID == c.ID }); i >= 0 {
 		job.pending[i] = c
 	} else {
 		job.pending = append(job.pending, c)
 		job.Total++
 	}
-	s.startQueuedRelaySync(job)
 	return nil
 }
 
-func (s *store) pacePersonal(ctx context.Context, origin string) context.Context {
+func (s *store) pacePersonalChecked(ctx context.Context, origin string, check func() error) context.Context {
 	return relayprotocol.WithRequestPacing(ctx, func(ctx context.Context, path string) error {
 		action := "read"
 		if path == "/v1/models" {
@@ -402,6 +392,9 @@ func (s *store) pacePersonal(ctx context.Context, origin string) context.Context
 		}
 		for {
 			until, err := s.browserQuota(ctx, origin, action, 0)
+			if err == nil && until == 0 && check != nil {
+				return check()
+			}
 			if err != nil || until == 0 {
 				return err
 			}

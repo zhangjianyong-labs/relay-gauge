@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -163,7 +164,7 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 		station.Model = strings.TrimSpace(groups[0].Model)
 	}
 
-	err := s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.editStations(context.Background(), func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
 		baseURLChanged := false
 		if input.ID == nil {
 			result, err := tx.ExecContext(ctx, `INSERT INTO stations (name, base_url, model, api_key)
@@ -188,6 +189,35 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 				return err
 			}
 			station.ID = *input.ID
+			original, current := local.stations[station.ID], db.stations[station.ID]
+			if original.ID == 0 || original.BaseURL != previousURL || !slices.Equal(groupOrder(original), groupOrder(current)) {
+				return errConfigConflict
+			}
+			var changes configMerge
+			station.Name = editedField(&changes, original.Name, current.Name, station.Name)
+			if groupListMode {
+				for i, g := range groups {
+					if g.ID == 0 {
+						continue
+					}
+					old, latest := local.groups[g.ID], db.groups[g.ID]
+					if old.stationID != station.ID || latest.credential != old.credential || latest.connectionID != old.connectionID || latest.RelayUnavailable != old.RelayUnavailable {
+						return errConfigConflict
+					}
+					groups[i].Name = editedField(&changes, old.Name, latest.Name, g.Name)
+					groups[i].Multiplier = editedField(&changes, old.Multiplier, latest.Multiplier, g.Multiplier)
+					groups[i].Model = editedField(&changes, old.Model, latest.Model, g.Model)
+					if !slices.Equal(old.Models, latest.Models) {
+						if g.APIKey != "" || g.Models != nil && !slices.Equal(g.Models, old.Models) {
+							return errConfigConflict
+						}
+						groups[i].Models = nil
+					}
+				}
+			}
+			if changes.conflict {
+				return errConfigConflict
+			}
 			baseURLChanged = previousURL != station.BaseURL
 			if baseURLChanged {
 				var imported bool
@@ -211,7 +241,10 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 				if baseURLChanged && len(groups) > 1 {
 					return validationError("更改 Base URL 时请提交完整的分组列表和各组新 API Key。")
 				}
-				groups[0].Model = station.Model
+				groups[0].Model = editedField(&changes, original.Model, current.Model, station.Model)
+				if changes.conflict {
+					return errConfigConflict
+				}
 				groups[0].APIKey = legacyKey
 			}
 		}
@@ -237,16 +270,19 @@ func (s *store) saveStationGroups(input StationInput) (any, error) {
 			station.Groups[index] = group.groupView
 		}
 		station.Model = station.Groups[0].Model
-		if input.ID != nil {
-			if err := invalidateProbeInputs(ctx, tx, station.ID); err != nil {
-				return err
-			}
-		}
 		return s.mirrorStationKey(ctx, tx, station.ID, savedGroups[0].apiKey)
 	})
 	if err == nil && input.ID != nil {
 		s.probes.invalidate(false)
 		s.wakeScheduler()
+	}
+	if err == nil {
+		// Return the published view, not unrelated fields retained in MySQL.
+		station = s.config.current.Load().stations[station.ID]
+		station.Groups = slices.Clone(station.Groups)
+		for i := range station.Groups {
+			station.Groups[i].Models = slices.Clone(station.Groups[i].Models)
+		}
 	}
 	return station, err
 }
@@ -598,7 +634,7 @@ func (s *store) enqueueGroupRuns(targets []RunTarget, detectionModel string) ([]
 	return s.enqueueGenerationRuns(targets, detectionModel, 0)
 }
 
-func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string, automaticID int64) ([]int64, error) {
+func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string, automaticID int64) (runIDs []int64, err error) {
 	if len(targets) == 0 {
 		return nil, validationError("请选择至少一个有效分组。")
 	}
@@ -618,158 +654,110 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 		}
 	}
 
+	var admitted []runTask
 	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
+	var k detectionKey
+	var demand detectionDemand
+	if automaticID == localPelicanDemand {
+		k = detectionKey{detectionTarget{targets[0].StationID, targets[0].GroupID, detectionModel}, false}
+		var ok bool
+		demand, ok = s.detections.waiting[k]
+		if !ok {
+			s.queueMu.Unlock()
+			return nil, nil
+		}
+	}
+	defer func() {
+		s.queueMu.Unlock()
+		if automaticID == localPelicanDemand {
+			demand.warnSubmission(k, err)
+		}
+		// Config publication may take queueMu. Register demands only after
+		// unlocking, and undo registration if an earlier wake finished the run.
+		for _, task := range admitted {
+			s.setProbeDemand(task, true)
+			if task.ctx.Err() != nil {
+				s.setProbeDemand(task, false)
+			}
+		}
+	}()
 	if s.closed || s.ctx.Err() != nil {
 		return nil, errStoreUnavailable
 	}
 	tasks := make([]runTask, 0, len(uniqueTargets))
-	runIDs := make([]int64, 0, len(uniqueTargets))
+	runIDs = make([]int64, 0, len(uniqueTargets))
 	timeouts := defaultDetectionTimeoutSettings
+	c, err := s.currentConfig()
+	if err != nil {
+		return nil, err
+	}
+	var reasons []string
+	if automaticID == localPelicanDemand {
+		if !s.recheckDemand(c, k, &demand) {
+			return nil, nil
+		}
+		// Count queued manual runs too: they have priority over automatic
+		// work. Freeze the route only once a slot is available, not while
+		// waiting. Releasing a slot wakes the scheduler.
+		if len(s.pendingTasks) >= s.pelicanSlots {
+			return nil, nil
+		}
+		if err := s.checkFingerprintOccupancy(k.GroupID, ""); err != nil {
+			return nil, err
+		}
+		delete(s.detections.waiting, k)
+		reasons = demand.reasons
+	}
 	var autoRetries int
-	var autoGeneration uint64
-	err := s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
+	if automaticID != 0 {
+		if !c.auto.Enabled {
+			return nil, errRelayGroupUnavailable
 		}
-		if automaticID != 0 {
-			settings, err := lockAutoPelican(ctx, tx)
-			if err != nil {
-				return err
-			}
-			eligible, err := s.eligiblePelicanDemand(ctx, tx, automaticID, settings)
-			if err != nil || !eligible {
-				return err
-			}
-			autoRetries = settings.RetryCount
-			autoGeneration = settings.Generation
+		autoRetries = c.auto.RetryCount
+	}
+	for _, target := range targets {
+		if target.ExpectedModel != nil && *target.ExpectedModel != c.groups[target.GroupID].Model {
+			return nil, validationError("分组模型已更改，请刷新页面后在当前模型所在行重新生成。")
 		}
-		conditions := make([]string, 0, len(uniqueTargets))
-		arguments := make([]any, 0, len(uniqueTargets)*2)
-		groupIDs := make([]any, 0, len(uniqueTargets))
-		for _, target := range uniqueTargets {
-			conditions = append(conditions, "(stations.id = ? AND station_groups.id = ?)")
-			arguments = append(arguments, target.stationID, target.groupID)
-			groupIDs = append(groupIDs, target.groupID)
+		if c.groups[target.GroupID].stationID != target.StationID {
+			return nil, validationError("指定分组不存在或已停用。")
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT stations.id, stations.name, COALESCE(station_generation_settings.base_url, stations.base_url),
-			station_groups.id, station_groups.name, station_groups.model, station_groups.multiplier,
-			station_group_secrets.ciphertext, (relay_group_bindings.group_id IS NOT NULL OR station_generation_settings.base_url IS NOT NULL),
-			COALESCE(relay_group_bindings.unavailable, 0), COALESCE(relay_connections.provider, '')
-			FROM stations JOIN station_groups ON stations.id = station_groups.station_id
-			JOIN station_group_secrets ON station_groups.id = station_group_secrets.group_id
-			LEFT JOIN station_generation_settings ON station_generation_settings.station_id = stations.id
-			LEFT JOIN relay_group_bindings ON station_groups.id = relay_group_bindings.group_id
-			LEFT JOIN relay_connections ON relay_connections.station_id = stations.id
-			WHERE station_groups.active = 1 AND (`+strings.Join(conditions, " OR ")+`) FOR UPDATE`, arguments...)
-		if err != nil {
-			return err
-		}
-		type runGroup struct {
-			stationID   int64
-			station     string
-			baseURL     string
-			groupID     int64
-			name        string
-			model       string
-			multiplier  float64
-			sealed      []byte
-			relay       bool
-			unavailable bool
-			provider    string
-		}
-		found := make(map[groupTarget]runGroup, len(uniqueTargets))
-		for rows.Next() {
-			var group runGroup
-			if err := rows.Scan(&group.stationID, &group.station, &group.baseURL, &group.groupID,
-				&group.name, &group.model, &group.multiplier, &group.sealed, &group.relay, &group.unavailable, &group.provider); err != nil {
-				rows.Close()
-				return err
-			}
-			found[groupTarget{group.stationID, group.groupID}] = group
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(found) != len(uniqueTargets) {
-			return validationError("指定分组不存在或已停用。")
-		}
-		for _, target := range targets {
-			group := found[groupTarget{target.StationID, target.GroupID}]
-			if target.ExpectedModel != nil && *target.ExpectedModel != group.model {
-				return validationError("分组模型已更改，请刷新页面后在当前模型所在行重新生成。")
+	}
+	for _, target := range uniqueTargets {
+		for _, fp := range s.fingerprintPending {
+			if fp.GroupID == target.groupID {
+				return nil, errGroupRunActive
 			}
 		}
-		// The scheduler row serializes admission before this transaction takes a snapshot.
-		for _, target := range uniqueTargets {
-			var fingerprintActive bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_runs
-				WHERE group_id = ? AND status IN ('queued','running'))`, target.groupID).Scan(&fingerprintActive); err != nil {
-				return err
+		for _, run := range s.pendingTasks {
+			if run.groupID != target.groupID {
+				continue
 			}
-			if fingerprintActive {
-				return errGroupRunActive
-			}
-		}
-		var existingID int64
-		placeholders := strings.Repeat("?,", len(groupIDs)-1) + "?"
-		err = tx.QueryRowContext(ctx, `SELECT runs.id FROM run_groups JOIN runs ON runs.id = run_groups.run_id
-			WHERE runs.status = 'running' AND run_groups.group_id IN (`+placeholders+`) LIMIT 1`, groupIDs...).Scan(&existingID)
-		if err == nil {
 			if len(uniqueTargets) != 1 || detectionModel != "" {
-				return errGroupRunActive
+				return nil, errGroupRunActive
 			}
-			runIDs = append(runIDs, existingID)
-			return nil
+			return []int64{run.id}, nil
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if detectionModel != "" {
-			timeouts, err = loadDetectionTimeoutSettings(ctx, tx, s.nodeID)
-			if err != nil {
-				return err
-			}
-		}
+	}
+	if detectionModel != "" {
+		timeouts = c.timeouts
+	}
+	err = s.workbenchWrite(context.Background(), worksChanged, func(ctx context.Context, tx *sql.Tx) error {
 		createdAt := time.Now().UTC().Format("2006-01-02T15:04:05.000-07:00")
 		for _, target := range uniqueTargets {
-			group := found[target]
-			if group.unavailable {
-				return errRelayGroupUnavailable
+			model := detectionModel
+			if model == "" {
+				model = c.groups[target.groupID].Model
 			}
-			if automaticID != 0 && group.relay {
-				if err := checkPelicanRelayModel(ctx, tx, group.groupID, detectionModel); err != nil {
-					return err
-				}
-			}
-			if detectionModel != "" {
-				group.model = detectionModel
-			}
-			if err := validateGPTModel(group.model); err != nil {
-				return err
-			}
-			apiKey, err := s.decryptGroupKey(group.groupID, group.sealed)
+			p, err := s.planDetection(c, target.stationID, target.groupID, model, automaticID != 0)
 			if err != nil {
 				return err
 			}
-			snap, err := s.siteEgressNode(ctx, tx, group.stationID)
-			if err != nil {
-				return err
-			}
-			endpoint, safe, err := s.detectionEndpoint(ctx, tx, group.stationID, snap, group.baseURL, group.relay)
-			if err != nil {
-				return err
-			}
-			if snap.endpointID != 0 {
-				group.baseURL = endpoint.EndpointURL
-			}
+			snap, endpoint := p.route, p.endpoint
+			group := p.group
 			egress, proxyName := snap.mode(), snap.name
 			result, err := tx.ExecContext(ctx, `INSERT INTO runs (station_id, station_name, base_url, model, created_at, status)
-				VALUES (?, ?, ?, ?, ?, 'running')`, group.stationID, group.station, group.baseURL, group.model, createdAt)
+				VALUES (?, ?, ?, ?, ?, 'running')`, group.stationID, p.station.Name, p.base, model, createdAt)
 			if err != nil {
 				return err
 			}
@@ -781,51 +769,41 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 				return err
 			}
 			var priceJSON any
-			var priceData []byte
-			if err := tx.QueryRowContext(ctx, "SELECT data FROM official_model_prices WHERE model=?", priceModel(group.model)).Scan(&priceData); err == nil {
-				var current modelPrice
-				if json.Unmarshal(priceData, &current) == nil && current.Active != nil {
-					encoded, marshalErr := json.Marshal(current.Active)
-					if marshalErr != nil {
-						return marshalErr
-					}
-					priceJSON = string(encoded)
+			price := c.detectionPrice(group.ID, model)
+			multiplier := group.Multiplier
+			if price.Multiplier != nil {
+				multiplier, err = strconv.ParseFloat(*price.Multiplier, 64)
+				if err != nil {
+					return err
 				}
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return err
+			}
+			if price.Rate != nil && price.Multiplier != nil {
+				encoded, err := json.Marshal(struct {
+					*priceRate
+					Version string `json:"version"`
+				}{price.Rate, price.Version})
+				if err != nil {
+					return err
+				}
+				priceJSON = string(encoded)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO run_request_details(run_id,automatic,node_name,egress_mode,proxy_name,price_json) VALUES(?,?,?,?,?,?)`, runID, automaticID != 0, s.node, egress, proxyName, priceJSON); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO run_groups (run_id, group_id, group_name, multiplier)
-				VALUES (?, ?, ?, ?)`, runID, group.groupID, group.name, group.multiplier); err != nil {
+				VALUES (?, ?, ?, ?)`, runID, group.ID, group.Name, multiplier); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO run_owners (run_id, instance_id) VALUES (?, ?)`, runID, s.instanceID); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO generation_jobs (group_id, run_id, instance_id, phase)
-				VALUES (?, ?, ?, 'queued') ON DUPLICATE KEY UPDATE run_id = ?, instance_id = ?, phase = 'queued'`,
-				group.groupID, runID, s.instanceID, runID, s.instanceID); err != nil {
-				return err
-			}
-			if automaticID != 0 {
-				if _, err := tx.ExecContext(ctx, "UPDATE auto_pelican_targets SET run_id = ?, instance_id = ? WHERE id = ?", runID, s.instanceID, automaticID); err != nil {
-					return err
-				}
-				if err := startPelicanRun(ctx, tx, runID); err != nil {
-					return err
-				}
-				if err := setPelicanNotificationTrigger(ctx, tx, runID); err != nil {
-					return err
-				}
-			}
 			runIDs = append(runIDs, runID)
 			tasks = append(tasks, runTask{
-				id: runID, stationID: group.stationID, groupID: group.groupID, baseURL: group.baseURL, model: group.model,
-				apiKey: apiKey, relay: safe, endpoint: endpoint, requestIDHeader: billingRequestIDHeader(group.provider),
-				route: snap, owner: s, credential: credentialVersion(group.sealed), automatic: automaticID != 0,
-				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle, autoRetries: autoRetries, autoGeneration: autoGeneration,
+				live: runView{PelicanReasons: reasons, ID: runID, StationID: group.stationID, StationName: p.station.Name, GroupID: &group.ID, GroupName: group.Name, Multiplier: multiplier, Model: model, CreatedAt: createdAt, Status: "queued"},
+				id:   runID, stationID: group.stationID, groupID: group.ID, baseURL: p.base, model: model,
+				apiKey: group.key, relay: p.safe, endpoint: endpoint, requestIDHeader: billingRequestIDHeader(group.provider),
+				route: snap, owner: s, credential: group.credential, automatic: automaticID != 0,
+				totalTimeout: timeouts.Total, idleTimeout: timeouts.Idle, autoRetries: autoRetries, autoGeneration: c.auto.Generation,
 			})
 		}
 		return nil
@@ -834,14 +812,13 @@ func (s *store) enqueueGenerationRuns(targets []RunTarget, detectionModel string
 		return nil, err
 	}
 	for _, task := range tasks {
-		if automaticID != 0 {
-			s.group.Go(func() { s.completeRun(task) })
-			continue
-		}
+		task.ctx, task.cancel = context.WithCancel(s.ctx)
 		s.pendingTasks[task.id] = task
+		if task.automatic {
+			admitted = append(admitted, task)
+		}
 	}
-	if automaticID == 0 {
-		s.wakeScheduler()
-	}
+	s.signalWorkbench()
+	s.wakeScheduler()
 	return runIDs, nil
 }

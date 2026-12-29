@@ -1,36 +1,25 @@
 package relaygauge
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"log/slog"
 	"math"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
-
-	"relaygauge/internal/dbtraffic"
 )
 
 func rankingMigration(t *testing.T, db *sql.DB, script string) {
 	t.Helper()
-	cfg := mysqlTestAdminConfig(t)
-	if err := db.QueryRow("SELECT DATABASE()").Scan(&cfg.DBName); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(cfg.DBName, "pelican_test_") {
-		t.Fatal("unexpected test schema")
-	}
-	admin, err := sql.Open("mysql", cfg.FormatDSN())
-	if err != nil {
-		t.Fatal(err)
-	}
+	admin := rankingTestAdmin(t, db)
 	defer admin.Close()
-	data, err := os.ReadFile("../../deploy/ranking-" + script + ".sql")
+	path := "../../deploy/ranking-" + script + ".sql"
+	if script == "legacy" {
+		path = "testdata/ranking-legacy.sql"
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,19 +29,6 @@ func rankingMigration(t *testing.T, db *sql.DB, script string) {
 		}
 		if _, err := admin.Exec(q); err != nil {
 			t.Fatal(q, err)
-		}
-	}
-}
-
-func drainRanking(t *testing.T, db *sql.DB) {
-	t.Helper()
-	for {
-		more, err := advanceRanking(t.Context(), db)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !more {
-			return
 		}
 	}
 }
@@ -92,230 +68,14 @@ func compareRankingFiltered(t *testing.T, db *sql.DB, since time.Time, model str
 	}
 }
 
-func TestGroupRankingsIncrementalMySQL(t *testing.T) {
-	if os.Getenv("RELAYGAUGE_TEST_PARALLEL_DB") != "1" {
-		t.Skip("requires disposable MySQL")
-	}
-	s, db := openRelayTestStore(t)
-	url := "https://summary.fixture.example"
-	c, err := s.saveRelayConnection(relayConnection{Provider: "newapi", PanelURL: url, BaseURL: url + "/v1", Name: "summary", AccountID: "42", Session: []byte("{}")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := s.saveRelayGroup(t.Context(), relayGroupInput{ConnectionID: c.ID, Revision: c.Revision, RemoteID: "one", RemoteKeyID: "key", Name: "one", Model: "gpt-5", Models: []string{"gpt-5"}, APIKey: "test", Multiplier: 0.35, StableID: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	exec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := db.Exec(q, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	start := time.Now().UTC().Truncate(time.Hour).Add(-7*24*time.Hour + 10*time.Minute)
-	insert := func(id string, at time.Time) {
-		exec("INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,finished_at,status) VALUES (?, 'gpt-5',?,'test',?,?,'success')", id, g.ID, at, at.Add(123456*time.Microsecond))
-		exec("INSERT INTO codex_relay_request_details(request_id,protocol,node,first_byte_at,input_tokens,output_tokens,cached_tokens) VALUES (?,'responses','legacy',?,100000,10000,50000)", id, at.Add(1234*time.Microsecond))
-		exec("INSERT INTO codex_relay_request_costs(request_id,currency,input_price_per_million,output_price_per_million,standard_amount) VALUES (?,'USD',8,40,'1.2')", id)
-		exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES (?, '{"version":2,"cached_price":"0.4"}',UTC_TIMESTAMP(6))`, id)
-	}
-	insert("before", start.Add(-time.Microsecond))
-	insert("boundary", start)
-	insert("after", start.Add(2*time.Hour))
-	rankingMigration(t, db, "install")
-
-	if _, err := queryGroupRankings(t.Context(), db, start, "", false, true); !errors.Is(err, errRankingPending) {
-		t.Fatal(err)
-	}
-	drainRanking(t, db)
-	if _, err := queryGroupRankings(t.Context(), db, start, "", false, true); !errors.Is(err, errRankingPending) {
-		t.Fatal("served before activation", err)
-	}
-	if err := verifyRankings(t.Context(), db); err != nil {
-		t.Fatal(err)
-	}
-	exec("UPDATE group_ranking_meta SET serving=1")
-	verify := func() {
-		t.Helper()
-		compareRanking(t, db, start, "", false)
-		compareRanking(t, db, time.Time{}, "gpt-5", false)
-		compareRanking(t, db, start, "", true)
-	}
-	verify()
-	// A legacy upsert must set the marker even after it was cleared in the same second.
-	for _, status := range []string{"error", "success"} {
-		exec("INSERT INTO codex_relay_requests(id,model,group_name,started_at,status) VALUES ('boundary','gpt-5','test',?,?) ON DUPLICATE KEY UPDATE status=VALUES(status)", start, status)
-		verify()
-		moved, err := advanceRanking(t.Context(), db)
-		if err != nil || !moved {
-			t.Fatalf("marker handoff %v %v", moved, err)
-		}
-		var queued bool
-		if err = db.QueryRow("SELECT ranking_changed IS NULL AND EXISTS(SELECT 1 FROM group_ranking_dirty WHERE request_id='boundary') FROM codex_relay_requests WHERE id='boundary'").Scan(&queued); err != nil || !queued {
-			t.Fatalf("handoff state %v %v", queued, err)
-		}
-		verify()
-		drainRanking(t, db)
-		verify()
-	}
-	// A write that commits after another batch must remain visible.
-
-	pending, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pending.Rollback()
-	if _, err := pending.Exec("UPDATE codex_relay_requests SET status='error' WHERE id='after'"); err != nil {
-		t.Fatal(err)
-	}
-	exec("UPDATE codex_relay_requests SET status='error' WHERE id='before'")
-	drainRanking(t, db)
-	if err := pending.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	verify()
-	drainRanking(t, db)
-	verify()
-	insert("new", start.Add(time.Hour))
-	exec("UPDATE relay_group_quotes SET multiplier=0 WHERE group_id=?", g.ID)
-	exec("UPDATE codex_relay_requests SET status='disconnected' WHERE id='boundary'")
-	exec("INSERT INTO codex_relay_billing(request_id,status,next_at,amount,currency) VALUES('new','matched',UTC_TIMESTAMP(6),'0.2','USD')")
-	verify()
-	drainRanking(t, db)
-	verify()
-	exec("UPDATE relay_group_quotes SET multiplier=0.01234567 WHERE group_id=?", g.ID)
-	exec("DELETE FROM codex_relay_requests WHERE id='after'")
-	exec("UPDATE codex_relay_requests SET model='Gpt-5',started_at=? WHERE id='new'", start.Add(-time.Hour))
-	exec("UPDATE codex_relay_billing SET status='conflict' WHERE request_id='new'")
-	verify()
-	drainRanking(t, db)
-	verify()
-	exec(`INSERT INTO official_model_price_history(model,data) VALUES ('legacy','{}')`)
-	if _, err := queryGroupRankings(t.Context(), db, start, "", false, true); !errors.Is(err, errRankingPending) {
-		t.Fatal(err)
-	}
-	drainRanking(t, db)
-	verify()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := advanceRanking(ctx, db); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	exec("INSERT INTO group_ranking_dirty(request_id) WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i+1 FROM n WHERE i<501) SELECT CONCAT('missing-',i) FROM n")
-	if _, err := queryGroupRankings(t.Context(), db, start, "", false, true); !errors.Is(err, errRankingPending) {
-		t.Fatal(err)
-	}
-	drainRanking(t, db)
-	verify()
-	s.rankingDB, s.rankingSummary = db, true
-	exec("UPDATE group_ranking_hourly SET data='invalid'")
-	expected, err := queryGroupRankings(t.Context(), db, start, "", false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.listGroupRankings(t.Context(), start, "", false)
-	if err != nil || !reflect.DeepEqual(got, expected) {
-		t.Fatalf("invalid summary fallback: %v", err)
-	}
-	rankingMigration(t, db, "rollback")
-	var remaining int
-	if err := db.QueryRow("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND column_name='ranking_changed'").Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("rollback %d columns %v", remaining, err)
-	}
-	if _, err := s.listGroupRankings(t.Context(), start, "", false); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestGroupRankingsMissingSummaryFallbackMySQL(t *testing.T) {
-	s, db := openRelayTestStore(t)
-	saveCodexFixtureGroup(t, s, "fallback", "gpt-5")
-	s.rankingDB, s.rankingSummary = db, true
-	var logs strings.Builder
-	previous := slog.Default()
-	defer slog.SetDefault(previous)
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-	if result, err := s.listGroupRankings(t.Context(), time.Time{}, "", false); err != nil || len(result.Groups) != 1 {
-		t.Fatalf("缺少辅助表时排名不可用: %v", err)
-	}
-	if !strings.Contains(logs.String(), `"event":"ranking.summary_fallback"`) || strings.Contains(logs.String(), "group_ranking_meta") {
-		t.Fatal("缺少脱敏的排名回退事件")
-	}
-}
-
-func TestGroupRankingsPendingPrefixMySQL(t *testing.T) {
-	s, db := rankingBackfillFixture(t, 2)
-	exec := func(q string) {
-		t.Helper()
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	exec("UPDATE group_ranking_meta SET serving=1")
-	config := preflightTestTarget(t, db)
-	config.meter = new(dbtraffic.Meter)
-	pool, err := config.newPool(true, false, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if err := pool.PingContext(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	since := time.Now().UTC().Truncate(time.Hour).Add(-7*24*time.Hour + 10*time.Minute)
-	read := func(stage string, want error, budget int64) int64 {
-		t.Helper()
-		config.meter.Drain()
-		_, err := queryGroupRankings(t.Context(), pool, since, "", false, true)
-		cost := config.meter.Drain().Total
-		t.Logf("%s: SQL=%d sent=%d received=%d", stage, cost.SQL, cost.Sent, cost.Received)
-		if !errors.Is(err, want) || cost.SQL == 0 || cost.SQL > budget || cost.Failed != 0 {
-			t.Fatalf("%s: SQL=%d (budget %d), error=%v", stage, cost.SQL, budget, err)
-		}
-		return cost.Received
-	}
-	// Three transaction statements, catalog and metadata. A normal window
-	// also reads models, hours, the first partial hour and pending changes.
-	empty := read("empty", nil, 9)
-	exec(`INSERT INTO group_ranking_dirty(request_id)
-	 WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i<501)
-	 SELECT CONCAT('missing-',i) FROM n`)
-	if n := read("distinct", errRankingPending, 5); n <= 0 || n > empty {
-		t.Fatalf("backlog probe received %d bytes, empty queue read %d", n, empty)
-	}
-	want, err := queryGroupRankings(t.Context(), db, since, "", false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := s.listGroupRankings(t.Context(), since, "", false)
-	if err != nil || !sameRankings(want, got) {
-		t.Fatalf("backlog fallback differs from detail: %v", err)
-	}
-
-	// 501 events but only 500 IDs. A marker outside the queue takes us
-	// over the limit; with one fewer distinct ID it must be applied instead.
-	exec("UPDATE group_ranking_dirty SET request_id='missing-1' WHERE request_id='missing-501'")
-	read("duplicate", nil, 9)
-	// A duplicate in the probe must not hide a distinct ID beyond it.
-	exec("INSERT INTO group_ranking_dirty(request_id) VALUES ('missing-tail')")
-	read("distinct after prefix", errRankingPending, 9)
-	exec("DELETE FROM group_ranking_dirty WHERE request_id='missing-tail'")
-	exec("UPDATE codex_relay_requests SET status='error' WHERE id='fill-1'")
-	read("extra marker", errRankingPending, 9)
-	exec("UPDATE group_ranking_dirty SET request_id='missing-1' WHERE request_id='missing-500'")
-	compareRanking(t, db, since, "", false)
-}
-
 func TestGroupRankingsLongContextRounding(t *testing.T) {
 	// 2e-30 USD at unit quote. Each sample rounds to 1e-30 at 0.35.
 	// Multiplying the sum by 0.35 and rounding once would give 1e-30 for both.
-	value := func(n int64) sql.NullInt64 { return sql.NullInt64{Int64: n, Valid: true} }
-	src := rankingSource{status: "success", input: value(2), output: value(0), cached: value(0),
-		unit:     sql.NullString{String: "USD", Valid: true},
-		standard: sql.NullString{String: "0.000000000000000000000000000002", Valid: true},
-		snap:     codexRequestCostSnapshot{InputPricePerMillion: "0.000000000001", OutputPricePerMillion: "1", LongContext: true, LongContextThreshold: 1, LongContextInputMultiplier: "0.000000000001", LongContextOutputMultiplier: "1"}}
+	input, output, cached := int64(2), int64(0), int64(0)
+	standard := "0.000000000000000000000000000002"
+	snap := codexRequestCostSnapshot{Currency: "USD", CachedTokens: &cached, InputPricePerMillion: "0.000000000001", OutputPricePerMillion: "1", LongContext: true, LongContextThreshold: 1, LongContextInputMultiplier: "0.000000000001", LongContextOutputMultiplier: "1"}
 	var fact, sum rankStats
-	src.stats(&fact, priceRate{})
+	fact.Pricing.record(snap, &input, &output, &standard, nil, priceRate{})
 	sum.merge(&fact, 1)
 	sum.merge(&fact, 1)
 	quote, multiplier := "0.35", 0.35
@@ -352,3 +112,224 @@ func TestRankingPricingUsesEightyPercentCacheBaseline(t *testing.T) {
 }
 
 func ptrFloat(v float64) *float64 { return &v }
+
+func TestGroupRankingsIncrementalMySQL(t *testing.T) {
+	if os.Getenv("RELAYGAUGE_TEST_PARALLEL_DB") != "1" {
+		t.Skip("requires disposable MySQL")
+	}
+	s, _, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "upgrade", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	run := func(q string, args ...any) {
+		t.Helper()
+		if _, err := admin.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("INSERT INTO codex_relay_requests(id,group_id,group_name,model,started_at,status) VALUES('legacy',?,'fixture','gpt-5',?,'success')", group, day)
+	run("INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES ('legacy',?)", s.nodeID)
+	run("DROP TABLE codex_daily_stats,codex_daily_state,codex_daily_schedules")
+	rankingMigration(t, db, "legacy")
+	before, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, false)
+	if err != nil || len(before.Groups) != 1 || before.Groups[0].Total != 1 {
+		t.Fatal("expected one historical sample", err)
+	}
+	run("CREATE TABLE saved_meta LIKE group_ranking_meta")
+	run("INSERT INTO saved_meta SELECT * FROM group_ranking_meta")
+	if err := s.initialize(t.Context()); err == nil {
+		t.Fatal("old trigger installation accepted")
+	}
+	rankingMigration(t, db, "retire")
+	rankingMigration(t, db, "install")
+	if err := s.initialize(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var clean bool
+	if err := admin.QueryRow("SELECT NOT EXISTS(SELECT 1 FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND LEFT(trigger_name,8)='ranking_')").Scan(&clean); err != nil || !clean {
+		t.Fatal("legacy trigger left installed", err)
+	}
+	check := func() {
+		t.Helper()
+		got, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, true)
+		if err != nil || !sameRankings(before, got) {
+			t.Fatal("migration changed result", err)
+		}
+	}
+	check()
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	for _, table := range []string{"codex_daily_stats", "codex_daily_state"} {
+		run("CREATE TABLE saved_" + table + " LIKE " + table)
+		run("INSERT INTO saved_" + table + " SELECT * FROM " + table)
+	}
+	run("DELETE FROM codex_daily_stats")
+	check()
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*)=2 AND SUM(requests)=1 FROM codex_daily_stats").Scan(&clean); err != nil || !clean {
+		t.Fatal("did not repair missing parts", err)
+	}
+	check()
+	rankingMigration(t, db, "rollback")
+	if err := db.QueryRow("SELECT NOT EXISTS(SELECT 1 FROM codex_daily_state WHERE complete)").Scan(&clean); err != nil || !clean {
+		t.Fatal("rollback still serving summaries", err)
+	}
+	check()
+	for _, table := range []string{"codex_daily_stats", "codex_daily_state"} {
+		run("DELETE FROM " + table)
+		run("INSERT INTO " + table + " SELECT * FROM saved_" + table)
+	}
+	check()
+	if err := admin.QueryRow("SELECT (SELECT COUNT(*) FROM codex_relay_requests)=1 AND (SELECT COUNT(*) FROM saved_meta)=1 AND (SELECT SUM(requests) FROM codex_daily_stats)=1").Scan(&clean); err != nil || !clean {
+		t.Fatal("backup or historical records missing", err)
+	}
+}
+
+func TestGroupRankingsDailyUpgradeMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "upgrade", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	run := func(q string, args ...any) {
+		t.Helper()
+		if _, err := admin.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("INSERT INTO codex_relay_requests(id,group_id,group_name,model,started_at,status) VALUES('legacy',?,'fixture','gpt-5',?,'success')", group, day)
+	run("INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES ('legacy',?)", s.nodeID)
+	run("DROP TABLE codex_daily_stats,codex_daily_state,codex_daily_schedules")
+	rankingMigration(t, db, "legacy")
+	before, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, false)
+	if err != nil || len(before.Groups) != 1 || before.Groups[0].Total != 1 {
+		t.Fatal("expected one historical sample", err)
+	}
+	restoreRankingFixture(t, db, group, day, before)
+	rankingMigration(t, db, "retire")
+	rankingMigration(t, db, "install")
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// A pre-upgrade daily installation cannot decode deferred prices or
+	// preserve a full model. Do not silently reuse its completed parts.
+	run("ALTER TABLE codex_daily_stats MODIFY model VARBINARY(1024) NOT NULL, DROP COLUMN data_crc")
+	if err := s.initialize(t.Context()); err == nil {
+		t.Fatal("obsolete daily installation accepted")
+	}
+	rankingMigration(t, db, "daily-upgrade")
+	if err := s.initialize(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err == nil {
+		t.Fatal("pre-upgrade days were reused")
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	var clean bool
+	// A writer from before daily invalidation adds a historical record.
+	// Keep the increment, never restore old completed days over it.
+	rankingMigration(t, db, "rollback")
+	run("INSERT INTO codex_relay_requests(id,group_id,group_name,model,started_at,status) VALUES('increment',?,'fixture','gpt-5',?,'error')", group, day)
+	run("INSERT INTO codex_relay_request_nodes(request_id,node_id) VALUES ('increment',?)", s.nodeID)
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT SUM(requests)=2 FROM codex_daily_stats").Scan(&clean); err != nil || !clean {
+		t.Fatal("increment lost on re-upgrade", err)
+	}
+}
+
+// Restore synthetic legacy facts, hourly data, state and request provenance
+// into a second disposable schema before retiring the source installation.
+func restoreRankingFixture(t *testing.T, src *sql.DB, group int64, day time.Time, before groupRankings) {
+	key := struct {
+		Group, Station int64
+		HasStation     bool
+		Model          string
+	}{Group: group, Model: "gpt-5"}
+	raw, err := json.Marshal(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use the pre-daily JSON shape (integer totals, no deferred prices).
+	stats := map[string]int64{"Total": 1, "Success": 1}
+	fact, err := json.Marshal(map[string]any{"Key": key, "Start": day, "Stats": stats})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hour, err := json.Marshal(map[string]any{string(raw): stats})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Exec("INSERT INTO group_ranking_facts VALUES('legacy',?,?)", day, fact); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Exec("INSERT INTO group_ranking_hourly VALUES(?,?)", day, hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Exec("UPDATE group_ranking_meta SET enabled=1,ready=1,serving=1"); err != nil {
+		t.Fatal(err)
+	}
+	dest, _, db := testNodePair(t)
+	if saveCodexFixtureGroup(t, dest, "upgrade", "gpt-5") != group {
+		t.Fatal("mismatched fixture catalog")
+	}
+	rankingMigration(t, db, "legacy")
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	var schema string
+	if err := src.QueryRow("SELECT DATABASE()").Scan(&schema); err != nil || !strings.HasPrefix(schema, "pelican_test_") || strings.Contains(schema, "`") {
+		t.Fatal("expected disposable source")
+	}
+	for _, table := range []string{"codex_relay_requests", "codex_relay_request_nodes", "relay_quote_times", "group_ranking_meta", "group_ranking_facts", "group_ranking_hourly"} {
+		if _, err := admin.Exec("REPLACE INTO " + table + " SELECT * FROM `" + schema + "`." + table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ok bool
+	if err := db.QueryRow("SELECT ready AND serving AND f.data=? AND h.data=? AND f.request_id=n.request_id FROM group_ranking_meta,group_ranking_facts f,group_ranking_hourly h,codex_relay_request_nodes n", fact, hour).Scan(&ok); err != nil || !ok {
+		t.Fatal("legacy backup mismatch", err)
+	}
+	got, err := queryGroupRankings(t.Context(), db, time.Time{}, "", false, false)
+	if err != nil || !sameRankings(before, got) {
+		t.Fatal("restored ranking changed", err)
+	}
+}
+
+func TestGroupRankingsDailyCoverageMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "coverage", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	run := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,started_at,status) VALUES('owned',?,?,'g','gpt-5',?,'success'),('orphan',NULL,?,'g','gpt-5',?,'success')", s.nodeID, group, day, group, day)
+	for _, damage := range []string{"DELETE FROM codex_daily_state", "DELETE FROM codex_daily_stats", "UPDATE codex_daily_stats SET data='invalid' WHERE requests>0"} {
+		run(damage)
+		if err := verifyRankings(t.Context(), db); err == nil {
+			t.Fatal("detail fallback accepted as coverage", damage)
+		}
+		if err := s.catchUpDays(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyRankings(t.Context(), db); err != nil {
+			t.Fatal("automatic repair missed", damage, err)
+		}
+	}
+}

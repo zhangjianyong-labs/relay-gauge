@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	"relaygauge/internal/openai"
 )
 
 func TestStreamingDetectionMetricsMySQL(t *testing.T) {
@@ -69,7 +67,11 @@ func TestStreamingDetectionMetricsMySQL(t *testing.T) {
 	wait := func(id int64, status string) runView {
 		t.Helper()
 		for deadline := time.Now().Add(6 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			state, err := peer.state()
+			reader := peer
+			if status == "running" {
+				reader = owner
+			}
+			state, err := reader.state()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,17 +92,21 @@ func TestStreamingDetectionMetricsMySQL(t *testing.T) {
 	if _, err := peer.preview(id); err == nil {
 		t.Fatal("live stream became previewable before completion")
 	}
-	if err := peer.writeProgress(id, openai.Metrics{StartedAtMS: 1, Characters: 1}); err != nil {
-		t.Fatal(err)
+	// Hold the stream beyond the old flush interval. Only the accepting node
+	// sees live metrics. No sample should have reached shared storage.
+	time.Sleep(1200 * time.Millisecond)
+	var rows int
+	if err := db.QueryRow("SELECT COUNT(*) FROM run_generation_metrics WHERE run_id=?", id).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("persisted in-flight metrics: %d (%v)", rows, err)
+	}
+	if value, err := peer.state(); err != nil || value.(benchmarkState).Runs[0].Metrics != nil {
+		t.Fatal("another node received live progress", err)
 	}
 	wait(id, "running")
 	close(finish)
 	final := wait(id, "success").Metrics
 	if final.DurationMS == nil || *final.DurationMS < *progress.FirstTextMS || final.OutputTokens == nil || *final.OutputTokens != 19 || final.FailureKind != "" {
 		t.Fatalf("final = %+v", final)
-	}
-	if err := owner.writeProgress(id, *progress); err != nil {
-		t.Fatal(err)
 	}
 	if err := peer.saveDetectionJudgment(id, "pass"); err != nil {
 		t.Fatal(err)

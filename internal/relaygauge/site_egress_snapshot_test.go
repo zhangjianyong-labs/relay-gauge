@@ -30,7 +30,7 @@ func setupJointRelay(t *testing.T) (*store, string, int64) {
 	}
 	s.endpointCheck = func(context.Context, string) error { return nil }
 	for _, action := range []string{"prepare", "activate"} {
-		if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WorkersReady: true}); err != nil {
+		if _, err := s.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -49,7 +49,7 @@ func TestSiteEgressRecheckMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		eps, err := s.stationEndpoints(ctx, tx, queued.StationID, true)
 		if err != nil {
 			return err
@@ -84,7 +84,7 @@ func TestSiteEgressStreamOnceMySQL(t *testing.T) {
 			t.Fatal("unexpected or replayable upstream")
 		}
 		// Change the authorization after the upstream accepted this attempt.
-		err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 			eps, err := s.stationEndpoints(ctx, tx, station, true)
 			if err != nil {
 				return err
@@ -119,7 +119,7 @@ func TestSiteEgressJointLockMySQL(t *testing.T) {
 	s, key, station := setupJointRelay(t)
 	const host = "east.fixture.example"
 	var alternate stationEndpoint
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		eps, err := s.stationEndpoints(ctx, tx, station, true)
 		if err != nil {
 			return err
@@ -237,7 +237,7 @@ func TestSiteEgressJointLockMySQL(t *testing.T) {
 		t.Fatalf("proxy sends=%d status=%d", attempts.Load(), status)
 	}
 	alternate.Enabled = false
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error { return s.saveStationEndpoint(ctx, tx, &alternate) }); err != nil {
+	if err := s.configTransaction(t.Context(), configStations, func(ctx context.Context, tx *sql.Tx) error { return s.saveStationEndpoint(ctx, tx, &alternate) }); err != nil {
 		t.Fatal(err)
 	}
 	h.responses.SetTransportOverride(relayTestTransport(func(*http.Request) (*http.Response, error) {
@@ -273,7 +273,7 @@ func TestSiteEgressSharedDefaultMySQL(t *testing.T) {
 	owner.endpointCheck = func(context.Context, string) error { return nil }
 	peer.endpointCheck = owner.endpointCheck
 	for _, action := range []string{"prepare", "activate"} {
-		if _, err := owner.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WorkersReady: true}); err != nil {
+		if _, err := owner.endpointMigration(t.Context(), endpointMigrationInput{Action: action, OldStopped: true, OldFenced: true, WritesBlocked: true, Drained: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,6 +298,7 @@ func TestSiteEgressSharedDefaultMySQL(t *testing.T) {
 		t.Fatal("first round was not launched")
 	}
 	send := func(s *store, want string) {
+		configClient(t, s)(syncURL, "{}", 200)
 		t.Helper()
 		var hits []string
 		post := qualityRelay(t, s, func(host string) { hits = append(hits, host) })

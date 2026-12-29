@@ -52,8 +52,15 @@ func TestReviewReminderSettingsMySQL(t *testing.T) {
 	} {
 		saveReminder(t, first, invalid, http.StatusBadRequest)
 	}
+	check(true, 15)
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	check(true, 1440)
 	saveReminder(t, first, `{"enabled":false,"interval_minutes":1}`, http.StatusOK)
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	check(false, 1)
 }
 
@@ -65,6 +72,9 @@ func setReminderClock(t *testing.T, entry *store, at time.Time) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	entry.reviews.mu.Lock()
+	entry.reviews.now = func() time.Time { return at }
+	entry.reviews.mu.Unlock()
 }
 
 func reminderWork(t *testing.T, entry *store, at time.Time, target detectionTarget, event string) int64 {
@@ -95,7 +105,7 @@ func reminderWork(t *testing.T, entry *store, at time.Time, target detectionTarg
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := entry.writeRun(runID, "success", stubPreview, nil, openai.Metrics{}); err != nil {
+	if err := entry.writeTaskRun(runTask{id: runID, stationID: target.StationID, groupID: target.GroupID, model: target.Model}, "success", stubPreview, nil, openai.Metrics{}); err != nil {
 		t.Fatal(err)
 	}
 	return runID
@@ -132,7 +142,7 @@ func TestReviewReminderAfterReadMySQL(t *testing.T) {
 	if err := second.markNotificationsRead(initial[0].ID, false); err != nil {
 		t.Fatal(err)
 	}
-	reminderUse(t, second, at.Add(14*time.Minute), target, "still-active")
+	reminderUse(t, first, at.Add(14*time.Minute), target, "still-active")
 	due := at.Add(15 * time.Minute)
 	if err := first.processReviewReminders(due.Add(-time.Millisecond)); err != nil {
 		t.Fatal(err)
@@ -141,10 +151,9 @@ func TestReviewReminderAfterReadMySQL(t *testing.T) {
 		t.Fatal("early reminder")
 	}
 	setReminderClock(t, first, due)
-	setReminderClock(t, second, due)
 	errs := make(chan error, 2)
-	go func() { errs <- first.processReviewReminders(time.Time{}) }()
-	go func() { errs <- second.processReviewReminders(time.Time{}) }()
+	go func() { errs <- first.processReviewReminders(due) }()
+	go func() { errs <- first.processReviewReminders(due) }()
 	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
@@ -181,8 +190,6 @@ func TestReviewReminderRescheduleAndDisableMySQL(t *testing.T) {
 	reminderWork(t, entry, at, target, "expired")
 	reminderUse(t, entry, at.Add(time.Second), target, "in-use")
 	saveReminder(t, entry, `{"enabled":true,"interval_minutes":1}`, http.StatusOK)
-	entry.close()
-	entry = open()
 	check := func(after time.Duration, count int) {
 		t.Helper()
 		if err := entry.processReviewReminders(at.Add(after)); err != nil {
@@ -207,6 +214,11 @@ func TestReviewReminderRescheduleAndDisableMySQL(t *testing.T) {
 	reminderUse(t, entry, at.Add(48*time.Minute), target, "active-disabled")
 	saveReminder(t, entry, `{"enabled":true,"interval_minutes":30}`, http.StatusOK)
 	check(80*time.Minute, 4)
+	reminderWork(t, entry, at.Add(81*time.Minute), target, "manual")
+	reminderUse(t, entry, at.Add(82*time.Minute), target, "before-restart")
+	entry.close()
+	entry = open()
+	check(111*time.Minute, 5)
 }
 
 func TestReviewReminderLatestActiveWorkMySQL(t *testing.T) {
@@ -218,12 +230,12 @@ func TestReviewReminderLatestActiveWorkMySQL(t *testing.T) {
 	for _, request := range []responses.RequestRecord{{ID: "not-cli", Status: "success"}, {ID: "failed", Status: "error", CodexCLI: true}} {
 		request.StationID, request.GroupID, request.Model = target.StationID, target.GroupID, target.Model
 		request.StartedAt, request.FinishedAt = at, at.Add(time.Minute)
-		if err := peer.recordCodexRequest(request); err != nil {
+		if err := first.recordCodexRequest(request); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for index, other := range []detectionTarget{{12, 22, "gpt-5"}, {11, 23, "gpt-5"}, {11, 22, "GPT-5"}} {
-		reminderUse(t, peer, at.Add(time.Minute), other, fmt.Sprintf("other-%d", index))
+		reminderUse(t, first, at.Add(time.Minute), other, fmt.Sprintf("other-%d", index))
 	}
 	judged := detectionTarget{11, 24, "gpt-5"}
 	reviewed := reminderWork(t, first, at, judged, "recovery")
@@ -234,14 +246,14 @@ func TestReviewReminderLatestActiveWorkMySQL(t *testing.T) {
 	replaced := detectionTarget{11, 25, "gpt-5"}
 	old := reminderWork(t, first, at, replaced, "expired")
 	newest := reminderWork(t, first, at.Add(time.Minute), replaced, "manual")
-	reminderUse(t, peer, at.Add(14*time.Minute), replaced, "replaced")
+	reminderUse(t, first, at.Add(14*time.Minute), replaced, "replaced")
 	if err := first.processReviewReminders(at.Add(15 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if len(reminderFeed(t, peer, 0)) != 4 {
 		t.Fatal("inactive, reviewed or superseded works must not receive a second round")
 	}
-	reminderUse(t, peer, at.Add(16*time.Minute), target, "resumed-too-late")
+	reminderUse(t, first, at.Add(16*time.Minute), target, "resumed-too-late")
 	if err := first.processReviewReminders(at.Add(16 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -298,5 +310,69 @@ func TestReviewReminderSubscriptionsMySQL(t *testing.T) {
 		if !slices.Equal(received, want) {
 			t.Fatalf("%s received %v, want %v", channel, received, want)
 		}
+	}
+}
+
+func TestReviewReminderLocalOnlyMySQL(t *testing.T) {
+	db := newTestDatabase(t)
+	first, meter := meteredRequestStore(t, db)
+	peer, err := startTestStoreOnNode(t, db, first.target, bytes.Repeat([]byte{73}, 32), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(peer.close)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	reminderWork(t, first, at, target, "manual")
+	reminderUse(t, peer, at.Add(time.Minute), target, "peer-success")
+	reminderUse(t, first, at, target, "same-time")
+	reminderUse(t, first, at.Add(15*time.Minute+time.Millisecond), target, "too-late")
+	meter.Drain()
+	if err := first.processReviewReminders(at.Add(15 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if counts := meter.Drain().Total; counts.SQL != 0 || counts.Received != 0 || counts.Sent != 0 {
+		t.Fatalf("inactive reminder generated traffic: %+v", counts)
+	}
+	if len(reminderFeed(t, peer, 0)) != 1 {
+		t.Fatal("peer activity caused a reminder")
+	}
+}
+
+func TestReviewReminderReimportMySQL(t *testing.T) {
+	first, peer, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, first, "reminder", qualityModel, "gpt-5-mini")
+	list, err := first.listRelayConnections()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := list[0]
+	target := detectionTarget{c.StationID, group, qualityModel}
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	old := reminderWork(t, first, at, target, "manual")
+	other := detectionTarget{c.StationID, group, "gpt-5-mini"}
+	active := reminderWork(t, first, at, other, "manual")
+	reminderUse(t, first, at.Add(time.Minute), target, "fixture-use")
+	if _, err := db.Exec("UPDATE relay_group_bindings SET remote_hash=NULL,unavailable=1 WHERE group_id=?", group); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := first.saveRelayGroup(t.Context(), relayGroupInput{ConnectionID: c.ID, Revision: c.Revision,
+		RemoteID: "reminder", RemoteKeyID: "new-id", Name: "renamed", Model: qualityModel,
+		Models: []string{qualityModel, other.Model}, APIKey: "fixture-replacement", Multiplier: 1, StableID: true})
+	if err != nil || fresh.ID == group {
+		t.Fatalf("reimport: %v", err)
+	}
+	target.GroupID, other.GroupID = fresh.ID, fresh.ID
+	reminderUse(t, first, at.Add(time.Minute), other, "fixture-new-id")
+	newer := reminderWork(t, peer, at.Add(2*time.Minute), target, "manual")
+	if err := first.processReviewReminders(at.Add(15 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	items := reminderFeed(t, peer, 0)
+	if len(items) < 3 || items[0].Run.ID != old || items[0].Pending || items[2].Run.ID != newer || !items[2].Pending {
+		t.Fatal("reimport left an obsolete work pending")
+	}
+	if len(items) != 4 || items[3].Round != 2 || items[3].Run.ID != active {
+		t.Fatal("only the still-current work with local activity should receive a second reminder")
 	}
 }

@@ -112,7 +112,8 @@ func (s *relayService) batchRevealableBrowserRelayKey(ctx context.Context, conne
 	keys []relayprotocol.Key, operation relayKeyOperation, prepared *browserRelayPreparedKey, preparing bool) (relayprotocol.Key, string, *browserRelayCreate, error) {
 	index := slices.IndexFunc(keys, func(key relayprotocol.Key) bool { return key.Usable && key.ID == binding.RemoteKeyID })
 	pending := operation.Status == "unknown"
-	if index < 0 && pending {
+	if pending {
+		index = -1
 		matches := slices.DeleteFunc(slices.Clone(keys), func(key relayprotocol.Key) bool { return !operation.matches(key) })
 		if len(matches) > 1 {
 			return relayprotocol.Key{}, "", nil, validationError("官网存在多条同名专用 Key，暂时无法确认创建结果。")
@@ -143,7 +144,7 @@ func (s *relayService) batchRevealableBrowserRelayKey(ctx context.Context, conne
 		return relayprotocol.Key{}, "", nil, nil
 	}
 	if pending {
-		return relayprotocol.Key{}, "", pendingBrowserRelayKeyPlan(connection, group, operation, keys), nil
+		return relayprotocol.Key{}, "", pendingBrowserRelayKeyPlan(group, operation), nil
 	}
 	plan, err := s.prepareBrowserRelayKey(ctx, connection, group.bindingID(connection), operation)
 	if plan != nil {
@@ -219,9 +220,6 @@ func (s *store) reconcileBrowserRelayGroups(parent context.Context, connection r
 				relayGroupResult: relayGroupResult{GroupID: binding.RemoteID, OK: true}, Name: binding.Name,
 				LocalGroupID: binding.LocalGroupID, Kind: "group", Status: "unavailable", Message: "远端已下掉此分组。",
 			})
-		}
-		if len(missing) > 0 {
-			return invalidateProbeInputs(ctx, tx, current.StationID)
 		}
 		return nil
 	})

@@ -50,11 +50,12 @@ const workGroupSQL = ` FROM runs r JOIN run_groups rg ON rg.run_id=r.id
  JOIN station_groups g ON g.id=rg.group_id AND g.station_id=r.station_id`
 const workScopeSQL = workGroupSQL + `
  LEFT JOIN run_detection d ON d.run_id=r.id `
+const reviewedWorkSQL = workScopeSQL + judgmentRevisionJoin
 const visibleWorkSQL = `(g.active=1 OR EXISTS(SELECT 1 FROM relay_group_bindings b WHERE b.group_id=g.id))`
 
 // Summary and history must identify the same terminal works, including old
 // judgments. The changes endpoint supplies active jobs independently.
-const workHistoryHashSQL = `UNHEX(SHA2(CONCAT(r.id,':',r.status,':',IFNULL(d.judgment,'-'),':',COALESCE(d.timed_out,0)),256))`
+const workHistoryHashSQL = `UNHEX(SHA2(CONCAT(r.id,':',r.status,':',IFNULL(d.judgment,'-'),':',` + judgmentRevisionSQL + `,':',COALESCE(d.timed_out,0)),256))`
 
 const workHistoryVersionSQL = `IF(COUNT(IF(r.status IN ('success','error'),1,NULL))=0,'empty',
  HEX(BIT_XOR(IF(r.status IN ('success','error'),` + workHistoryHashSQL + `,NULL))))`
@@ -79,12 +80,12 @@ func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, er
 	// a changed card need not affect the thumbnail or latest conclusion.
 	data, _ := json.Marshal(groups)
 	rows, err := db.QueryContext(ctx, `WITH ranked AS (
- SELECT r.id,r.station_id,rg.group_id,r.model,r.created_at,r.status,d.judgment,d.timed_out,
+ SELECT r.id,r.station_id,rg.group_id,r.model,r.created_at,r.status,d.judgment,`+judgmentRevisionSQL+` AS judgment_revision,d.timed_out,
  HEX(BIT_XOR(`+workHistoryHashSQL+`) OVER (PARTITION BY g.id)) AS history_version,
  ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model,r.status ORDER BY `+workTimeSQL+` DESC,r.id DESC) AS latest,
  ROW_NUMBER() OVER (PARTITION BY g.id,BINARY r.model,r.status ORDER BY d.judgment IS NULL,`+workTimeSQL+` DESC,r.id DESC) AS judged
- `+workScopeSQL+`WHERE r.status IN ('success','error') AND `+visibleWorkSQL+` AND g.id IN (SELECT id FROM JSON_TABLE(?,'$[*]' COLUMNS(id BIGINT PATH '$')) ids))
- SELECT w.id,w.station_id,w.group_id,w.model,w.created_at,w.status,w.judgment,COALESCE(w.timed_out,0),r.station_name,rg.group_name,rg.multiplier,w.history_version
+ `+reviewedWorkSQL+`WHERE r.status IN ('success','error') AND `+visibleWorkSQL+` AND g.id IN (SELECT id FROM JSON_TABLE(?,'$[*]' COLUMNS(id BIGINT PATH '$')) ids))
+ SELECT w.id,w.station_id,w.group_id,w.model,w.created_at,w.status,w.judgment,w.judgment_revision,COALESCE(w.timed_out,0),r.station_name,rg.group_name,rg.multiplier,w.history_version
  FROM ranked w JOIN runs r ON r.id=w.id JOIN run_groups rg ON rg.run_id=w.id
  WHERE w.latest=1 OR (w.status='success' AND w.judgment IS NOT NULL AND w.judged=1)
  ORDER BY `+workTimeSQL+` DESC,r.id DESC`, string(data))
@@ -101,7 +102,7 @@ func workSummary(ctx context.Context, db workbenchReader, q url.Values) (any, er
 		var w runView
 		var timeout bool
 		var version string
-		if err := rows.Scan(&w.ID, &w.StationID, &w.GroupID, &w.Model, &w.CreatedAt, &w.Status, &w.Judgment, &timeout, &w.StationName, &w.GroupName, &w.Multiplier, &version); err != nil {
+		if err := rows.Scan(&w.ID, &w.StationID, &w.GroupID, &w.Model, &w.CreatedAt, &w.Status, &w.Judgment, &w.JudgmentRevision, &timeout, &w.StationName, &w.GroupName, &w.Multiplier, &version); err != nil {
 			return nil, err
 		}
 		id := *w.GroupID
@@ -143,15 +144,15 @@ type historyCursor struct {
 }
 
 const cardColumns = `r.id,r.station_id,rg.group_id,r.station_name,rg.group_name,rg.multiplier,r.model,r.created_at,
- CASE WHEN j.phase='queued' THEN 'queued' WHEN d.timed_out=1 AND r.status='error' THEN 'timeout' ELSE r.status END,
- LEFT(r.error,512),d.judgment,m.started_at_ms,m.last_output_at_ms,m.first_text_ms,m.duration_ms,COALESCE(m.character_count,0),m.output_tokens`
-const cardJoins = ` LEFT JOIN generation_jobs j ON j.run_id=r.id LEFT JOIN run_generation_metrics m ON m.run_id=r.id `
+ CASE WHEN d.timed_out=1 AND r.status='error' THEN 'timeout' ELSE r.status END,
+ LEFT(r.error,512),d.judgment,` + judgmentRevisionSQL + `,m.started_at_ms,m.last_output_at_ms,m.first_text_ms,m.duration_ms,COALESCE(m.character_count,0),m.output_tokens`
+const cardJoins = ` LEFT JOIN run_generation_metrics m ON m.run_id=r.id `
 
 func scanWorkCard(rows *sql.Rows, extra ...any) (runView, error) {
 	var w runView
 	var start sql.NullInt64
 	var metrics openai.Metrics
-	dest := []any{&w.ID, &w.StationID, &w.GroupID, &w.StationName, &w.GroupName, &w.Multiplier, &w.Model, &w.CreatedAt, &w.Status, &w.Error, &w.Judgment, &start, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS, &metrics.Characters, &metrics.OutputTokens}
+	dest := []any{&w.ID, &w.StationID, &w.GroupID, &w.StationName, &w.GroupName, &w.Multiplier, &w.Model, &w.CreatedAt, &w.Status, &w.Error, &w.Judgment, &w.JudgmentRevision, &start, &metrics.LastOutputAtMS, &metrics.FirstTextMS, &metrics.DurationMS, &metrics.Characters, &metrics.OutputTokens}
 	if err := rows.Scan(append(dest, extra...)...); err != nil {
 		return w, err
 	}
@@ -176,7 +177,7 @@ func workHistory(ctx context.Context, tx *sql.Tx, q url.Values) (any, error) {
 	// writes cannot invalidate this cursor.
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(r.id),0),
  `+workHistoryVersionSQL+`
- `+workScopeSQL+` WHERE g.id=? AND `+visibleWorkSQL, group).Scan(&c.Ceiling, &c.Version); err != nil {
+ `+reviewedWorkSQL+` WHERE g.id=? AND `+visibleWorkSQL, group).Scan(&c.Ceiling, &c.Version); err != nil {
 		return nil, err
 	}
 	bound := ""
@@ -201,7 +202,7 @@ func workHistory(ctx context.Context, tx *sql.Tx, q url.Values) (any, error) {
 		bound = ` AND (` + workTimeSQL + `,r.id)<=(SELECT ` + workTimeSQL + `,r.id` + workScopeSQL + `WHERE r.id=? AND g.id=?)`
 		args = append(args, anchor, group)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+cardColumns+`,`+workTimeSQL+workScopeSQL+cardJoins+`WHERE g.id=? AND `+visibleWorkSQL+bound+` AND r.id<=? ORDER BY `+workTimeSQL+` DESC,r.id DESC LIMIT 5`, append(args, c.Ceiling)...)
+	rows, err := tx.QueryContext(ctx, `SELECT `+cardColumns+`,`+workTimeSQL+reviewedWorkSQL+cardJoins+`WHERE g.id=? AND `+visibleWorkSQL+bound+` AND r.id<=? ORDER BY `+workTimeSQL+` DESC,r.id DESC LIMIT 5`, append(args, c.Ceiling)...)
 	if err != nil {
 		return nil, err
 	}
@@ -238,8 +239,8 @@ func workReview(ctx context.Context, tx *sql.Tx, raw string) (any, error) {
  WHERE r.status='success' AND `+visibleWorkSQL+`),
  targets AS (SELECT o.id, CAST(o.pos AS SIGNED)-CAST(ref.pos AS SIGNED) AS delta FROM ordered o JOIN ordered ref ON ref.id=?
  WHERE o.pos BETWEEN ref.pos-1 AND ref.pos+1 OR o.pos=(SELECT MIN(pos) FROM ordered WHERE pos>ref.pos AND judgment IS NULL))
- SELECT r.id,r.station_id,rg.group_id,r.station_name,rg.group_name,rg.multiplier,r.model,r.created_at,r.status,d.judgment,t.delta
- `+workScopeSQL+` JOIN targets t ON t.id=r.id`, id, id)
+ SELECT r.id,r.station_id,rg.group_id,r.station_name,rg.group_name,rg.multiplier,r.model,r.created_at,r.status,d.judgment,`+judgmentRevisionSQL+`,t.delta
+ `+reviewedWorkSQL+` JOIN targets t ON t.id=r.id`, id, id)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +249,7 @@ func workReview(ctx context.Context, tx *sql.Tx, raw string) (any, error) {
 	for rows.Next() {
 		var w runView
 		var delta int64
-		if err := rows.Scan(&w.ID, &w.StationID, &w.GroupID, &w.StationName, &w.GroupName, &w.Multiplier, &w.Model, &w.CreatedAt, &w.Status, &w.Judgment, &delta); err != nil {
+		if err := rows.Scan(&w.ID, &w.StationID, &w.GroupID, &w.StationName, &w.GroupName, &w.Multiplier, &w.Model, &w.CreatedAt, &w.Status, &w.Judgment, &w.JudgmentRevision, &delta); err != nil {
 			return nil, err
 		}
 		switch delta {
@@ -283,7 +284,7 @@ func workFilter(ctx context.Context, db workbenchReader, historyGroup string) (a
 		if err != nil || id <= 0 {
 			return nil, validationError("分组编号无效。")
 		}
-		query += ` UNION ALL SELECT NULL,0,` + workHistoryVersionSQL + `,''` + workScopeSQL + ` WHERE g.id=? AND ` + visibleWorkSQL
+		query += ` UNION ALL SELECT NULL,0,` + workHistoryVersionSQL + `,''` + reviewedWorkSQL + ` WHERE g.id=? AND ` + visibleWorkSQL
 		args = append(args, id)
 	}
 	rows, err := db.QueryContext(ctx, query, args...)

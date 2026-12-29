@@ -186,6 +186,12 @@ func TestFeishuSettingsMySQL(t *testing.T) {
 	} {
 		admin(robotPath, `{"webhook":"`+invalid+`"}`, 400)
 	}
+	if other(robotPath, "", 200).Configured {
+		t.Fatal("peer adopted robot before sync")
+	}
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if saved := other(robotPath, "", 200); !saved.Configured || !saved.Signed || saved.Origin != "https://workspace.example.test" {
 		t.Fatal("expected shared masked settings and the authenticated workbench origin")
 	}
@@ -193,7 +199,14 @@ func TestFeishuSettingsMySQL(t *testing.T) {
 	if changed.Signed || !changed.Configured {
 		t.Fatal("clearing signature must keep the webhook")
 	}
-	if admin(robotPath, changed.removal(), 200).Configured {
+	if err := first.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	synced := admin(robotPath, "", 200)
+	if synced.Version == "" || synced.Version != changed.Version {
+		t.Fatal("sync must publish the replacement version")
+	}
+	if admin(robotPath, synced.removal(), 200).Configured {
 		t.Fatal("removing the webhook must clear the robot")
 	}
 }
@@ -211,23 +224,45 @@ func TestFeishuRemovalMySQL(t *testing.T) {
 	if pending.Version == "" {
 		t.Fatal("configured robot must expose a removal version")
 	}
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	replacement := other(robotPath, `{"secret":""}`, 200)
 
 	admin(robotPath, `{"webhook":""}`, 409)
 	admin(robotPath, pending.removal(), 409)
+	if stale := admin(robotPath, "", 200); stale.Version != pending.Version || !stale.Signed {
+		t.Fatal("a conflict must not silently sync the local robot")
+	}
+	if err := first.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	current := admin(robotPath, "", 200)
 	if !current.Configured || current.Signed || current.Version == "" || current.Version != replacement.Version {
 		t.Fatal("stale removal must preserve the replacement robot")
 	}
 	other(robotPath, current.removal(), 200)
-	other(robotPath, robotConfig, 200)
+	recreated := other(robotPath, robotConfig, 200)
 	admin(robotPath, pending.removal(), 409)
+	admin(robotPath, current.removal(), 409)
+	if err := first.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	rebuilt := admin(robotPath, "", 200)
-	if !rebuilt.Configured || !rebuilt.Signed || rebuilt.Version == pending.Version {
+	if !rebuilt.Configured || !rebuilt.Signed || rebuilt.Version == pending.Version || rebuilt.Version != recreated.Version {
 		t.Fatal("recreating identical settings must invalidate the original confirmation")
 	}
 	if removed := admin(robotPath, rebuilt.removal(), 200); removed.Configured || removed.Version != "" {
 		t.Fatal("fresh confirmation must remove the robot and its version")
 	}
 	admin(robotPath, rebuilt.removal(), 409)
+	if stale := other(robotPath, "", 200); stale.Version != rebuilt.Version {
+		t.Fatal("peer adopted removal before sync")
+	}
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if synced := other(robotPath, "", 200); synced.Configured || synced.Version != "" {
+		t.Fatal("sync must clear the removed robot and its version")
+	}
 }

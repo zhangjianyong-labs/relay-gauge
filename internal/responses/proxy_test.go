@@ -427,12 +427,13 @@ func TestResponsesUsesStationTransportSnapshot(t *testing.T) {
 
 func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
 	var records []responses.RequestRecord
-	var lookups, checks int
+	var lookups, checks, alerts int
 	upstream := responses.Upstream{
 		GroupID: 7, RoutePosition: 2, RouteSwitched: true, EgressMode: "direct",
-		RouteReason:      `{"version":1,"status":"fallback_single","selected_group_id":7,"fingerprint_basis_group_id":7}`,
-		BaseURL:          "https://alternate.example/v1",
-		EndpointSnapshot: responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
+		RouteReason:       `{"version":1,"status":"unreviewed","selected_group_id":7}`,
+		NotifyUnavailable: func() error { alerts++; return nil },
+		BaseURL:           "https://alternate.example/v1",
+		EndpointSnapshot:  responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
 		BeforeSend: func(context.Context) error {
 			checks++
 			if len(records) != 2 || records[1].WriteStep() != responses.RouteAfterAcceptance {
@@ -454,7 +455,7 @@ func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
 	})
 	w := httptest.NewRecorder()
 	proxy.ServeHTTP(w, responsesRequest(t.Context(), `{"model":"gpt-5"}`))
-	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || len(records) != 3 {
+	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || alerts != 1 || len(records) != 3 {
 		t.Fatalf("HTTP %d, lookups=%d checks=%d records=%d", w.Code, lookups, checks, len(records))
 	}
 	for _, r := range records[1:] {
@@ -910,6 +911,43 @@ func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t 
 			var response struct{ Error struct{ Code string } }
 			if w.Code != http.StatusUnprocessableEntity || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Error.Code != tc.wantCode || strings.Contains(w.Body.String(), "private") {
 				t.Fatalf("HTTP %d, want sanitized code %q", w.Code, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestProxyDisconnectBeforeSendDoesNotNotify(t *testing.T) {
+	for _, phase := range []string{"prepare", "final"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reject := func(context.Context) error {
+				cancel()
+				return responses.ErrUnavailable
+			}
+			var alerts, backups int
+			up := responses.Upstream{
+				BaseURL:           "https://upstream.example/v1",
+				Backup:            func() (responses.Upstream, error) { backups++; return responses.Upstream{}, responses.ErrUnavailable },
+				NotifyUnavailable: func() error { alerts++; return nil },
+			}
+			if phase == "prepare" {
+				up.Prepare = reject
+			} else {
+				up.BeforeSend = reject
+			}
+			p := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+				return up, nil
+			}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("disconnected request reached upstream")
+				return nil, nil
+			}))
+			var last responses.RequestRecord
+			p.SetRecorder(func(r responses.RequestRecord) error { last = r; return nil })
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, responsesRequest(ctx, `{"model":"gpt-5"}`))
+			if alerts != 0 || backups != 0 || last.Status != "disconnected" || w.Body.Len() != 0 {
+				t.Fatalf("alerts=%d backups=%d status=%s response bytes=%d", alerts, backups, last.Status, w.Body.Len())
 			}
 		})
 	}

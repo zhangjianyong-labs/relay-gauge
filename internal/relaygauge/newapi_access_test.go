@@ -29,7 +29,7 @@ func mockPersonal(t *testing.T, s *relayService, respond func(*http.Request) (in
 
 func TestPersonalImportMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	db, sqlDB := openRelayTestStore(t)
+	db, _, sqlDB := testNodePair(t)
 	s := newRelayService(db)
 	var mu sync.Mutex
 	name := ""
@@ -87,7 +87,7 @@ func TestPersonalImportMySQL(t *testing.T) {
 			in.ConnectionID = 0
 		} // Reimport through the address form.
 		if i == 2 {
-			if _, err := s.startSharedRelaySync(relaySyncStart{Owner: "access-test"}); err != nil {
+			if _, err := s.startRelaySync(relaySyncStart{Owner: "access-test"}); err != nil {
 				t.Fatal(err)
 			}
 		} else {
@@ -99,7 +99,7 @@ func TestPersonalImportMySQL(t *testing.T) {
 		}
 		deadline := time.Now().Add(25 * time.Second)
 		for {
-			state, e := s.sharedRelaySyncStatus("")
+			state, e := s.relaySyncStatus("")
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -125,7 +125,7 @@ func TestPersonalImportMySQL(t *testing.T) {
 		}
 	}
 	var data string
-	if err := sqlDB.QueryRow("SELECT CONCAT(ciphertext,state) FROM relay_newapi_access CROSS JOIN relay_sync_batch").Scan(&data); err != nil || strings.Contains(data, in.Token) {
+	if err := sqlDB.QueryRow("SELECT CONCAT(ciphertext,state) FROM relay_newapi_access CROSS JOIN relay_node_sync_batch").Scan(&data); err != nil || strings.Contains(data, in.Token) {
 		t.Fatal("plaintext credential or missing job", err)
 	}
 	if _, err := s.accessAction(t.Context(), "verify", in); err != nil {

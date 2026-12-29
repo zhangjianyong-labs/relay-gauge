@@ -155,7 +155,7 @@ func TestRelayStationChecksDuringTransactionMySQL(t *testing.T) {
 	}
 }
 
-func TestRelayStationLosesInstanceLockMySQL(t *testing.T) {
+func TestRelayStationStopsOnShutdownMySQL(t *testing.T) {
 	s, _ := openRelayTestStore(t)
 	lock, err := newRelayService(s).lockRelayStation(t.Context(), 1, false)
 	if err != nil || lock == nil {
@@ -164,14 +164,10 @@ func TestRelayStationLosesInstanceLockMySQL(t *testing.T) {
 	defer lock.release()
 	ctx, cancel := lock.stationContext(t.Context())
 	defer cancel()
-	if err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
-		return releaseLock(ctx, conn, instanceLockPrefix+s.instanceID)
-	}); err != nil {
-		t.Fatal(err)
-	}
+	s.close()
 	select {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
-		t.Fatal("station task survived loss of the instance lock")
+		t.Fatal("station task survived shutdown")
 	}
 }

@@ -302,6 +302,7 @@ func (j *probeJob) scoreCatalogs(out *probeResult, targets []routeprobe.Target, 
 		r.Header, r.Screened, r.Tested = initial.Header, initial.Screened, now
 		out.routes[key] = r
 	}
+	markCatalogDisputes(*out)
 	out.complete = true
 	out.status = "waiting"
 	out.reason = "等待下一轮探测"

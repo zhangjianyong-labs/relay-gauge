@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -32,7 +33,9 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"price-v1","active":{"input":"1","output":"5"}}')`)
+	exec(`REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"model":"gpt-5-mini","version":"price-v1","active":{"input":"1","output":"5"}}')`)
+	configClient(t, owner)(syncURL, "{}", 200)
+	exec(`UPDATE station_groups SET multiplier=3 WHERE id=?`, group)
 	const path = "/api/model-fingerprint/runs"
 	const submission = "fe5a5aa6-9047-4b22-9c30-c340d5710001"
 	input := fmt.Sprintf(`{"work_id":%d,"submission_id":"%s"}`, work, submission)
@@ -114,25 +117,31 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 		t.Fatal("submission reused across works")
 	}
 	owner.fingerprintPackage.Version = "fixture-v2"
-	exec(`UPDATE station_groups SET multiplier=3 WHERE id=?`, group)
+	configClient(t, owner)(syncURL, "{}", 200)
 	close(release)
 	waitFingerprintStatus(t, db, id, "success")
 	peerHandler := newHandler(peer, false)
 	peerCookie := &http.Cookie{Name: sessionCookie, Value: peerHandler.createSession()}
 	finishedCancel := callWeb(peerHandler, newWebJSON(fmt.Sprintf("/api/model-fingerprint/runs/%d/cancel", id), fmt.Sprintf(`{"work_id":%d}`, work)), peerCookie)
-	if finishedCancel.Code != http.StatusAccepted {
+	if finishedCancel.Code != http.StatusNotFound {
 		t.Fatalf("terminal cancellation request returned %d", finishedCancel.Code)
 	}
 	waitFingerprintStatus(t, db, id, "success")
 	second := post(strings.Replace(input, "0001\"", "0002\"", 1), http.StatusAccepted)
 	waitFingerprintStatus(t, db, second, "error")
-	if err := owner.finishFingerprintRun(second, "", []byte(`{}`)); err != nil {
-		t.Fatal(err)
+	if err := owner.cancelFingerprintRun(work, second); err != sql.ErrNoRows {
+		t.Fatalf("late cancellation: %v", err)
 	}
 	third := strings.Replace(input, "0001\"", "0003\"", 1)
 	exec(`UPDATE station_groups SET active=0 WHERE id=?`, group)
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	post(third, http.StatusBadRequest)
 	exec(`DELETE FROM station_groups WHERE id=?`, group)
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	post(third, http.StatusBadRequest)
 	exec(`DELETE FROM official_model_prices WHERE model='gpt-5-mini'`)
 	response := callWeb(handler, get(), cookie)
@@ -163,6 +172,7 @@ func TestGenerationFingerprintHistoryHTTPMySQL(t *testing.T) {
 }
 
 func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
+	t.Setenv("RELAYGAUGE_FINGERPRINT_CONCURRENCY", "1")
 	owner, peer, db := testNodePair(t)
 	singleFingerprintSlot(t, db)
 	saved, err := owner.saveStation(StationInput{Name: "cancel", BaseURL: "https://cancel.example.test", Groups: []GroupInput{
@@ -191,8 +201,7 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 	}
 	peer.fingerprintPackage = testFingerprintPackage()
 	peer.fingerprintRunner = func(context.Context, fingerprintTask) (fingerprintResult, error) {
-		t.Fatal("a peer accepted a run while the group remained occupied")
-		return fingerprintResult{}, nil
+		return testFingerprintResult(), nil
 	}
 	id, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710004")
 	if err != nil {
@@ -221,6 +230,24 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 		t.Fatalf("foreign work cancellation returned %d", response.Code)
 	}
 	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work)), cookie)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("peer cancellation returned %d", response.Code)
+	}
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	other, err := peer.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710008")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFingerprintStatus(t, db, other, "success")
+	var unchanged bool
+	if err := db.QueryRow("SELECT status='queued' AND started_at IS NULL AND result_json IS NULL FROM model_fingerprint_runs WHERE id=?", id).Scan(&unchanged); err != nil || !unchanged {
+		t.Fatalf("wrote partial status: %v", err)
+	}
+	handler = newHandler(owner, false)
+	cookie = &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work)), cookie)
 	queuedPath := fmt.Sprintf("/api/model-fingerprint/runs/%d/cancel", queuedID)
 	queuedResponse := callWeb(handler, newWebJSON(queuedPath, fmt.Sprintf(`{"work_id":%d}`, queuedWork)), cookie)
 	if queuedResponse.Code != http.StatusAccepted {
@@ -232,19 +259,21 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 		t.Fatalf("queued cancellation reason = %q, %v", queuedError, err)
 	}
 	if response.Code != http.StatusAccepted {
-		t.Fatalf("cross-entry cancellation returned %d: %s", response.Code, response.Body.String())
+		t.Fatalf("local cancellation returned %d: %s", response.Code, response.Body.String())
 	}
-	var history []fingerprintRunView
-	historyResponse := callWeb(handler, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/model-fingerprint/runs?work_id=%d", work), nil), cookie)
-	if historyResponse.Code != http.StatusOK || json.Unmarshal(historyResponse.Body.Bytes(), &history) != nil || len(history) != 1 || !history[0].CancelRequested {
-		t.Fatalf("cancellation state missing from history: %d %s", historyResponse.Code, historyResponse.Body.String())
+	var active struct {
+		Fingerprints []fingerprintRunView `json:"fingerprints"`
+	}
+	response = callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/workbench/detections", nil), cookie)
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &active) != nil || len(active.Fingerprints) != 1 || !active.Fingerprints[0].CancelRequested || active.Fingerprints[0].StartedAt == nil {
+		t.Fatal("local cancellation not visible")
 	}
 	select {
 	case <-canceled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("accepted instance did not stop the runner")
 	}
-	if _, err := peer.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710005"); err != errGroupRunActive {
+	if _, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710005"); err != errGroupRunActive {
 		t.Fatalf("group slot was released before runner stopped: %v", err)
 	}
 	releaseRunner()
@@ -288,29 +317,35 @@ func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testin
 		t.Fatal("fingerprint runner did not start")
 	}
 	owner.connMu.Lock()
-	owner.loseLeaseLocked("lock_not_owned", nil, 1)
+	owner.stopSessionLocked("connection_lost")
 	owner.connMu.Unlock()
-	// Discarding the client connection does not synchronously release the
-	// server-side named lock. Reap only after MySQL observes the disconnect.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var released bool
-		if err := db.QueryRowContext(t.Context(), "SELECT IS_FREE_LOCK(?)", instanceLockPrefix+owner.instanceID).Scan(&released); err != nil {
+	owner.close()
+	// A peer cannot claim the run. A restart of the accepting node drains
+	// only records with its own stable identity, including the old queue.
+	waitFingerprintStatus(t, db, id, "queued")
+	for _, node := range []string{owner.nodeID, peer.nodeID, ""} {
+		if _, err := db.Exec(`INSERT INTO runs(station_id,station_name,base_url,model,created_at,status)
+		 VALUES (?,'fixture','https://example.test','gpt-5','2026-01-01','running')`, station.ID); err != nil {
 			t.Fatal(err)
 		}
-		if released {
-			break
+		if _, err := db.Exec(`INSERT INTO run_endpoints SELECT MAX(id),'',JSON_OBJECT('instance_id',?) FROM runs`, node); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("instance lease still held after disconnect")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if err := peer.reapStoppedInstances(); err != nil {
+	restarted, err := startTestStoreOnNode(t, db, owner.target, bytes.Repeat([]byte{73}, 32), owner.nodeID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(restarted.close)
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM runs r JOIN run_endpoints e ON e.run_id=r.id WHERE r.status=IF(JSON_UNQUOTE(JSON_EXTRACT(e.snapshot,'$.instance_id'))=?,'error','running') AND r.station_name='fixture'`, owner.nodeID).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("ownership: %d, %v", count, err)
+	}
 	waitFingerprintStatus(t, db, id, "error")
-	peer.fingerprintTick()
+	_, result := fingerprintHistoryAt(t, peer, work, "error")
+	if !result.SendUnknown || result.EstimateUSD != nil {
+		t.Fatal("unknown spend treated as zero")
+	}
 	var message string
 	if err := db.QueryRowContext(t.Context(), "SELECT error FROM model_fingerprint_runs WHERE id=?", id).Scan(&message); err != nil {
 		t.Fatal(err)
@@ -334,17 +369,16 @@ func TestFingerprintResultFinalizesRequestedModelExplanation(t *testing.T) {
 }
 
 func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
-	owner, peer, db, target := fingerprintAutoFixture(t, nil)
+	owner, peer, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
+		return syntheticFingerprint(false), nil
+	})
 	identity := func(node *store) string {
 		t.Helper()
-		var hash string
-		if err := node.transaction(func(ctx context.Context, tx *sql.Tx) error {
-			var err error
-			hash, err = fingerprintIdentity(ctx, tx, target, node.fingerprintCatalog().Version)
-			return err
-		}); err != nil || hash == "" {
-			t.Fatal("missing fingerprint identity")
+		c, err := node.currentConfig()
+		if err != nil {
+			t.Fatal(err)
 		}
+		hash := c.fingerprintIdentity(target, node.fingerprintCatalog().Version)
 		return hash
 	}
 	primary := identity(owner)
@@ -355,20 +389,22 @@ func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
 	if legacy == primary {
 		t.Fatal("independent generation target did not change identity")
 	}
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO model_fingerprint_progress(station_id,group_id,model,state_json,avoiding,affecting_run_id,due_ms)
-		VALUES (?,?,?,JSON_OBJECT('version',?,'last_valid_ms',42),0,0,0)`, target.StationID, target.GroupID, target.Model, legacy); err != nil {
-		t.Fatal(err)
-	}
+	fpToggle(t, owner, true)
+	configClient(t, peer)(syncURL, "{}", 200)
+	fingerprintManualSampler(t, peer, peer, db, target)(1, 1)
 	activateTestEndpoints(t, owner)
+	configClient(t, peer)(syncURL, "{}", 200)
 	if identity(peer) != legacy {
 		t.Fatal("pending legacy generation target lost its evidence")
 	}
 	if _, err := db.ExecContext(t.Context(), `UPDATE station_endpoints SET status='failed_catalog' WHERE station_id=? AND legacy_generation`, target.StationID); err != nil {
 		t.Fatal(err)
 	}
-	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 42 {
+	configClient(t, peer)(syncURL, "{}", 200)
+	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].Mismatches != 1 {
 		t.Fatal("failed verification must preserve legacy detection evidence")
 	}
+	configClient(t, owner)(syncURL, "{}", 200)
 	settings, err := owner.endpointSettings(t.Context(), target.StationID)
 	if err != nil || len(settings.Endpoints) != 2 || !settings.Endpoints[1].keepsLegacyDetection() {
 		t.Fatal("missing legacy endpoint")
@@ -377,7 +413,8 @@ func TestFingerprintLegacyGenerationIdentityMySQL(t *testing.T) {
 	if err := owner.modifyEndpoint(t.Context(), endpointAction{Action: "delete", StationID: target.StationID, ID: old.ID, Version: old.Version}); err != nil {
 		t.Fatal(err)
 	}
-	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].LastValidMS != 0 {
+	configClient(t, peer)(syncURL, "{}", 200)
+	if rows := fpOverview(t, peer).Targets; len(rows) != 1 || rows[0].Mismatches != 0 {
 		t.Fatal("discarded generation target still contributes evidence")
 	}
 	if err := selectUsageEndpoint(peer, target.StationID, "https://alternate.fixture.example/v1"); err != nil {

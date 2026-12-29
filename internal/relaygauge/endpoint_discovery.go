@@ -343,11 +343,6 @@ func (s *store) recordDiscovery(ctx context.Context, c relayConnection, v endpoi
 				removed = append(removed, e.ID)
 			}
 		}
-		if len(removed) > 0 {
-			if err := s.retireEndpointRoutes(ctx, tx, c.StationID, removed...); err != nil {
-				return err
-			}
-		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO endpoint_discovery (station_id,connection_id,account_id,status,source,last_valid,conflict) VALUES (?,?,?,?,?,?,?)
  ON DUPLICATE KEY UPDATE last_valid=IF(connection_id=VALUES(connection_id) AND BINARY account_id=VALUES(account_id),GREATEST(last_valid,VALUES(last_valid)),VALUES(last_valid)),connection_id=VALUES(connection_id),account_id=VALUES(account_id),status=VALUES(status),source=VALUES(source),conflict=VALUES(conflict)`, c.StationID, c.ID, c.AccountID, v.Status, v.Source, v.LastValid, v.Conflict)
 		if err != nil {

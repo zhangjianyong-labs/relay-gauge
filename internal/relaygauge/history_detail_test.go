@@ -27,7 +27,7 @@ func TestHistoryDetailConcurrentMySQL(t *testing.T) {
 	defer stop()
 	path := b.path("detail", 0)
 
-	// Hold the only connection besides the node lease to force overlap.
+	// Hold the only connection besides the work session to force overlap.
 	b.main.SetMaxOpenConns(2)
 	hold := func() func() {
 		t.Helper()

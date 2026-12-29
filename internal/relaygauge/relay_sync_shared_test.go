@@ -64,8 +64,9 @@ func (protocol *blockingRelayGroups) Groups(ctx context.Context, session *relayp
 func TestSharedRelayManagementStationWaitsAndReusesKeyMySQL(t *testing.T) {
 	for _, batchFirst := range []bool{true, false} {
 		t.Run(fmt.Sprintf("batch-first-%t", batchFirst), func(t *testing.T) {
-			db, sqlDB := openRelayTestStore(t)
-			batch, manual := newRelayService(db), newRelayService(secondRelayTestStore(t, sqlDB))
+			db, _ := openRelayTestStore(t)
+			batch := newRelayService(db)
+			manual := batch
 			initial := saveRelaySyncTestStation(t, db, relayConnection{
 				Name: "管理站点", Provider: "sub2api", AccountID: "42",
 				PanelURL: "https://sync-panel.example.com", BaseURL: "https://sync-panel.example.com/v1",
@@ -77,10 +78,6 @@ func TestSharedRelayManagementStationWaitsAndReusesKeyMySQL(t *testing.T) {
 			}
 			protocol := &blockingRelayGroups{relayScenario: scenario, started: make(chan struct{}), resume: make(chan struct{})}
 			batch.factory = func(string, string) (relayprotocol.Protocol, error) { return protocol, nil }
-			manual.factory = func(string, string) (relayprotocol.Protocol, error) { return scenario, nil }
-			if !batchFirst {
-				manual.factory, batch.factory = batch.factory, manual.factory
-			}
 			var release sync.Once
 			resume := func() { release.Do(func() { close(protocol.resume) }) }
 			defer resume()
@@ -169,96 +166,10 @@ func waitRelaySyncStatus(t *testing.T, service *relayService, jobID, status stri
 	}
 }
 
-func killRelayStationSessionAndWaitForRelease(t *testing.T, db *sql.DB, lock *storeNamedLock) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), storeTimeout)
-	defer cancel()
-	barrier, err := db.Conn(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer discardConnection(barrier)
-	if _, err := barrier.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", lock.connectionID)); err != nil {
-		t.Fatal(err)
-	}
-	var acquired sql.NullInt64
-	err = barrier.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lock.name, int(storeTimeout/time.Second)).Scan(&acquired)
-	if err != nil || !acquired.Valid || acquired.Int64 != 1 {
-		t.Fatalf("station release barrier: %v, %v", acquired, err)
-	}
-	if err := releaseLock(ctx, barrier, lock.name); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestSharedRelayStationWritesRejectLostMySQLLock(t *testing.T) {
-	db, sqlDB := openRelayTestStore(t)
-	first, second := newRelayService(db), newRelayService(secondRelayTestStore(t, sqlDB))
-	station := saveRelaySyncTestStation(t, db, relayConnection{
-		Name: "并发写入站", Provider: "sub2api", PanelURL: "https://write-lock.example.com",
-		BaseURL: "https://write-lock.example.com/v1", AccountID: "42", Session: []byte(`{}`),
-	}, "7")
-	lock, err := first.lockRelayStation(t.Context(), station.ID, false)
-	if err != nil || lock == nil {
-		t.Fatalf("first station lock: %v", err)
-	}
-	defer lock.release()
-	ctx, cancel := lock.stationContext(t.Context())
-	defer cancel()
-	operationID := relayNamedOperationPrefix + strings.Repeat("b", 24)
-	if _, started, err := db.beginRelayKeyOperation(ctx, station.ID, station.Revision, "7", operationID); err != nil || !started {
-		t.Fatalf("first station did not record its Key operation: %v", err)
-	}
-	// Losing the physical session must roll back even a write already in flight.
-	err = db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, "UPDATE relay_group_bindings SET remote_key_id = 'stale' WHERE connection_id = ?", station.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", lock.connectionID)); err != nil {
-			t.Fatal(err)
-		}
-		return nil
-	})
-	if err == nil {
-		t.Fatal("lost station session committed an in-flight write")
-	}
-	replacement, err := second.lockRelayStation(t.Context(), station.ID, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer replacement.release()
-	if err := lock.checkOwner(t.Context()); !errors.Is(err, errStoreUnavailable) {
-		t.Fatalf("old task accepted the replacement lock owner: %v", err)
-	}
-	if err := db.clearRelayKeyOperation(ctx, station.ID, operationID); err == nil {
-		t.Fatal("old station session cleared its Key operation after losing the lock")
-	}
-	if err := db.completeRelayKeyOperation(ctx, station.ID, operationID, "old-key", "fixture-old-key"); err == nil {
-		t.Fatal("old station session completed a Key operation after losing the lock")
-	}
-	if _, err := db.saveRelayGroup(ctx, relayGroupInput{ConnectionID: station.ID, Revision: station.Revision,
-		RemoteID: "7", RemoteKeyID: "old-key", Name: "已导入组", Model: "gpt-5", APIKey: "fixture-old-key", Multiplier: 9,
-		StableID: true}); err == nil {
-		t.Fatal("old station session saved a group after losing the lock")
-	}
-	operation, err := second.db.loadRelayKeyOperation(station.ID, "7")
-	if err != nil || operation.ID != operationID || !operation.awaitingDiscovery() {
-		t.Fatalf("pending Key operation lost: %+v, %v", operation, err)
-	}
-	bindings, err := second.db.listRelayBindings(station.ID)
-	if err != nil || len(bindings) != 1 || bindings[0].RemoteKeyID != "original" {
-		t.Fatalf("stale station write changed the saved group: %+v, %v", bindings, err)
-	}
-}
-
 func TestSharedRelayBrowserLeaseHandoffMySQL(t *testing.T) {
-	t.Run("release", func(t *testing.T) { testBrowserLeaseHandoff(t, false) })
-	t.Run("disconnect", func(t *testing.T) { testBrowserLeaseHandoff(t, true) })
-}
-
-func testBrowserLeaseHandoff(t *testing.T, disconnect bool) {
 	db, sqlDB := openRelayTestStore(t)
-	batch, manual := newRelayService(db), newRelayService(secondRelayTestStore(t, sqlDB))
+	batch := newRelayService(db)
+	manual := batch
 	const origin = "https://handoff.example.com"
 	station := saveRelaySyncTestStation(t, db, relayConnection{
 		Name: "交接站", Provider: browserSub2APIProvider, PanelURL: origin, BaseURL: origin + "/v1",
@@ -327,23 +238,14 @@ func testBrowserLeaseHandoff(t *testing.T, disconnect bool) {
 	}
 	assertManualReady(false)
 	wantRows := 10000
-	if disconnect {
-		wantRows = 0
-		lock := ctx.Value(relayStationLockContextKey{}).(*storeNamedLock)
-		killRelayStationSessionAndWaitForRelease(t, sqlDB, lock)
-	} else {
-		batch.releaseBrowserStation(key, "")
-		assertBatchClaim(false, nil)
-		assertManualReady(false)
-		finishWrite()
-	}
+
+	batch.releaseBrowserStation(key, "")
+	assertBatchClaim(false, nil)
+	assertManualReady(false)
+	finishWrite()
 	assertManualReady(true)
-	if disconnect {
-		assertBatchClaim(false, errStoreUnavailable)
-		finishWrite()
-	}
-	if (writeErr != nil) != disconnect {
-		t.Fatalf("batch transaction: disconnect=%t, err=%v", disconnect, writeErr)
+	if writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	request.Action = "heartbeat"
 	assertManualReady(true)
@@ -354,8 +256,8 @@ func testBrowserLeaseHandoff(t *testing.T, disconnect bool) {
 }
 
 func TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL(t *testing.T) {
-	db, sqlDB := openRelayTestStore(t)
-	first, second := newRelayService(db), newRelayService(secondRelayTestStore(t, sqlDB))
+	db, peer, _ := testNodePair(t)
+	service := newRelayService(db)
 	old := saveRelaySyncTestStation(t, db, relayConnection{
 		Name: "已完成站", Provider: "sub2api", PanelURL: "https://finished.example.com",
 		BaseURL: "https://finished.example.com/v1", AccountID: "42", Session: []byte(`{}`),
@@ -371,39 +273,30 @@ func TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL(t *testing.T) {
 		Session: []byte(`{}`),
 	}, "7")
 	mock := &relayScenario{t: t, models: map[string][]string{"fixture-new-key": {"gpt-5"}}}
-	first.factory = func(string, string) (relayprotocol.Protocol, error) { return mock, nil }
-	second.factory = first.factory
+	service.factory = func(string, string) (relayprotocol.Protocol, error) { return mock, nil }
 	manual := browserStationRequest{ConnectionID: station.ID, Owner: "manual", Action: "start"}
-	if got, err := first.browserStation(manual, "manual-session"); err != nil || !got["ready"] {
+	if got, err := service.browserStation(manual, "manual-session"); err != nil || !got["ready"] {
 		t.Fatalf("manual station lease = %v, %v", got, err)
 	}
-	start, err := second.startRelaySync(relaySyncStart{BrowserParallel: true, Owner: "abandoned-page"})
+	start, err := service.startRelaySync(relaySyncStart{BrowserParallel: true, Owner: "abandoned-page"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	jobID := start["job_id"].(string)
 	claim := relaySyncBrowserClaim{JobID: jobID, Owner: "abandoned-page", BrowserParallel: true}
-	if busy, err := second.claimBrowserSync(claim); err != nil || busy["task"] != nil {
+	if busy, err := service.claimBrowserSync(claim); err != nil || busy["task"] != nil {
 		t.Fatalf("batch claimed a site while a manual lease owned it: %v, %v", busy, err)
 	}
 	manual.Action = "finish"
-	if _, err := first.browserStation(manual, "manual-session"); err != nil {
+	if _, err := service.browserStation(manual, "manual-session"); err != nil {
 		t.Fatal(err)
 	}
-	if task, err := second.claimBrowserSync(claim); err != nil || task["task"] == nil {
+	if task, err := service.claimBrowserSync(claim); err != nil || task["task"] == nil {
 		t.Fatalf("waiting batch did not start: %v, %v", task, err)
 	}
 	manual.Action = "start"
-	if got, err := first.browserStation(manual, "manual-session"); err != nil || got["ready"] {
+	if got, err := service.browserStation(manual, "manual-session"); err != nil || got["ready"] {
 		t.Fatalf("manual task acquired the batch-owned station: %v, %v", got, err)
-	}
-	if _, err := first.startRelaySync(relaySyncStart{BrowserParallel: true, Owner: "observer"}); err != nil {
-		t.Fatal(err)
-	}
-	observerClaim := claim
-	observerClaim.Owner = "observer"
-	if got, err := first.claimBrowserSync(observerClaim); err != nil || got["task"] != nil {
-		t.Fatalf("observer claimed browser work: %v, %v", got, err)
 	}
 	complete := true
 	multiplier := 2.0
@@ -426,71 +319,63 @@ func TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL(t *testing.T) {
 		}
 		return response.Create[0]
 	}
-	draft := prepare(second)
+	draft := prepare(service)
 	if draft.RecoveryOnly || draft.Name == "" {
 		t.Fatalf("first extension did not get a creation plan: %+v", draft)
 	}
-	observed, err := first.relaySyncStatus(jobID)
-	if err != nil || observed["current_group"] != "已导入组" {
-		t.Fatalf("extension group not visible remotely: %v, %v", observed, err)
-	}
-	if rows := observed["results"].([]relaySyncResult); observed["processed"] != 1 || len(rows) != 1 || rows[0].StationName != old.Name {
-		t.Fatalf("completed station not visible remotely: %v", observed)
-	}
-	// A lost MySQL station session must fence the old browser before its
-	// shared heartbeat deadline, even if it has a result ready to submit.
-	stationKey := batchBrowserStationKey(jobID, claim.Owner, station.ID)
-	second.browserStationMu.Lock()
-	lease := second.browserStations[stationKey]
-	second.browserStationMu.Unlock()
-	killRelayStationSessionAndWaitForRelease(t, sqlDB, lease.lock)
-	if got, err := first.browserStation(manual, "manual-session"); err != nil || !got["ready"] {
-		t.Fatalf("manual did not acquire the released station: %v, %v", got, err)
-	}
-	oldResult := relaySyncBrowserFinish{JobID: jobID, Owner: claim.Owner, ConnectionID: station.ID,
-		Results: []relaySyncResult{{Status: "updated", GroupName: "已导入组"}}}
-	if state, err := second.finishBrowserSync(oldResult); err == nil {
-		t.Fatalf("old browser finished without its station lock: %v", state)
-	}
-	manual.Action = "finish"
-	if _, err := first.browserStation(manual, "manual-session"); err != nil {
-		t.Fatal(err)
-	}
 
-	// Model the closed page's expired heartbeat without slowing the test down.
-	if err := second.changeSharedRelaySync(func(_ context.Context, _ *sql.Tx, job *relaySyncJob) error {
-		job.browser[station.ID].deadline = job.now().Add(-time.Second)
-		return nil
-	}); err != nil {
+	if err := peer.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	second.releaseBrowserStation(stationKey, "")
-	waitRelaySyncStatus(t, first, jobID, "paused")
-	resumed, err := first.startRelaySync(relaySyncStart{BrowserParallel: true, Owner: "continuing-page"})
-	if err != nil || resumed["job_id"] != jobID || resumed["processed"] != 1 || resumed["browser_owned"] != true {
-		t.Fatalf("remote resume lost job progress: %v, %v", resumed, err)
+	other := newRelayService(peer)
+	other.factory = service.factory
+	if _, err := other.relaySyncStatus(jobID); err == nil {
+		t.Fatal("foreign job visible")
 	}
-	if result, err := second.claimBrowserSync(claim); err != nil || result["task"] != nil {
+	concurrent, err := other.startRelaySync(relaySyncStart{Owner: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.BatchJobID, input.BatchOwner = concurrent["job_id"].(string), "other"
+	if task, err := other.claimBrowserSync(relaySyncBrowserClaim{JobID: input.BatchJobID, Owner: "other"}); err != nil || task["task"] == nil {
+		t.Fatal(err)
+	}
+	if plan := prepare(other); !plan.RecoveryOnly || plan.Name != draft.Name {
+		t.Fatal("second node allowed a duplicate")
+	}
+	input.BatchJobID, input.BatchOwner = jobID, claim.Owner
+	service.syncJob.update(func(job *relaySyncJob) {
+		job.browser[station.ID].deadline = job.now()
+		job.expireBrowserWork(job.now())
+	})
+	stationKey := batchBrowserStationKey(jobID, claim.Owner, station.ID)
+	service.releaseBrowserStation(stationKey, "")
+	waitRelaySyncStatus(t, service, jobID, "paused")
+	resumed, err := service.startRelaySync(relaySyncStart{BrowserParallel: true, Owner: "continuing-page"})
+	if err != nil || resumed["job_id"] != jobID || resumed["processed"] != 1 || resumed["browser_owned"] != true {
+		t.Fatalf("local resume lost job progress: %v, %v", resumed, err)
+	}
+	if result, err := service.claimBrowserSync(claim); err != nil || result["task"] != nil {
 		t.Fatalf("old page reclaimed resumed work: %v, %v", result, err)
 	}
-	if _, err := second.browserRelay(t.Context(), "prepare", input); err == nil {
+	if _, err := service.browserRelay(t.Context(), "prepare", input); err == nil {
 		t.Fatal("old page used the resumed station")
 	}
 	claim.Owner = "continuing-page"
-	if task, err := first.claimBrowserSync(claim); err != nil || task["task"] == nil {
-		t.Fatalf("resuming instance did not claim work: %v, %v", task, err)
+	if task, err := service.claimBrowserSync(claim); err != nil || task["task"] == nil {
+		t.Fatalf("resuming page did not claim work: %v, %v", task, err)
 	}
 	input.BatchOwner = claim.Owner
-	if retry := prepare(first); retry.Name != draft.Name || !retry.RecoveryOnly {
+	if retry := prepare(service); retry.Name != draft.Name || !retry.RecoveryOnly {
 		t.Fatalf("uncertain extension creation enabled a duplicate: %+v", retry)
 	}
 	usable := true
 	input.Keys = []browserRelayKey{{ID: "27", Name: draft.Name, GroupID: "7", Usable: &usable}}
-	if found := prepare(first); found.KeyID != "27" || found.Name != draft.Name {
+	if found := prepare(service); found.KeyID != "27" || found.Name != draft.Name {
 		t.Fatalf("the follow-up catalog did not reuse the existing Key: %+v", found)
 	}
 	input.PreparedKey = &browserRelayPreparedKey{ID: "27", GroupID: "7", Name: draft.Name, Secret: "fixture-new-key"}
-	synced, err := first.browserRelay(t.Context(), "sync", input)
+	synced, err := service.browserRelay(t.Context(), "sync", input)
 	if err != nil || !synced.(browserRelayResponse).Results[0].OK {
 		t.Fatalf("save the recovered Key: %v, %v", synced, err)
 	}
@@ -498,29 +383,21 @@ func TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL(t *testing.T) {
 		{Status: "updated", GroupName: "已导入组"},
 		{Kind: "channel", Status: "channel_pending", GroupName: "已导入组"},
 	}}
-	if _, err := first.finishBrowserSync(finish); err != nil {
+	if _, err := service.finishBrowserSync(finish); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.finishBrowserSync(finish); err != nil {
+	if _, err := service.finishBrowserSync(finish); err != nil {
 		t.Fatalf("retrying a completed request: %v", err)
 	}
 	finish.Owner = "abandoned-page"
-	if _, err := second.finishBrowserSync(finish); err == nil {
+	if _, err := service.finishBrowserSync(finish); err == nil {
 		t.Fatal("old page submitted its result after completion")
 	}
-	state := waitRelaySyncStatus(t, second, jobID, "completed")
+	state := waitRelaySyncStatus(t, service, jobID, "completed")
 	if state["processed"] != 2 || len(state["results"].([]relaySyncResult)) != 2 {
-		t.Fatalf("remote final results = %v", state)
+		t.Fatalf("local final results = %v", state)
 	}
-	if err := second.changeSharedRelaySync(func(_ context.Context, _ *sql.Tx, job *relaySyncJob) error {
-		if len(job.Results) != 3 || job.Results[2].Status != "channel_pending" {
-			t.Fatalf("legacy browser result was removed from the shared state: %+v", job.Results)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	readKey, err := second.db.lookupRelayKeySecret(station.ID, "7", "27")
+	readKey, err := service.db.lookupRelayKeySecret(station.ID, "7", "27")
 	if err != nil || readKey != "fixture-new-key" {
 		t.Fatalf("confirmed Key was not saved: %v", err)
 	}
@@ -553,46 +430,38 @@ func TestRelayKeyOperationUsesRelayGaugeNameAndRecoversLegacyOperation(t *testin
 }
 
 func TestSharedRelayResumeOneAfterRestartMySQL(t *testing.T) {
-	db, sqlDB := openRelayTestStore(t)
+	db, peer, sqlDB := testNodePair(t)
 	s := newRelayService(db)
 	a := saveRelaySyncTestStation(t, db, relayConnection{Name: "浏览器站", Provider: browserSub2APIProvider, PanelURL: "https://one.example.com", BaseURL: "https://one.example.com/v1", AccountID: browserAccountID("sub2api", "51"), Session: []byte("{}")}, "7")
-	b := saveRelaySyncTestStation(t, db, relayConnection{Name: "服务端站", Provider: "sub2api", PanelURL: "https://two.example.com", BaseURL: "https://two.example.com/v1", AccountID: "52", Session: []byte("{}")}, "7")
-	if err := db.disconnectRelayConnection(t.Context(), b.ID); err != nil {
-		t.Fatal(err)
-	}
+	b := saveRelaySyncTestStation(t, db, relayConnection{Name: "服务端站", Provider: browserSub2APIProvider, PanelURL: "https://two.example.com", BaseURL: "https://two.example.com/v1", AccountID: browserAccountID("sub2api", "52"), Session: []byte("{}")}, "7")
 	p := browserProgress{Plan: []string{"1", "2"}, GroupName: "第二组", Stage: "同步模型", Run: "interrupted", Done: map[string]browserCheckpoint{"1": {Checked: 1}}}
 	if err := db.saveBrowserProgress(t.Context(), a.ID, p, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqlDB.Exec("UPDATE relay_browser_progress SET expires_ms=1 WHERE connection_id=?", a.ID); err != nil {
+
+	start, err := s.startRelaySync(relaySyncStart{Owner: "old"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded, err := db.loadBrowserProgress(t.Context(), a.ID); err != nil || loaded.Run != p.Run {
-		t.Fatalf("lost expired checkpoint: %v %v", loaded, err)
+	jobID := start["job_id"].(string)
+	stopRelaySyncBrowserTimers(s.syncJob)
+	if state, err := newRelayService(peer).relaySyncStatus(""); err != nil || state["status"] != "idle" {
+		t.Fatal("peer received queue", err)
 	}
-	const jobID = "restart"
-	if err := s.changeSharedRelaySync(func(_ context.Context, _ *sql.Tx, j *relaySyncJob) error {
-		j.ID, j.Status, j.Total = jobID, "running", 2
-		j.serverOwners[b.ID] = "stopped-instance"
-		slot := b
-		slot.StationID = 0 // First group was saved after dispatch.
-		j.servers = map[int64]relayConnection{b.ID: slot}
-		j.active = []relaySyncStation{{StationID: b.StationID, ConnectionID: b.ID}}
-		j.pending = []relayConnection{a}
-		j.browserOwner = "old"
-		s.startQueuedRelaySync(j)
-		j.browser[a.ID].deadline = j.now().Add(-time.Second)
-		return nil
-	}); err != nil {
+	db.close()
+	db, err = startTestStoreOnNode(t, sqlDB, readTestTarget(t, sqlDB), bytes.Repeat([]byte{73}, 32), "node-a")
+	if err != nil {
 		t.Fatal(err)
 	}
-	next := newRelayService(secondRelayTestStore(t, sqlDB))
+	t.Cleanup(db.close)
+	next := newRelayService(db)
 	state := waitRelaySyncStatus(t, next, jobID, "paused")
+	assertMemoryStatus(t, next, "paused")
 	if len(state["paused_stations"].([]int64)) != 2 || state["processed"] != 0 {
 		t.Fatal(state)
 	}
 	flag := state["browser_stations"].(map[int64]map[string]any)[a.StationID]
-	if flag["total_groups"] != 2 || flag["processed_groups"] != 1 || flag["group_name"] != "第二组" || flag["running"] != false {
+	if flag["total_groups"] != 2 || flag["processed_groups"] != 1 || flag["group_name"] != "" || flag["running"] != false {
 		t.Fatal(flag)
 	}
 	input := relaySyncStart{JobID: jobID, StationID: a.StationID, ResumeStation: true, Owner: "new"}
@@ -606,18 +475,284 @@ func TestSharedRelayResumeOneAfterRestartMySQL(t *testing.T) {
 	if _, err = next.finishBrowserSync(relaySyncBrowserFinish{JobID: jobID, Owner: "new", ConnectionID: a.ID, Results: []relaySyncResult{{Status: "updated", GroupName: "已导入组"}}}); err != nil {
 		t.Fatal(err)
 	}
-	state = waitRelaySyncStatus(t, s, jobID, "paused")
+	state = waitRelaySyncStatus(t, next, jobID, "paused")
 	if state["processed"] != 1 || len(state["paused_stations"].([]int64)) != 1 || state["paused_stations"].([]int64)[0] != b.StationID {
 		t.Fatal(state)
 	}
-	if _, err := s.startRelaySync(input); err == nil {
+
+	restarted := newRelayService(db)
+	state = waitRelaySyncStatus(t, restarted, jobID, "paused")
+	if state["processed"] != 1 || len(state["results"].([]relaySyncResult)) != 1 {
+		t.Fatal("missing completed result")
+	}
+	if _, err := restarted.startRelaySync(input); err == nil {
 		t.Fatal("accepted already completed station")
 	}
-	if _, err := s.startRelaySync(relaySyncStart{Owner: "top"}); err != nil {
+}
+
+func leaseTestBatch(t *testing.T, s *relayService) {
+	t.Helper()
+	for id, work := range s.syncJob.browser {
+		key := batchBrowserStationKey(s.syncJob.ID, work.owner, id)
+		if ok, err := s.renewBrowserStation(key, ""); err != nil || !ok {
+			t.Fatal("claim test batch", err)
+		}
+		t.Cleanup(func() { s.releaseBrowserStation(key, "") })
+	}
+}
+
+// Hold one empty catalog response until the competing node has completed.
+type delayedRelayList struct {
+	*relayScenario
+	read, release chan struct{}
+}
+
+func (p *delayedRelayList) Keys(ctx context.Context, session *relayprotocol.Session, id string) ([]relayprotocol.Key, error) {
+	keys, err := p.relayScenario.Keys(ctx, session, id)
+	close(p.read)
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return keys, err
+}
+
+type lostRelayCreate struct{ *relayScenario }
+
+func (p lostRelayCreate) Create(ctx context.Context, session *relayprotocol.Session, id, name, op string) (relayprotocol.Key, error) {
+	_, _ = p.relayScenario.Create(ctx, session, id, name, op)
+	return relayprotocol.Key{}, context.DeadlineExceeded
+}
+
+type cancelRelayCreate struct {
+	*relayScenario
+	cancel context.CancelFunc
+}
+
+func (p cancelRelayCreate) Create(ctx context.Context, session *relayprotocol.Session, id, name, op string) (relayprotocol.Key, error) {
+	key, err := p.relayScenario.Create(ctx, session, id, name, op)
+	p.cancel() // The caller loses its context after the remote commit, before local writeback.
+	return key, err
+}
+
+func TestRelaySyncCreateFenceMySQL(t *testing.T) {
+	for _, mode := range []string{"stale", "lost", "writeback"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b, _ := testNodePair(t)
+			c := saveRelaySyncTestStation(t, a, relayConnection{Name: "管理站点", Provider: "sub2api", AccountID: "42", PanelURL: "https://sync.example.com", BaseURL: "https://sync.example.com/v1", Session: []byte("{}")}, "11")
+			if err := b.syncConfig(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			one, two := newRelayService(a), newRelayService(b)
+			mock := &relayScenario{t: t, keys: map[string][]relayprotocol.Key{}}
+			ctx := t.Context()
+			ensure := func(s *relayService, p relayprotocol.Protocol) error {
+				k, secret, err := s.ensureRelayKey(ctx, p, &relayprotocol.Session{}, relayGroupInput{ConnectionID: c.ID, Revision: c.Revision, RemoteID: "11"}, "", "original")
+				if err == nil && (k.ID != "new-key" || secret != "fixture-secret-new-key") {
+					return errors.New("wrong key")
+				}
+				return err
+			}
+			switch mode {
+			case "stale":
+				p := &delayedRelayList{mock, make(chan struct{}), make(chan struct{})}
+				done := make(chan error, 1)
+				go func() { done <- ensure(one, p) }()
+				select {
+				case <-p.read:
+				case <-time.After(3 * time.Second):
+					t.Fatal("no catalog read")
+				}
+				err := ensure(two, mock)
+				close(p.release)
+				staleErr := <-done
+				if err != nil || !errors.Is(staleErr, relayprotocol.ErrCreateUnknown) {
+					t.Fatal("stale list allowed a second create", err, staleErr)
+				}
+			case "lost":
+				mock.createDelayed = true
+				if err := ensure(one, lostRelayCreate{mock}); !errors.Is(err, relayprotocol.ErrCreateUnknown) {
+					t.Fatal("lost response must be pending", err)
+				}
+				if err := ensure(two, mock); !errors.Is(err, relayprotocol.ErrCreateUnknown) {
+					t.Fatal("missing result must be pending", err)
+				}
+				mock.keys["11"] = []relayprotocol.Key{mock.pendingKey}
+			case "writeback":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(t.Context())
+				err := ensure(one, cancelRelayCreate{mock, cancel})
+				cancel()
+				ctx = t.Context()
+				if !errors.Is(err, relayprotocol.ErrCreateUnknown) {
+					t.Fatal("missing writeback must be pending", err)
+				}
+				if op, err := a.loadRelayKeyOperation(c.ID, "11"); err != nil || !op.awaitingDiscovery() {
+					t.Fatal("operation must remain pending", err)
+				}
+			}
+			if err := ensure(two, mock); err != nil {
+				t.Fatal(err)
+			}
+			op, err := a.loadRelayKeyOperation(c.ID, "11")
+			if err != nil || op.RemoteKeyID != "new-key" || op.Status != "completed" || len(mock.createIDs) != 1 {
+				t.Fatal("operation not reconciled exactly once", err, len(mock.createIDs))
+			}
+		})
+	}
+}
+
+func TestRelaySyncLegacyReadOnlyMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	c := saveRelaySyncTestStation(t, a, relayConnection{Name: "旧站", Provider: "sub2api", AccountID: "42", PanelURL: "https://legacy.example.com", BaseURL: "https://legacy.example.com/v1", Session: []byte("{}")}, "11")
+	legacy := fmt.Sprintf(`{"ID":"foreign","Status":"running","UpdatedAt":"2024-01-01T00:00:00Z","Results":[{"station_id":%d,"status":"updated"}],"Pending":[{"id":%d}]}`, c.StationID, c.ID)
+	if _, err := db.Exec("UPDATE relay_sync_batch SET state=? WHERE id=1", legacy); err != nil {
 		t.Fatal(err)
 	}
-	state = waitRelaySyncStatus(t, next, jobID, "completed")
-	if state["processed"] != 2 || len(state["results"].([]relaySyncResult)) != 2 {
-		t.Fatal(state)
+	if _, err := db.Exec(`INSERT INTO relay_browser_progress VALUES(?,1,TRUE,'{"Run":"unowned"}')`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Back up the legacy rows, rerun the additive migration and verify an
+	// isolated restore using only the columns available to the old reader.
+	for _, table := range []string{"relay_sync_batch", "relay_browser_progress"} {
+		if _, err := db.Exec("CREATE TABLE backup_" + table + " AS SELECT * FROM " + table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.createRelayTables(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, store := range []*store{a, b} {
+		service := newRelayService(store)
+		state, err := service.relaySyncStatus("")
+		if err != nil || state["status"] != "idle" || state["station_statuses"].(map[int64]relayStationSyncStatus)[c.StationID].Source != "legacy" {
+			t.Fatal("legacy result or ownership", err)
+		}
+		if p, err := store.loadBrowserProgress(t.Context(), c.ID); err != nil || p.Run != "" {
+			t.Fatal("claimed unowned checkpoint", err)
+		}
+		assertMemoryStatus(t, service, "idle")
+	}
+	var saved, run string
+	if err := db.QueryRow("SELECT b.state,p.state FROM relay_sync_batch b CROSS JOIN relay_browser_progress p WHERE b.id=1 AND p.connection_id=?", c.ID).Scan(&saved, &run); err != nil || saved != legacy || run != `{"Run":"unowned"}` {
+		t.Fatal("rollback data changed", err)
+	}
+	for _, table := range []string{"relay_sync_batch", "relay_browser_progress"} {
+		if _, err := db.Exec("CREATE TABLE restored_" + table + " LIKE " + table); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO restored_" + table + " SELECT * FROM backup_" + table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var oldBatch, oldProgress string
+	if err := db.QueryRow("SELECT b.state,p.state FROM restored_relay_sync_batch b CROSS JOIN restored_relay_browser_progress p WHERE b.id=1 AND p.connection_id=?", c.ID).Scan(&oldBatch, &oldProgress); err != nil || oldBatch != saved || oldProgress != run {
+		t.Fatal("legacy restore failed", err)
+	}
+}
+
+func assertMemoryStatus(t *testing.T, s *relayService, status string) {
+	t.Helper()
+	s.db.connMu.Lock()
+	defer s.db.connMu.Unlock()
+	done := make(chan bool, 1)
+	go func() {
+		for range 5 {
+			view, err := s.relaySyncStatus("")
+			if err != nil || view["status"] != status {
+				done <- false
+				return
+			}
+		}
+		done <- true
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("unexpected status")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("progress poll waited for SQL connection")
+	}
+}
+
+// Interrupt after the first group is committed but before the next model
+// response. A resumed run must verify the first key without replaying its work.
+type interruptedRelayModels struct {
+	*relayScenario
+	started, stopped       chan struct{}
+	firstModels, firstKeys int
+}
+
+func (p *interruptedRelayModels) Keys(ctx context.Context, session *relayprotocol.Session, id string) ([]relayprotocol.Key, error) {
+	if id == "11" {
+		p.firstKeys++
+	}
+	return p.relayScenario.Keys(ctx, session, id)
+}
+
+func (p *interruptedRelayModels) Models(ctx context.Context, secret string) ([]string, error) {
+	if secret == "fixture-secret-new-key" {
+		p.firstModels++
+	} else if p.started != nil {
+		close(p.started)
+		<-ctx.Done()
+		close(p.stopped)
+		return nil, ctx.Err()
+	}
+	return p.relayScenario.Models(ctx, secret)
+}
+
+func TestRelaySyncManagedCheckpointMySQL(t *testing.T) {
+	db, peer, sqlDB := testNodePair(t)
+	c := saveRelaySyncTestStation(t, db, relayConnection{Name: "管理站点", Provider: "sub2api", AccountID: "42", PanelURL: "https://resume.example.com", BaseURL: "https://resume.example.com/v1", Session: []byte(`{"AccessToken":"fixture-panel-session"}`)}, "11")
+	mock := &relayScenario{t: t, groups: []relayprotocol.Group{{ID: "11", Name: "已导入组", Multiplier: 2}, {ID: "22", Name: "第二组", Multiplier: 1}},
+		keys:   map[string][]relayprotocol.Key{"22": {{ID: "second", GroupID: "22", Name: "relaygauge-second", Usable: true}}},
+		models: map[string][]string{"fixture-secret-new-key": {"gpt-5"}, "fixture-secret-second": {"gpt-5"}}}
+	first := &interruptedRelayModels{relayScenario: mock, started: make(chan struct{}), stopped: make(chan struct{})}
+	service := newRelayService(db)
+	service.factory = func(string, string) (relayprotocol.Protocol, error) { return first, nil }
+	state, err := service.startRelaySync(relaySyncStart{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := state["job_id"].(string)
+	select {
+	case <-first.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second group never started")
+	}
+	p, err := db.loadBrowserProgress(t.Context(), c.ID)
+	if err != nil || len(p.Managed) != 1 || p.Managed["11"].KeyID != "new-key" || p.Stage != "" {
+		t.Fatal("first checkpoint not durable", err)
+	}
+	if other, err := peer.loadBrowserProgress(t.Context(), c.ID); err != nil || other.Run != "" {
+		t.Fatal("peer inherited a checkpoint", err)
+	}
+	db.close()
+	select {
+	case <-first.stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	db, err = startTestStoreOnNode(t, sqlDB, readTestTarget(t, sqlDB), bytes.Repeat([]byte{73}, 32), "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.close)
+	next := newRelayService(db)
+	second := &interruptedRelayModels{relayScenario: mock}
+	next.factory = func(string, string) (relayprotocol.Protocol, error) { return second, nil }
+	assertMemoryStatus(t, next, "paused")
+	if _, err = next.startRelaySync(relaySyncStart{}); err != nil {
+		t.Fatal(err)
+	}
+	result := waitRelaySyncStatus(t, next, id, "completed")["results"].([]relaySyncResult)
+	if p, err := db.loadBrowserProgress(t.Context(), c.ID); err != nil || p.Run != "" {
+		t.Fatal("completed checkpoint remained pending", err)
+	}
+	if len(result) != 2 || result[0].Status != "multiplier_changed" || result[1].Status != "added" || first.firstModels != 1 || second.firstModels != 0 || second.firstKeys != 1 || len(mock.createIDs) != 1 {
+		t.Fatal("completed group was lost or replayed", len(result), first.firstModels, second.firstModels, second.firstKeys, len(mock.createIDs))
 	}
 }

@@ -18,11 +18,12 @@ import (
 )
 
 type endpointMigrationInput struct {
-	cutover      *endpointCutover
-	Action       string `json:"action"`
-	OldStopped   bool   `json:"old_stopped"`
-	OldFenced    bool   `json:"old_fenced"`
-	WorkersReady bool   `json:"workers_ready"`
+	cutover       *endpointCutover
+	Action        string `json:"action"`
+	OldStopped    bool   `json:"old_stopped"`
+	OldFenced     bool   `json:"old_fenced"`
+	WritesBlocked bool   `json:"writes_blocked"`
+	Drained       bool   `json:"drained"`
 }
 
 type endpointMigrationReport struct {
@@ -225,7 +226,7 @@ func matchEndpointPlan(plan, saved []stationEndpoint) bool {
 	return complete && matched == len(saved)
 }
 
-func checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bool, baselineMatches bool) error {
+func (s *store) checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bool, baselineMatches bool) error {
 	if active {
 		if !baselineMatches {
 			return validationError("原绑定或目标已变更，回退可能恢复已放弃的地址。")
@@ -237,9 +238,9 @@ func checkEndpointRollback(ctx context.Context, tx *sql.Tx, active bool, baselin
 		if deleted {
 			return validationError("存在已放弃或重新添加的端点，旧版无法保留删除记录。")
 		}
-		if err := endpointJobsDrained(ctx, tx); err != nil {
-			return err
-		}
+	}
+	if err := endpointJobsDrained(ctx, tx, requireLegacySafe); err != nil {
+		return err
 	}
 	return checkLegacyEgress(ctx, tx, active)
 }
@@ -250,6 +251,14 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 	case "preview", "prepare", "activate", "freeze", "resume", "check_rollback":
 	default:
 		return report, validationError("端点迁移操作无效。")
+	}
+	if in.requiresDrain() {
+		if in.cutover == nil && (!in.OldStopped || !in.OldFenced || !in.WritesBlocked || !in.Drained) {
+			return report, validationError("请先停齐并隔离旧版，禁止所有节点新写并排空在途工作。")
+		}
+		if s.localMigrationBusy() {
+			return report, migrationBusy
+		}
 	}
 	if in.Action != "preview" {
 		lock, err := s.namedLock(ctx, "endpoint-migration", "shared", false)
@@ -293,12 +302,18 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 	}
 	if in.Action == "prepare" {
 		for _, plan := range plans {
-			if err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error { return s.prepareEndpoints(ctx, tx, plan) }); err != nil {
+			if err := s.configTransaction(ctx, configStations, func(ctx context.Context, tx *sql.Tx) error { return s.prepareEndpoints(ctx, tx, plan) }); err != nil {
 				return report, err
 			}
 		}
 	}
-	err = s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	write := s.relayStationTransaction
+	if in.Action == "prepare" || in.Action == "activate" {
+		write = func(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
+			return s.configTransaction(ctx, configStations|configEgress, f)
+		}
+	}
+	err = write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var phase string
 		var baseline []byte
 		q := "SELECT phase,baseline FROM endpoint_migration WHERE id=1"
@@ -310,7 +325,7 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 		}
 		activate := in.Action == "activate"
 		if activate {
-			if err := s.checkEndpointWorkers(ctx, tx, in); err != nil {
+			if err := endpointJobsDrained(ctx, tx, markHistory); err != nil {
 				return err
 			}
 		}
@@ -330,7 +345,7 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 			return endpointChanged
 		}
 		if rollback {
-			if err := checkEndpointRollback(ctx, tx, active, bytes.Equal(baseline, digest[:])); err != nil {
+			if err := s.checkEndpointRollback(ctx, tx, active, bytes.Equal(baseline, digest[:])); err != nil {
 				return err
 			}
 		}
@@ -393,6 +408,11 @@ func (s *store) endpointMigration(ctx context.Context, in endpointMigrationInput
 			if _, err := tx.ExecContext(ctx, configChanged); err != nil {
 				return err
 			}
+			if in.cutover != nil {
+				if err := s.confirmCutover(ctx, tx, in.cutover); err != nil {
+					return err
+				}
+			}
 			report.Phase = "active"
 		default:
 			return nil
@@ -418,6 +438,10 @@ func (h *benchmarkHandler) endpointMigration(w http.ResponseWriter, r *http.Requ
 			writeError(w, 400, "端点迁移操作无效。")
 			return
 		}
+	}
+	if in.requiresDrain() && (h.activeRequests != nil && h.activeRequests.count() != 0 || h.relay != nil && h.relay.localSyncBusy()) {
+		writeStoreResult(w, 200, nil, migrationBusy)
+		return
 	}
 	view, err := h.workspace.endpointMigration(r.Context(), in)
 	writeStoreResult(w, 200, view, err)

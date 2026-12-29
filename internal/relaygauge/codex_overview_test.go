@@ -115,7 +115,7 @@ func TestCodexOverviewMySQL(t *testing.T) {
 		}
 	}
 	b.close()
-	waitForRequestUnlock(t, db, "active-b")
+
 	assertOverview(a, "", 13, 0, 7, "39")
 }
 
@@ -482,7 +482,7 @@ func codexOverviewTokens(value int64) *int64 {
 func TestRealtimeRejectsAllNodes(t *testing.T) {
 	h := newHandler(nil, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
-	for _, path := range []string{"active-requests", "overview", "overview/live", "overview/trend", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
+	for _, path := range []string{"active-requests", "overview", "overview/rates", "overview/live", "overview/trend", "overview/minute", "overview/latency", "overview/cache", "overview/cache/requests", "active-requests/events"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/codex/"+path+"?scope=all", nil)
 		res := callWeb(h, req, cookie)
 		if res.Code != 400 || !strings.Contains(res.Body.String(), "不支持") {
@@ -580,10 +580,10 @@ func TestCodexPeriodSnapshotMySQL(t *testing.T) {
 	codexOverviewFixture(t, b, "tiny", start.Add(15*time.Minute), start.Add(16*time.Minute), "success", codexOverviewTokens(18))
 	codexOverviewFixture(t, b, "large", start, start, "success", codexOverviewTokens(9223372036854775807))
 	for _, query := range []string{
-		`INSERT INTO codex_relay_interruptions(request_id) VALUES ('stopped')`,
-		`UPDATE codex_relay_requests SET finished_at=NULL WHERE id='stopped'`,
-		`UPDATE codex_relay_request_details SET input_tokens=3,cached_tokens=4 WHERE request_id='bad'`,
-		`INSERT INTO codex_relay_request_costs(request_id,currency,estimate_amount) VALUES ('free','CNY','0'),('tiny','USD','0.000000000000000000000000000001'),('large','USD','123456789012345678901234567890123456'),('bad','CNY','invalid') ON DUPLICATE KEY UPDATE currency=VALUES(currency),estimate_amount=VALUES(estimate_amount)`,
+		`UPDATE codex_relay_requests SET finished_at=NULL,interrupted=TRUE WHERE id='stopped'`,
+		`UPDATE codex_relay_requests SET input_tokens=3,cached_tokens=4 WHERE id='bad'`,
+		`UPDATE codex_relay_requests SET currency=CASE id WHEN 'free' THEN 'CNY' WHEN 'tiny' THEN 'USD' WHEN 'large' THEN 'USD' WHEN 'bad' THEN 'CNY' END,
+ estimate_amount=CASE id WHEN 'free' THEN '0' WHEN 'tiny' THEN '0.000000000000000000000000000001' WHEN 'large' THEN '123456789012345678901234567890123456' WHEN 'bad' THEN 'invalid' END WHERE id IN ('free','tiny','large','bad')`,
 	} {
 		if _, err := db.Exec(query); err != nil {
 			t.Fatal(err)
@@ -683,8 +683,8 @@ func TestCodexPeriodReasonSnapshotMySQL(t *testing.T) {
 	codexOverviewFixture(t, a, "free", at, at, "success", nil)
 	codexOverviewFixture(t, a, "priced", at, at, "success", nil)
 	codexOverviewFixture(t, a, "later", at.Add(time.Minute), at.Add(time.Minute), "success", nil)
-	if _, err := db.Exec(`INSERT INTO codex_relay_request_costs(request_id,currency,estimate_amount)
-		VALUES ('free','CNY','0'),('priced','USD','1') ON DUPLICATE KEY UPDATE currency=VALUES(currency),estimate_amount=VALUES(estimate_amount)`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET currency=CASE id WHEN 'free' THEN 'CNY' WHEN 'priced' THEN 'USD' END,
+ estimate_amount=CASE id WHEN 'free' THEN '0' WHEN 'priced' THEN '1' END WHERE id IN ('free','priced')`); err != nil {
 		t.Fatal(err)
 	}
 	get := historyReader(t, a)
@@ -708,7 +708,7 @@ func TestCodexPeriodReasonSnapshotMySQL(t *testing.T) {
 	bucket := stats.Trend[0]
 	first := drill + url.Values{"period": {"bucket"}, "scope": {"current"}, "from": {bucket.From}, "to": {bucket.To}, "snapshot": {bucket.Snapshot}}.Encode()
 	get(first, false, 200, nil)
-	if _, err := db.Exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES('priced','{"version":2,"amount":"0.0123"}',UTC_TIMESTAMP(6))`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET basis='{"version":2,"amount":"0.0123"}',calculated_at=UTC_TIMESTAMP(6) WHERE id='priced'`); err != nil {
 		t.Fatal(err)
 	}
 	get(drill+q.Encode(), false, 409, nil)
@@ -723,7 +723,7 @@ func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
 	codexOverviewFixture(t, s, "first", at, at, "success", nil)
 	codexOverviewFixture(t, s, "pending", at.Add(time.Minute), time.Time{}, "running", nil)
 	codexOverviewFixture(t, s, "last", at.Add(2*time.Minute), at.Add(2*time.Minute), "error", nil)
-	if _, err := db.Exec(`UPDATE codex_relay_request_details SET input_tokens=1, output_tokens=2 WHERE request_id='pending'`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET input_tokens=1, output_tokens=2 WHERE id='pending'`); err != nil {
 		t.Fatal(err)
 	}
 	get := historyReader(t, s)
@@ -742,10 +742,7 @@ func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
 	get(empty, false, 200, nil)
 	get(coverage, false, 200, nil)
 	get(drill(stats.From, stats.To, "cache_usage_invalid", stats.Reasons[3].Snapshot), false, 200, nil)
-	if _, err := db.Exec(`UPDATE codex_relay_requests SET status='disconnected' WHERE id='pending'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO codex_relay_interruptions(request_id) VALUES ('pending')`); err != nil {
+	if _, err := db.Exec(`UPDATE codex_relay_requests SET status='disconnected',interrupted=TRUE WHERE id='pending'`); err != nil {
 		t.Fatal(err)
 	}
 	get(empty, false, 409, nil)
@@ -754,5 +751,94 @@ func TestCodexPeriodLateRecoveryMySQL(t *testing.T) {
 	get(overview, true, 200, &stats)
 	if stats.Trend[1].Requests != 1 || stats.Reasons[0].Requests != 2 {
 		t.Fatal("refresh must include the recovered request at its original start time")
+	}
+}
+
+func TestCodexRatesRestartMySQL(t *testing.T) {
+	a, b, db := testNodePair(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	start := now.Add(-2 * time.Hour)
+	codexOverviewFixture(t, a, "before", start, now.Add(-10*time.Second), "success", codexOverviewTokens(23))
+	codexOverviewFixture(t, b, "peer", start, now, "success", codexOverviewTokens(100))
+	codexOverviewFixture(t, a, "expired", start, now.Add(-61*time.Second), "success", codexOverviewTokens(200))
+	codexOverviewFixture(t, a, "error", start, now, "error", codexOverviewTokens(300))
+	codexOverviewFixture(t, a, "active", start, time.Time{}, "running", nil)
+	a.close()
+	restarted, err := startTestStoreOnNode(t, db, a.target, bytes.Repeat([]byte{73}, 32), a.nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.close)
+	get := historyReader(t, restarted)
+	check := func(rpm int64, tpm json.Number) {
+		t.Helper()
+		var got codexOverview
+		get("/api/codex/overview/rates?scope=current", false, 200, &got)
+		if got.RPM != rpm || got.TPM != tpm || got.AsOf.Before(now) {
+			t.Fatalf("current rates %d/%s; want %d/%s", got.RPM, got.TPM, rpm, tpm)
+		}
+	}
+	checkRevision := func(want uint64) {
+		t.Helper()
+		var changes struct{ Requests uint64 }
+		get("/api/workbench/changes", false, 200, &changes)
+		if changes.Requests != want {
+			t.Fatalf("request revision = %d, want %d", changes.Requests, want)
+		}
+	}
+	checkRevision(0)
+	check(1, "23")
+	for range 2 {
+		codexOverviewFixture(t, restarted, "after", start, now, "success", codexOverviewTokens(5))
+	}
+	checkRevision(1)
+	codexOverviewFixture(t, restarted, "unknown", start, now, "success", nil)
+	checkRevision(2)
+	codexOverviewFixture(t, restarted, "failed", start, now, "error", nil)
+	codexOverviewFixture(t, b, "other", start, now, "success", nil)
+	checkRevision(3)
+	check(3, "28")
+	var live codexLiveSummary
+	get("/api/codex/overview/live?scope=current&minutes=5", true, 200, &live)
+	if live.RequestRevision != 3 || live.RPM != 3 || live.TPM != "28" {
+		t.Fatal("initial overview does not match this node's completed requests")
+	}
+	var period codexPeriodResult
+	get("/api/codex/overview/period?scope=all&period=24h", true, 200, &period)
+	if period.RequestRevision != 3 {
+		t.Fatalf("all-node period has local request revision %d, want 3", period.RequestRevision)
+	}
+	// An out-of-band database change must not become a new event.
+	if _, err := db.Exec("UPDATE codex_relay_requests SET total_tokens=999 WHERE id='before'"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		after time.Duration
+		rpm   int64
+		tpm   json.Number
+	}{{50 * time.Second, 3, "28"}, {50*time.Second + time.Microsecond, 2, "5"}, {time.Minute + time.Microsecond, 0, "0"}} {
+		at := now.Add(tc.after)
+		live, err := restarted.codexLiveSummary(t.Context(), 15, at)
+		if err != nil || live.RPM != tc.rpm || live.TPM != tc.tpm {
+			t.Fatalf("live at %v: %d/%s, %v", tc.after, live.RPM, live.TPM, err)
+		}
+		overview, err := restarted.codexOverview(t.Context(), restarted.nodeID, at)
+		if err != nil || overview.RPM != tc.rpm || overview.TPM != tc.tpm {
+			t.Fatalf("overview at %v: %d/%s, %v", tc.after, overview.RPM, overview.TPM, err)
+		}
+	}
+}
+
+func TestCodexRatesBoundaries(t *testing.T) {
+	var window codexRateWindow
+	now := time.Date(2026, 12, 28, 0, 0, 0, 123456000, time.UTC)
+	for _, delta := range []time.Duration{-time.Minute, -30 * time.Second, -30 * time.Second, 0, time.Microsecond, -time.Minute - time.Microsecond, -61 * time.Second} {
+		window.observe(now.Add(delta), codexOverviewTokens(9223372036854775807))
+	}
+	if got := window.snapshot(now); got.RPM != 4 || got.TPM != "36893488147419103228" {
+		t.Fatalf("inclusive boundary or token sum: %d/%s", got.RPM, got.TPM)
+	}
+	if got := window.snapshot(now.Add(time.Minute + time.Microsecond)); got.RPM != 1 || got.TPM != "9223372036854775807" {
+		t.Fatalf("unexpected expiry: %d/%s", got.RPM, got.TPM)
 	}
 }

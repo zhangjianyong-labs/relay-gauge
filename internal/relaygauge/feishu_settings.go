@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -52,7 +53,13 @@ type feishuStatus struct {
 func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (feishuRobot, feishuStatus, error) {
 	var robot feishuRobot
 	var status feishuStatus
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	write := s.transaction
+	if data != nil {
+		write = func(action func(context.Context, *sql.Tx) error) error {
+			return s.configTransaction(context.Background(), configSettings, action)
+		}
+	}
+	err := write(func(ctx context.Context, tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `SELECT credentials,last_ms,last_result FROM feishu_robot WHERE id=1 FOR UPDATE`).Scan(&robot.sealed, &status.LastMS, &status.LastResult)
 		if err == nil {
 			payload, err := s.openRelayValue("feishu", nil, robot.sealed)
@@ -66,6 +73,14 @@ func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (fe
 			return err
 		}
 		if data == nil {
+			c, err := s.currentConfig()
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(robot.sealed, c.feishu.sealed) {
+				status = feishuStatus{}
+			}
+			robot = c.feishu
 			return nil
 		}
 		status = feishuStatus{}
@@ -113,13 +128,10 @@ func (s *store) feishuConfig(origin string, data map[string]json.RawMessage) (fe
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO feishu_robot(id,credentials,cursor_id)
-			VALUES(1,?,(SELECT COALESCE(MAX(id),0) FROM workspace_notifications))
+			VALUES(1,?,0)
 			ON DUPLICATE KEY UPDATE credentials=?,revision=revision+1,last_ms=0,last_result=''`, robot.sealed, robot.sealed)
 		return err
 	})
-	if data != nil && err == nil {
-		signalBackground(s.feishuWake)
-	}
 	status.Version = robot.version()
 	status.Configured = robot.Webhook != ""
 	status.Signed = robot.Secret != ""
@@ -133,14 +145,11 @@ func (h *benchmarkHandler) feishuSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if r.URL.Path == "/api/notifications/feishu/test" {
-		robot, _, err := h.workspace.feishuConfig("", nil)
-		if err == nil && (len(data) != 0 || robot.Webhook == "") {
-			err = validationError("请先保存飞书机器人，再测试发送。")
+		if len(data) != 0 {
+			writeError(w, http.StatusBadRequest, "请先保存飞书机器人，再测试发送。")
+			return
 		}
-		if err == nil {
-			err = h.sendFeishu(r.Context(), robot, "RelayGauge 飞书通知测试", "测试")
-		}
-		if err != nil {
+		if err := h.sendFeishu(r.Context(), nil, notification{}); err != nil {
 			writeStoreResult(w, http.StatusOK, nil, err)
 			return
 		}
