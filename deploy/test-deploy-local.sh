@@ -83,7 +83,41 @@ interactive_deploy() {
   if [[ $status != "$1" ]]; then cat "$fixture/log"; exit 1; fi
 }
 run 0 --help
-run 2 --upgrade
+# Upgrade refuses to start before migration credentials are configured.
+run 1 --upgrade
+grep -Fq RELAYGAUGE_DB_MIGRATION_CNF "$fixture/log"
+# The first cutover has no database marker yet. A valid, private operator
+# attestation must pass that gate; the intentionally incomplete schema reply
+# below stops before any service stop or DDL.
+cat >"$fixture/mysql.json" <<'JSON'
+{"database":"fixturedb","expected_target":{"server_uuid":"fixture-uuid","database_id":"0123456789abcdef0123456789abcdef"}}
+JSON
+printf '[client]\nuser=fixture\n' >"$fixture/migration.cnf"
+chmod 600 "$fixture/migration.cnf"
+expires=$(date -u -d '+10 minutes' +%Y-%m-%dT%H:%M:%SZ)
+cat >"$fixture/endpoint-upgrade.json" <<JSON
+{"database_id":"0123456789abcdef0123456789abcdef","nodes":["fixture-node"],"old_fenced":true,"writes_blocked":true,"drained":true,"expires":"$expires"}
+JSON
+chmod 600 "$fixture/endpoint-upgrade.json"
+export RELAYGAUGE_DB_MIGRATION_CNF="$fixture/migration.cnf"
+cat >"$fixture/mysql" <<'MOCK'
+#!/usr/bin/env bash
+query=
+for arg in "$@"; do [[ $arg == --execute=* ]] && query=${arg#--execute=}; done
+case "$query" in
+  *'@@server_uuid'*) printf 'fixture-uuid\tfixturedb\n' ;;
+  *"table_name='independent_node_cutover'"*) echo 0 ;;
+  *) echo malformed ;;
+esac
+MOCK
+chmod +x "$fixture/mysql"
+echo inactive >"$fixture/state"
+run 1 --upgrade
+grep -Fq '目标数据库结构检查结果格式异常' "$fixture/log"
+! grep -Eq '首次节点切换确认无效|endpoint-upgrade.json' "$fixture/log"
+[[ $(cat "$fixture/state") == inactive ]]
+unset RELAYGAUGE_DB_MIGRATION_CNF
+rm -f "$fixture/endpoint-upgrade.json"
 run 2 --bootstrap
 echo inactive >"$fixture/state"
 touch "$fixture/missing-secure-cookie"
