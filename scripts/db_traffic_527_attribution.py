@@ -59,14 +59,15 @@ def verify_attribution(formal_reports, diagnostic_reports, sidecar, frozen_sourc
         arms[report["arm"]] += 1
         if report.get("arm") == "A":
             fail(report.get("base") == source.get("commit"), "sidecar 源码提交与正式 A 冻结版本不符")
-        for node_index, node in enumerate(report.get("window", {}).get("Nodes", [])):
-            for row in node.get("Rows") or []:
-                # Only rows left in the unattributed stage are this mapping's target.
-                # Other unknown-business rows in publish/observe remain untouched and unclaimed.
-                if row.get("Stage") == "unattributed":
-                    key = (run_id, node_index, digest(raw_row(row)))
-                    fail(key not in expected, "正式原件含重复未归因行")
-                    expected[key] = (report, row)
+        if report.get("arm") == "A":
+            for node_index, node in enumerate(report.get("window", {}).get("Nodes", [])):
+                for row in node.get("Rows") or []:
+                    # Only A-arm identity rows are eligible. B-arm unattributed rows
+                    # remain unclaimed and can never be attributed by this sidecar.
+                    if row.get("Stage") == "unattributed":
+                        key = (run_id, node_index, digest(raw_row(row)))
+                        fail(key not in expected, "正式 A 原件含重复未归因行")
+                        expected[key] = (report, row)
     fail(arms == {"A": 9, "B": 9}, "正式原件需包含 9 个 A 窗口和 9 个 B 窗口")
 
     diagnostics = {}
@@ -98,7 +99,9 @@ def verify_attribution(formal_reports, diagnostic_reports, sidecar, frozen_sourc
         diag_key = (mapping.get("diagnostic_run_id"), mapping.get("diagnostic_checksum"))
         fail(diag_key in diagnostics, "sidecar 诊断证据缺失或摘要错配")
         diagnostic = diagnostics[diag_key]
-        diagnostic_rows = [r for n in diagnostic["window"]["Nodes"] for r in n.get("Rows") or []
+        fail(node_index < len(diagnostic.get("window", {}).get("Nodes", [])), "诊断节点编号缺失")
+        diagnostic_node = diagnostic["window"]["Nodes"][node_index]
+        diagnostic_rows = [r for r in diagnostic_node.get("Rows") or []
                            if r.get("Detail") == "databaseIdentity"]
         fail(bool(diagnostic_rows), "诊断报告没有身份 SQL 标记")
         multiplier = mapping.get("diagnostic_multiplier", 1)

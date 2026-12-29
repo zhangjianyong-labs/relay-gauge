@@ -18,6 +18,10 @@ def checksum(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def reseal(obj):
+    obj["checksum"] = checksum({key: value for key, value in obj.items() if key != "checksum"})
+
+
 def report(index, scenario="quiet", arm="A", node_rows=None):
     nodes = [{"Rows": copy.deepcopy(node_rows or [])}, {"Rows": []}]
     obj = {"contract": "527-v1", "formal": True, "status": "pass", "run_id": f"{index:032x}",
@@ -88,6 +92,38 @@ class AttributionTests(unittest.TestCase):
 
     def test_wrong_diagnostic_checksum_is_rejected(self):
         f, d, s = fixture(); s["mappings"][0]["diagnostic_checksum"] = "0" * 64
+        with self.assertRaises(ValueError): self.check(f, d, s)
+
+    def test_b_arm_unattributed_row_is_outside_mapping_coverage(self):
+        f, d, s = fixture()
+        f[9]["window"]["Nodes"][0]["Rows"] = [{"Pool": "main", "Business": "unattributed",
+            "Kind": "read", "Stage": "unattributed", "Detail": "", "SQL": 7,
+            "Sent": 53, "Received": 241}]
+        reseal(f[9])
+        result = self.check(f, d, s)
+        self.assertEqual(result["mapped_rows"], 2)
+        self.assertFalse(result["raw_verdict_overridden"])
+
+    def test_b_arm_row_cannot_be_added_to_sidecar(self):
+        f, d, s = fixture()
+        row = {"Pool": "main", "Business": "unattributed", "Kind": "read",
+               "Stage": "unattributed", "Detail": "", "SQL": 7, "Sent": 53, "Received": 241}
+        f[9]["window"]["Nodes"][0]["Rows"] = [row]
+        reseal(f[9])
+        mapping = copy.deepcopy(s["mappings"][0])
+        mapping.update(run_id=f[9]["run_id"], checksum=f[9]["checksum"], arm="B", row=row, node_index=0)
+        s["mappings"].append(mapping)
+        with self.assertRaises(ValueError): self.check(f, d, s)
+
+    def test_diagnostic_signature_must_match_same_node(self):
+        f, d, s = fixture()
+        # Node 1 retains the matching signature; node 0 is deliberately different.
+        d[1]["window"]["Nodes"][0]["Rows"][0]["SQL"] = 12
+        reseal(d[1])
+        s["diagnostics"][1]["checksum"] = d[1]["checksum"]
+        for mapping in s["mappings"]:
+            if mapping["diagnostic_run_id"] == d[1]["run_id"]:
+                mapping["diagnostic_checksum"] = d[1]["checksum"]
         with self.assertRaises(ValueError): self.check(f, d, s)
 
 

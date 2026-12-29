@@ -23,7 +23,7 @@ python3 -I -B scripts/db_traffic_527.py --verify "${REPORT_DIR:?}/relay-1-A.json
 
 ## 数据库身份 SQL 归因旁证
 
-`docs/db-traffic-527-attribution.json` 是只读旁证，按正式 A 原件的 `run_id`、checksum、场景、arm、节点序号和原始计量行逐项绑定此前处于 `Stage=unattributed` 的数据库身份检查。验证器重新核对全部 18 份正式原件的 checksum/run ID、未归因行的完整覆盖（无遗漏、重复或额外映射）、诊断报告 checksum/SQL 字节指纹，以及冻结 A 提交中的 `checkConnection` 实际 SQL 与源码摘要。诊断报告 `formal=false`，仅作旁证，不替代正式窗口；sidecar 不改写原件，也不改变 `scripts/db_traffic_527_compare.py` 的 raw verdict。归因成本仍完整计入 T，不能扣除或转入业务 R。其他阶段仍标为未知业务的行不因本 sidecar 自动归因。
+`docs/db-traffic-527-attribution.json` 是只读旁证，仅按正式 A 原件的 `run_id`、checksum、场景、arm、节点序号和原始计量行逐项绑定 `Stage=unattributed` 的数据库身份检查。验证器重新核对全部 18 份正式原件的 checksum/run ID，但未归因行完整覆盖只针对 A 臂：B 臂的未归因行不要求映射，且 sidecar 不得将任何 B 臂行归因。诊断报告 checksum/SQL 字节指纹必须在与正式映射相同的 `node_index` 上匹配，不允许跨节点借用指纹。诊断报告 `formal=false`，仅作旁证，不替代正式窗口；sidecar 不改写原件，也不改变 `scripts/db_traffic_527_compare.py` 的 raw verdict。归因成本仍完整计入 T，不能扣除或转入业务 R。其他阶段仍标为未知业务的行不因本 sidecar 自动归因。
 
 在包含冻结 A 提交的仓库中，将原件和诊断报告保留在仓库外私有目录。按正式报告文件名顺序传入 18 个原件；诊断参数传入 sidecar 中引用的两份诊断报告：
 
