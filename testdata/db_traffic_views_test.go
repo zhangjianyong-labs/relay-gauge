@@ -61,6 +61,7 @@ func TestTrafficPageAPI(t *testing.T) {
 	const first = `"page":1,"page_size":10,"snapshot":"fixture","as_of":"2026-01-01T16:00:10Z"`
 	calls := map[string]int{}
 	v := &pageViewer{pageReplay: p, manual: true, live: true, paged: true}
+	ranked := p.historySince(beijingDay(at).AddDate(0, 0, -6))
 	v.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls[r.URL.Path]++
 		if r.Header.Get("Cache-Control") != "no-cache" {
@@ -72,7 +73,7 @@ func TestTrafficPageAPI(t *testing.T) {
 		case "/api/codex/overview/period?scope=all&period=today&granularity=auto":
 			fmt.Fprint(w, `{"as_of":"2026-01-01T16:00:10Z","from":"2026-01-01T16:00:00Z","to":"2026-01-01T16:00:10Z","period":"today","requests":{"total":2,"success":2},"estimated_requests":1,"unestimated_requests":1,"trend":[{"requests":2}]}`)
 		case "/api/group-rankings?period=7d&exclude_failed=true&page=1&page_size=10":
-			fmt.Fprint(w, `{`+first+`,"total":2,"groups":[{"group_id":1,"total":15999,"snapshot":"rank"},{"group_id":2,"directory_only":true}]}`)
+			fmt.Fprintf(w, `{%s,"total":2,"groups":[{"group_id":1,"total":%d,"snapshot":"rank"},{"group_id":2,"directory_only":true}]}`, first, ranked)
 		case "/api/codex/channel-stats?minutes=30&page=1&page_size=10":
 			fmt.Fprint(w, `{`+first+`,"total":2,"from":"2026-01-01T15:30:10Z","to":"2026-01-01T16:00:10Z","models":["gpt-5.5","gpt-5"],"options":[{"group_id":1},{"group_id":2}],"channels":[{"group_id":1,"requests":49,"success":49,"snapshot":"a"},{"group_id":2,"requests":1,"success":1,"snapshot":"b"}]}`)
 		case "/api/codex/requests?page=1&page_size=10&summary=1":
@@ -726,6 +727,13 @@ func (v *pageViewer) home() bool {
 // the other history fixtures are inserted after startup and stay out of the
 // in-memory current-node RPM window.
 func (v *pageViewer) liveRPM(asOf time.Time) int64 {
+	// The in-process API fixture has no node runtime and models the legacy
+	// completion stream directly. Keep its synthetic RPM derived from history;
+	// only the two-node replay uses the current-node live recorder contract.
+	if v.nodes[0] == nil {
+		rpm, _ := v.completedSince(asOf.Add(-time.Minute))
+		return rpm
+	}
 	finished := v.newest.Add(time.Second)
 	if v.index == 0 && !finished.Before(asOf.Add(-time.Minute)) && !finished.After(asOf) {
 		return 1
