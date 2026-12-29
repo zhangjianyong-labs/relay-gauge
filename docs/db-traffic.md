@@ -34,6 +34,7 @@ python3 -I scripts/check_db_traffic.py "$OUT/comparison.json" --markdown "$OUT/c
 ```
 
 - 默认是当前构建的 A/A 自对照，两组使用同一工作量契约，不声称有优化。短窗仅作流程检查，预热 2 秒、采样 5 秒，不给达标结论。
+- `--smoke` 的 `workspace` 和 `mixed` 工作台读取会显式发送 `Cache-Control: no-cache`，避免短预热填满节点本地只读缓存后采样阶段没有主池 SQL；正式长窗保持正常缓存行为。该设置只保证短窗计量能观察到读取，不改变业务契约。
 - [正式证据](test-environment.md#正式验收与只读核验)需显式 `--formal`，不能与 `--smoke` 或 `--resume` 合用。跨版本报告用 `verify-report --mode db-traffic --report "$OUT/comparison.json" --commit "$TARGET" --baseline "$BASELINE_COMMIT"` 核对原提交、基线、校准与窗口执行和判定。正式验收要求同一批次从头完成、版本与执行记录一致，不可判定或未达标不能通过。续跑仍可用 `check_db_traffic.py` 核对跨批次回放证据，但不能代替正式验收。
 - `./scripts/test.sh db-traffic --baseline "$BASELINE_COMMIT" --preflight` 只核对依赖、本地提交及窗口夹具，不创建数据库、编译或回放。实际执行也先预检，按本轮解析出的提交构建；预检不保证基线能编译或产生可判定的流量数据。
 - 正式回放将 B 固定为启动时的 `HEAD`，相关源码、夹具或编排器有未提交改动时拒绝启动。仅 `--smoke` 从工作区编译 B，并用 `traffic.dirty` 标记相关改动。跨版本时用 `--baseline` 指定 A。先审查两个版本，确保提交可信且含计量与夹具；原始业务基点 `baf2346` 不带夹具，需用包含 #326 计量的版本。用带 `tarfile.data_filter` 的 Python 在私有临时目录解包并编译指定提交，不切分支。每批分别以 P0 和上一批为 A，不能相加两批百分比。

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,15 @@ func TestDBTrafficWindowMySQL(t *testing.T) {
 	work := newTrafficWorkload(t, meters)
 	defer work.close()
 	window := work.measureWindow(observer, meters, scenario, warmup, duration, nil)
+	if scenario == "workspace" && os.Getenv("RELAYGAUGE_TEST_TRAFFIC_SMOKE") == "1" {
+		for index, node := range window.Nodes {
+			if !slices.ContainsFunc(node.Rows, func(row dbtraffic.Row) bool {
+				return row.Pool == "main" && row.SQL > 0 && row.Sent > 0 && row.Received > 0
+			}) {
+				t.Errorf("workspace smoke node %d did not exercise its main pool", index)
+			}
+		}
+	}
 	data, err := json.Marshal(window)
 	if err != nil {
 		t.Fatal(err)

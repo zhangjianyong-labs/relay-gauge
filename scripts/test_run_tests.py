@@ -4270,7 +4270,7 @@ class AffectedSelectionTests(unittest.TestCase):
         for path, required in (
             ("cache_estimate", ("TestCacheEstimateHistoryMySQL",)),
             ("endpoint_migration", ("TestEndpointMigrationMySQL", "TestEndpointMigrationExceptionsMySQL")),
-            ("relay_station_lock", ("TestRelayStationChecksDuringTransactionMySQL", "TestRelayStationLosesInstanceLockMySQL")),
+            ("relay_station_lock", ("TestRelayStationChecksDuringTransactionMySQL", "TestRelayStationStopsOnShutdownMySQL")),
             ("store_named_lock", ("TestConnectionLockReserveMySQL", "TestSharedRelayStationWritesRejectLostMySQLLock")),
             ("responses_store", ("TestCodexModelRouteMigrationMySQL", "TestCodexModelRouteWritesAndAvailabilityMySQL")),
         ):
