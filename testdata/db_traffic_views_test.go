@@ -209,6 +209,7 @@ type pageWork struct {
 type pageReplay struct {
 	*trafficWorkload
 	target               detectionTarget
+	upstream             *httptest.Server
 	trafficGroup, latest int64
 	newest               time.Time
 	delay, calls         atomic.Int64
@@ -218,6 +219,7 @@ func TestTrafficPageSlowRankingMySQL(t *testing.T) {
 	p := &pageReplay{trafficWorkload: newTrafficWorkload(t, [2]*dbtraffic.Meter{{}, {}})}
 	defer p.close()
 	p.seedPages()
+	p.usePageGenerationUpstream()
 	var handlers [2]http.Handler
 	for i, node := range p.nodes {
 		handlers[i] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,11 +233,34 @@ func TestTrafficPageSlowRankingMySQL(t *testing.T) {
 		})
 	}
 	work := p.watchPage("group-generating", 2*time.Second, handlers)
-	if work.Page.Progress != 2 || work.Page.Visible != 2 || work.Page.Groups != 6 {
+	if work.Page.Progress != 1 || work.Page.Visible != 1 || work.Page.Groups != 6 || work.Page.Calls != 1 {
 		t.Errorf("ranking blocked generation: progress=%d visible=%d groups=%d", work.Page.Progress, work.Page.Visible, work.Page.Groups)
 	}
 	if work.Page.Rankings != 0 || work.Workspace.Started != 6 || work.Workspace.Completed != 4 || work.Workspace.Errors != 2 || work.Workspace.P95MS < 1800 {
 		t.Errorf("lost ranking failures or latency: %+v", work.Workspace)
+	}
+	// The active task belongs only to node A. Once it closes, both independent
+	// nodes must be able to render that shared historical result.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snapshot := p.snapshot()
+		if snapshot.generated > work.Page.Works {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("generation did not close before cross-node history check")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for index, node := range p.nodes {
+		viewer := &pageViewer{pageReplay: p, index: index, handler: node, manual: true, live: true, paged: true}
+		if !viewer.refresh(true, nil) {
+			t.Fatalf("node %d could not refresh closed generation history", index)
+		}
+		_, visible, ok := viewer.render(work.Page.Works+1, p.latest, p.latest)
+		if !ok || !visible {
+			t.Fatalf("node %d could not render closed generation history", index)
+		}
 	}
 }
 
@@ -335,6 +360,9 @@ func TestDBTrafficViewsMySQL(t *testing.T) {
 	p := &pageReplay{trafficWorkload: newTrafficWorkload(t, meters)}
 	defer p.close()
 	p.seedPages()
+	if scenario == "group-generating" {
+		p.usePageGenerationUpstream()
+	}
 	var checkID uint64
 	if err := p.check.QueryRowContext(t.Context(), "SELECT CONNECTION_ID()").Scan(&checkID); err != nil {
 		t.Fatal(err)
@@ -390,7 +418,7 @@ func TestDBTrafficViewsMySQL(t *testing.T) {
 
 func (p *pageReplay) seedPages() {
 	t := p.t
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	p.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.calls.Add(1)
 		if r.Method != "POST" || r.URL.Path != "/v1/responses" {
 			w.WriteHeader(http.StatusBadRequest)
@@ -407,32 +435,60 @@ func (p *pageReplay) seedPages() {
 		}
 		fmt.Fprint(w, "event: response.completed", tail)
 	}))
-	t.Cleanup(upstream.Close)
-	p.target.Model = "gpt-5"
-	if err := p.check.QueryRowContext(t.Context(), `SELECT station_id,group_id FROM codex_relay_request_stations s JOIN codex_relay_requests r ON r.id=s.request_id WHERE r.id='generation-source'`).Scan(&p.target.StationID, &p.target.GroupID); err != nil {
+	t.Cleanup(p.upstream.Close)
+	p.target = p.generation
+	var sourceStation, sourceGroup int64
+	if err := p.check.QueryRowContext(t.Context(), `SELECT station_id,group_id FROM codex_relay_requests WHERE id='generation-source'`).Scan(&sourceStation, &sourceGroup); err != nil {
 		t.Fatal(err)
+	}
+	if sourceStation != p.target.StationID || sourceGroup != p.target.GroupID {
+		t.Fatalf("generation fixture target mismatch: source=(%d,%d) configured=(%d,%d)", sourceStation, sourceGroup, p.target.StationID, p.target.GroupID)
 	}
 	var stamp string
 	if err := p.check.QueryRowContext(t.Context(), `SELECT group_id,DATE_FORMAT(started_at,'%Y-%m-%dT%H:%i:%sZ') FROM codex_relay_requests WHERE id='history-00000000'`).Scan(&p.trafficGroup, &stamp); err != nil {
 		t.Fatal(err)
 	}
-	var err error
-	if p.newest, err = time.Parse(time.RFC3339, stamp); err != nil {
+	parsed, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
 		t.Fatal(err)
 	}
+	p.newest = parsed
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := p.check.ExecContext(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exec(`UPDATE stations SET base_url=? WHERE id=? AND name='generation'`, upstream.URL+"/v1", p.target.StationID)
-	exec(`UPDATE station_group_models SET base_url=? WHERE group_id=?`, upstream.URL+"/v1", p.target.GroupID)
 	exec(`INSERT INTO runs(station_id,station_name,base_url,model,created_at,status,html)
  WITH RECURSIVE seq AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM seq WHERE n<1000)
  SELECT s.id,s.name,s.base_url,?,'2020-01-01T00:00:00Z','success','<svg/>' FROM stations s CROSS JOIN seq WHERE s.id=?`, p.target.Model, p.target.StationID)
 	exec(`INSERT INTO run_groups(run_id,group_id,group_name) SELECT r.id,g.id,g.name FROM runs r JOIN station_groups g ON g.station_id=r.station_id WHERE g.id=?`, p.target.GroupID)
 	if err := p.check.QueryRowContext(t.Context(), "SELECT MAX(id) FROM runs WHERE station_id=?", p.target.StationID).Scan(&p.latest); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (p *pageReplay) usePageGenerationUpstream() {
+	t := p.t
+	config, err := p.nodes[0].workspace.currentConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	station := config.stations[p.target.StationID]
+	if station.ID == 0 || len(station.Groups) != 1 || station.Groups[0].ID != p.target.GroupID {
+		t.Fatal("generation station fixture is not present in the running node configuration")
+	}
+	stationID := station.ID
+	_, err = p.nodes[0].workspace.saveStation(StationInput{
+		ID: &stationID, Name: station.Name, BaseURL: p.upstream.URL + "/v1",
+		Groups: []GroupInput{{ID: station.Groups[0].ID, Name: station.Groups[0].Name,
+			Model: station.Groups[0].Model, Models: slices.Clone(station.Groups[0].Models),
+			APIKey: "fixture", Multiplier: station.Groups[0].Multiplier}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.nodes[1].workspace.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -636,7 +692,7 @@ func (v *pageViewer) home() bool {
 		if !v.get("/api/codex/overview/live?scope=current&minutes=5", &live) {
 			return false
 		}
-		rpm, _ := v.completedSince(live.AsOf.Add(-time.Minute))
+		rpm := v.liveRPM(live.AsOf)
 		duration, speed := v.completedSince(live.AsOf.Add(-5 * time.Minute))
 		if !live.valid(rpm, speed, duration) {
 			return false
@@ -664,6 +720,17 @@ func (v *pageViewer) home() bool {
 		want++
 	}
 	return total == want && total == period.Requests.Total && total == period.Requests.Success && total == period.Estimated+period.Unestimated
+}
+
+// Only generation-source was committed through the node's live recorder;
+// the other history fixtures are inserted after startup and stay out of the
+// in-memory current-node RPM window.
+func (v *pageViewer) liveRPM(asOf time.Time) int64 {
+	finished := v.newest.Add(time.Second)
+	if v.index == 0 && !finished.Before(asOf.Add(-time.Minute)) && !finished.After(asOf) {
+		return 1
+	}
+	return 0
 }
 
 func (v *pageViewer) legacyHome() bool {
@@ -746,9 +813,12 @@ func (v *pageViewer) ranking() bool {
 	if v.paged && (!ranking.valid(2) || len(ranking.Groups) != 2) || !v.paged && len(ranking.Groups) != 1 {
 		return false
 	}
+	// Seven days begins at midnight six Beijing dates ago; the synthetic
+	// 37-second series reaches slightly beyond that boundary on some days.
+	wantRanked := v.historySince(beijingDay(ranking.AsOf).AddDate(0, 0, -6))
 	var ranked, directory bool
 	for _, g := range ranking.Groups {
-		if g.GroupID == v.trafficGroup && g.Total == 15999 && !g.DirectoryOnly && (!v.paged || g.Snapshot != "") {
+		if g.GroupID == v.trafficGroup && g.Total == wantRanked && !g.DirectoryOnly && (!v.paged || g.Snapshot != "") {
 			ranked = true
 		}
 		if g.GroupID == v.target.GroupID && g.DirectoryOnly {
@@ -1056,7 +1126,14 @@ func (p *pageReplay) watchPage(scenario string, duration time.Duration, handlers
 					}
 				}
 				if groups && ok {
-					seen, done, valid := v.render(page.Works+result.Due, p.latest, task)
+					viewerTask := task
+					if generating && task != 0 && !slices.ContainsFunc(v.active, func(run runView) bool { return run.ID == task }) &&
+						!slices.ContainsFunc(v.state.Runs, func(run runView) bool { return run.ID == task }) {
+						// The peer node must keep showing its last closed work while
+						// another node owns this still-running generation.
+						viewerTask = 0
+					}
+					seen, done, valid := v.render(page.Works+result.Due, p.latest, viewerTask)
 					ok = count(&page.Groups, valid)
 					if seen && !progress[index] {
 						progress[index] = count(&page.Progress, true)

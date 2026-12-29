@@ -472,8 +472,11 @@ def valid_page(work, expected, client, works, scenario):
         return False
     mix = scenario == 'view-mix'
     rounds = expected.reads
+    # The legacy state page reads the shared live state; the workbench page
+    # reads only the submitting node's live task and its peer's closed history.
+    progress = expected.due * (2 if client.get('Client') == 'state' else 1)
     expected_page = dict(**client, Works=works, Calls=expected.due,
-                         Visible=2 * expected.due, Progress=2 * expected.due, MaxLagMS=page['MaxLagMS'],
+                         Visible=progress, Progress=progress, MaxLagMS=page['MaxLagMS'],
                          Home=rounds if scenario == 'home' or mix else 0, Groups=rounds if scenario != 'home' else 0,
                          Lists=rounds if mix else 0, Channels=rounds if mix else 0,
                          Rankings=rounds if mix else 2 * int(scenario != 'home'))
