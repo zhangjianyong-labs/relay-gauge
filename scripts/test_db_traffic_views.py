@@ -197,8 +197,9 @@ class TrafficViewTests(unittest.TestCase):
                 due = (1 if smoke else seconds // 10) if generating else 0
                 rounds = 3 if generating and smoke else seconds // 2 if generating else (
                     max(1, seconds // (15 if home else 30 if new else 5)))
+                progress = due if new else 2*due
                 work.update(WatchMS=seconds*1000, Due=due, Generated=due, Page=dict(
-                    Fixture='9'*64, Works=works, MaxLagMS=1, Progress=2*due, Visible=2*due, Calls=due,
+                    Fixture='9'*64, Works=works, MaxLagMS=1, Progress=progress, Visible=progress, Calls=due,
                     Home=2*rounds*home, Groups=2*rounds*groups, Lists=2*rounds*mix, Channels=2*rounds*mix,
                     Rankings=2*(rounds if mix else int(groups)), **traffic['page_clients'][arm]))
                 works += due
