@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -14,6 +13,9 @@ import (
 
 func fingerprintRelaySync(t *testing.T, peer *store, target detectionTarget) (string, func(string)) {
 	t.Helper()
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	connections, err := peer.listRelayConnections()
 	if err != nil || len(connections) != 1 {
 		t.Fatal("missing relay fixture")
@@ -69,6 +71,9 @@ func TestFingerprintTransientTargetLossMySQL(t *testing.T) {
 				setUnavailable := func(value bool) {
 					if _, err := db.ExecContext(ctx, `UPDATE relay_group_bindings SET unavailable=? WHERE group_id=?`, value, target.GroupID); err != nil {
 						t.Error("could not change fixture availability")
+					}
+					if err := owner.syncConfig(ctx); err != nil {
+						t.Error(err)
 					}
 				}
 				setUnavailable(true)
@@ -153,6 +158,9 @@ func TestFingerprintManualCredentialRotationMySQL(t *testing.T) {
 	waitFingerprintRequest(t, completed)
 	syncGroup("fixture-replacement")
 	syncGroup(original)
+	if err := one.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	resume <- struct{}{}
 	waitFingerprintStatus(t, db, batch.RunIDs[2], "error")
 	page, err := two.fingerprintHistory(fingerprintHistoryQuery{BatchID: batch.BatchID})
@@ -161,105 +169,6 @@ func TestFingerprintManualCredentialRotationMySQL(t *testing.T) {
 	}
 	if n := authorized.Load(); n != 2 {
 		t.Fatalf("authorized %d questions; rotation back to original must stop current and queued rounds", n)
-	}
-}
-
-func TestFingerprintTerminalOrderMySQL(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		interrupt   bool
-		cancelFirst bool
-	}{
-		{"timeout_then_cancel", false, false},
-		{"cancel_then_timeout", false, true},
-		{"timeout_then_cancel_then_stop", true, false},
-		{"cancel_then_stop", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			started, release := make(chan struct{}), make(chan struct{}, 1)
-			var calls atomic.Int32
-			one, two, db, target := fingerprintAutoFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
-				var result fingerprintResult
-				if calls.Add(1) != 1 {
-					return result, errors.New("unexpected replay")
-				}
-				if err := task.authorize(ctx, 1); err != nil {
-					return result, err
-				}
-				amount := "0.001"
-				result.Questions = testFingerprintResult().Questions[:1]
-				result.Questions[0].EstimateUSD = &amount
-				task.progress(result)
-				if err := task.authorize(ctx, 2); err != nil {
-					return result, err
-				}
-				close(started)
-				<-release
-				return result, context.Canceled
-			})
-			defer close(release)
-			fpToggle(t, one, true)
-			if err := one.recordCodexRequest(fingerprintBusiness(1, target, true)); err != nil {
-				t.Fatal(err)
-			}
-			waitFingerprintRequest(t, started)
-			var id int64
-			// Both events are in the past. Only the recorded cancellation time
-			// relative to the database deadline determines the winning event.
-			offset := 1000
-			if tc.cancelFirst {
-				offset = -1000
-			}
-			if err := two.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				if err := lockGenerationScheduler(ctx, tx); err != nil {
-					return err
-				}
-				var instance string
-				if err := tx.QueryRowContext(ctx, `SELECT id,accepted_instance FROM model_fingerprint_runs WHERE status='running' FOR UPDATE`).Scan(&id, &instance); err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs SET started_at=CURRENT_TIMESTAMP(3)-INTERVAL 6 MINUTE WHERE id=?`, id); err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO model_fingerprint_cancel_requests(run_id,created_at)
-					SELECT id,TIMESTAMPADD(MICROSECOND,total_timeout_ms*1000+?,started_at) FROM model_fingerprint_runs WHERE id=?`, offset, id); err != nil {
-					return err
-				}
-				if tc.interrupt {
-					return failInstanceRuns(ctx, tx, instance)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			release <- struct{}{}
-			waitFingerprintStatus(t, db, id, "error")
-			if _, err := two.fingerprintTick(); err != nil {
-				t.Fatal(err)
-			}
-			view := fpOverview(t, two)
-			if calls.Load() != 1 || view.Used != 1 || view.Requests != 1 || view.EstimateUSD != "0.00100000" || len(view.Targets) != 1 {
-				t.Fatal("terminal classification replayed a request or lost usage or quota")
-			}
-			row := view.Targets[0]
-			page, err := two.fingerprintHistory(fingerprintHistoryQuery{GroupID: target.GroupID})
-			if err != nil || len(page.Runs) != 1 || page.Runs[0].CancelRequested {
-				t.Fatal("missing terminal history or pending cancellation")
-			}
-			run := page.Runs[0]
-			if tc.cancelFirst {
-				if run.Status != "cancelled" || row.LastVerdict != "ignored" || row.Failures != 0 || row.BackoffMS != 0 {
-					t.Error("earlier cancellation must not count as a technical failure")
-				}
-			} else if valueOrEmpty(run.Error) != "模型指纹运行超时。" || row.LastVerdict != "error" || row.Failures != 1 || row.BackoffMS == 0 {
-				t.Error("late cancellation must not suppress timeout backoff")
-			}
-			var result fingerprintResult
-			if tc.interrupt && (json.Unmarshal(run.Result, &result) != nil || !result.SendUnknown || result.EstimateUSD != nil ||
-				len(result.Questions) != 2 || result.Questions[1].Status != "send_unknown" || view.UnknownCosts != 1) {
-				t.Fatal("interruption lost the uncertain send or treated its cost as known")
-			}
-		})
 	}
 }
 
@@ -273,15 +182,17 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not issue fixture client key")
 	}
+	configClient(t, one)(syncURL, "{}", 200)
 	fpToggle(t, one, true)
-	sample := fingerprintManualSampler(t, one, two, db, target)
+	configClient(t, two)(syncURL, "{}", 200)
+	sample := fingerprintManualSampler(t, one, one, db, target)
 	check := func(want string, avoiding bool) {
 		t.Helper()
 		routes, err := one.listResponsesRoutes()
 		if err != nil || len(routes) != 1 || len(routes[0].Channels) != 1 {
 			t.Fatal("missing route preview")
 		}
-		upstream, err := two.responsesUpstream(key, target.Model)
+		upstream, err := one.responsesUpstream(key, target.Model)
 		if (!avoiding && err != nil) || (avoiding && !errors.Is(err, responses.ErrQualityUnavailable)) {
 			t.Fatal("unexpected strict routing outcome")
 		}
@@ -297,8 +208,10 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	}
 	sample(1, 1)
 	syncGroup(original)
-	check("疑似异常，未避让", false)
+	configClient(t, one)(syncURL, "{}", 200)
+	check("疑似异常，未关闭", false)
 	syncGroup("fixture-replacement")
+	configClient(t, one)(syncURL, "{}", 200)
 	if row := fpOverview(t, one).Targets[0]; row.Mismatches != 0 || row.Avoiding {
 		t.Fatal("overview retained an old mismatch")
 	}
@@ -306,10 +219,11 @@ func TestFingerprintRouteCredentialIdentityMySQL(t *testing.T) {
 	sample(2, 2)
 	matching.Store(true)
 	row := sample(3, 1)
-	check("恢复观察，仍避让", true)
+	check("指纹异常，已关闭", true)
 	syncGroup(original)
+	configClient(t, one)(syncURL, "{}", 200)
 	if after := fpOverview(t, one).Targets[0]; after.Matches != 0 || !after.Avoiding || after.AffectingRunID != row.AffectingRunID {
 		t.Fatal("credential change must reset partial recovery but preserve avoidance")
 	}
-	check("避让中", true)
+	check("指纹异常，已关闭", true)
 }

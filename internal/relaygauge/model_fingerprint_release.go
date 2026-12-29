@@ -4,7 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"log/slog"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,110 +14,81 @@ import (
 	"relaygauge/internal/fingerprint"
 )
 
-// Membership survives restarts and lease loss. The existing active-node set
-// also preserves required nodes during migration from a manually activated pack.
-// A legacy readiness vote is never evidence for the bundled version.
-func (s *store) registerFingerprintNode() error {
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		// Withdraw only this vote. The last consensus remains the evidence
-		// boundary until another package is unanimously activated.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_builtin_ready WHERE node_id=?`, s.nodeID); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `REPLACE INTO model_fingerprint_active_nodes(node_id,instance_id) VALUES (?,?)`, s.nodeID, s.instanceID)
+type fingerprintReleaseControl struct {
+	enabled bool
+	revoked map[string]bool
+}
+
+func (c *fingerprintReleaseControl) load(ctx context.Context, tx *sql.Tx) error {
+	if err := tx.QueryRowContext(ctx, "SELECT enabled FROM model_fingerprint_control WHERE id=1").Scan(&c.enabled); err != nil {
 		return err
-	})
-}
-
-// Count only matching, live instances. An offline node stays in the denominator.
-func (s *store) fingerprintReadiness(ctx context.Context, tx *sql.Tx, pkg fingerprintPackage, status *fingerprintPackageView) error {
-	return tx.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(b.node_id)
- FROM model_fingerprint_active_nodes a LEFT JOIN model_fingerprint_builtin_ready b
- ON a.node_id=b.node_id AND a.instance_id=b.instance_id AND b.version=? AND b.digest=?
- AND (a.node_id<>? OR a.instance_id=?)
- AND IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii),a.instance_id))=0`, pkg.Version, pkg.Digest, s.nodeID, s.instanceID, instanceLockPrefix).Scan(&status.Required, &status.Ready)
-}
-
-// A verified local catalog may still be ahead of the cluster. Pin the active
-// binding through the caller's transaction before updating shared evidence.
-// Live votes are a separate condition for admitting new work.
-func fingerprintCatalogActive(ctx context.Context, tx *sql.Tx, pkg fingerprintPackage) (bool, error) {
-	if len(pkg.Candidates) == 0 || !fingerprintVersion.MatchString(pkg.Version) {
-		return false, nil
 	}
-	var active bool
-	var err error
-	if pkg.Digest == "" {
-		// Synthetic runners have candidates but no installed package.
-		err = tx.QueryRowContext(ctx, `SELECT enabled FROM model_fingerprint_control WHERE id=1 FOR SHARE`).Scan(&active)
-	} else {
-		err = tx.QueryRowContext(ctx, `SELECT c.enabled AND EXISTS(SELECT 1 FROM model_fingerprint_releases r
- WHERE r.version=c.package_version COLLATE ascii_bin AND r.digest=c.package_digest AND r.activated AND NOT r.revoked AND r.version=? AND r.digest=?)
- FROM model_fingerprint_control c WHERE c.id=1 FOR SHARE`, pkg.Version, pkg.Digest).Scan(&active)
+	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT digest FROM model_fingerprint_releases WHERE revoked")
+	if err != nil {
+		return err
 	}
-	return active, err
+	defer rows.Close()
+	c.revoked = make(map[string]bool)
+	for rows.Next() {
+		var digest string
+		if err := rows.Scan(&digest); err != nil {
+			return err
+		}
+		c.revoked[digest] = true
+	}
+	return rows.Err()
 }
 
-func (s *store) readFingerprintRelease(ctx context.Context, tx *sql.Tx) (fingerprintPackageView, error) {
+func (s *store) readFingerprintRelease(_ context.Context, _ *sql.Tx) (fingerprintPackageView, error) {
 	pkg := s.fingerprintCatalog()
-	active, err := fingerprintCatalogActive(ctx, tx, pkg)
-	status := fingerprintPackageView{Enabled: active}
-	if err != nil || pkg.Digest == "" {
-		return status, err
-	}
-	status.Version, status.Digest = pkg.Version, pkg.Digest
-	status.Models, status.Calibrated = pkg.Metadata, pkg.Calibrated
-	err = s.fingerprintReadiness(ctx, tx, pkg, &status)
-	status.Enabled = active && status.Required > 0 && status.Ready == status.Required
-	return status, err
+	active, err := s.fingerprintCatalogActive(pkg)
+	return fingerprintPackageView{Enabled: active, Version: pkg.Version, Digest: pkg.Digest, Models: pkg.Metadata, Calibrated: pkg.Calibrated}, err
 }
 
-// Called with queueMu held, before opening an admission transaction. Keep the
-// withdrawal separate so rejecting a submission cannot roll it back.
+func (s *store) fingerprintCatalogActive(pkg fingerprintPackage) (bool, error) {
+	config, err := s.currentConfig()
+	if err != nil {
+		return false, err
+	}
+	return config.release.check(pkg) == nil, nil
+}
+
+// Called under queueMu. A damaged copy stays unavailable until verified again.
 func (s *store) checkFingerprintCopy() bool {
 	pkg := s.fingerprintPackage
 	if pkg.Digest == "" || dubiaspackage.Verify(pkg.Directory, pkg.Digest, false) == nil {
 		return true
 	}
-	s.withdrawFingerprintVote(pkg)
+	s.invalidateFingerprintCopy(pkg)
 	return false
 }
 
-// Called with queueMu held. A frozen runner can outlive a replacement copy,
-// including a freshly verified directory with the same version and digest.
-func (s *store) withdrawFingerprintVote(pkg fingerprintPackage) {
-	if s.fingerprintPackage.Directory != pkg.Directory {
-		return
+func (s *store) invalidateFingerprintCopy(pkg fingerprintPackage) {
+	// Frozen tasks can outlive a replacement copy of the same version.
+	s.fingerprintCatalogMu.Lock()
+	if s.fingerprintPackage.Directory == pkg.Directory {
+		s.fingerprintPackage = fingerprintPackage{}
 	}
-	if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
+	s.fingerprintCatalogMu.Unlock()
+	for _, task := range s.fingerprintPending {
+		if task.Package.Directory == pkg.Directory {
+			s.stopFingerprintLocked(task, "模型指纹发布包复核失败。")
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_builtin_ready WHERE node_id=? AND instance_id=? AND version=? AND digest=?`, s.nodeID, s.instanceID, pkg.Version, pkg.Digest)
-		return err
-	}); err != nil {
-		slog.Warn("fingerprint.readiness_withdrawal_failed", "event", "fingerprint.readiness_withdrawal_failed")
 	}
 }
 
 func (s *store) localFingerprintRelease(active fingerprintPackageView) (fingerprintPackage, fingerprintRunner) {
 	pkg := s.fingerprintPackage
-	if !active.Enabled || len(pkg.Candidates) == 0 || !fingerprintVersion.MatchString(pkg.Version) {
+	if !active.Enabled || active.Version != pkg.Version || active.Digest != pkg.Digest {
 		return fingerprintPackage{}, nil
 	}
 	if pkg.Digest == "" {
 		return pkg, s.fingerprintRunner
 	}
-	if active.Version != pkg.Version || active.Digest != pkg.Digest {
-		return fingerprintPackage{}, nil
-	}
 	return pkg, newFingerprintRunner(pkg.client(), s.validateFingerprintRelease, func() {
 		s.queueMu.Lock()
 		defer s.queueMu.Unlock()
-		s.withdrawFingerprintVote(pkg)
+		s.invalidateFingerprintCopy(pkg)
 	})
 }
 
@@ -127,12 +99,7 @@ func (s *store) fingerprintPackageStatus() fingerprintPackageView {
 		return fingerprintPackageView{}
 	}
 	validCopy := s.checkFingerprintCopy()
-	var status fingerprintPackageView
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		status, err = s.readFingerprintRelease(ctx, tx)
-		return err
-	})
+	status, err := s.readFingerprintRelease(s.ctx, nil)
 	if err != nil {
 		return fingerprintPackageView{}
 	}
@@ -174,6 +141,12 @@ func verifyFingerprintRelease(ctx context.Context, pkg fingerprintPackage) (fing
 	return pkg, nil
 }
 
+func lockFingerprintControl(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var enabled bool
+	err := tx.QueryRowContext(ctx, "SELECT enabled FROM model_fingerprint_control WHERE id=1 FOR UPDATE").Scan(&enabled)
+	return enabled, err
+}
+
 // Verification runs outside the queue and database locks: an SDK self-test must
 // never prevent cancellation, ordinary relay traffic or shutdown.
 func (s *store) verifyFingerprintBuiltin(pkg fingerprintPackage) error {
@@ -192,149 +165,112 @@ func (s *store) verifyFingerprintBuiltin(pkg fingerprintPackage) error {
 		return errStoreUnavailable
 	}
 	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
+		// Serialize the immutable version binding with digest-wide revocations.
+		// Do not publish a global active version or touch other nodes' evidence.
+		if _, err := lockFingerprintControl(ctx, tx); err != nil {
 			return err
 		}
-		var current bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_active_nodes WHERE node_id=? AND instance_id=?)`, s.nodeID, s.instanceID).Scan(&current); err != nil {
+		var binding sql.NullString
+		var revoked bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT digest FROM model_fingerprint_releases WHERE version=?),
+ EXISTS(SELECT 1 FROM model_fingerprint_releases WHERE revoked AND digest=?)`, pkg.Version, pkg.Digest).Scan(&binding, &revoked); err != nil {
 			return err
 		}
-		if !current {
-			return validationError("节点实例已变化。")
-		}
-		if _, err := tx.ExecContext(ctx, `REPLACE INTO model_fingerprint_builtin_ready(node_id,instance_id,version,digest) VALUES (?,?,?,?)`, s.nodeID, s.instanceID, pkg.Version, pkg.Digest); err != nil {
-			return err
-		}
-		var status fingerprintPackageView
-		if err := s.fingerprintReadiness(ctx, tx, pkg, &status); err != nil {
-			return err
-		}
-		if status.Ready != status.Required || status.Required == 0 {
-			return nil
-		}
-		// Bind a version to its digest only after consensus. Never overwrite a
-		// historical binding, resurrect a revoked digest, or undo an emergency stop.
-		if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_releases(version,digest,nodes) VALUES (?,?,'')`, pkg.Version, pkg.Digest); err != nil {
-			return err
-		}
-		var allowed bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM model_fingerprint_releases WHERE version=? AND digest=? AND NOT revoked AND NOT EXISTS(SELECT 1 FROM model_fingerprint_releases WHERE revoked AND digest=?))`, pkg.Version, pkg.Digest, pkg.Digest).Scan(&allowed); err != nil {
-			return err
-		}
-		if !allowed {
+		if revoked || binding.Valid && binding.String != pkg.Digest {
 			return validationError("内置特征库已撤销或版本绑定不一致。")
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_releases SET activated=1,nodes='' WHERE version=?`, pkg.Version); err != nil {
-			return err
+		if binding.Valid {
+			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET package_version=?,package_digest=? WHERE id=1`, pkg.Version, pkg.Digest); err != nil {
-			return err
-		}
-		return reconcileFingerprintPackage(ctx, tx, verified)
+		_, err := tx.ExecContext(ctx, "INSERT INTO model_fingerprint_releases(version,digest,nodes,activated) VALUES (?,?,'',1)", pkg.Version, pkg.Digest)
+		return err
 	})
 	if err == nil {
 		s.fingerprintCatalogMu.Lock()
 		s.fingerprintPackage = verified
 		s.fingerprintCatalogMu.Unlock()
 		signalBackground(s.schedulerWake)
-		signalBackground(s.feishuWake)
 	}
 	return err
-}
-
-func (s *store) resumeFingerprintPackage() error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=1 WHERE id=1`)
-		return err
-	})
-	if err == nil {
-		signalBackground(s.schedulerWake)
-	}
-	return err
-}
-
-// Admission already froze the runner and package. Another node losing its
-// vote must not interrupt sampling, but cancellation, stop and revocation do.
-func frozenFingerprintAllowed(ctx context.Context, tx *sql.Tx, task fingerprintTask) (bool, error) {
-	var valid bool
-	err := tx.QueryRowContext(ctx, `SELECT c.enabled
- AND NOT EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests WHERE run_id=?)
- AND (?='' OR EXISTS(SELECT 1 FROM model_fingerprint_releases r
- WHERE r.version=? AND r.digest=? AND r.activated AND NOT r.revoked))
- FROM model_fingerprint_control c WHERE c.id=1`, task.ID, task.Package.Digest, task.Package.Version, task.Package.Digest).Scan(&valid)
-	return valid, err
 }
 
 func (s *store) validateFingerprintRelease(task fingerprintTask) error {
-	if err := s.validateFingerprintTask(task); err != nil {
+	config, err := s.currentConfig()
+	if err != nil {
 		return err
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		valid, err := frozenFingerprintAllowed(ctx, tx, task)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			return validationError("模型指纹发布包已停用或撤销。")
-		}
-		return nil
-	})
+	if err := config.release.check(task.Package); err != nil {
+		return err
+	}
+	return s.validateFingerprintTask(task)
+}
+
+func (c fingerprintReleaseControl) check(pkg fingerprintPackage) error {
+	if c.revoked[pkg.Digest] {
+		return validationError("模型指纹发布包已撤销。")
+	}
+	if !c.enabled {
+		return validationError("模型指纹旁证已紧急停用。")
+	}
+	if len(pkg.Candidates) == 0 || !fingerprintVersion.MatchString(pkg.Version) {
+		return errFingerprintDisabled
+	}
+	return nil
 }
 
 func (s *store) revokeFingerprintPackage(version string) error {
 	if !fingerprintVersion.MatchString(version) {
 		return validationError("发布包版本无效。")
 	}
-	return s.stopFingerprintRelease(version, "模型指纹发布包已撤销。")
+	return s.changeFingerprintRelease(version, false)
 }
 
 func (s *store) disableFingerprintPackage() error {
-	return s.stopFingerprintRelease("", "模型指纹旁证已紧急停用。")
+	return s.changeFingerprintRelease("", false)
 }
 
-func (s *store) stopFingerprintRelease(version, reason string) error {
-	s.queueMu.Lock()
-	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return errStoreUnavailable
-	}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
+func (s *store) resumeFingerprintPackage() error {
+	return s.changeFingerprintRelease("", true)
+}
+
+// A named revocation affects only its digest; an emergency stop affects all
+// versions. Publish only the requested change, never another node's settings.
+func (s *store) changeFingerprintRelease(version string, enable bool) error {
+	err := s.commitConfig(s.ctx, func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+		enabled, err := lockFingerprintControl(ctx, tx)
+		if err != nil {
 			return err
 		}
-		if version != "" {
-			var digest string
-			if err := tx.QueryRowContext(ctx, `SELECT digest FROM model_fingerprint_releases WHERE version=?`, version).Scan(&digest); err != nil {
-				return validationError("发布包不存在。")
+		if version == "" {
+			if enabled != next.release.enabled && enabled != enable {
+				return errConfigConflict
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_releases SET revoked=1 WHERE digest=?`, digest); err != nil {
-				return err
+			if enabled != enable {
+				if _, err := tx.ExecContext(ctx, "UPDATE model_fingerprint_control SET enabled=? WHERE id=1", enable); err != nil {
+					return err
+				}
 			}
-		} else if _, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_control SET enabled=0,updated_at=CURRENT_TIMESTAMP(3) WHERE id=1`); err != nil {
+			next.release.enabled = enable
+			return nil
+		}
+		var digest string
+		err = tx.QueryRowContext(ctx, "SELECT digest FROM model_fingerprint_releases WHERE version=?", version).Scan(&digest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return validationError("发布包不存在。")
+		}
+		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM model_fingerprint_ready`); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE model_fingerprint_releases SET revoked=1 WHERE digest=? AND NOT revoked", digest); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_stops(run_id,reason)
- SELECT id,? FROM model_fingerprint_runs WHERE status IN ('queued','running') AND (?='' OR package_version COLLATE ascii_bin IN (SELECT version FROM model_fingerprint_releases WHERE revoked)) AND NOT EXISTS(SELECT 1 FROM model_fingerprint_cancel_requests WHERE run_id=model_fingerprint_runs.id)`, reason, version); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO model_fingerprint_cancel_requests(run_id) SELECT id FROM model_fingerprint_runs JOIN model_fingerprint_stops ON run_id=id WHERE status='running'`); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE model_fingerprint_runs JOIN model_fingerprint_stops ON run_id=id SET status='error',error=reason,finished_at=CURRENT_TIMESTAMP(3) WHERE status='queued'`)
-		return err
+		next.release.revoked = maps.Clone(next.release.revoked)
+		next.release.revoked[digest] = true
+		return nil
 	})
-	if err == nil && version == "" {
-		clear(s.fingerprintPending)
-		for _, cancel := range s.fingerprintCancels {
-			cancel()
-		}
+	if err == nil {
+		s.wakeScheduler()
 	}
-	s.wakeScheduler()
 	return err
 }

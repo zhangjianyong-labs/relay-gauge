@@ -81,6 +81,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   let trendRead;
   let overviewRead;
   let overviewTimer;
+  let ratesRead;
+  let requestRevision;
+  let livePending = false;
+  let periodPending = false;
   let overviewCountdown;
   let activeRequestRead;
   let activeRequestStream;
@@ -749,7 +753,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   const periodControls = element("div", "relay-period-controls");
   const periodSelect = element("select");
   periodSelect.setAttribute("aria-label", "统计时间范围");
-  for (const [value, label] of [["today", "北京时间今天"], ["24h", "最近 24 小时"], ["7d", "最近 7 天"], ["all", "全部历史"], ["custom", "自定义"]]) {
+  for (const [value, label] of [["today", "北京时间今天"], ["24h", "最近 24 小时"], ["7d", "近 7 天"], ["30d", "近 30 天"], ["all", "全部历史"], ["custom", "自定义"]]) {
     const option = element("option", "", label);
     option.value = value;
     periodSelect.append(option);
@@ -822,7 +826,85 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     periodResults.append(card);
     periodSummary.set(key, { card, value, detail });
   }
-  periodPanel.append(periodControls, customStatus, periodStatus, periodResults, periodTrend, periodEstimate, periodCoverage);
+  function dailyManagement() {
+    const section = element("section");
+    section.hidden = true;
+    const status = note("");
+    status.setAttribute("role", "status");
+    const controls = element("div", "relay-period-controls");
+    function field(type, label) {
+      const input = element("input");
+      input.type = type;
+      input.setAttribute("aria-label", label);
+      const wrapper = element("label", "relay-period-time", label);
+      wrapper.append(input);
+      controls.append(wrapper);
+      return input;
+    }
+    const at = field("time", "每日汇总时间");
+    const save = button("保存时间", () => {
+      if (at.value) void run("/schedule", { time: at.value });
+      else show("请指定每日汇总时间。", true);
+    });
+    controls.append(save);
+    const from = field("date", "重算起始日");
+    const to = field("date", "重算结束日");
+    const rebuild = button("重算日统计", () => {
+      if (!from.value || !to.value || from.value > to.value || to.value > yesterday() ||
+          Date.parse(to.value) - Date.parse(from.value) > 365 * 86400000) {
+        show("请选择有效的过去日期范围，最多 366 天。", true);
+        return;
+      }
+      void run("/rebuild", { from: from.value, to: to.value });
+    });
+    controls.append(rebuild);
+    section.append(note("仅管理当前节点，使用北京时间。重算包含起止两日，最晚到昨天，单次最多 366 天。"), controls, status);
+    function yesterday() {
+      return new Date(Date.now() - 16 * 3600000).toISOString().slice(0, 10);
+    }
+    const toggle = button("日统计管理", () => {
+      section.hidden = !section.hidden;
+      toggle.setAttribute("aria-expanded", String(!section.hidden));
+      if (section.hidden) return;
+      from.max = to.max = yesterday();
+      from.value = to.value = to.max;
+      void run("");
+    });
+    toggle.setAttribute("aria-expanded", "false");
+    periodControls.append(toggle);
+    function show(message, error = false) {
+      status.className = error ? "relay-overview-note is-error" : "relay-overview-note";
+      status.textContent = message;
+    }
+    async function run(action, body) {
+      if (toggle.disabled) return;
+      const inputs = [at, save, from, to, rebuild];
+      toggle.disabled = true;
+      inputs.forEach(input => { input.disabled = true; });
+      show(action === "/rebuild" ? "正在重算…" : action ? "正在保存…" : "正在读取汇总时间…");
+      let ready = false;
+      try {
+        const data = await request("/api/daily-stats" + action, body, { refresh: true });
+        at.value = data.time;
+        ready = true;
+        show(action === "/rebuild" ? "重算完成。" : action ? "汇总时间已保存。" : "");
+        if (action === "/rebuild") void refreshPeriod(true);
+      } catch (error) {
+        if (action && (!error.status || error.status >= 500)) {
+          show("未确认操作结果，请重新打开日统计管理并核对统计结果，不要重复提交。", true);
+        } else {
+          ready = Boolean(action) && error.status !== 409;
+          show(ready ? error.message : error.message + " 请重新打开日统计管理。", true);
+        }
+      } finally {
+        toggle.disabled = false;
+        inputs.forEach(input => { input.disabled = !ready; });
+      }
+    }
+    return section;
+  }
+
+  periodPanel.append(periodControls, dailyManagement(), customStatus, periodStatus, periodResults, periodTrend, periodEstimate, periodCoverage);
   let periodData;
   let periodView;
   let periodRead;
@@ -1051,6 +1133,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   }
 
   function stopOverviewRefresh() {
+    livePending ||= Boolean(overviewRead);
+    periodPending ||= Boolean(periodRead);
+    ratesRead?.abort();
+    ratesRead = undefined;
     clearTimeout(overviewTimer);
     clearTimeout(overviewCountdown);
     overviewTimer = undefined;
@@ -1205,7 +1291,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   function updateOverviewCountdown() {
     const remaining = Math.max(0, Math.ceil((overviewRefreshAt - Date.now()) / 1000));
-    const label = overviewStatus.className.includes("is-error") ? "自动重试" : "自动刷新";
+    const label = "实时用量";
     const lastUpdated = overviewData ? `最近更新 ${requestDateFormat.format(Date.parse(overviewData.as_of))} · ` : "";
     overviewUpdated.textContent = `${lastUpdated}${label} · ${remaining} 秒`;
   }
@@ -1217,12 +1303,15 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     overviewUpdated.hidden = false;
     updateOverviewCountdown();
     overviewTimer = setTimeout(() => {
-      overviewTimer = undefined;
-      refreshHome();
+      startOverviewCountdown();
+      void refreshRates();
     }, refreshInterval);
     const tick = () => {
       updateOverviewCountdown();
       if (currentPage === "overview" && !document.hidden) {
+        // Coalesce bursts and leave an in-flight snapshot alone. A later
+        // completion still gets one follow-up on the next tick.
+        if (!overviewRead && !periodRead && refreshPendingHistory()) return;
         if (activeRequestRead) renderRequests(overviewRequests);
         else if (overviewRequests.records) renderRequests(overviewRequests);
         overviewCountdown = setTimeout(tick, activeRequestRefreshInterval);
@@ -1231,8 +1320,42 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     overviewCountdown = setTimeout(tick, 1000);
   }
 
-  // A round lasts until its next timer, not just until the first fetch resolves.
-  // Neither SSE updates nor a faster component completing starts another read.
+  async function refreshRates() {
+    if (ratesRead || overviewRead || document.hidden || currentPage !== "overview") return;
+    const read = ratesRead = new AbortController();
+    try {
+      const data = await request("/api/codex/overview/rates?scope=current", undefined, { signal: read.signal });
+      if (read !== ratesRead || !validCount(data.rpm) || !validCount(data.tpm)) return;
+      for (const key of ["rpm", "tpm"]) {
+        if (overviewData) overviewData[key] = data[key];
+        metricValues.get(key).textContent = countFormat.format(data[key]);
+      }
+    } catch {
+      // Keep the previous sample. The next rate tick retries only memory.
+    } finally {
+      if (ratesRead === read) ratesRead = undefined;
+    }
+  }
+
+  function requestsChanged(revision) {
+    if (revision === undefined || revision === requestRevision) return;
+    const previous = requestRevision;
+    requestRevision = revision;
+    if (currentPage !== "overview") return;
+    const reset = revision < previous;
+    livePending ||= reset || revision > (overviewData?.request_revision ?? previous);
+    periodPending ||= reset || revision > (periodData?.request_revision ?? previous);
+  }
+
+  // A live read restarts the countdown; a period-only catch-up must leave
+  // both the timer and any open analysis alone.
+  function refreshPendingHistory() {
+    if (livePending && periodPending) refreshHome(true);
+    else if (livePending) void refreshOverview(true);
+    else if (periodPending) void refreshPeriod(true);
+    return Boolean(overviewRead);
+  }
+
   function refreshHome(refresh = false) {
     if (currentPage !== "overview" || document.hidden) return;
     if (!refresh && (overviewTimer !== undefined || overviewRead)) return;
@@ -1252,6 +1375,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   async function refreshOverview(refresh = false) {
     if (currentPage !== "overview" || document.hidden || overviewRead) return;
+    ratesRead?.abort();
+    ratesRead = undefined;
+    livePending = false;
     clearTimeout(overviewTimer);
     clearTimeout(overviewCountdown);
     overviewTimer = undefined;
@@ -1278,12 +1404,13 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
           !validAverage(data.output_tps, "average_tps") || !validAverage(data.duration, "average_ms")) {
         throw new Error("工作台返回的实时指标无法识别。");
       }
+      livePending = requestRevision > data.request_revision;
       overviewData = data;
       overviewStatus.hidden = true;
       overviewStatus.className = "relay-overview-note";
       overviewUpdated.hidden = false;
       renderMetrics();
-      if (cacheView && dialog.open && !detailOrigin?.cache) {
+      if (!livePending && cacheView && dialog.open && !detailOrigin?.cache) {
         cacheView.params.set("as_of", data.as_of);
         void readCacheDialog(cacheView, refresh);
       }
@@ -1333,6 +1460,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
 
   async function refreshPeriod(refresh = false) {
     if (currentPage !== "overview" || document.hidden || periodRead) return;
+    periodPending = false;
     const params = new URLSearchParams({ scope: periodScope, period, granularity: periodGranularity });
     if (period === "custom") {
       if (!customFrom.value || !customTo.value || customTo.value <= customFrom.value) {
@@ -1358,6 +1486,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
             validCount(data[key].known_count) && validCount(data[key].missing_count))) {
         throw new Error("时段统计数据无法识别。");
       }
+      periodPending = requestRevision > data.request_revision;
       periodData = data;
       periodStatus.hidden = false;
       periodStatus.textContent = `时段更新 ${requestDateFormat.format(Date.parse(data.as_of))}`;
@@ -2016,6 +2145,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   });
   const channelModel = channelFilter("model", "模型", new Map([["", "全部模型"]]), () => void readChannelStats());
   const channelProtocol = channelFilter("protocol", "协议", new Map([["", "全部协议"], ...protocolNames]), () => void readChannelStats());
+  periodNames.set("24h", "最近 24 小时");
+  periodNames.set("7d", "近 7 天");
+  periodNames.set("30d", "近 30 天");
   const channelMinutes = channelFilter("minutes", "时段", periodNames, () => void readChannelStats(true));
   channelMinutes.value = "30";
 
@@ -2114,7 +2246,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   async function readChannelStats(renew = false, paging = false, refresh = false) {
     if (!paging) channelPage = 1;
     const params = channelQuery(renew);
-    if (renew || !channelWindow) params.set("minutes", channelMinutes.value);
+    if (renew || !channelWindow) {
+      const key = ["24h", "7d", "30d"].includes(channelMinutes.value) ? "period" : "minutes";
+      params.set(key, channelMinutes.value);
+    }
     if (channelStation.value) params.set("station_id", channelStation.value);
     if (channelGroup.value) params.set("group_id", channelGroup.value);
     params.set("page", String(channelPage));
@@ -2690,7 +2825,8 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
     const channelName = c => `${c.station_name || "未知站点"} / ${c.group_name || `分组 #${c.group_id}`}`;
     const selected = snapshot.channels.find(c => c.group_id === snapshot.selected_group_id);
     const fields = [
-      ["全局质量策略", policies[snapshot.policy] || "未知"], ["指纹避让", snapshot.fingerprint_enabled ? "开启" : "关闭"],
+      ...(snapshot.policy ? [["全局质量策略", policies[snapshot.policy] || "未知"]] : []),
+      [snapshot.policy ? "指纹避让" : "自动指纹检测", snapshot.fingerprint_enabled ? "开启" : "关闭"],
       ["原首选", channelName(snapshot.channels[0])], ["实际渠道", selected ? channelName(selected) : "未选中"],
       ["选路依据", snapshot.reason, true],
     ];
@@ -2699,6 +2835,9 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       const fingerprint = c.fingerprint_status || (c.fingerprint_avoiding ? "避让中" : "无避让记录");
       const technical = { frozen: "临时冻结", unavailable: "技术不可用", egress_unavailable: "出口不可用" }[c.status];
       const summary = [channelName(c), technical || c.impact, `人工：${review}`, `指纹：${fingerprint}`];
+      for (const v of c.closures || []) {
+        summary.push(`${v.reason === "manual" ? "人工评审" : "指纹异常"}关闭 · 证据 #${v.run_id} · 修订 ${v.revision}`);
+      }
       if (c.override_until) summary.push(`人工放行至 ${requestTime(c.override_until).textContent}`);
       if (c.fingerprint_override_until) summary.push(`指纹放行至 ${requestTime(c.fingerprint_override_until).textContent}`);
       const detail = element("div");
@@ -2777,6 +2916,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
         historical_basis_missing: "历史计价依据不完整，保留原估算。",
       };
       if (warnings[calc.warning]) costs.push(["估算说明", warnings[calc.warning], true]);
+      if (calc.price_version && !item.price_backfill) costs.push(["官方价格版本", calc.price_version]);
       if (calc.quote != null) costs.push(["请求时分组报价", Number(calc.quote) + "×"],
         ["报价更新时间", calc.quote_updated_at ? requestTime(calc.quote_updated_at) : "历史未记录"]);
     }
@@ -3125,6 +3265,7 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
   return {
     renderSettings,
     refreshRequests,
+    requestsChanged,
     openGroupRequests,
     showPage(page) {
       if (currentPage === page) return;
@@ -3142,8 +3283,10 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       }
       detailOrigin?.read?.abort();
       currentPage = page;
-      if (page === "overview" && !document.hidden) {
-        refreshHome();
+      if (page === "overview") {
+        livePending = periodPending = true;
+        if (document.hidden) return;
+        refreshHome(true);
         startActiveRequestStream();
       }
       if (page === "requests") void refreshRequests();
@@ -3168,8 +3311,11 @@ function createRelayOverview({ openRoute, showPage, refreshSettings }) {
       if (currentPage === "channel-requests" && activeChannelView?.read?.signal.aborted) {
         void readChannelRequests(activeChannelView);
       }
-      if (currentPage === "overview") {
-        refreshHome();
+      if (currentPage === "overview" && overviewTimer === undefined && !overviewRead) {
+        if (!refreshPendingHistory()) {
+          startOverviewCountdown();
+          void refreshRates();
+        }
         startActiveRequestStream();
       }
     },

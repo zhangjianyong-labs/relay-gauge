@@ -20,7 +20,6 @@
   const fingerprintResult = byId("preview-fingerprint-result");
   const savingReviews = new Set();
   let fingerprintRequest;
-  let fingerprintTimer;
   let currentReview;
 
   function setMessage(label = "", error = false) {
@@ -161,7 +160,7 @@
     // An ignored run can have a plan snapshot without an effective decision.
     if (d.last_run_id || (d.verdict && d.verdict !== "ignored")) {
       if (Number.isInteger(d.mismatches)) facts.push(`连续异常 ${d.mismatches} 次`);
-      if (Number.isInteger(d.matches)) facts.push(`恢复匹配 ${d.matches} 次`);
+      if (d.matches > 0) facts.push(`恢复匹配 ${d.matches} 次`);
       if (typeof d.avoiding === "boolean") facts.push(d.avoiding ? "当时避让中" : "当时未避让");
     }
     const summary = [...facts, historicalPlan(d)].filter(Boolean).join(" · ");
@@ -309,7 +308,7 @@
     const library = currentReview.library;
     const models = library?.models || [];
     byId("preview-fingerprint-library").textContent = library?.version
-      ? `内置特征库 ${library.version} · 节点 ${library.ready_nodes}/${library.required_nodes} 就绪 · 收录 ${models.length} 个模型`
+      ? `本节点内置特征库 ${library.version} · ${library.enabled ? "就绪" : "未就绪或已停用"} · 收录 ${models.length} 个模型`
       : "内置特征库暂不可用";
     byId("preview-fingerprint-models").textContent = models.map(model => model.id).join("、");
     const history = currentReview.history || [];
@@ -353,35 +352,57 @@
     }
   }
 
-  async function loadFingerprintRuns() {
+  async function loadFingerprintRuns({ historyOnly = false } = {}) {
     const review = currentReview;
     if (!review || document.visibilityState === "hidden") return;
     const workID = review.run.id;
     fingerprintRequest?.abort();
     fingerprintRequest = new AbortController();
     const { signal } = fingerprintRequest;
-    window.clearTimeout(fingerprintTimer);
     try {
       const query = "?work_id=" + encodeURIComponent(workID);
       const [history, status] = await Promise.all([
         request("/api/model-fingerprint/runs" + query, undefined, { method: "GET", signal }),
-        request("/api/model-fingerprint/status" + query, undefined, { method: "GET", signal }).catch(() => null),
+        historyOnly ? null : request("/api/model-fingerprint/status" + query, undefined, { method: "GET", signal }).catch(() => null),
       ]);
       if (signal.aborted || currentReview !== review) return;
-      review.library = status?.package;
-      review.route = status?.current_route;
-      review.enabled = Boolean(status?.enabled && review.route);
+      if (!historyOnly) {
+        review.library = status?.package;
+        review.route = status?.current_route;
+        review.enabled = Boolean(status?.enabled && review.route);
+      }
       review.history = (history || []).filter(item => item.work_id === workID);
       const latest = review.history.at(-1);
       const selected = review.history.find(item => item.id === review.selected) || latest;
       if (!review.busy && !review.submission) setFingerprintMessage(!review.route ? "当前采样路线不可用，仍可查看历史。" : review.enabled ? "" : "特征库未就绪或旁证已停用，仍可查看历史。");
       renderFingerprint(selected);
-      if ((latest?.status === "queued" || latest?.status === "running") && document.visibilityState !== "hidden") {
-        fingerprintTimer = window.setTimeout(loadFingerprintRuns, 2000);
-      }
+      progress(workbenchSnapshot?.fingerprints ?? [], false);
     } catch (error) {
       if (currentReview === review && !signal.aborted) setFingerprintMessage(error.message, true);
+    } finally {
+      if (fingerprintRequest?.signal === signal && !signal.aborted) fingerprintRequest = undefined;
     }
+  }
+
+  // The local queue has no persisted sampling route or evidence. Overlay
+  // only live fields and never regress a terminal result to running.
+  function withFingerprintProgress(run, live) {
+    if (!live || !activeRunStatuses.has(run.status)) return run;
+    return { ...run, status: live.status, started_at: live.started_at ?? run.started_at,
+      cancel_requested: run.cancel_requested || live.cancel_requested, result: live.result ?? run.result };
+  }
+
+  function progress(runs, finished) {
+    const review = currentReview;
+    if (!review) return;
+    const latest = review.history?.at(-1);
+    const live = runs.find(run => run.work_id === review.run.id);
+    // The terminal revision can cover a missed run even if another is already live.
+    if (finished) return void loadFingerprintRuns({ historyOnly: Boolean(review.history) });
+    if (!live || !review.history) return;
+    if (latest?.id === live.id) review.history[review.history.length - 1] = withFingerprintProgress(latest, live);
+    else if (!latest || live.id > latest.id) review.history.push(live);
+    renderFingerprint(review.history.find(run => run.id === review.selected) || review.history.at(-1));
   }
 
   async function submitFingerprint(cancel) {
@@ -422,10 +443,14 @@
     } catch (error) {
       if (!signal.aborted) throw error;
       return;
+    } finally {
+      if (review.controller?.signal === signal && !signal.aborted) review.controller = undefined;
     }
     if (currentReview !== review || signal.aborted) return;
     review.navigation = data;
-    if (data.current) review.run = data.current;
+    if (data.current && (data.current.judgment_revision ?? 0) >= (review.run.judgment_revision ?? 0)) {
+      review.run = data.current;
+    }
     renderReview();
     return data;
   }
@@ -458,7 +483,6 @@
   }
 
   function stopPreviewReads() {
-    window.clearTimeout(fingerprintTimer);
     fingerprintRequest?.abort();
     currentReview?.controller?.abort();
   }
@@ -466,8 +490,8 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") stopPreviewReads();
     else if (currentReview) {
-      refreshReview();
-      void loadFingerprintRuns();
+      if (currentReview.controller?.signal.aborted || !currentReview.navigation) refreshReview();
+      if (fingerprintRequest?.signal.aborted || !currentReview.history) void loadFingerprintRuns();
     }
   });
 
@@ -477,7 +501,6 @@
     currentReview = reviewPanel.hidden ? null : { run, nextReview };
     fingerprintHistory.replaceChildren();
     fingerprintPanel.hidden = !currentReview;
-    window.clearTimeout(fingerprintTimer);
     fingerprintDetails.open = false;
     byId("preview-fingerprint-catalog").open = false;
     setFingerprintMessage();
@@ -509,11 +532,15 @@
     setMessage("正在保存判断…");
     renderReview();
     try {
-      const result = await request(`/api/runs/${runId}/judgment`, { judgment });
-      review.run = { ...review.run, judgment: result.judgment };
-      runs = runs.map((run) => run.id === runId ? { ...run, judgment: result.judgment } : run);
+      const result = await request(`/api/runs/${runId}/judgment`, {
+        judgment, judgment_revision: review.run.judgment_revision ?? 0,
+      });
+      const update = run => run.id !== runId || run.judgment_revision > result.judgment_revision
+        ? run : { ...run, judgment: result.judgment, judgment_revision: result.judgment_revision };
+      review.run = update(review.run);
+      runs = runs.map(update);
       for (const { row } of historyGroups.values()) {
-        if (row?.history) row.history = row.history.map(run => run.id === runId ? { ...run, judgment: result.judgment } : run);
+        if (row?.history) row.history = row.history.map(update);
       }
       if (watchingGroups()) renderHistory();
       const refresh = watchingGroups() && loadState({ changed: true });
@@ -542,7 +569,13 @@
       }
       await refresh;
     } catch (error) {
-      if (currentReview?.run.id === runId) setMessage(error.message, true);
+      if (currentReview !== review) return;
+      setMessage(error.message, true);
+      try {
+        await readReview(review);
+      } catch {
+        if (currentReview === review) setMessage(`${error.message} 请重新打开作品核对判断。`, true);
+      }
     } finally {
       savingReviews.delete(runId);
       renderReview();
@@ -564,7 +597,7 @@
   fingerprintCancel.addEventListener("click", () => void submitFingerprint(true));
   byId("detection-prompt").addEventListener("click", () => byId("prompt-dialog").showModal());
   detectionView = {
-    render: renderReview,
+    progress, withFingerprintProgress, render: renderReview,
     submissionID, fingerprintResultData, fingerprintElapsed, fingerprintCost, renderFingerprintResult,
     fingerprintSources, fingerprintSourceLabel, fingerprintVerdict, fingerprintPlan, calibratedRanking, formatFingerprintProbability, fingerprintProbabilityReason, renderFingerprintEvidence,
     showReview,

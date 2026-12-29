@@ -23,10 +23,24 @@ func newFeishuClient() *http.Client {
 	}
 }
 
-func (h *benchmarkHandler) sendFeishu(ctx context.Context, robot feishuRobot, text, label string) error {
+func (h *benchmarkHandler) sendFeishu(ctx context.Context, event *feishuEvent, item notification) error {
+	c, err := h.workspace.currentConfig()
+	if err != nil {
+		return err
+	}
+	robot := c.feishu
+	label, text := "测试", "RelayGauge 飞书通知测试"
+	if event != nil {
+		if !event.current(h.workspace, c) || !c.notifications["feishu"].Accepts(item.Event) {
+			return nil
+		}
+		label, text = "通知", robot.text(item, item.Created)
+	} else if robot.Webhook == "" {
+		return validationError("请先保存飞书机器人，再测试发送。")
+	}
 	result := label + h.postFeishu(ctx, robot, text)
-	return h.workspace.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE feishu_robot SET last_ms=CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),last_result=? WHERE id=1 AND credentials=?`, result, robot.sealed)
+	return h.workspace.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE feishu_robot SET last_ms=CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED),last_result=? WHERE id=1 AND credentials=?`, result, robot.sealed)
 		return err
 	})
 }

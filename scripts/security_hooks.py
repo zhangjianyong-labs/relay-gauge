@@ -16,10 +16,11 @@ HEADER = '#!/usr/bin/env bash\nset -euo pipefail\n'
 RUNNER = (HEADER + 'export PATH="$PATH:$HOME/.local/bin"\n'
           'exec python3 -I "$(dirname -- "$0")/check_sensitive.py" "$@"\n')
 SCANNER = ROOT / 'scripts/check_sensitive.py'
-SCANNER_SHA256 = '4f5d5972e9fe10d58134570eebd54106509102ceb3f695e667af87c82fbaff87'
+SCANNER_SHA256 = '5959d813aee4413052a715d3f398d5f40049ec3d92849c0cb54b40d92699a155'
 HOOKS = {
     'pre-commit': HEADER + 'exec ./scripts/check-sensitive.sh staged\n',
     'commit-msg': HEADER + 'exec ./scripts/check-sensitive.sh message "$1"\n',
+    'pre-push': HEADER + 'exec python3 -I -B scripts/reg_push.py "$2" >&2\n',
 }
 ADVICE = {
     'not-installed': '核对现有配置后按需安装。',
@@ -199,7 +200,8 @@ def public_status(scanner, tool):
 
 def private_status(scanner):
     try:
-        if scanner['private_rules']():
+        rules, _ = scanner['private_rules']()
+        if rules:
             return 'ok'
     except FileNotFoundError:
         return 'missing'
@@ -216,7 +218,7 @@ def load_scanner():
 
 
 def check_components(hook_startup):
-    runtime = hook_startup and all(shutil.which(name) for name in ('dirname', 'python3'))
+    runtime = hook_startup and shutil.which('dirname')
     yield 'runtime', 'ok' if runtime else 'missing'
     for hook, expected in HOOKS.items():
         path = Path(git('rev-parse', '--git-path', f'hooks/{hook}'))
@@ -238,7 +240,7 @@ def diagnose():
     config = inspect_config()
     path = os.environ['PATH']
     home = os.environ.get('HOME')
-    hook_startup = bool(home and path and shutil.which('/usr/bin/env') and shutil.which('bash'))
+    hook_startup = bool(home and path and all(shutil.which(name) for name in ('/usr/bin/env', 'bash', 'python3')))
     try:
         if home:
             os.environ['PATH'] = path + os.pathsep + home + '/.local/bin'

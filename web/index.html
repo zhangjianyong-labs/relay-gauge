@@ -89,6 +89,7 @@
         <details class="topbar-admin admin-menu" id="sidebar-profile">
           <summary id="sidebar-admin-toggle" aria-label="管理员菜单"><span class="avatar" aria-hidden="true">管</span><span class="admin-name">管理员</span><span class="admin-chevron" aria-hidden="true">⌄</span></summary>
           <div class="admin-actions">
+            <button class="button button-quiet button-small" id="config-sync-open" type="button" aria-haspopup="dialog">同步配置</button>
             <button class="button button-quiet button-small" id="workspace-password-open" type="button" aria-haspopup="dialog">修改访问密码</button>
             <button class="button button-quiet button-small" id="logout" type="button">退出登录</button>
           </div>
@@ -157,7 +158,7 @@
         <button type="button" class="button" id="fp-records">检测历史</button>
         <button type="button" class="button" id="fp-auto">检测概览</button>
         <button type="button" class="button button-outline" id="fp-settings" aria-haspopup="dialog">自动检测</button>
-        <button type="button" class="button" id="fp-recovery">避让与恢复</button>
+        <button type="button" class="button" id="fp-recovery">异常排查</button>
         <button type="button" class="button button-text" id="fp-last" hidden>返回批次进度</button>
       </div>
       <p id="fp-message" class="action-message" role="status" hidden></p>
@@ -218,8 +219,8 @@
           <p class="field-note" id="fp-expense"></p>
           <p class="field-note" id="fp-routing"></p>
           <details class="field-note">
-            <summary>额度与判定规则</summary>
-            <p>每日额度按上海时间重置，手动检测不占自动额度。估算不是账单或金额上限。</p>
+            <summary>费用与判定规则</summary>
+            <p>今日轮数按北京时间统计，自动检测无每日轮数上限。估算不是账单或金额上限。</p>
             <p id="fp-thresholds"></p>
           </details>
         </section>
@@ -242,12 +243,6 @@
         <div class="fp-stack">
           <h2 id="fp-approval-title" tabindex="-1" autofocus></h2>
           <div class="fp-stack" id="fp-approval-detail"></div>
-          <label id="fp-release-field">解除原因
-            <select id="fp-release-reason">
-              <option value="">请选择原因</option><option value="verified">其他方式确认正常</option>
-              <option value="false_positive">疑似误判</option><option value="unsupported">特征库不适用</option><option value="other">其他</option>
-            </select>
-          </label>
           <label class="fp-check"><input type="checkbox" id="fp-ack"><span id="fp-ack-label"></span></label>
           <div class="fp-bar">
             <button type="button" class="button button-outline" id="fp-dismiss">取消</button>
@@ -282,19 +277,6 @@
           <span class="route-tag" id="route-count"></span>
           <button class="button button-primary" id="route-add" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
         </div>
-        <div id="route-quality" hidden>
-          <div class="route-heading">
-            <label for="route-quality-policy">全局质量策略</label>
-            <select class="input-small" id="route-quality-policy" aria-describedby="route-quality-hint">
-              <option value="strict">严格模式</option>
-              <option value="prefer_pass">优先过关渠道</option>
-              <option value="notify_only">仅提醒</option>
-            </select>
-            <button class="button button-outline button-small" type="button" id="route-quality-save">保存策略</button>
-          </div>
-          <p class="muted" id="route-quality-hint"></p>
-          <p class="action-message" id="route-quality-preview" role="status" hidden></p>
-        </div>
         <p id="egress-message" role="status" class="action-message" hidden></p>
         <table class="route-table" id="route-table">
           <thead><tr><th scope="col">模型</th><th scope="col">中转站</th><th scope="col">分组</th><th scope="col">状态</th><th scope="col">站点出口</th><th scope="col">操作</th></tr></thead>
@@ -303,7 +285,7 @@
         <div id="route-blank" class="route-blank" hidden>
           <span class="route-glyph"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h5a4 4 0 0 1 4 4v5M3 18h8m-3-3 3 3-3 3"/></svg></span>
           <h3>还没有模型路由</h3>
-          <p>请先绑定已过关的分组。</p>
+          <p>选择支持该模型的可用分组，无需先评审。</p>
           <button class="button button-primary" id="route-add-empty" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>添加路由</button>
         </div>
       </section>
@@ -435,7 +417,7 @@
       </section>
       <details class="workspace-panel" id="endpoint-migration">
         <summary>端点迁移与回滚检查</summary>
-        <p class="field-note">新库直接启用。旧库在部署确认、节点就绪且任务排空后自动激活。若仍未激活，请先核对部署和下方异常项。回滚检查不会恢复数据库。</p>
+        <p class="field-note">新库直接启用。旧库在部署侧确认旧版隔离、停写和排空后自动激活。若仍未激活，请先核对部署和下方异常项。回滚检查不会恢复数据库。</p>
         <p id="endpoint-migration-status" role="status"></p>
         <div class="history-tools" id="endpoint-migration-actions"></div>
         <ul id="endpoint-migration-list"></ul>
@@ -565,25 +547,25 @@
           <button class="button button-outline" id="route-reselect" type="button">重新选择</button>
         </div>
         <div>
-          <div class="route-heading"><h3>渠道顺序</h3><small>同档从上到下，跳过冻结渠道</small></div>
-          <p class="field-note">实际渠道受质量策略和避让影响。严格模式下无符合条件的渠道时将暂停转发。</p>
+          <div class="route-heading"><h3>渠道顺序</h3><small>按配置顺序从上到下</small></div>
+          <p class="field-note">未评审的分组也可转发。跳过冻结、已关闭和技术不可用的渠道，无可用渠道时暂停转发并提醒。</p>
           <div id="route-draft-list" class="route-draft-list"></div>
           <button class="button button-outline button-small" id="route-add-channel" type="button">添加所选渠道</button>
-          <div class="route-heading"><h3>可添加分组</h3><small>全部历史 · 仅显示已过关分组</small></div>
+          <div class="route-heading"><h3>可添加分组</h3><small>全部历史 · 评审状态不影响顺序</small></div>
           <div id="route-results" hidden>
             <input id="route-search" type="search" aria-label="搜索中转站或分组" placeholder="搜索中转站或分组" autocomplete="off">
             <div class="route-choices">
               <div class="route-choice route-legend" aria-hidden="true"><i></i>中转站 / 分组<span>计算倍率 · 80% 基准</span><span>标称倍率</span><span>首字耗时</span><span>输出速度</span></div>
               <div id="route-candidates"></div>
-              <p class="route-empty" id="route-no-match" hidden>没有匹配的过关分组。</p>
+              <p class="route-empty" id="route-no-match" hidden>没有匹配的分组。</p>
             </div>
             <small class="rate-note">按该模型的估算有效倍率升序，缺少有效样本按标称倍率排序，无报价排最后。</small>
           </div>
           <div class="route-empty" id="route-no-groups" hidden>
             <h3 id="route-empty-title"></h3>
             <p id="route-empty-note"></p>
-            <button class="button button-outline" id="route-detect" type="button">去检测</button>
           </div>
+          <button class="button button-outline" id="route-detect" type="button">去检测</button>
         </div>
         <small id="route-change-note">保存后仅影响新请求，在途请求不变。</small>
       </div>
@@ -612,7 +594,7 @@
       <label>生成后
         <span class="settings-input-unit"><input id="review-reminder-interval" type="number" min="1" max="1440" step="1" required disabled aria-label="补提醒间隔（分钟）"><span>分钟</span></span>
       </label>
-      <p class="field-note">仅当该站点、分组和模型仍在使用，且作品仍是最新、未评审时补提醒一次，已读也会提醒。</p>
+      <p class="field-note">仅当生成节点在间隔内又成功处理同一站点、分组和模型的 Codex CLI 请求，且作品仍是最新、未评审时补提醒一次。已读仍会提醒，重启不补发。</p>
       <div class="modal-actions">
         <span id="review-reminder-status" class="action-message" role="status"></span>
         <button id="review-reminder-save" class="button button-outline button-small" type="submit" disabled>保存补提醒</button>
@@ -635,12 +617,24 @@
       <p class="field-note">即使未开启订阅，测试也会向已保存的机器人发送一条消息。</p>
       <p class="action-message" id="feishu-result" role="status"></p>
       <div class="modal-actions">
-        <button class="button button-quiet button-small" type="button" id="feishu-remove" disabled>移除机器人</button>
+        <button class="button button-quiet button-small" type="button" id="feishu-remove" aria-haspopup="dialog" disabled>移除机器人</button>
         <button class="button button-outline button-small" type="button" id="feishu-test" disabled>测试发送</button>
         <button class="button button-primary button-small" type="submit" id="feishu-save" disabled>保存机器人</button>
       </div>
       <p class="action-message" id="feishu-message" role="status"></p>
     </form>
+  </dialog>
+
+  <dialog class="modal" id="config-sync-dialog" aria-labelledby="config-sync-title">
+    <div class="modal-header">
+      <h2 id="config-sync-title">同步配置</h2>
+      <button class="button button-quiet button-small" type="button" id="config-sync-close">关闭</button>
+    </div>
+    <p id="config-sync-status">尚未读取节点配置</p>
+    <p>保存仅在当前节点立即生效。刷新历史不会同步配置。</p>
+    <p><strong>其他节点的撤权延迟没有固定上限。</strong>未同步的节点可能继续接受已撤销的 Key，或向旧端点发送业务内容和旧凭据。紧急撤权、换密或停用端点时，请逐节点确认同步成功或重启成功。</p>
+    <p id="config-sync-result" role="status"></p>
+    <button class="button button-primary" id="config-sync" type="button">同步到当前节点</button>
   </dialog>
 
   <dialog class="modal" id="workspace-password-dialog" aria-labelledby="workspace-password-title">
@@ -672,14 +666,14 @@
           <h3 id="fp-settings-title" tabindex="-1">自动指纹检测</h3>
           <strong id="fp-saved" role="status"></strong>
         </div>
-        <p>随业务采样，无需鹈鹕作品。异常按质量策略影响新请求，关闭后忽略指纹限制，重开可能恢复避让。</p>
+        <p>随业务采样，无需鹈鹕作品。正式异常会关闭对应渠道，停用检测不会解除关闭。</p>
         <fieldset id="fp-editor" hidden>
           <label class="auto-pelican-toggle"><input type="checkbox" id="fp-enabled">开启自动指纹检测</label>
           <details id="fp-advanced">
-            <summary>触发、额度与判定规则</summary>
+            <summary>触发、费用与判定规则</summary>
             <div class="fp-stack fp-settings-body">
               <label>业务范围<select id="fp-clients"><option value="codex">仅 Codex CLI</option><option value="all">全部符合条件的中转业务</option></select></label>
-              <p class="field-note">只检测已收录、校准有效的路由组合。首次使用或过期后再用时触发，按成功次数触发受冷却限制。复核与恢复无流量也可运行。</p>
+              <p class="field-note">只检测已收录、校准有效的路由组合。首次使用或过期后再用时触发，按成功次数触发受冷却限制。各节点独立累计，重启后次数清零。疑似异常可在无流量时复核。</p>
               <div id="fp-fields" class="fp-stack"></div>
               <p class="field-note">三题完整才判定。按首位候选未舍入的库内概率比较阈值。低于阈值或技术失败不改变连续计数。证据窗口从首条有效证据起算。</p>
             </div>
@@ -722,12 +716,10 @@
                 <small class="field-note" id="auto-pelican-validity-note">有效期 5–1440 分钟，冷却 1 分钟至有效期，从最近生成成功时起算。Codex CLI 首次使用或过期后再用即检测。冷却内达标，冷却后下次使用再测。</small>
                 <div id="auto-pelican-review-fields">
                   <div class="settings-timeout-fields">
-                    <label class="auto-pelican-toggle"><input id="auto-pelican-pass-slowdown" type="checkbox" checked>连续过关降频</label>
                     <label class="auto-pelican-toggle"><input id="auto-pelican-pending-limit" type="checkbox" checked>待评审限制</label>
-                    <label class="auto-pelican-toggle"><input id="auto-pelican-recovery-enabled" type="checkbox" checked>自动恢复检测</label>
                   </div>
-                  <small class="field-note">不过关后可自动复测，最多 3 个任务，含各自重试。生成后等你评审，重开不补额度。</small>
-                  <small class="field-note">降频：连过 3–5 次阈值翻倍，6 次起为 4 倍，不过关重置。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>
+                  <small class="field-note">评审不过关会关闭对应渠道，复测后仍需在「模型与接入」手动恢复。</small>
+                  <small class="field-note">各节点独立累计，重启后次数清零。待评审限制：只暂停次数触发，仍累计请求，过期可测。</small>
                 </div>
                 <small class="field-note">关闭后停止累计、排队和重试，当前尝试可完成。重开保留进度。</small>
               </div>

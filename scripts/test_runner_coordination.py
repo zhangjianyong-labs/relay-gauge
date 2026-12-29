@@ -501,6 +501,32 @@ def child_ids():
         self.assertEqual(self.report(conditions)["preflight"]["go"]["status"], "fail")
         self.assertFalse((conditions.events / "entered").exists())
 
+    def test_browser_scenario_can_start_while_heavy_slot_is_held(self):
+        owner = self.hold(self.trees[0], "full")
+        tree = self.trees[1]
+        self.assertEqual(self.run_once(tree, "accept")["coordination"]["status"], "busy")
+        report = self.run_once(tree, "accept", "--scenario", "route")
+        self.assertEqual(report["coordination"]["status"], "not_required")
+        self.assertIn("chromium", report["preflight"])
+        self.assertIsNone(owner.poll())
+
+    def test_traffic_measurement_blocks_heavy_work_but_allows_style_checks(self):
+        owner = self.hold(self.trees[0], "db-traffic")
+        waiting = self.waiting(self.trees[1], "full")
+        tree = self.trees[2]
+        (tree / "web").mkdir()
+        (tree / "web/login.css").write_text("body { color: black }")
+        report = self.run_once(tree, "affected")
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["coordination"]["status"], "not_required")
+        self.assertEqual(report["frontend_static"], ["web/login.css"])
+        self.assertIsNone(owner.poll())
+        self.assertFalse((waiting.events / "entered").exists())
+        self.release(owner)
+        self.release(waiting)
+        self.assertTrue((waiting.events / "entered").exists())
+        self.assertEqual(self.report(waiting)["coordination"]["status"], "acquired")
+
     def test_actual_heavy_selection_and_repository_boundary(self):
         owner = self.hold(self.trees[0], "full")
         tree = self.trees[1]
@@ -535,9 +561,10 @@ def child_ids():
         for name in ("runner_coordination.py", "test_runner_coordination.py", "mysql_repeat.py", "test_mysql_repeat.py"):
             source = tree / "scripts" / name
             source.write_text(source.read_text() + "\n")
-            full = self.run_once(tree, "affected")
-            self.assertTrue(full["selection"]["full"])
-            self.assertEqual(full["coordination"]["status"], "busy")
+            mixed = self.run_once(tree, "affected")
+            self.assertFalse(mixed["selection"]["full"])
+            self.assertTrue(mixed["selection"]["framework_tests"])
+            self.assertEqual(mixed["coordination"]["status"], "busy")
             self.git(tree, "restore", str(source))
         preview = self.start(tree, "affected", "--dry-run")
         self.assertEqual(preview.wait(timeout=5), 0)

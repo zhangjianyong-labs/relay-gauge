@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -72,15 +73,13 @@ func robotWork(t *testing.T, entry *store, group int, trigger, outcome string) i
 			}
 		}
 		completed := time.Date(2026, 12, 25, 9, 1, 0, 0, time.UTC)
-		_, err = tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome,created_at)
+		notice, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome,created_at)
 			VALUES('detection',?,?,FROM_UNIXTIME(?))`, runID, outcome, completed.Unix())
-		return err
+		return recordNotification(ctx, notice, err)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fixture bypasses writeRun. Publish its post-commit event too.
-	signalBackground(entry.feishuWake)
 	return runID
 }
 
@@ -95,43 +94,37 @@ func nextRobotText(t *testing.T, received <-chan string) string {
 	}
 }
 
-func TestFeishuStalePageMySQL(t *testing.T) {
-	var messages []string
-	mockRobot(t, func(response http.ResponseWriter, request *http.Request) {
-		messages = append(messages, robotText(t, request, true))
-		io.WriteString(response, `{"code":0}`)
+func TestFeishuPendingAtDeliveryMySQL(t *testing.T) {
+	messages := make(chan string, 8)
+	resume := make(chan struct{})
+	mockRobot(t, func(w http.ResponseWriter, req *http.Request) {
+		messages <- robotText(t, req, true)
+		select {
+		case <-resume:
+		case <-req.Context().Done():
+			t.Error("blocked notification")
+		}
+		io.WriteString(w, `{"code":0}`)
 	})
 	first, second, _ := testNodePair(t)
-	if err := first.saveNotificationSubscription("feishu", notificationSubscription{true, []string{"first"}}); err != nil {
-		t.Fatal(err)
-	}
-	var config map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(robotConfig), &config); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := first.feishuConfig("https://workspace.example.test", config); err != nil {
-		t.Fatal(err)
-	}
+	admin := robotAdmin(t, first)
+	admin(robotPath, robotConfig, 200)
+	admin(subscriptionsPath, robotSubscription, 200)
+	robotWork(t, first, 4, "first", "success")
+	nextRobotText(t, messages)
 	reviewed := robotWork(t, first, 1, "first", "success")
-	robotWork(t, first, 2, "first", "success")
-	robotWork(t, first, 3, "first", "success")
-	page, err := first.notificationFeed(0, 0, "all")
-	if err != nil {
+	if err := first.transaction(func(ctx context.Context, tx *sql.Tx) error { return notifyReviewReminder(ctx, tx, reviewed) }); err != nil {
 		t.Fatal(err)
 	}
+	robotWork(t, first, 2, "first", "success")
 	if err := second.saveDetectionJudgment(reviewed, "pass"); err != nil {
 		t.Fatal(err)
 	}
 	robotWork(t, second, 2, "manual", "success")
-	handler := benchmarkHandler{workspace: first, feishu: newFeishuClient()}
-	handler.dispatchFeishuPage(t.Context(), page, 0, 1)
-	// A second worker may have consumed the only wake for the tail of
-	// the feed but still be holding the previous cursor.
-	if _, err := handler.dispatchFeishuPage(t.Context(), page, 0, 1); err == nil {
-		t.Fatal("losing the cursor race must schedule a retry, not idle discovery")
-	}
-	if len(messages) != 1 || !strings.Contains(messages[0], "分组3") {
-		t.Fatal("expected only the still-pending work from the stale page")
+	robotWork(t, first, 3, "first", "success")
+	close(resume)
+	if !strings.Contains(nextRobotText(t, messages), "分组3") {
+		t.Fatal("sent stale or reviewed work")
 	}
 }
 
@@ -159,7 +152,6 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		signalBackground(node.feishuWake)
 	}
 	if nextRobotText(t, received) != expected+"4" {
 		t.Fatal("expected one second round linked to the reminder")
@@ -173,7 +165,6 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		signalBackground(node.feishuWake)
 	}
 	if !strings.Contains(nextRobotText(t, received), "质量暂停") {
 		t.Fatal("missing merged pause")
@@ -183,7 +174,6 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	signalBackground(first.feishuWake)
 	last := nextRobotText(t, received)
 	if !strings.Contains(last, "恢复额度耗尽") || !strings.Contains(last, "不过关") || !strings.Contains(last, "处理：https://workspace.example.test/#notification=") {
 		t.Fatal("exhaustion must include final result and action link")
@@ -250,7 +240,6 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	signalBackground(entry.feishuWake)
 	if err := entry.saveDetectionJudgment(work, "pass"); err != nil {
 		t.Fatal(err)
 	}
@@ -274,4 +263,148 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 		t.Fatal("re-enabling replayed history or ignored the new subscription")
 	}
 	waitForResult("发送成功")
+}
+
+func TestFeishuSourceOnlyMySQL(t *testing.T) {
+	received := make(chan string, 8)
+	mockRobot(t, func(w http.ResponseWriter, req *http.Request) {
+		received <- robotText(t, req, true)
+		io.WriteString(w, `{"code":0}`)
+	})
+	first, peer, _ := testNodePair(t)
+	admin := robotAdmin(t, first)
+	admin(robotPath, robotConfig, 200)
+	admin(subscriptionsPath, robotSubscription, 200)
+	// The peer hasn't adopted this subscription. Its history is shared,
+	// but the next local notification must not pick up the peer's work.
+	robotWork(t, peer, 1, "first", "success")
+	robotWork(t, first, 2, "first", "success")
+	if !strings.Contains(nextRobotText(t, received), "分组2") {
+		t.Fatal("another node took over delivery")
+	}
+	if len(reminderFeed(t, peer, 0)) != 2 {
+		t.Fatal("shared history lost")
+	}
+}
+
+func TestFeishuDisabledTrafficMySQL(t *testing.T) {
+	mockRobot(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected delivery") })
+	entry, meter := meteredRequestStore(t, newTestDatabase(t))
+	admin := robotAdmin(t, entry)
+	admin(robotPath, robotConfig, 200)
+	meter.Drain()
+	robotWork(t, entry, 1, "first", "success")
+	// BEGIN, four fixture inserts and COMMIT. No cursor, settings or payload read.
+	if got := meter.Drain().Total; got.SQL != 6 || got.Affected != 4 {
+		t.Fatalf("disabled notification traffic: %+v", got)
+	}
+	err := entry.commitConfig(t.Context(), func(_ context.Context, tx *sql.Tx, _ *nodeConfig) error { return tx.Rollback() })
+	if err != errConfigPending {
+		t.Fatal("expected uncertain config")
+	}
+	meter.Drain()
+	admin(robotPath+"/test", `{}`, http.StatusServiceUnavailable)
+	if got := meter.Drain().Total; got.SQL != 0 || got.Sent != 0 || got.Received != 0 {
+		t.Fatalf("pending config caused a database fallback: %+v", got)
+	}
+}
+
+func TestReviewReminderRelayMySQL(t *testing.T) {
+	received := make(chan string, 4)
+	mockRecoveryGeneration(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.String() == robotURL:
+			received <- robotText(t, r, true)
+			io.WriteString(w, `{"code":0}`)
+		case r.URL.Host == "reminder.fixture.example":
+			writeGenerationStream(w, stubPreview)
+		default:
+			t.Error("unexpected outbound request")
+		}
+	})
+	s, db := openRelayTestStore(t)
+	const model = "gpt-5.5"
+	group := saveCodexFixtureGroup(t, s, "reminder", model)
+	saveCodexRoutePassingWork(t, s, db, group, model)
+	if err := s.saveCodexModelRoute(model, group); err != nil {
+		t.Fatal(err)
+	}
+	key, _, err := s.issueCodexKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.currentConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := robotAdmin(t, s)
+	admin(robotPath, robotConfig, 200)
+	admin(subscriptionsPath, `{"channel":"feishu","enabled":true,"events":["manual"]}`, 200)
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	at := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Second)
+	setReminderClock(t, s, at)
+	body := fmt.Sprintf(`{"station_id":%d,"group_id":%d,"model":%q}`, c.groups[group].stationID, group, model)
+	if result := callWeb(h, newWebJSON("/api/detection/runs", body), cookie); result.Code != http.StatusAccepted {
+		t.Fatalf("generation HTTP %d", result.Code)
+	}
+	first := nextRobotText(t, received)
+	h.responses.SetTransportOverride(relayTestTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"status":"completed","output":[]}`)), Request: r}, nil
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.5","input":[]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Originator", "codex-tui")
+	req.Header.Set("User-Agent", "codex-tui/1.0")
+	if result := callWeb(h, req, nil); result.Code != http.StatusOK {
+		t.Fatalf("relay HTTP %d", result.Code)
+	}
+	// Advance to just before the revised deadline. The real timer must fire
+	// without any subsequent request, manual tick or database poll.
+	start := time.Now()
+	s.reviews.mu.Lock()
+	s.reviews.now = func() time.Time { return at.Add(time.Minute - 100*time.Millisecond + time.Since(start)) }
+	s.reviews.mu.Unlock()
+	saveReminder(t, s, `{"enabled":true,"interval_minutes":1}`, http.StatusOK)
+	second := nextRobotText(t, received)
+	result := callWeb(h, httptest.NewRequest(http.MethodGet, "/api/notifications?view=all&after=0", nil), cookie)
+	var page notificationPage
+	if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &page) != nil || len(page.Items) != 2 {
+		t.Fatal("expected both rounds in workbench history")
+	}
+	for _, item := range page.Items {
+		if item.Run.ID != page.Items[0].Run.ID || !item.Pending || item.Event != "manual" || item.Round < 1 || item.Round > 2 ||
+			!strings.HasSuffix([]string{first, second}[item.Round-1], item.Link) {
+			t.Fatal("workbench and robot rounds differ")
+		}
+	}
+}
+
+func TestFeishuQueuedBeforeDisableMySQL(t *testing.T) {
+	messages := make(chan string, 4)
+	resume := make(chan struct{})
+	mockRobot(t, func(w http.ResponseWriter, req *http.Request) {
+		messages <- robotText(t, req, true)
+		select {
+		case <-resume:
+		case <-req.Context().Done():
+			return
+		}
+		io.WriteString(w, `{"code":0}`)
+	})
+	entry, _ := openRelayTestStore(t)
+	admin := robotAdmin(t, entry)
+	admin(robotPath, robotConfig, 200)
+	admin(subscriptionsPath, robotSubscription, 200)
+	robotWork(t, entry, 1, "first", "success")
+	nextRobotText(t, messages)
+	robotWork(t, entry, 2, "first", "success")
+	admin(subscriptionsPath, `{"channel":"feishu","enabled":false,"events":["first"]}`, 200)
+	admin(subscriptionsPath, robotSubscription, 200)
+	robotWork(t, entry, 3, "first", "success")
+	close(resume)
+	if !strings.Contains(nextRobotText(t, messages), "分组3") {
+		t.Fatal("re-enabling replayed a queued notification")
+	}
 }

@@ -2,10 +2,10 @@
 
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
 - docs/agents/issue-tracker.md — 按风险决定提问与拆单，核对草稿、并行契约、审查与交付顺序。数据库、并发和异步配置写入见文内的 CODING_STANDARDS.md 链接。
-- docs/test-environment.md — 选择本机回归、浏览器验收和临时工作台调试入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
+- docs/test-environment.md — 区分保留数据的日常开发服务和临时工作台，选择本机回归与浏览器验收入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
 - docs/test-framework.md — 区分业务回归与性能实验，核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
-- .trellis/spec/guides/delivery-assurance.md — 核对工程交付保障（二）B1–B4 的预检、验收证据、重型回归协调与隔离诊断范围、职责和交付门禁。
+- .trellis/spec/guides/delivery-assurance.md — 核对 B1–B4 的预检、验收证据、重型回归协调和隔离诊断，以及 T1–T5 的交付效率约定与验收目标。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
 - docs/pelican-acceptance.md — 复核按组合自动检测、评审、质量选路与恢复的 26 项验收证据及外部送达边界。
 - docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。
@@ -14,7 +14,7 @@
 - docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
 - .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
 - .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及独立模型指纹检测、作品旁证与自动避让规则。
-- docs/model-fingerprint-design.md — 查看内置指纹库的构建校验、节点就绪、旧配置迁移、手动批次与历史接口、采样评分和自动避让验收条件。
+- docs/model-fingerprint-design.md — 查看内置指纹库的构建校验、节点独立校验和停用同步、旧配置迁移、手动批次与历史接口、采样评分和自动避让验收条件。
 - docs/model-fingerprint-acceptance.md — 核对模型指纹内置库、独立批次、自动触发与选路的隔离实测、浏览器和未验证项。
 - .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
 - .trellis/spec/guides/batch-generation.md — 查看自动鹈鹕测试的触发条件、调度规则、恢复计划、评审通知与旧版迁移。
@@ -23,7 +23,7 @@
 - .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
 - docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
 - docs/mysql-test-environment.md — 查询隔离 MySQL 的时区与绑定模式、介质、故障码、单用例复跑和清理规则。
-- .trellis/research/db-traffic-baseline.md — 核对个人使用规模、数据库优化验收范围、历史流量测量与归因、后台调度时限、工作台读路径验收和连接层优化边界。
+- .trellis/research/db-traffic-baseline.md — 核对自动选路与后台探测的数据库返回量目标、个人使用规模、历史流量测量与归因、调度时限、工作台读路径验收和连接层优化边界。
 - docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
 - docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
 - docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态、单节点受控备份升级及共库切换。

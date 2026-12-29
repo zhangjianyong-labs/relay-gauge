@@ -10,6 +10,69 @@ import (
 	"testing"
 )
 
+type downloadedManifest struct {
+	ManifestVersion         int      `json:"manifest_version"`
+	Permissions             []string `json:"permissions"`
+	OptionalPermissions     []string `json:"optional_permissions"`
+	HostPermissions         []string `json:"host_permissions"`
+	OptionalHostPermissions []string `json:"optional_host_permissions"`
+	ExternallyConnectable   struct {
+		Matches []string `json:"matches"`
+	} `json:"externally_connectable"`
+	Background struct {
+		Worker string `json:"service_worker"`
+	} `json:"background"`
+}
+
+func readExtensionDownload(t *testing.T, result *httptest.ResponseRecorder) (*zip.Reader, downloadedManifest) {
+	t.Helper()
+	archive, err := zip.NewReader(bytes.NewReader(result.Body.Bytes()), int64(result.Body.Len()))
+	if result.Code != http.StatusOK || err != nil {
+		t.Fatalf("extension download returned %d, ZIP error %v", result.Code, err)
+	}
+	manifest, err := archive.Open("manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manifest.Close()
+	var extension downloadedManifest
+	if err := json.NewDecoder(manifest).Decode(&extension); err != nil || extension.ManifestVersion != 3 {
+		t.Fatalf("invalid Chrome manifest: %v", err)
+	}
+	return archive, extension
+}
+
+func TestExtensionDownloadWithSecureCookies(t *testing.T) {
+	handler := newTestHandler(t, nil, "fixture", true)
+	for _, tc := range []struct {
+		name, backend, origin, config string
+		want                          []string
+	}{
+		{"loopback HTTP", "http://127.0.0.1:8769", "http://127.0.0.1:8769", "", []string{"http://127.0.0.1:8769/*"}},
+		{"IPv6 loopback", "http://[::1]:8769", "http://[::1]:8769", "", []string{"http://[::1]:8769/*"}},
+		{"loopback TLS", "https://127.0.0.1:8769", "https://127.0.0.1:8769", "", []string{"https://127.0.0.1:8769/*"}},
+		{"HTTPS proxy", "http://workbench.example", "https://workbench.example", "", []string{"https://workbench.example/*"}},
+		{"non-loopback IP", "http://192.0.2.1:8769", "https://192.0.2.1:8769", "", []string{"https://192.0.2.1:8769/*"}},
+		{"explicit origins", "http://127.0.0.1:8769", "http://127.0.0.1:8769", "https://workbench.example,http://127.0.0.1:9000",
+			[]string{"https://workbench.example/*", "http://127.0.0.1:9000/*"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(extensionOriginsEnv, tc.config)
+			login := newWebJSON(tc.backend+"/api/login", `{"password":"fixture"}`)
+			login.Header.Set("Origin", tc.origin)
+			cookie := webLoginCookie(t, callWeb(handler, login, nil))
+			download := httptest.NewRequest(http.MethodGet, tc.backend+"/browser-extension.zip", nil)
+			_, extension := readExtensionDownload(t, callWeb(handler, download, cookie))
+			if !slices.Equal(extension.ExternallyConnectable.Matches, tc.want) {
+				t.Errorf("workspace matches = %v, want %v", extension.ExternallyConnectable.Matches, tc.want)
+			}
+			if len(extension.HostPermissions) != 3+len(tc.want) || !slices.Equal(extension.HostPermissions[3:], tc.want) {
+				t.Errorf("host permissions = %v, want workspace permissions %v", extension.HostPermissions, tc.want)
+			}
+		})
+	}
+}
+
 func TestBrowserImportRequiresWorkspaceAndShipsLoadableExtension(t *testing.T) {
 	t.Setenv(extensionOriginsEnv, "https://workbench.example,https://secondary.workbench.example")
 	h := newTestHandler(t, nil, "fixture", false)
@@ -20,32 +83,7 @@ func TestBrowserImportRequiresWorkspaceAndShipsLoadableExtension(t *testing.T) {
 		t.Fatalf("anonymous download status = %d", got)
 	}
 	cookie := webLoginCookie(t, callWeb(h, newWebJSON("/api/login", `{"password":"fixture"}`), nil))
-	result := read(cookie)
-	archive, err := zip.NewReader(bytes.NewReader(result.Body.Bytes()), int64(result.Body.Len()))
-	if result.Code != http.StatusOK || err != nil {
-		t.Fatalf("extension download returned %d, ZIP error %v", result.Code, err)
-	}
-	manifest, err := archive.Open("manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer manifest.Close()
-	var extension struct {
-		ManifestVersion         int      `json:"manifest_version"`
-		Permissions             []string `json:"permissions"`
-		OptionalPermissions     []string `json:"optional_permissions"`
-		HostPermissions         []string `json:"host_permissions"`
-		OptionalHostPermissions []string `json:"optional_host_permissions"`
-		ExternallyConnectable   struct {
-			Matches []string `json:"matches"`
-		} `json:"externally_connectable"`
-		Background struct {
-			Worker string `json:"service_worker"`
-		} `json:"background"`
-	}
-	if err := json.NewDecoder(manifest).Decode(&extension); err != nil || extension.ManifestVersion != 3 {
-		t.Fatalf("invalid Chrome manifest: %v", err)
-	}
+	archive, extension := readExtensionDownload(t, read(cookie))
 	for _, host := range []string{"https://www.999555999.com/*", "https://api.shuaiapi.com/*", "https://www.nexotoken.net/*"} {
 		if !slices.Contains(extension.HostPermissions, host) {
 			t.Errorf("Chrome manifest is missing host permission %s", host)

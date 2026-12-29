@@ -17,16 +17,16 @@ const codexCacheUsageJoin = ` LEFT JOIN codex_relay_request_usage u ON u.request
 
 const (
 	codexCacheSample      = `(input_status = 'valid' AND input_tokens > 0 AND cached_status IN ('valid', 'missing'))`
-	codexCacheInputStatus = `COALESCE(u.input_status, CASE
-		WHEN d.input_tokens IS NULL THEN 'missing'
-		WHEN d.input_tokens < 0 THEN 'invalid'
+	codexCacheInputStatus = `COALESCE(IF(r.node_id IS NULL,u.input_status,r.input_status), CASE
+		WHEN IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) IS NULL THEN 'missing'
+		WHEN IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) < 0 THEN 'invalid'
 		ELSE 'valid' END)`
-	codexCacheCachedStatus = `COALESCE(u.cached_status, CASE
-		WHEN d.cached_tokens IS NULL THEN 'missing'
-		WHEN d.cached_tokens < 0 THEN 'invalid'
+	codexCacheCachedStatus = `COALESCE(IF(r.node_id IS NULL,u.cached_status,r.cached_status), CASE
+		WHEN IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) IS NULL THEN 'missing'
+		WHEN IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) < 0 THEN 'invalid'
 		ELSE 'valid' END)`
-	codexCacheStationID   = `COALESCE(s.station_id, d.station_id, 0)`
-	codexCacheStationName = `COALESCE(NULLIF(s.station_name, ''), NULLIF(d.station_name, ''), '')`
+	codexCacheStationID   = `COALESCE(IF(r.node_id IS NULL,COALESCE(s.station_id,d.station_id),r.station_id),0)`
+	codexCacheStationName = `IF(r.node_id IS NULL,COALESCE(NULLIF(s.station_name, ''), NULLIF(d.station_name, ''), ''),COALESCE(r.station_name,''))`
 	cacheMetricsSQL       = `COUNT(*),
 		COUNT(CASE WHEN cache_sample THEN 1 END),
 		CAST(COALESCE(SUM(CASE WHEN cache_sample THEN IF(cached_status = 'valid', cached_tokens, 0) ELSE 0 END), 0) AS CHAR),
@@ -245,7 +245,7 @@ func (f codexCacheFilter) conditions(node string, omit string) (string, []any) {
 		add("model", "CAST(r.model AS BINARY)", []byte(f.model))
 	}
 	if f.protocol != "" {
-		add("protocol", "COALESCE(NULLIF(d.protocol, ''), 'responses')", f.protocol)
+		add("protocol", "COALESCE(NULLIF(IF(r.node_id IS NULL,d.protocol,r.protocol), ''), 'responses')", f.protocol)
 	}
 	if f.stationID != nil {
 		add("station", codexCacheStationID, *f.stationID)
@@ -280,7 +280,7 @@ func queryCodexCacheStats(ctx context.Context, conn *sql.Conn, filter codexCache
 	base := `WITH base AS (
 		SELECT CAST(r.model AS BINARY) AS model, r.group_name, r.finished_at, ` + codexCacheStationID + ` AS station_id,
 			` + codexCacheStationName + ` AS station_name, ` + codexRequestGroupID + ` AS group_id,
-			d.input_tokens, d.cached_tokens,
+			IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) AS input_tokens, IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) AS cached_tokens,
 			` + codexCacheInputStatus + ` AS input_status, ` + codexCacheCachedStatus + ` AS cached_status
 		` + codexMetricJoins + codexCacheUsageJoin + where + `
 	), samples AS (

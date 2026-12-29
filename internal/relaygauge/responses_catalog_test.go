@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 
 	"golang.org/x/mod/semver"
 	"relaygauge/internal/responses"
+	"relaygauge/internal/responses/catalogtest"
 )
 
 func codexCLIVersionNumber(version string) string {
@@ -124,6 +126,7 @@ func TestResponsesCodexHTTPSCatalogAndRouting(t *testing.T) {
 	if err := store.bootstrapCodexRelay(dir); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	// The real proxy transport rejects loopback upstreams. Use the test transport for the two fixtures.
 	h.responses = responses.NewProxy(store.authorizeCodexKey, store.responsesUpstream, http.DefaultTransport)
 	h.responses.SetTransportOverride(http.DefaultTransport)
@@ -258,6 +261,7 @@ stream_max_retries = 0
 	if _, err := db.Exec("UPDATE relay_group_bindings SET unavailable=1 WHERE group_id=?", groupB); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	unavailable := read(request(http.MethodPost, "/v1/responses", clientKey, textBody), http.StatusServiceUnavailable)
 	var failure struct {
 		Error struct{ Code, Message string }
@@ -386,20 +390,37 @@ func codexFixtureModels(t *testing.T, bin, config, caFile, clientKey string) []s
 	return models
 }
 
+func fixtureCLIVersion(t *testing.T, bin string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	versionOutput, err := codexFixtureCommand(ctx, bin, t.TempDir(), "--version").Output()
+	if err != nil {
+		t.Fatalf("read Codex CLI version: %v", err)
+	}
+	return strings.TrimSpace(string(versionOutput))
+}
+
 // Exercise an explicit loopback catalog without touching the user's cache or a database.
 func TestAstraCLI(t *testing.T) {
 	bin := os.Getenv("RELAYGAUGE_TEST_CODEX")
 	if bin == "" {
 		t.Skip("set RELAYGAUGE_TEST_CODEX to an audited codex executable")
 	}
-	versionOutput, err := codexFixtureCommand(t.Context(), bin, t.TempDir(), "--version").Output()
-	if err != nil {
-		t.Fatalf("read Codex CLI version: %v", err)
-	}
-	version := strings.TrimSpace(string(versionOutput))
+	version := fixtureCLIVersion(t, bin)
 	versionNumber := codexCLIVersionNumber(version)
 	if !semver.IsValid("v"+versionNumber) || semver.Compare("v"+versionNumber, "v0.179.0") < 0 {
 		t.Fatalf("TestAstraCLI requires Codex CLI 0.179.0 or newer, got %q", version)
+	}
+	if versionNumber == "0.180.0" {
+		t.Run("profile_round_trip", func(t *testing.T) { checkCLIProfileRoundTrip(t, bin) })
+		t.Run("catalog_tools", func(t *testing.T) { checkCLICatalogTools(t, bin) })
+		t.Run("tool_truncation", func(t *testing.T) { checkAstraToolTruncation(t, bin) })
+		t.Run("basic_efforts", func(t *testing.T) { checkBasicCLIEfforts(t, bin) })
+		t.Run("display_preferences", func(t *testing.T) { checkCLIDisplayPreferences(t, bin) })
+		t.Run("persistent_mode", func(t *testing.T) { checkPersistentCLI(t, bin) })
+		t.Run("ultra_efforts", func(t *testing.T) { checkUltraCLIEfforts(t, bin) })
+		t.Run("ultra_concurrent_agents", func(t *testing.T) { checkUltraConcurrentAgents(t, bin) })
 	}
 	t.Run("offline_features", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -424,98 +445,223 @@ func TestAstraCLI(t *testing.T) {
 	t.Run("concurrent_agents", func(t *testing.T) { checkAstraConcurrentAgents(t, bin) })
 	t.Run("context_compaction", func(t *testing.T) { checkAstraContextCompaction(t, bin) })
 	t.Run("mcp_reasoning_verbosity", func(t *testing.T) { checkAstraMCPMatrix(t, bin) })
-	const model = "gpt-6.3-astra"
-	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "persistent", ""} {
-		name := effort
-		if name == "" {
-			name = "unset"
-		}
-		t.Run(name, func(t *testing.T) {
+	// Keep the legacy two-choice controls independent of the production profile.
+	astra := cliCatalogModel{Slug: "gpt-6.3-astra", Levels: []cliCatalogLevel{{Effort: "medium", Description: "fixture medium"}, {Effort: "high", Description: "fixture high"}}, Default: "high"}
+	for _, tc := range []struct{ name, effort, defaultLevel, want string }{
+		{"low", "low", "high", "low"},
+		{"medium", "medium", "high", "medium"},
+		{"high", "high", "high", "high"},
+		{"xhigh", "xhigh", "high", "high"},
+		{"max", "max", "high", "high"},
+		{"ultra", "ultra", "high", "high"},
+		{"persistent", "persistent", "medium", "medium"},
+		{"unset", "", "medium", "medium"},
+		{"unset_high", "", "high", "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var calls, catalogs atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				var body struct {
-					Model     string
-					Reasoning struct{ Effort *string }
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != model {
-					t.Errorf("invalid CLI request: %v, model %q", err, body.Model)
-				}
-				want := effort
-				switch effort {
-				case "xhigh", "max", "ultra":
-					want = "high" // CLI caps these at the highest advertised effort.
-				case "persistent":
-					want = "disabled"
-				case "":
-					// With a synthetic medium catalog default, unset must remain
-					// omitted so the request uses the selected model's default.
-					want = ""
-				}
-				got := body.Reasoning.Effort
-				if (want == "") != (got == nil) || (got != nil && *got != want) {
-					actual := "<unset>"
-					if got != nil {
-						actual = *got
-					}
-					t.Errorf("unexpected CLI effort for %q, want %q, got %q", effort, want, actual)
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture-ok"}]}}
+			catalog := astra
+			catalog.Default = tc.defaultLevel
+			checkCLIEffort(t, bin, cliEffortCase{catalog: catalog, synthetic: true, effort: tc.effort, want: tc.want})
+		})
+	}
+	// These synthetic menus test client selection, not production support for advanced modes.
+	sol := cliCatalogModel{Slug: "gpt-6.2-sol", Default: "low", Mapping: "xhigh", Levels: []cliCatalogLevel{
+		{Effort: "low", Description: "fixture low"}, {Effort: "medium", Description: "fixture medium"}, {Effort: "high", Description: "fixture high"},
+		{Effort: "xhigh", Description: "fixture xhigh"}, {Effort: "max", Description: "fixture max"}, {Effort: "ultra", Description: "fixture ultra"},
+	}}
+	seven := sol
+	seven.Slug = astra.Slug
+	seven.Levels = append(seven.Levels, cliCatalogLevel{Effort: "persistent", Description: "fixture persistent"})
+	for name, tc := range map[string]cliEffortCase{
+		"truncated_persistent":    {catalog: seven, synthetic: true, truncate: true, effort: "persistent", want: "disabled"},
+		"truncated_unset":         {catalog: astra, synthetic: true, truncate: true},
+		"astra_persistent_listed": {catalog: seven, synthetic: true, effort: "persistent", want: "disabled"},
+		"sol_persistent_unlisted": {catalog: sol, synthetic: true, effort: "persistent", want: "low"},
+		"sol_ultra":               {catalog: sol, synthetic: true, effort: "ultra", want: "xhigh"},
+		"sol_empty_max":           {catalog: cliCatalogModel{Slug: sol.Slug}, profile: "compatible", effort: "max", want: "max"},
+		"sol_empty_persistent":    {catalog: cliCatalogModel{Slug: sol.Slug}, profile: "compatible", effort: "persistent", want: "disabled"},
+	} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); checkCLIEffort(t, bin, tc) })
+	}
+
+}
+
+type cliEffortCase struct {
+	catalog             cliCatalogModel
+	synthetic, truncate bool
+	profile             string
+	effort, want        string
+	agents              string
+	agentArgs           []string
+	persistent          string
+	persistentOnly      bool
+	astraTemplate       string
+}
+
+func checkCLIEffort(t *testing.T, bin string, tc cliEffortCase) {
+	t.Helper()
+	newCLIEffortClient(t, bin).checkCLIEffortInHome(t, tc)
+}
+
+// Keep both URLs fixed across sequential exec sessions, but publish fresh
+// expectations and counters together before starting each new CLI process.
+type cliEffortHandlers struct {
+	relay, upstream http.HandlerFunc
+}
+
+type cliEffortClient struct {
+	bin, home       string
+	relay, upstream *httptest.Server
+	current         atomic.Pointer[cliEffortHandlers]
+}
+
+func newCLIEffortClient(t *testing.T, bin string) *cliEffortClient {
+	c := &cliEffortClient{bin: bin, home: t.TempDir()}
+	c.upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.current.Load().upstream(w, r)
+	}))
+	t.Cleanup(c.upstream.Close)
+	c.relay = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.current.Load().relay(w, r)
+	}))
+	t.Cleanup(c.relay.Close)
+	return c
+}
+
+func (c *cliEffortClient) checkCLIEffortInHome(t *testing.T, tc cliEffortCase) {
+	t.Helper()
+	bin, home := c.bin, c.home
+	model, effort, want := tc.catalog.Slug, tc.effort, tc.want
+	var inbound, calls, catalogs atomic.Int32
+	checkRequest := func(stage string, input io.Reader) {
+		var body struct {
+			Model     string
+			Reasoning struct{ Effort *string }
+			Tools     []cliToolDeclaration
+			Text      struct{ Verbosity *string }
+			Input     []cliAgentInput
+		}
+		if json.NewDecoder(input).Decode(&body) != nil || body.Model != model {
+			t.Errorf("%s: invalid request or wrong model", stage)
+			return
+		}
+		if tc.astraTemplate != "" {
+			checkAstraProfileRequest(t, stage, tc, body.Tools, body.Input, body.Text.Verbosity)
+		}
+		if tc.agents != "" {
+			checkCLIAgents(t, stage, tc.agents, body.Tools, body.Input)
+		}
+		if tc.persistent != "" {
+			checkCLIPersistent(t, stage, tc.persistent, body.Tools, body.Input)
+		}
+		if tc.persistentOnly {
+			checkPersistentDirectTools(t, stage, body.Tools)
+		}
+		got := body.Reasoning.Effort
+		if want == "" && got == nil {
+			t.Logf("%s: %s effort omitted", stage, model)
+			return
+		}
+		if got == nil || *got != want {
+			actual := "<unset>"
+			if got != nil {
+				actual = *got
+			}
+			t.Errorf("%s: CLI effort for %q, want %q, got %q", stage, effort, want, actual)
+			return
+		}
+		t.Logf("%s: %s effort=%s", stage, model, *got)
+	}
+	upstream := func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		checkRequest("upstream", r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture-ok"}]}}
 
 data: {"type":"response.completed","response":{"id":"resp_test"}}
 
 `)
-			}))
-			defer upstream.Close()
-			proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
-				if requested == "" {
-					catalogs.Add(1)
-				}
-				return responses.Upstream{BaseURL: upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
-			}, upstream.Client().Transport)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if (effort != "" && effort != "persistent") || r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
-					proxy.ServeHTTP(w, r)
-					return
-				}
-				recorder := httptest.NewRecorder()
-				proxy.ServeHTTP(recorder, r)
-				var catalog struct {
-					Models []map[string]any `json:"models"`
-				}
-				if err := json.Unmarshal(recorder.Body.Bytes(), &catalog); err != nil {
-					t.Errorf("decode synthetic model catalog: %v", err)
-					recorder.Result().Write(w)
-					return
-				}
-				for _, entry := range catalog.Models {
-					if entry["slug"] == model {
-						entry["default_reasoning_level"] = "medium"
-					}
-				}
-				body, err := json.Marshal(catalog)
-				if err != nil {
-					t.Errorf("encode synthetic model catalog: %v", err)
-					recorder.Result().Write(w)
-					return
-				}
-				for key, values := range recorder.Header() {
-					for _, value := range values {
-						w.Header().Add(key, value)
-					}
-				}
-				w.WriteHeader(recorder.Code)
-				_, _ = w.Write(body)
-			}))
-			defer server.Close()
-			home := t.TempDir()
-			cfg := fmt.Sprintf("model = %q\n", model)
-			if effort != "" {
-				cfg += fmt.Sprintf("model_reasoning_effort = %q\n", effort)
+	}
+	proxy := responses.NewProxy(func(string) error { return nil }, func(_, requested string) (responses.Upstream, error) {
+		if requested == "" {
+			catalogs.Add(1)
+		}
+		return responses.Upstream{BaseURL: c.upstream.URL + "/v1", APIKey: "fixture", Models: []string{model}}, nil
+	}, c.upstream.Client().Transport)
+	if tc.synthetic {
+		proxy.SetCapabilityProfile("compatible")
+	} else {
+		proxy.SetCapabilityProfile(tc.profile)
+	}
+	relay := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/responses" {
+			inbound.Add(1)
+			payload, err := io.ReadAll(r.Body)
+			r.Body.Close()
+			if err != nil {
+				t.Error("read CLI request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
-			cfg += fmt.Sprintf(`model_provider = "fixture"
+			checkRequest("inbound", bytes.NewReader(payload))
+			r.Body = io.NopCloser(bytes.NewReader(payload))
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		recorder := httptest.NewRecorder()
+		proxy.ServeHTTP(recorder, r)
+		if recorder.Code != http.StatusOK {
+			t.Errorf("model catalog status = %d", recorder.Code)
+			w.WriteHeader(recorder.Code)
+			return
+		}
+		body := recorder.Body.Bytes()
+		if tc.persistentOnly {
+			body = minimalPersistentCatalog(t, body)
+		}
+		if tc.synthetic {
+			var catalog struct {
+				Models []map[string]any `json:"models"`
+			}
+			if json.Unmarshal(body, &catalog) != nil || len(catalog.Models) != 1 || catalog.Models[0]["slug"] != model {
+				t.Error("missing synthetic catalog target")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			entry := catalog.Models[0]
+			entry["supported_reasoning_levels"] = tc.catalog.Levels
+			entry["default_reasoning_level"] = tc.catalog.Default
+			if tc.catalog.Mapping != "" {
+				entry["multi_agent_reasoning_effort"] = tc.catalog.Mapping
+			}
+			var err error
+			body, err = json.Marshal(catalog)
+			if err != nil {
+				t.Errorf("encode synthetic model catalog: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		if err := catalogtest.VerifyJSON(body, tc.catalog); err != nil {
+			t.Errorf("HTTP catalog: %v", err)
+		}
+		if tc.truncate {
+			// Fault injection only: deliver incomplete JSON without a writer failure.
+			body = body[:len(body)-1]
+		}
+		if err := writeCLIResponse(w, recorder, body); err != nil {
+			t.Errorf("write CLI catalog: %v", err)
+		}
+	}
+	c.current.Store(&cliEffortHandlers{relay: relay, upstream: upstream})
+	cfg := fmt.Sprintf("model = %q\n", model)
+	if effort != "" {
+		cfg += fmt.Sprintf("model_reasoning_effort = %q\n", effort)
+	}
+	cfg += fmt.Sprintf(`model_provider = "fixture"
 [model_providers.fixture]
 name = "Fixture"
 base_url = "%[1]s/v1"
@@ -526,17 +672,32 @@ request_max_retries = 0
 stream_max_retries = 0
 [analytics]
 enabled = false
-`, server.URL)
-			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-			defer cancel()
-			cmd := astraFixtureCommand(ctx, bin, home, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
-			output, err := cmd.CombinedOutput()
-			if err != nil || calls.Load() != 1 || catalogs.Load() == 0 || !bytes.Contains(output, []byte("fixture-ok")) {
-				t.Fatalf("CLI %v, calls %d, catalogs %d", err, calls.Load(), catalogs.Load())
-			}
-		})
+`, c.relay.URL)
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	args := []string{"exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"}
+	args = append(args, tc.agentArgs...)
+	cmd := astraFixtureCommand(ctx, bin, home, append(args, "Protocol check")...)
+	output, err := cmd.CombinedOutput()
+	if err != nil || inbound.Load() != 1 || calls.Load() != 1 || catalogs.Load() == 0 || !bytes.Contains(output, []byte("fixture-ok")) {
+		t.Fatalf("CLI %v, inbound %d, upstream %d, catalogs %d", err, inbound.Load(), calls.Load(), catalogs.Load())
+	}
+	if after, err := os.ReadFile(filepath.Join(home, "config.toml")); err != nil || string(after) != cfg {
+		t.Fatal("CLI configuration changed during the request")
+	}
+	cacheErr := verifyCLICatalog(home, tc.catalog)
+	if tc.truncate {
+		if !errors.Is(cacheErr, os.ErrNotExist) {
+			t.Fatalf("successful conversation with truncated catalog should leave no cache, got %v", cacheErr)
+		}
+		t.Log("truncated HTTP catalog rejected: no CLI cache despite successful conversation")
+		return
+	}
+	if cacheErr != nil {
+		t.Fatalf("CLI cache after successful conversation: %v", cacheErr)
+	}
+	t.Logf("HTTP and CLI cache match: %s levels=%d default=%q mapping=%q configured=%q", model, len(tc.catalog.Levels), tc.catalog.Default, tc.catalog.Mapping, effort)
 }

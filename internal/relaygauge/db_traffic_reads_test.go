@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"relaygauge/internal/dbtraffic"
+	"relaygauge/internal/openai"
 )
 
 // Small fixture contract, also runnable without the opt-in scale benchmark.
@@ -49,21 +50,6 @@ type readWave struct {
 
 func (b *readBenchmark) run(t *testing.T, levels []int, smoke bool, emit func(readWave)) {
 	for _, scene := range []string{"overview", "trend", "ranking", "today", "history", "page200", "channels", "scopes", "detail", "groups", "works", "unchanged", "progress", "all"} {
-		if scene == "progress" {
-			if _, err := b.main.Exec(`DELETE FROM run_detection WHERE run_id=?`, b.works); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := b.main.Exec(`UPDATE runs SET status='running',html=NULL WHERE id=?`, b.works); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := b.main.Exec(`INSERT INTO run_generation_metrics(run_id,started_at_ms,character_count,output_tokens,failure_kind)
- VALUES(?,?,240,80,'')`, b.works, b.anchor.UnixMilli()); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := b.main.Exec(`INSERT INTO generation_jobs(group_id,run_id,instance_id,phase) VALUES(?,?,'fixture','running')`, b.first+9, b.works); err != nil {
-				t.Fatal(err)
-			}
-		}
 		for _, users := range levels {
 			pairs := (20 + users - 1) / users
 			if scene == "ranking" && users == 1 {
@@ -90,6 +76,12 @@ func (b *readBenchmark) snapshot(t *testing.T) serverTraffic {
 func (b *readBenchmark) pair(t *testing.T, scene string, users, pair int, emit func(readWave)) {
 	primary, closePrimary := b.handler(t, "node-a")
 	defer closePrimary()
+	if scene == "progress" {
+		// Progress belongs to this node's running task, not the retired SQL queue.
+		id, group, tokens := int64(b.works), b.first+9, int64(80)
+		live := runView{ID: id, GroupID: &group, Status: "running", Metrics: &openai.Metrics{StartedAtMS: b.anchor.UnixMilli(), Characters: 240, OutputTokens: &tokens}}
+		primary.workspace.pendingTasks = map[int64]runTask{id: {id: id, groupID: group, live: live}}
+	}
 	other := primary
 	if scene == "scopes" && users > 1 {
 		var closeOther func()

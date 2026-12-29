@@ -3,7 +3,6 @@ package relaygauge
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -12,8 +11,8 @@ import (
 	"time"
 )
 
-// The revision is part of the business transaction. The local signal is only
-// a hint, published after commit; another entry sees the same revision in SQL.
+// History revisions are shared. Keep writing the legacy config counter for
+// compatibility, but report only this node's published catalog revision.
 const (
 	configChanged  = `UPDATE workbench_versions SET config=config+1 WHERE id=1`
 	worksChanged   = `UPDATE workbench_versions SET works=works+1 WHERE id=1`
@@ -21,19 +20,20 @@ const (
 )
 
 type workbenchMonitor struct {
-	mu       sync.Mutex
-	changes  chan struct{}
-	revision uint64
-	reads    map[string]*workbenchFlight
+	mu                                                   sync.Mutex
+	changes                                              chan struct{}
+	revision                                             uint64
+	reads                                                map[string]*workbenchFlight
+	bell                                                 notificationSummary
+	desktop                                              map[string]int64
+	works, reviews, prices, requests, fingerprintResults uint64
 }
 
 func (s *store) workbenchWrite(parent context.Context, change string, action func(context.Context, *sql.Tx) error) error {
+	if change == configChanged {
+		return s.editStations(parent, func(ctx context.Context, tx *sql.Tx, _, _ *nodeConfig) error { return action(ctx, tx) })
+	}
 	err := s.relayStationTransaction(parent, func(ctx context.Context, tx *sql.Tx) error {
-		if change == configChanged {
-			if err := allowEndpointWrites(ctx, tx); err != nil {
-				return err
-			}
-		}
 		if err := action(ctx, tx); err != nil {
 			return err
 		}
@@ -41,15 +41,38 @@ func (s *store) workbenchWrite(parent context.Context, change string, action fun
 		return err
 	})
 	if err == nil {
-		s.signalWorkbench()
+		s.workbench.advance(&s.workbench.works)
 	}
 	return err
 }
 
+func (s *store) editStations(parent context.Context, action func(context.Context, *sql.Tx, *nodeConfig, *nodeConfig) error) error {
+	return s.editConfig(parent, configStations|configEgress, func(ctx context.Context, tx *sql.Tx, local, db *nodeConfig) error {
+		if err := allowEndpointWrites(ctx, tx); err != nil {
+			return err
+		}
+		if err := action(ctx, tx, local, db); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, configChanged)
+		return err
+	})
+}
+
 func (s *store) signalWorkbench() {
-	m := &s.workbench
+	s.workbench.advance(nil)
+}
+
+func (m *workbenchMonitor) advance(topic *uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if topic != nil {
+		(*topic)++
+	}
+	m.signalLocked()
+}
+
+func (m *workbenchMonitor) signalLocked() {
 	m.revision++
 	if m.changes != nil {
 		close(m.changes)
@@ -78,9 +101,15 @@ func (h *benchmarkHandler) workbenchEvents(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("X-Accel-Buffering", "no")
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+	var sent uint64
 	name := "ready"
 	for h.active(sessionToken(r)) {
 		ch, revision := s.workbench.watch()
+		// A tick and a publication may be ready together.
+		if name == "heartbeat" && revision != sent {
+			name = "change"
+		}
+		sent = revision
 		if err := writeActiveRequestEvent(w, flusher, name, revision); err != nil {
 			return
 		}
@@ -101,13 +130,15 @@ type workbenchQuery func(context.Context, *sql.Tx) (any, error)
 
 func (s *store) workbenchRead(r *http.Request, read workbenchQuery) (any, error) {
 	u := *r.URL
-	scope := bulkRead
-	if u.Path == "/api/workbench/changes" {
-		scope = smallRead
+	if u.Path == "/api/workbench/config" {
+		return s.configView()
 	}
-	return s.shareWorkbenchRead(r, func(ctx context.Context, revision uint64) (any, error) {
-		return pooledRead(ctx, s, scope, func(ctx context.Context, conn *sql.Conn) (any, error) {
-			return s.workbenchSession(ctx, conn, u, revision, read)
+	if u.Path == "/api/workbench/changes" {
+		return s.workChanges()
+	}
+	return s.shareWorkbenchRead(r, func(ctx context.Context, _ uint64) (any, error) {
+		return pooledRead(ctx, s, bulkRead, func(ctx context.Context, conn *sql.Conn) (any, error) {
+			return s.workbenchSession(ctx, conn, u, read)
 		})
 	})
 }
@@ -208,13 +239,9 @@ type workbenchSettings struct {
 	isolation  string
 }
 
-func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, revision uint64, read workbenchQuery) (any, error) {
+func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL, read workbenchQuery) (any, error) {
 	var single func(workbenchReader) (any, error)
 	switch u.Path {
-	case "/api/workbench/changes":
-		single = func(db workbenchReader) (any, error) { return workChanges(ctx, db, revision) }
-	case "/api/workbench/config":
-		single = func(db workbenchReader) (any, error) { return s.workConfig(ctx, db) }
 	case "/api/workbench/summary":
 		single = func(db workbenchReader) (any, error) { return workSummary(ctx, db, u.Query()) }
 	case "/api/workbench/filter":
@@ -259,15 +286,14 @@ func (s *store) workbenchSession(ctx context.Context, conn *sql.Conn, u url.URL,
 func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, settings *workbenchSettings) error {
 	var server, database, account, id string
 	var sealed []byte
-	var owner sql.NullInt64
-	query := `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check,IS_USED_LOCK(?)`
-	dest := []any{&server, &database, &account, &id, &sealed, &owner}
+	query := `SELECT @@server_uuid,DATABASE(),CURRENT_USER(),database_id,key_check`
+	dest := []any{&server, &database, &account, &id, &sealed}
 	if settings != nil {
 		query += `,@@autocommit,@@transaction_isolation`
 		dest = append(dest, &settings.autocommit, &settings.isolation)
 	}
 	err := db.QueryRowContext(ctx, query+`
- FROM relaygauge_database_identity WHERE id=1`, instanceLockPrefix+s.instanceID).Scan(dest...)
+ FROM relaygauge_database_identity WHERE id=1`).Scan(dest...)
 	if err != nil {
 		if disconnected(err) {
 			return err
@@ -283,44 +309,27 @@ func (s *store) checkWorkbenchSession(ctx context.Context, db workbenchReader, s
 	if err = s.matchIdentity(s.target, id, sealed); err != nil {
 		return s.guard.reject(err)
 	}
-	if !owner.Valid || owner.Int64 != s.leaseConnectionID {
-		// Confirm on the lock-owning session before stopping this instance.
-		signalBackground(s.leaseWake)
-		return errStoreUnavailable
-	}
 	return nil
 }
 
-// A single statement also fixes the version and the queue at one snapshot.
-func workChanges(ctx context.Context, db workbenchReader, revision uint64) (any, error) {
-	var config, works, reviews int64
-	var active, demands []byte
-	var notifications notificationSummary
-	err := db.QueryRowContext(ctx, `SELECT config,works,reviews,latest,unread,judged,
- (SELECT JSON_ARRAYAGG(JSON_OBJECT('id',r.id,'station_id',r.station_id,'station_name',r.station_name,'group_id',rg.group_id,
- 'group_name',rg.group_name,'group_multiplier',rg.multiplier,'model',r.model,'created_at',r.created_at,'status',j.phase,
- 'metrics',IF(m.started_at_ms IS NULL,NULL,JSON_OBJECT('started_at_ms',m.started_at_ms,'last_output_at_ms',m.last_output_at_ms,
- 'first_text_ms',m.first_text_ms,'characters',m.character_count,'output_tokens',m.output_tokens))))
- FROM generation_jobs j JOIN runs r ON r.id=j.run_id JOIN run_groups rg ON rg.run_id=j.run_id
- JOIN station_groups g ON g.id=rg.group_id AND g.station_id=r.station_id
- LEFT JOIN run_generation_metrics m ON m.run_id=j.run_id WHERE j.phase IN ('running','queued') AND `+visibleWorkSQL+`) AS active,
- (SELECT JSON_ARRAYAGG(JSON_OBJECT('station_id',a.station_id,'group_id',a.group_id,'model',a.model,'reasons',d.reasons))
- FROM auto_pelican_targets a LEFT JOIN pelican_demand_details d ON d.target_id=a.id WHERE a.run_id IS NULL) AS demands
- FROM workbench_versions CROSS JOIN (`+notificationSummarySQL+`) bell WHERE id=1`).Scan(&config, &works, &reviews, &notifications.Latest, &notifications.Unread, &notifications.Judged, &active, &demands)
+// Read the marker first: if a producer races this snapshot its newer
+// revision will still trigger a follow-up. Never hold mu across queueMu.
+func (s *store) workChanges() (any, error) {
+	m := &s.workbench
+	m.mu.Lock()
+	data := map[string]any{
+		"revision": m.revision, "works": m.works, "reviews": m.reviews,
+		"prices": m.prices, "fingerprint_results": m.fingerprintResults,
+		"notifications": m.bell, "requests": m.requests,
+	}
+	m.mu.Unlock()
+	c, err := s.currentConfig()
 	if err != nil {
 		return nil, err
 	}
-	runs := []runView{}
-	if active != nil {
-		if err = json.Unmarshal(active, &runs); err != nil {
-			return nil, err
-		}
+	data["config"] = c.catalogRevision
+	for key, v := range s.localDetections() {
+		data[key] = v
 	}
-	var pending []pelicanDemand
-	if demands != nil {
-		if err = json.Unmarshal(demands, &pending); err != nil {
-			return nil, err
-		}
-	}
-	return map[string]any{"config": config, "works": works, "reviews": reviews, "runs": runs, "pelican_demands": pending, "revision": revision, "notifications": notifications}, nil
+	return data, nil
 }

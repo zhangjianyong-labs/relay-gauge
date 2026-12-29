@@ -72,10 +72,8 @@
   let originalChannels = [];
   let routeDetails = new Map();
   let routeQuality = new Map();
-  let qualitySettings;
-  const qualityPolicy = byId("route-quality-policy");
-  const qualitySave = byId("route-quality-save");
-  let candidateRead;
+  let routeOverviewLoaded = false;
+  let routeStep;
   let keyRevoked = false;
   let keyViewVersion = 0;
   let detectionResume;
@@ -91,6 +89,11 @@
 
   const officialPrices = createOfficialPrices();
   let fingerprints;
+  window.relaygaugeWorkbenchChanged = (data, previous, progress, finished) => {
+    overview.requestsChanged?.(data.requests);
+    if (data.prices !== previous?.prices || data.config !== previous?.config) void officialPrices.changed?.();
+    if (progress) fingerprints?.progress(data.fingerprints ?? [], finished);
+  };
   openWorkspaceFingerprint = fingerprint => showWorkspacePage("fingerprint", { fingerprint });
 
   function updateOverview() {
@@ -136,7 +139,7 @@
     }
     window.scrollTo(0, 0);
     overview.showPage(page);
-    if (page === "overview" || (page === "models" && (!preserveRoutes || qualitySettings))) relaySettingsRead = readRelaySettings();
+    if (page === "overview" || (page === "models" && (!preserveRoutes || routeOverviewLoaded))) relaySettingsRead = readRelaySettings();
     if (page === "fingerprint") {
       fingerprints ??= createModelFingerprint();
       void fingerprints.open(fingerprint);
@@ -261,17 +264,14 @@
   }
 
   function updateRelayControls() {
-    qualityPolicy.disabled = reading || writing || !qualitySettings;
-    qualitySave.disabled = qualityPolicy.disabled || (!qualitySettings.needs_confirmation && qualitySettings.policy === qualityPolicy.value);
     for (const row of routeRows.values()) {
       for (const button of row.buttons) button.disabled = reading || writing;
     }
     for (const id of ["route-add", "route-add-empty"]) byId(id).disabled = reading || writing || !settings;
-    for (const id of ["route-cancel", "route-close", "route-reselect", "route-detect"]) {
+    for (const id of ["route-cancel", "route-close", "route-reselect", "route-detect", "route-retry"]) {
       byId(id).disabled = writing;
     }
-    routeSave.disabled = reading || writing || (!channelsChanged() && !(draftChannels.length <= 1 && selectedGroup && !draftChannels.includes(selectedGroup)));
-    routeAddChannel.disabled = writing || !selectedGroup || draftChannels.includes(selectedGroup);
+    updateDraftControls();
     byId("route-confirm").disabled = reading || writing;
     routeSearch.disabled = writing;
     for (const row of candidates.children) {
@@ -294,7 +294,7 @@
     keyState.textContent = settings ? (settings.key_id ? `当前标识 ${settings.key_id}` : "尚无有效 Key") : "";
   }
 
-  async function runRelayAction(action, feedback = relayMessage) {
+  async function runRelayAction(action, feedback = relayMessage, current = () => true) {
     if (reading || writing || !settings) return;
     writing = true;
     setMessage(feedback);
@@ -302,7 +302,7 @@
     try {
       await action();
     } catch (error) {
-      setMessage(feedback, error.message, true);
+      if (current()) setMessage(feedback, error.message, true);
     } finally {
       writing = false;
       updateRelayControls();
@@ -619,152 +619,33 @@
   byId("egress-refresh").addEventListener("click", () => void readEgress());
   window.setInterval(() => {
     if (!document.hidden && egressData?.sites.some(s => s.mode === "auto")) void readEgress();
-    if (!document.hidden && currentPage === "models" && !routeDialog.open &&
-        [...routeDetails.values()].some(channel => Date.parse(channel.override_until) <= Date.now() || Date.parse(channel.fingerprint_override_until) <= Date.now())) {
-      void readRelaySettings();
-    }
   }, 5000);
-
-  function strictPauses() {
-    return [...routeQuality.values()].filter(route => route.strict_paused).map(route => route.model);
-  }
-
-  function qualityPreview() {
-    const affected = strictPauses();
-    return affected.length ? `严格模式可能暂停：${affected.join("、")}。` : "当前没有因严格模式暂停的模型。";
-  }
-
-  function showQualityPolicy() {
-    byId("route-quality").hidden = !qualitySettings;
-    if (!qualitySettings) return;
-    const hints = {
-      strict: "优先过关且无生效避让的渠道，其次是无生效避让的未评审历史渠道，最后使用全部限制均已放行的渠道；否则暂停。",
-      prefer_pass: "指纹开启且有可用渠道避让时，先按严格模式选择，再按单项、双重异常兜底；其他情况人工过关优先，无过关则按原顺序。",
-      notify_only: "仅提醒，未改变选路。按原顺序使用技术可用渠道。",
-    };
-    byId("route-quality-hint").textContent = `指纹避让：${qualitySettings.fingerprint_enabled ? "开启" : "关闭"}。${hints[qualityPolicy.value]}仅影响新请求。`;
-    const upgrade = qualitySettings.needs_confirmation;
-    const preview = upgrade || (qualityPolicy.value === "strict" && qualitySettings.policy !== "strict");
-    setMessage(byId("route-quality-preview"), preview ?
-      (upgrade ? "升级后保留仅提醒，不会自动切换。请选择并保存策略。" : "") + qualityPreview() : "", true);
-  }
 
   function applyRouteOverview(result) {
     const routes = Array.isArray(result?.routes) ? result.routes : [];
     routeDetails = new Map(routes.flatMap(route =>
       (route.channels || []).map(channel => [`${route.model}:${channel.group_id}`, channel])));
     routeQuality = new Map(routes.map(route => [route.model, route]));
-    qualitySettings = result?.quality;
-    if (qualitySettings) qualityPolicy.value = qualitySettings.policy;
-    showQualityPolicy();
+    routeOverviewLoaded = Array.isArray(result?.routes);
   }
 
-  qualityPolicy.addEventListener("change", () => {
-    showQualityPolicy();
-    updateRelayControls();
-  });
-  qualitySave.addEventListener("click", () => {
-    const policy = qualityPolicy.value;
-    if (policy === "strict" && !window.confirm(`${qualityPreview()}确认对所有新请求启用严格模式？`)) return;
-    void runRelayAction(async () => {
-      const confirmed_pauses = policy === "strict" && qualitySettings.policy !== policy ? strictPauses() : [];
-      await request("/api/codex/quality", { policy, confirmed_pauses });
-      applyRouteOverview(await request(routesPath));
-      renderRoutes();
-      setMessage(relayMessage, "质量策略已保存，所有入口的新请求已生效。");
-    });
-  });
-
-  const overrideMinutes = [15, 30, 60, 120];
-
-  function renderQualityOverride(parent, model, channel, buttons) {
-    const scopes = [
-      ["manual", "人工评审", channel.judgment === "fail", channel.override_until],
-      ["fingerprint", "指纹避让", channel.fingerprint_avoiding && qualitySettings?.fingerprint_enabled, channel.fingerprint_override_until],
-    ];
-    const active = scopes.filter(([, , , until]) => until);
-    const options = scopes.filter(([, , applies, until]) => applies && !until && channel.status === "available" && qualitySettings?.policy !== "notify_only");
-    if (!active.length && !options.length) return;
-    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
-    const controls = element("div", "route-override");
-    const submit = (ending, grant = {}) => void runRelayAction(async () => {
-      const target = { station_id: channel.station_id, group_id: channel.group_id, model, ...grant };
-      await request("/api/codex/quality/override", target, { method: ending ? "DELETE" : "POST" });
-      applyRouteOverview(await request(routesPath));
-      renderRoutes();
-      setMessage(relayMessage, `${label} 已${ending ? "结束临时放行" : "临时放行"}，仅影响新请求。`);
-    });
-    if (active.length) {
-      for (const [, name, , until] of active) controls.append(element("small", "", `${name}放行至 ${clock(Date.parse(until))}`));
-      const end = routeButton("提前结束", label, () => submit(true));
-      buttons.push(end);
-      controls.append(end);
-    }
-    if (options.length) {
-      const checks = options.map(([key, name]) => {
-        const option = element("label");
-        const check = element("input");
-        check.type = "checkbox";
-        check.checked = false;
-        check.setAttribute("aria-label", `放行${name} ${label}`);
-        option.append(check, element("span", "", name));
-        controls.append(option);
-        buttons.push(check);
-        return { key, name, check };
-      });
-      const duration = element("select");
-      duration.setAttribute("aria-label", `放行时长 ${label}`);
-      duration.append(...overrideMinutes.map(minutes => new Option(`${minutes} 分钟`, String(minutes))));
-      duration.value = "30";
-      const action = routeButton("临时放行", label, () => {
-        if (!overrideMinutes.some(minutes => String(minutes) === duration.value)) {
-          setMessage(relayMessage, "请选择有效的临时放行时长。", true);
-          return;
-        }
-        const selected = checks.filter(({ check }) => check.checked);
-        if (!selected.length) {
-          setMessage(relayMessage, "请勾选要放行的限制。", true);
-          return;
-        }
-        const grant = { minutes: Number(duration.value), manual: false, fingerprint: false };
-        for (const { key } of selected) grant[key] = true;
-        if (!window.confirm(`临时放行「${label}」的${selected.map(s => s.name).join("、")}限制 ${grant.minutes} 分钟？未勾选的限制仍生效，不改变结论、技术限制和恢复计划。`)) return;
-        submit(false, grant);
-      });
-      buttons.push(duration, action);
-      controls.append(duration, action);
-    }
-    parent.append(controls);
-  }
-
-  function renderRecovery(parent, model, channel, buttons, multiple) {
-    const plan = channel.recovery;
-    if (!plan) return;
-    const labels = { waiting: "等待复测", running: "恢复检测中", review: "等待人工评审", backoff: "技术退避", exhausted: "恢复额度耗尽" };
-    const controls = element("div", "route-override");
-    const due = plan.due_ms ? ` · 最早 ${clock(plan.due_ms)}` : "";
-    controls.append(element("small", "", `${labels[plan.state]}${due} · 剩余 ${plan.remaining}/3`));
-    const target = { station_id: channel.station_id, group_id: channel.group_id, model };
-    const label = `${channel.station_name} / ${channel.group_name} / ${model}`;
-    if (multiple && channel.group?.models.includes(model)) {
-      const manual = routeButton("复测此渠道", label, trigger => openWorkspaceDetection(target, trigger, "模型与接入"));
-      buttons.push(manual);
-      controls.append(manual);
-    }
-    if (plan.state === "exhausted") {
-      const restart = routeButton("重启恢复计划", label, () => {
-        if (!window.confirm(`为「${label}」重启恢复计划？30 分钟后可自动复测，重新获得 3 个任务额度。含重试最多 33 次额外请求，可能收费。`)) return;
+  function renderClosures(parent, label, target, channel, buttons) {
+    for (const { reason, revision, run_id } of channel.closures || []) {
+      const name = reason === "manual" ? "人工评审" : "指纹异常";
+      const controls = element("div", "route-closure");
+      const restore = routeButton("手动恢复" + name, label, () => {
+        if (!window.confirm(`确认恢复「${label}」的${name}关闭（证据 #${run_id}，修订 ${revision}）？其他关闭原因和技术限制仍生效。`)) return;
         void runRelayAction(async () => {
-          await request("/api/codex/quality/recovery/restart", { ...target, confirm: true });
+          await request("/api/workbench/quality/restore", { ...target, reason, revision });
           applyRouteOverview(await request(routesPath));
           renderRoutes();
-          setMessage(relayMessage, `${label} 已重启恢复计划。`);
+          setMessage(relayMessage, `${label} 已恢复${name}。其他节点${reason === "manual" ? "同步或重启" : "重启"}后加载。`);
         });
       });
-      buttons.push(restart);
-      controls.append(restart);
+      controls.append(element("small", "", `${name}已关闭 · 证据 #${run_id} · 修订 ${revision}`), restore);
+      buttons.push(restore);
+      parent.append(controls);
     }
-    parent.append(controls);
   }
 
   function renderRoutes() {
@@ -789,16 +670,11 @@
       const selected = channels.find(channel => channel.group_id === route?.selected_group_id);
       const testChannel = channels.find(channel => channel.group?.models.includes(model) && channel.status === "available") ||
         channels.find(channel => channel.group?.models.includes(model));
-      const available = testChannel && route?.quality_status !== "unavailable";
       const judgment = route?.quality_status;
-      const pausedByFingerprint = qualitySettings?.fingerprint_enabled && channels.some(channel =>
-        channel.status === "available" && channel.fingerprint_avoiding && !channel.fingerprint_override_until);
-      const [label, tone] = judgment === "paused" ? [pausedByFingerprint ? "质量暂停" : "无过关渠道", "warn"] :
-        judgment === "override" ? ["临时放行中", "warn"] :
-        judgment === "fallback_single" ? ["单项异常兜底", "warn"] :
-        judgment === "fallback_double" ? ["双重异常兜底", "warn"] :
+      const available = testChannel && judgment !== "unavailable" && judgment !== "paused";
+      const [label, tone] = judgment === "paused" ? ["质量暂停", "warn"] :
         !available ? ["不可用", "warn"] : judgment === "pass" ? ["可用", "good"] :
-        judgment === "fail" ? ["复测不过关", "warn"] : ["未评审", "pending"];
+        judgment === "fail" ? ["不过关", "warn"] : ["可用 · 未评审", "pending"];
       const tr = element("tr");
       if (model === targetModel) {
         tr.setAttribute("aria-current", "true");
@@ -806,9 +682,8 @@
       }
       const status = element("td");
       status.append(element("span", "route-tag " + tone, label));
-      if (judgment === "paused") status.append(element("small", "", "已暂停，请复测、修改路由或临时放行"));
-      else if (judgment === "override") status.append(element("small", "", "质量限制已放行，应急转发中"));
-      else if (available && judgment !== "pass") status.append(element("small", "", "仍在转发，请复测"));
+      if (judgment === "paused") status.append(element("small", "", "已关闭，请核对证据后逐项手动恢复"));
+      else if (available && judgment === "fail") status.append(element("small", "", "已恢复，可转发"));
       if (selected && selected !== primary) status.append(element("small", "", `当前使用渠道 ${selected.position}`));
       const actions = element("div", "route-actions");
       const edit = routeButton("修改", model, () => editRoute(model));
@@ -849,8 +724,7 @@
         const review = channel.judgment === "pass" ? "过关" : channel.judgment === "fail" ? "不过关" : "未评审";
         const manual = element("div", channel.judgment === "fail" ? "route-channel-frozen" : "", `人工：${review}`);
         const fp = channel.fingerprint_status || (channel.fingerprint_avoiding ? "避让中" : "无避让记录");
-        const disabled = channel.fingerprint_avoiding && !qualitySettings?.fingerprint_enabled;
-        const fingerprint = element("div", channel.fingerprint_avoiding ? "route-channel-frozen" : "", `指纹：${fp}${disabled ? "（开关已关，不生效）" : ""}`);
+        const fingerprint = element("div", channel.fingerprint_avoiding ? "route-channel-frozen" : "", `指纹：${fp}`);
         const impact = element("div", "", channel.impact || "—");
         const evidence = element("div", "route-channel-actions");
         if (channel.station_id) {
@@ -868,8 +742,7 @@
           }
         }
         item.append(title, manual, fingerprint, impact, evidence);
-        renderQualityOverride(item, model, channel, buttons);
-        renderRecovery(item, model, channel, buttons, channels.length > 1);
+        renderClosures(item, label, target, channel, buttons);
         channelDetails.append(item);
       });
       const routeLabels = ["模型", "中转站", "分组", "状态", "站点出口", "操作"];
@@ -901,7 +774,8 @@
   }
 
   function showRouteStep(step, title) {
-    candidateRead?.abort();
+    routeStep?.abort();
+    routeStep = new AbortController();
     selectedGroup = null;
     byId("route-title").textContent = title;
     byId("route-model-step").hidden = step !== "model";
@@ -964,28 +838,31 @@
     candidates.replaceChildren();
     renderDraftChannels();
     setMessage(routeFeedback, "正在读取全部历史指标…");
-    const controller = new AbortController();
-    candidateRead = controller;
+    const controller = routeStep;
     try {
-      const query = `period=all&model=${encodeURIComponent(model)}&passed_only=true`;
+      const query = `period=all&model=${encodeURIComponent(model)}`;
       const result = await request("/api/group-rankings?" + query, undefined, { signal: controller.signal });
       if (controller.signal.aborted || !routeDialog.open) return;
       // Preserve the server's estimated cost order, with missing estimates last.
       const supported = supportingGroups(model);
       const groups = new Map(supported.map(group => [group.id, group]));
-      const choices = result.groups.filter(item => groups.get(item.group_id)?.station_id === item.station_id && !groups.get(item.group_id)?.relay_unavailable);
-      for (const item of choices) candidates.append(candidateRow(item, groups.get(item.group_id)));
+      for (const item of result.groups) {
+        const group = groups.get(item.group_id);
+        if (group?.station_id !== item.station_id) continue;
+        candidates.append(candidateRow(item, group));
+        groups.delete(item.group_id);
+      }
+      // A channel with no ranking history can still serve its first request.
+      for (const group of groups.values()) candidates.append(candidateRow({}, group));
       setMessage(routeFeedback);
-      byId("route-results").hidden = !choices.length;
-      const other = choices.some(item => !draftChannels.includes(item.group_id));
-      byId("route-no-groups").hidden = other;
-      byId("route-empty-title").textContent = choices.length ? "暂无其他过关分组" : "暂无过关分组";
-      byId("route-empty-note").textContent = supported.length ? "为这个模型生成检测作品，判定过关后即可选择分组。" :
+      byId("route-results").hidden = !supported.length;
+      byId("route-no-groups").hidden = supported.some(group => !draftChannels.includes(group.id));
+      byId("route-empty-title").textContent = supported.length ? "暂无其他可添加分组" : "暂无可用分组";
+      byId("route-empty-note").textContent = supported.length ? "支持此模型的分组均已加入。" :
         "当前没有支持此模型的可用分组，请先导入或更新中转站。";
-      routeDetect.hidden = other;
       routeDetect.textContent = supported.length ? "去检测" : "前往中转站";
       filterChoices();
-      (choices.length ? routeSearch : routeDetect).focus();
+      (supported.length ? routeSearch : routeDetect).focus();
     } catch (error) {
       if (controller.signal.aborted) return;
       setMessage(routeFeedback, `读取分组失败。 ${error.message}`, true);
@@ -999,11 +876,13 @@
     radio.type = "radio";
     radio.name = "route-target";
     radio.value = String(group.id);
-    radio.disabled = draftChannels.includes(group.id);
+    radio.disabled = writing || draftChannels.includes(group.id);
     const label = `${group.station} / ${group.name}`;
     row.dataset.search = label.toLowerCase();
     const name = element("b", "", label);
-    if (radio.disabled) name.append(element("small", "", "当前分组"));
+    const judgment = group.judgments?.[dialogModel];
+    name.append(element("small", "", judgment === "pass" ? "过关" : judgment === "fail" ? "不过关" : "未评审"));
+    if (draftChannels.includes(group.id)) name.append(element("small", "", "当前分组"));
     row.append(radio, name);
     const rate = value => Number.isFinite(value) ? rankingNumberFormat.format(value) + "×" : "—";
     const metrics = [
@@ -1021,8 +900,7 @@
     radio.addEventListener("change", () => {
       if (radio.checked && !radio.disabled && !row.hidden) {
         selectedGroup = group.id;
-        routeAddChannel.disabled = false;
-        routeSave.disabled = !channelsChanged() && !(draftChannels.length <= 1 && selectedGroup);
+        updateDraftControls();
       }
     });
     return row;
@@ -1035,6 +913,18 @@
     return detail ? `${detail.station_name || "站点"} / ${detail.group_name || `分组 #${groupID}`}` : `分组 #${groupID}`;
   }
 
+  function updateDraftControls() {
+    const selection = routeSelection();
+    routeSave.disabled = reading || writing || !selection.length || sameChannels(selection, originalChannels);
+    routeAddChannel.disabled = writing || !selectedGroup || draftChannels.includes(selectedGroup);
+    Array.from(routeDraftList.children).forEach((row, index) => {
+      const [up, down, remove] = row.querySelectorAll("button");
+      up.disabled = writing || index === 0;
+      down.disabled = writing || index === draftChannels.length - 1;
+      remove.disabled = writing;
+    });
+  }
+
   function renderDraftChannels() {
     routeDraftList.replaceChildren();
     draftChannels.forEach((groupID, index) => {
@@ -1043,16 +933,13 @@
       const moveUp = element("button", "button button-quiet button-small", "上移");
       const moveDown = element("button", "button button-quiet button-small", "下移");
       const remove = element("button", "button button-quiet button-small", "删除");
-      moveUp.disabled = index === 0;
-      moveDown.disabled = index === draftChannels.length - 1;
       moveUp.addEventListener("click", () => { [draftChannels[index - 1], draftChannels[index]] = [draftChannels[index], draftChannels[index - 1]]; renderDraftChannels(); });
       moveDown.addEventListener("click", () => { [draftChannels[index + 1], draftChannels[index]] = [draftChannels[index], draftChannels[index + 1]]; renderDraftChannels(); });
       remove.addEventListener("click", () => { draftChannels.splice(index, 1); renderDraftChannels(); });
       row.append(moveUp, moveDown, remove);
       routeDraftList.append(row);
     });
-    routeSave.disabled = writing || (!channelsChanged() && !(draftChannels.length <= 1 && selectedGroup && !draftChannels.includes(selectedGroup)));
-    routeAddChannel.disabled = writing || !selectedGroup || draftChannels.includes(selectedGroup);
+    updateDraftControls();
   }
 
   function filterChoices() {
@@ -1065,15 +952,18 @@
       if (row.hidden && radio.checked) {
         radio.checked = false;
         selectedGroup = null;
-        routeAddChannel.disabled = true;
-        routeSave.disabled = !channelsChanged();
+        updateDraftControls();
       }
     }
     byId("route-no-match").hidden = found;
   }
 
-  function channelsChanged() {
-    return draftChannels.length !== originalChannels.length || draftChannels.some((id, index) => id !== originalChannels[index]);
+  function sameChannels(left, right) {
+    return left.length === right.length && left.every((id, index) => id === right[index]);
+  }
+
+  function routeSelection() {
+    return selectedGroup && draftChannels.length <= 1 ? [selectedGroup] : draftChannels;
   }
 
   function confirmRemoval(model) {
@@ -1086,38 +976,73 @@
 
   function changeRoute(removing) {
     const model = dialogModel;
-    if (!removing && !draftChannels.length && !selectedGroup) return;
-    const saveChannels = !removing && selectedGroup && (draftChannels.length === 0 ||
-      draftChannels.length === 1 && selectedGroup !== draftChannels[0]) ? [selectedGroup] : draftChannels;
+    const { signal } = routeStep;
+    const saveChannels = removing ? [] : [...routeSelection()];
+    if (!removing && !saveChannels.length) return;
+    const current = () => routeDialog.open && !signal.aborted && dialogModel === model &&
+      (removing || sameChannels(saveChannels, routeSelection()));
+    if (!current()) return;
     void runRelayAction(async () => {
-      if (removing) {
-        await request(routesPath, { model }, { method: "DELETE" });
-        delete settings.routes[model];
-        if (settings.route_channels) delete settings.route_channels[model];
-        if (targetModel === model) targetModel = "";
-        setMessage(relayMessage, `已删除 ${model} 的路由。`);
-      } else {
-        if (qualitySettings) {
-          const { avoiding } = await request(routesPath, { model, channels: saveChannels, preview: true });
-          if (avoiding?.length) {
-            const affected = saveChannels.filter(id => avoiding.includes(id)).map(routeGroupLabel);
-            if (!window.confirm(`${model} 的以下渠道存在指纹避让记录：${affected.join("、")}。保存不会解除避让，实际转发取决于开关和策略。继续保存？`)) return;
-          }
+      if (!removing) {
+        const { avoiding } = await request(routesPath, { model, channels: saveChannels, preview: true }, { signal });
+        if (!current()) return;
+        if (avoiding?.length) {
+          const confirmed = await confirmAction({
+            title: "保存包含已关闭渠道的路由？",
+            description: `${model} 的以下渠道已关闭。保存不会解除质量关闭，需逐项手动恢复。`,
+            items: saveChannels.filter(id => avoiding.includes(id)).map(routeGroupLabel),
+            confirmText: "保存路由", risk: "warning", signal,
+          });
+          if (!confirmed || !current()) return;
         }
-        const payload = saveChannels.length === 1 ? { model, group_id: saveChannels[0] } : { model, channels: saveChannels };
-        await request(routesPath, payload);
-        settings.routes[model] = saveChannels[0];
-        settings.route_channels ||= {};
-        settings.route_channels[model] = [...saveChannels];
-        targetModel = exampleModel = model;
-        if (!settings.key_id && !keyRevoked) accessPanel.open = true;
-        setMessage(relayMessage, `已保存 ${model} 的路由。`);
       }
-      routeDialog.close();
-      if (qualitySettings) applyRouteOverview(await request(routesPath));
-      renderRoutes();
-      (routeRows.get(model)?.tr || byId("codex-relay-models-title")).focus();
-    }, routeFeedback);
+      const payload = removing ? { model } : saveChannels.length === 1 ?
+        { model, group_id: saveChannels[0] } : { model, channels: saveChannels };
+      let writeError;
+      try {
+        await request(routesPath, payload, { method: removing ? "DELETE" : "POST" });
+      } catch (error) {
+        // 明确拒绝保留草稿；断线、超时、服务异常和配置冲突只回读，不重发。
+        if (error.status && error.status < 500 && error.status !== 408 && error.status !== 409) throw error;
+        writeError = error;
+      }
+      if (!current()) return;
+      setMessage(routeFeedback, "正在核对本节点路由…");
+      let saved;
+      try {
+        const result = await request(routesPath, undefined, { refresh: true });
+        if (!current()) return;
+        const route = result.routes.find(item => item.model === model);
+        saved = route ? route.channels.map(channel => channel.group_id) : [];
+        applyRouteOverview(result);
+      } catch (error) {
+        if (current()) relayReadFailed(`无法核对 ${model} 的本节点路由，请重新读取后再操作。 ${error.message}`);
+        return;
+      }
+      showRouteResult(model, saveChannels, saved, writeError);
+    }, routeFeedback, current);
+  }
+
+  function showRouteResult(model, expected, saved, writeError) {
+    const matches = sameChannels(saved, expected);
+    if (!saved.length) {
+      delete settings.routes[model];
+      if (settings.route_channels) delete settings.route_channels[model];
+      if (targetModel === model) targetModel = "";
+    } else {
+      settings.routes[model] = saved[0];
+      settings.route_channels ||= {};
+      settings.route_channels[model] = saved;
+      targetModel = exampleModel = model;
+      if (matches && !settings.key_id && !keyRevoked) accessPanel.open = true;
+    }
+    if (writeError?.status === 409) setMessage(relayMessage, writeError.message, true);
+    else if (!matches) setMessage(relayMessage, `${model} 的本节点路由与提交目标不一致，已刷新，请重新核对。`, true);
+    else setMessage(relayMessage, writeError ? `已核对，${model} 在本节点的路由与提交目标一致。` :
+      `已${saved.length ? "保存" : "删除"} ${model} 的路由。`);
+    routeDialog.close();
+    renderRoutes();
+    (routeRows.get(model)?.tr || byId("codex-relay-models-title")).focus();
   }
 
   function goToStations() {
@@ -1128,7 +1053,11 @@
   for (const id of ["route-add", "route-add-empty", "route-reselect"]) byId(id).addEventListener("click", chooseModel);
   for (const id of ["route-cancel", "route-close"]) byId(id).addEventListener("click", () => routeDialog.close());
   routeDialog.addEventListener("cancel", event => { if (writing) event.preventDefault(); });
-  routeDialog.addEventListener("close", () => { if (!routeDialog.open) candidateRead?.abort(); });
+  routeDialog.addEventListener("close", () => { if (!routeDialog.open) routeStep?.abort(); });
+  window.addEventListener("pagehide", () => {
+    routeStep?.abort();
+    if (routeDialog.open) routeDialog.close();
+  });
   byId("route-stations").addEventListener("click", goToStations);
   byId("route-retry").addEventListener("click", () => editRoute(dialogModel));
   modelSearch.addEventListener("input", filterModels);
@@ -1145,6 +1074,7 @@
   byId("route-confirm").addEventListener("click", () => changeRoute(true));
   routeDetect.addEventListener("click", () => {
     const model = dialogModel;
+    if (!supportingGroups(model).length) return goToStations();
     routeDialog.close();
     openWorkspaceGroupSelection(model, routeDetect, "模型与接入", () => editRoute(model, { preserveSearch: true }));
   });
@@ -1165,13 +1095,27 @@
   }
 
   refreshCodexRelayView = (stationsChanged) => {
-    if (settings && (stationsChanged || (currentPage === "models" && qualitySettings)) && !reading && !writing) {
-      // The settings endpoint also checks the group's encrypted upstream key.
+    if (settings && (stationsChanged || (currentPage === "models" && routeOverviewLoaded)) && !reading && !writing) {
       void readRelaySettings();
     }
     if (settings && currentPage === "models" && !reading) renderRoutes();
     updateOverview();
   };
+
+  function relayReadFailed(message, detail = message) {
+    if (routeDialog.open) routeDialog.close();
+    settings = null;
+    showKey();
+    settingsError = detail;
+    models.replaceChildren();
+    routeRows.clear();
+    byId("route-panel").hidden = true;
+    modelStatus.textContent = "";
+    byId("codex-config-choice").hidden = true;
+    byId("codex-config-example").textContent = "";
+    relayRetry.hidden = false;
+    setMessage(relayMessage, message, true);
+  }
 
   async function readRelaySettings() {
     if (reading || writing) return;
@@ -1206,18 +1150,7 @@
         }
       }
     } catch (error) {
-      if (routeDialog.open) routeDialog.close();
-      settings = null;
-      showKey();
-      settingsError = error.message;
-      models.replaceChildren();
-      routeRows.clear();
-      byId("route-panel").hidden = true;
-      modelStatus.textContent = "";
-      byId("codex-config-choice").hidden = true;
-      byId("codex-config-example").textContent = "";
-      relayRetry.hidden = false;
-      setMessage(relayMessage, `读取中转配置失败。 ${error.message}`, true);
+      relayReadFailed(`读取中转配置失败。 ${error.message}`, error.message);
     } finally {
       reading = false;
       updateRelayControls();
@@ -1368,7 +1301,7 @@
       void readRelaySettings();
     } else if (currentPage === "models") {
       void readEgress();
-      if (qualitySettings && !routeDialog.open) void readRelaySettings();
+      if (routeOverviewLoaded && !routeDialog.open) void readRelaySettings();
     } else if (currentPage === "requests" || overviewSubpages.has(currentPage)) {
       overview.pageVisibilityChanged(true);
     }
@@ -1398,7 +1331,7 @@
     void runRelayAction(async () => {
       showKey();
       const version = keyViewVersion;
-      const result = await request(path, {});
+      const result = await request(path, path.endsWith("/issue") ? { expected: settings.key_id } : {});
       settings.key_id = result.key_id;
       settings.key_viewable = true;
       keyRevoked = false;
@@ -1412,13 +1345,13 @@
     else showKey();
   });
   issue.addEventListener("click", () => {
-    if (settings.key_id && !window.confirm("轮换后，旧 Key 会立即失效。继续轮换？")) return;
+    if (settings.key_id && !window.confirm("轮换仅在本节点立即生效。其他节点可能继续接受旧 Key，请逐节点同步。继续轮换？")) return;
     loadClientKey("/api/codex/key/issue");
   });
   revoke.addEventListener("click", () => {
-    if (!window.confirm("撤销后，两个入口都会拒绝使用此 Key 的新请求。继续撤销？")) return;
+    if (!window.confirm("撤销仅在本节点立即生效。其他节点的撤权延迟没有固定上限，请逐节点同步。继续撤销？")) return;
     void runRelayAction(async () => {
-      await request("/api/codex/key/revoke", {});
+      await request("/api/codex/key/revoke", { expected: settings.key_id });
       showKey();
       settings.key_id = "";
       settings.key_viewable = false;
@@ -1457,9 +1390,7 @@
   };
   const pelicanSwitches = {
     auto_pelican_enabled: byId("auto-pelican-enabled"),
-    auto_pelican_pass_slowdown: byId("auto-pelican-pass-slowdown"),
     auto_pelican_pending_limit: byId("auto-pelican-pending-limit"),
-    auto_pelican_recovery_enabled: byId("auto-pelican-recovery-enabled"),
   };
   const pelicanFields = { ...pelicanNumbers, ...pelicanSwitches };
   const workspacePath = "/api/workspace-settings";
@@ -1485,7 +1416,7 @@
     const retries = pelicanNumbers.auto_pelican_retry_count.value;
     const limit = retries && Number.isInteger(Number(retries)) && retries >= 0 && retries <= 10 ?
       `每个任务最多 ${Number(retries) + 1} 次额外请求（含重试）。` : "重试次数须为 0～10 的整数。";
-    byId("auto-pelican-cost").textContent = limit + "即使业务失败也可能计费，恢复检测可在无流量时运行。";
+    byId("auto-pelican-cost").textContent = limit + "即使业务失败也可能计费。";
     setMessage(pelicanMessage);
   }
 

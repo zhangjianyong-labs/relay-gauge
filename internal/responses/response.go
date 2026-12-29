@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -39,19 +40,52 @@ func (body *observedResponseBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readErrorResponse(writer *http.ResponseController, reader io.Reader, cancel context.CancelFunc, contentType string, record *RequestRecord) {
-	// Deliver the relay error before sampling the upstream body. Upstream error
-	// responses can be slow or unbounded, so the sampling has its own limits.
-	_ = writer.Flush()
-	timer := time.AfterFunc(errorBodyTimeout, cancel)
-	defer timer.Stop()
-	body, _ := io.ReadAll(io.LimitReader(reader, maxErrorBodyBytes))
+// Sample once for both accounting and classification. Never forward upstream text.
+func sampleErrorResponse(reader io.Reader, stopRead func(), contentType string, record *RequestRecord) json.RawMessage {
+	timer := time.AfterFunc(errorBodyTimeout, stopRead)
+	body, err := io.ReadAll(io.LimitReader(reader, maxErrorBodyBytes))
+	inTime := timer.Stop()
 	if contentType == "text/event-stream" {
 		var events responseEvents
 		events.read(body, record, true)
-		return
+		return nil
 	}
-	recordUsage(jsonObject(body)["usage"], record)
+	response := jsonObject(body)
+	recordUsage(response["usage"], record)
+	// At the limit we cannot distinguish EOF from truncation.
+	if !inTime || err != nil || len(body) == maxErrorBodyBytes {
+		return nil
+	}
+	return response["error"]
+}
+
+// Resolve only image parameters against the request, not arbitrary input errors
+// or a mention of detail in a provider's free-form message.
+func rejectedImageDetail(param string, body []byte) bool {
+	if param != "detail" && !strings.HasSuffix(param, ".detail") {
+		return false
+	}
+	var request struct {
+		Input []struct{ Content json.RawMessage }
+	}
+	if json.Unmarshal(body, &request) != nil {
+		return false
+	}
+	for i, item := range request.Input {
+		var parts []struct{ Type, Detail string }
+		if json.Unmarshal(item.Content, &parts) != nil {
+			continue
+		}
+		for j, part := range parts {
+			if part.Type == "input_image" && part.Detail != "" {
+				switch param {
+				case "detail", "input_image.detail", fmt.Sprintf("input[%d].content[%d].detail", i, j), fmt.Sprintf("input.%d.content.%d.detail", i, j):
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func writeRelayJSON(w http.ResponseWriter, httpStatus int, reader io.Reader, ctx context.Context, record *RequestRecord) (string, string) {

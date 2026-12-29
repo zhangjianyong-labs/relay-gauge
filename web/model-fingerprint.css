@@ -115,7 +115,7 @@
   padding: 12px;
 }
 .fp-fields legend { padding-inline: 6px; font-weight: 650; }
-.fp-fields label, #fp-release-field { display: grid; gap: 5px; min-width: 0; font-size: .9rem; }
+.fp-fields label { display: grid; gap: 5px; min-width: 0; font-size: .9rem; }
 .fp-filters select { flex: 1 1 175px; }
 #fp-approval { overflow-wrap: anywhere; }
 #fp-approval h2 { font-size: 1.15rem; margin: 0; }

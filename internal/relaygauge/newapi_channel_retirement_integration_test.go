@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -30,11 +31,7 @@ func TestNewAPIChannelRetirementUpgradeAndRollbackMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.conn.Close()
-		saved, err := s.saveStation(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.station = saved.(stationView)
+		f.station = upgradeSeedStation(t, s, input)
 		seedLegacyNewAPIChannelSettings(t, s, legacyChannelOriginFixture, legacyChannelTokenFixture)
 	}()
 	requireLegacyChannelSettings(t, previous, legacyChannelOriginFixture, legacyChannelTokenFixture)
@@ -56,8 +53,19 @@ func TestNewAPIChannelRetirementUpgradeAndRollbackMySQL(t *testing.T) {
 	previous.stop()
 	previous.waitForExit(t)
 
-	upgradeRunCommand(t, candidate, dir, "-check-db", "")
-	upgraded := f.startWithConfig(t, candidate, dir, "B")
+	upgradeRequireNoPending(t, f.db)
+	admin := rankingTestAdmin(t, f.db)
+	defer admin.Close()
+	upgradeRequireNoSessions(t, f, admin)
+	backup := filepath.Join(t.TempDir(), "before-retirement.sql")
+	upgradeDump(t, f.config, backup)
+	restore := newTestDatabase(t)
+	upgradeRestore(t, preflightTestTarget(t, restore), backup)
+	if !reflect.DeepEqual(upgradeCiphertexts(t, restore), oldCiphertexts) {
+		t.Fatal("channel backup did not preserve legacy credentials")
+	}
+	upgradeExpandRequests(t, f.db)
+	upgraded := upgradeFirstNode(t, f, candidate, dir, "B")
 	if got := upgraded.state(t); !reflect.DeepEqual(got.Stations, oldState.Stations) || !reflect.DeepEqual(got.Runs, oldState.Runs) {
 		t.Fatalf("upgrade changed existing stations, groups, model lists or generation records: %+v", got)
 	}

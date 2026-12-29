@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"maps"
 	"regexp"
+	"slices"
+	"sync"
 	"time"
 
 	"relaygauge/internal/responses"
@@ -27,7 +30,6 @@ const (
  source VARCHAR(24) NOT NULL, updated_at DATETIME(6) NOT NULL,
  KEY quote_history(connection_id,id)
  ) ENGINE=InnoDB`
-	quoteClock = "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)"
 )
 
 // Both full sync and read-only checks use the same transaction as station_groups.
@@ -36,12 +38,12 @@ func saveRelayQuote(ctx context.Context, tx *sql.Tx, conn, group int64, value fl
 	if err := tx.QueryRowContext(ctx, "SELECT (SELECT multiplier FROM relay_group_quotes WHERE group_id=? FOR UPDATE)", group).Scan(&old); err != nil {
 		return false, err
 	}
-	changed := !old.Valid || old.Float64 != value
-	if changed {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_quote_changes(connection_id,group_id,previous,multiplier,source,updated_at)
+	if old.Valid && old.Float64 == value {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_quote_changes(connection_id,group_id,previous,multiplier,source,updated_at)
   VALUES(?,?,?,?,?,UTC_TIMESTAMP(6))`, conn, group, old, value, source); err != nil {
-			return false, err
-		}
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO relay_group_quotes(group_id,multiplier) VALUES (?,?)
  ON DUPLICATE KEY UPDATE multiplier=VALUES(multiplier)`, group, value); err != nil {
@@ -49,19 +51,11 @@ func saveRelayQuote(ctx context.Context, tx *sql.Tx, conn, group int64, value fl
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO relay_quote_times(group_id,multiplier,updated_at)
  VALUES (?,?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE multiplier=VALUES(multiplier),updated_at=VALUES(updated_at)`, group, value)
-	return changed, err
+	return true, err
 }
 
 func saveFullSyncQuote(ctx context.Context, tx *sql.Tx, c relayConnection, group int64, value float64) error {
-	changed, err := saveRelayQuote(ctx, tx, c.ID, group, value, "sync")
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO relay_quote_checks(connection_id,revision,checked_ms,due_ms,cooldown_ms,reason,verified,changed)
- VALUES(?,?,`+quoteClock+`,`+quoteClock+`+?,`+quoteClock+`+?,'sync',1,?)
- ON DUPLICATE KEY UPDATE revision=VALUES(revision),checked_ms=VALUES(checked_ms),due_ms=VALUES(due_ms),
- cooldown_ms=VALUES(cooldown_ms),reason='sync',failure='',task_id='',lease_ms=0,verified=1,changed=VALUES(changed)`,
-		c.ID, c.Revision, quoteInterval, quoteCooldown, changed)
+	_, err := saveRelayQuote(ctx, tx, c.ID, group, value, "sync")
 	return err
 }
 
@@ -90,76 +84,160 @@ type quoteChange struct {
 	Source     string  `json:"source"`
 }
 
-func (s *store) readQuoteStatus(ctx context.Context, tx *sql.Tx, c relayConnection, now int64) (quoteStatus, error) {
-	site, _ := browserRelaySiteForConnection(c)
-	q := quoteStatus{relaySyncBrowserTask: relaySyncBrowserTask{ConnectionID: c.ID, StationID: c.StationID, StationName: c.Name, SiteID: site.id, Origin: site.origin}, Personal: c.Personal}
-	var lease, rev int64
-	var issue string
-	err := tx.QueryRowContext(ctx, `SELECT IFNULL(q.revision,0),IFNULL(q.checked_ms,t.latest),IFNULL(q.due_ms,0),
- IFNULL(q.cooldown_ms,0),IFNULL(q.reason,''),IFNULL(q.failure,''),IFNULL(q.lease_ms,0),IFNULL(q.changed,0),IFNULL(q.verified,0),IFNULL(a.issue,'')
- FROM (SELECT COALESCE(MAX(TIMESTAMPDIFF(MICROSECOND,'1970-01-01',t.updated_at)) DIV 1000,0) latest
- FROM relay_group_bindings b JOIN relay_quote_times t ON t.group_id=b.group_id WHERE b.connection_id=?) t
- LEFT JOIN relay_quote_checks q ON q.connection_id=? LEFT JOIN `+accessTable(c.Provider)+` a ON a.connection_id=?`, c.ID, c.ID, c.ID).
-		Scan(&rev, &q.Checked, &q.Due, &q.Cooldown, &q.Reason, &q.Failure, &lease, &q.Changed, &q.Verified, &issue)
+// One row per imported connection. Credentials stay sealed until a check
+// actually starts. Only the latest historical change is needed by the UI.
+type quoteSite struct {
+	station    int64
+	sealed     sql.NullString
+	issue      bool
+	lastChange *quoteChange
+}
+
+func (c *nodeConfig) readQuoteSites(ctx context.Context, tx *sql.Tx) error {
+	c.quoteSites = make(map[int64]quoteSite)
+	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.station_id,COALESCE(a.ciphertext,n.ciphertext),COALESCE(a.issue,n.issue,'')<>'',
+        COALESCE(h.group_id,0),COALESCE(h.previous,0),COALESCE(h.multiplier,0),
+        COALESCE(TIMESTAMPDIFF(MICROSECOND,'1970-01-01',h.updated_at) DIV 1000,0),COALESCE(h.source,'')
+        FROM relay_connections r
+        LEFT JOIN relay_newapi_access a ON a.connection_id=r.id AND r.provider=?
+        LEFT JOIN relay_nexotoken_access n ON n.connection_id=r.id AND r.provider=?
+        LEFT JOIN relay_quote_changes h ON h.id=(SELECT x.id FROM relay_quote_changes x JOIN station_groups g ON g.id=x.group_id
+            WHERE x.connection_id=r.id AND x.previous IS NOT NULL ORDER BY x.id DESC LIMIT 1)
+        WHERE r.station_id IS NOT NULL AND EXISTS(SELECT 1 FROM relay_group_bindings b WHERE b.connection_id=r.id)`,
+		browserNewAPIProvider, nexoTokenBrowserSite.provider)
 	if err != nil {
-		return q, err
+		return err
 	}
-	if q.Due == 0 && q.Checked > 0 {
-		q.Due = q.Checked + quoteInterval
-		q.Cooldown = q.Checked + quoteCooldown
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var site quoteSite
+		var change quoteChange
+		if err := rows.Scan(&id, &site.station, &site.sealed, &site.issue, &change.GroupID, &change.Previous, &change.Multiplier, &change.At, &change.Source); err != nil {
+			return err
+		}
+		if change.GroupID != 0 {
+			site.lastChange = &change
+		}
+		c.quoteSites[id] = site
 	}
-	if rev != c.Revision || q.Failure == "token" && issue == "" {
-		q.Failure = ""
+	return rows.Err()
+}
+
+func (c *nodeConfig) quoteConnection(id int64) (relayConnection, bool) {
+	site, ok := c.quoteSites[id]
+	conn := c.connections[site.station]
+	if !ok || conn.ID != id {
+		return relayConnection{}, false
 	}
-	if issue != "" {
+	conn.Personal = site.sealed.Valid
+	conn.Name = c.stations[site.station].Name
+	_, ok = browserRelaySiteForConnection(conn)
+	return conn, ok
+}
+
+type quoteRuntime struct {
+	mu       sync.Mutex
+	stations map[int64]stationQuote
+	clock    func() time.Time
+}
+
+func (r *quoteRuntime) now() int64 {
+	if r.clock != nil {
+		return r.clock().UnixMilli()
+	}
+	return time.Now().UnixMilli()
+}
+
+type stationQuote struct {
+	status   quoteStatus
+	revision int64
+	job      *quoteJob
+}
+
+type quoteJob struct {
+	taskID    string
+	expires   int64
+	conn      relayConnection
+	sealed    sql.NullString
+	reason    string
+	groups    map[int64]quoteBinding
+	finishing bool
+}
+
+// Drop expired browser work and obsolete associations on workspace reads.
+// Even an abandoned task must not retain a removed site's sealed credential.
+func (r *quoteRuntime) prune(config *nodeConfig, now int64) {
+	for id, state := range r.stations {
+		c, ok := config.quoteConnection(id)
+		if !ok || state.revision != c.Revision {
+			delete(r.stations, id)
+		} else if job := state.job; job != nil && !job.finishing && job.expires <= now {
+			state.job = nil
+			r.stations[id] = state
+		}
+	}
+}
+
+// Callers hold quotes.mu only for in-memory state, never for MySQL or HTTP.
+func (s *store) quoteStatusLocked(config *nodeConfig, c relayConnection, now int64) quoteStatus {
+	site, _ := browserRelaySiteForConnection(c)
+	source := config.quoteSites[c.ID]
+	state := s.quotes.stations[c.ID]
+	q := state.status
+	q.relaySyncBrowserTask = relaySyncBrowserTask{ConnectionID: c.ID, StationID: c.StationID, StationName: c.Name, SiteID: site.id, Origin: site.origin}
+	q.Personal = c.Personal
+	q.LastChange = nil
+	if source.lastChange != nil {
+		change := *source.lastChange
+		change.Name = config.groups[change.GroupID].Name
+		q.LastChange = &change
+	}
+	if source.issue {
 		q.Failure = "token"
+	} else if q.Failure == "token" {
+		q.Failure = ""
+		q.Due = 0
+		q.Cooldown = 0
 	}
-	q.Running = lease > now
+	q.Running = state.job != nil
 	q.Overdue = q.Checked == 0 || q.Checked+quoteInterval <= now
 	q.Deviation = s.hasQuoteHint(c, q.Checked) && !q.Overdue
 	paused := q.Failure == "token" || q.Failure == "login_required" || q.Failure == "permission_required" || q.Failure == "account_changed" ||
 		q.Failure == "device_verification_required" || q.Failure == "site_permission_denied"
 	q.Ready = !paused && !q.Running && now >= q.Cooldown && (q.Due <= now || q.Deviation)
-	return q, nil
+	return q
 }
 
 func (s *store) quoteStatuses() ([]quoteStatus, error) {
-	result := []quoteStatus{}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var now int64
-		if err := tx.QueryRowContext(ctx, "SELECT "+quoteClock).Scan(&now); err != nil {
-			return err
+	s.quotes.mu.Lock()
+	defer s.quotes.mu.Unlock()
+	config, err := s.currentConfig()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]quoteStatus, 0, len(config.quoteSites))
+	now := s.quotes.now()
+	s.quotes.prune(config, now)
+	for _, id := range slices.Sorted(maps.Keys(config.quoteSites)) {
+		if c, ok := config.quoteConnection(id); ok {
+			result = append(result, s.quoteStatusLocked(config, c, now))
 		}
-		connections, err := listRelaySyncConnections(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, c := range connections {
-			if _, ok := browserRelaySiteForConnection(c); !ok {
-				continue
-			}
-			q, err := s.readQuoteStatus(ctx, tx, c, now)
-			if err != nil {
-				return err
-			}
-			var change quoteChange
-			err = tx.QueryRowContext(ctx, `SELECT h.group_id,g.name,h.previous,h.multiplier,TIMESTAMPDIFF(MICROSECOND,'1970-01-01',h.updated_at) DIV 1000,h.source
- FROM relay_quote_changes h JOIN station_groups g ON g.id=h.group_id WHERE h.connection_id=? AND h.previous IS NOT NULL ORDER BY h.id DESC LIMIT 1`, c.ID).
-				Scan(&change.GroupID, &change.Name, &change.Previous, &change.Multiplier, &change.At, &change.Source)
-			if err == nil {
-				q.LastChange = &change
-			} else if err != sql.ErrNoRows {
-				return err
-			}
-			result = append(result, q)
-		}
-		return nil
-	})
-	return result, err
+	}
+	return result, nil
 }
 
-// One volatile reminder per station. The existing shared quote lease and
-// cooldown serialize checks across workspaces; no per-request SQL or wake-up.
+func (s *store) recordSyncQuote(id, revision int64) {
+	s.quotes.mu.Lock()
+	defer s.quotes.mu.Unlock()
+	now := s.quotes.now()
+	if s.quotes.stations == nil {
+		s.quotes.stations = make(map[int64]stationQuote)
+	}
+	s.quotes.stations[id] = stationQuote{revision: revision, status: quoteStatus{Checked: now, Due: now + quoteInterval, Cooldown: now + quoteCooldown, Reason: "sync", Verified: 1}}
+}
+
+// One volatile reminder per station. No per-request SQL or wake-up.
 type quoteHint struct {
 	connection, captured int64
 	account              string

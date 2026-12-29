@@ -127,7 +127,7 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 	if err := validateDetectionTimeoutSettings(timeouts); err != nil {
 		return workspaceSettings{}, err
 	}
-	err = s.workbenchWrite(context.Background(), configChanged, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.configTransaction(context.Background(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
 		legacyURL, err := s.loadUpstreamProxyURL(ctx, tx)
 		if err != nil {
 			return err
@@ -152,7 +152,6 @@ func (s *store) saveWorkspaceSettings(raw string, timeouts detectionTimeoutSetti
 	}
 	if auto != nil {
 		s.wakeScheduler()
-		signalBackground(s.feishuWake)
 	}
 	stationProxyTransports.retireExcept(proxyURL)
 	return s.workspaceSettings()
@@ -162,7 +161,7 @@ func (s *store) setStationUpstreamProxy(stationID int64, enabled bool) error {
 	if stationID <= 0 {
 		return validationError("站点编号无效。")
 	}
-	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+	return s.configTransaction(context.Background(), configStations, func(ctx context.Context, tx *sql.Tx) error {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM stations WHERE id = ?)`, stationID).Scan(&exists); err != nil {
 			return err
@@ -178,22 +177,12 @@ func (s *store) setStationUpstreamProxy(stationID int64, enabled bool) error {
 
 func (s *store) workspaceSettings() (workspaceSettings, error) {
 	result := workspaceSettings{NodeName: s.node, NodeIDShort: shortNodeID(s.nodeID)}
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		result.ProxyURL, err = s.loadUpstreamProxyURL(ctx, tx)
-		if err != nil {
-			return err
-		}
-		var timeouts detectionTimeoutSettings
-		timeouts, err = loadDetectionTimeoutSettings(ctx, tx, s.nodeID)
-		if err != nil {
-			return err
-		}
-		result.Detection = detectionTimeoutSettingsResponse(timeouts)
-		result.autoPelicanSettings, err = readAutoPelican(ctx, tx, false)
-		return err
-	})
-	return result, err
+	c, err := s.currentConfig()
+	if err != nil {
+		return result, err
+	}
+	result.ProxyURL, result.Detection, result.autoPelicanSettings = c.proxyURL, detectionTimeoutSettingsResponse(c.timeouts), c.auto
+	return result, nil
 }
 
 func (s *store) stationTransport(stationID int64, relay bool) (http.RoundTripper, error) {

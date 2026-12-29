@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,6 +30,20 @@ type localRouteFixture struct {
 	ProxyID        string  `json:"proxy_id"`
 	ProxyName      string  `json:"proxy_name"`
 	OriginalRoutes *string `json:"original_routes"`
+}
+
+// Offline writes bypass the running workbench's configuration snapshot.
+func syncLocalRoutes(t *testing.T, bench sharedWorkbench, want int) {
+	t.Helper()
+	syncLocalWorkspace(t, bench)
+	data, err := bench.request(t.Context(), http.MethodGet, "/api/codex/relay-settings", nil, http.StatusOK)
+	var settings codexRelaySettings
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		t.Fatal("工作台读取路线夹具失败")
+	}
+	if len(settings.Routes) != want {
+		t.Fatalf("工作台可见模型路由数为 %d，预期 %d", len(settings.Routes), want)
+	}
 }
 
 func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte, fixturePath string) {
@@ -58,13 +73,7 @@ func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte
 	proxyName := marker + " proxy"
 	fixture := localRouteFixture{Version: 1, NodeID: nodeID, StationName: marker, ProxyName: proxyName}
 	err = store.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var original []byte
-		// The settings API joins routes from this singleton. A fresh workspace
-		// has not yet saved any relay settings or issued a client key.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO codex_relay_settings (id) VALUES (1) ON DUPLICATE KEY UPDATE id = id`); err != nil {
-			return err
-		}
-		original, err = lockCodexModelRoutes(ctx, tx)
+		original, err := lockCodexModelRoutes(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -178,8 +187,10 @@ func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte
 				VALUES (?, ?, ?, 1)`, runID, groupID, item.name); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, 'pass')`, runID); err != nil {
-				return err
+			if index != 0 {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO run_detection (run_id, judgment) VALUES (?, 'pass')`, runID); err != nil {
+					return err
+				}
 			}
 			routes[item.model] = groupID
 		}
@@ -225,10 +236,6 @@ func createLocalRouteFixture(t *testing.T, db *sql.DB, nodeID string, key []byte
 	}
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
-	}
-	settings, err := store.codexRelaySettings()
-	if err != nil || len(settings.Routes) != len(models) {
-		t.Fatalf("本地路线夹具读取失败: routes=%d err=%v", len(settings.Routes), err)
 	}
 }
 

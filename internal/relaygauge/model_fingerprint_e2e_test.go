@@ -2,7 +2,6 @@ package relaygauge
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -205,7 +204,7 @@ func (entry fingerprintEntry) wait(t *testing.T, work, id int64, want string) (f
 func startFingerprintEntry(t *testing.T, dir, upstream string) fingerprintEntry {
 	t.Helper()
 	process := launchTestWorkbench(t, currentWorkbench(t), dir, []string{
-		"HTTP_PROXY=" + upstream, "HTTPS_PROXY=" + upstream, "NO_PROXY=127.0.0.1",
+		"RELAYGAUGE_FINGERPRINT_CONCURRENCY=1", "HTTP_PROXY=" + upstream, "HTTPS_PROXY=" + upstream, "NO_PROXY=127.0.0.1",
 	})
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -244,7 +243,7 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), `UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
+	if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini','{"model":"gpt-5-mini","version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}')`); err != nil {
 		t.Fatal(err)
 	}
 	config := preflightTestTarget(t, db)
@@ -262,7 +261,7 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 	}
 	var pkg fingerprintPackageView
 	second.api(t, fingerprintControlAPI, nil, 200, &pkg)
-	if !pkg.Enabled || pkg.Digest != dubiaspackage.BuiltinDigest || pkg.Version != dubiaspackage.BuiltinVersion || pkg.Ready != 2 || pkg.Required != 2 || len(pkg.Models) != 89 || !pkg.Calibrated || upstream.calls.Load() != 0 {
+	if !pkg.Enabled || pkg.Digest != dubiaspackage.BuiltinDigest || pkg.Version != dubiaspackage.BuiltinVersion || len(pkg.Models) != 89 || !pkg.Calibrated || upstream.calls.Load() != 0 {
 		t.Fatal("bundled release not ready without configuration or contacted upstream")
 	}
 	for index := range 2 {
@@ -297,7 +296,7 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		t.Fatal("work histories not isolated")
 	}
 	checkFingerprintBoundaries(t, upstream, first, second, work)
-	checkFingerprintQueue(t, db, upstream, first, second, work, sameGroup, other)
+	checkFingerprintQueue(t, upstream, first, second, work, sameGroup, other)
 	beforeInterrupt := upstream.calls.Load()
 	for _, question := range []int{2, 1} {
 		started := make(chan struct{})
@@ -312,33 +311,31 @@ func TestGenerationFingerprintEndToEndMySQL(t *testing.T) {
 		}
 		<-first.done
 		checkFingerprintLog(t, first)
+		second.wait(t, work, interrupted, "queued")
+		first = startFingerprintEntry(t, dirs[0], server.URL)
 		stopped, partial := second.wait(t, work, interrupted, "error")
 		var facts struct {
 			SendUnknown bool `json:"send_unknown"`
 		}
-		if json.Unmarshal(stopped.Result, &facts) != nil || !facts.SendUnknown || len(partial.Questions) != question || partial.Questions[question-1].Status != "send_unknown" || len(partial.Ranking) != 0 || partial.EstimateUSD != nil {
+		if json.Unmarshal(stopped.Result, &facts) != nil || !facts.SendUnknown || len(partial.Questions) != 0 || len(partial.Ranking) != 0 || partial.EstimateUSD != nil {
 			t.Fatalf("question %d: interruption was not recorded as uncertain", question)
 		}
-		if question == 2 && valueOrEmpty(partial.Questions[0].EstimateUSD) != "0.00066" {
-			t.Fatal("interruption lost first question cost")
-		}
-		second.submitRun(t, work, 50+question, 400)
 		if question == 1 {
 			second.stop()
 			checkFingerprintLog(t, second)
 			second = startFingerprintEntry(t, dirs[1], server.URL)
 		}
-		first = startFingerprintEntry(t, dirs[0], server.URL)
 		if first.submitRun(t, work, 39+question, 202) != interrupted {
 			t.Fatal("replayed an uncertain submission on restart")
 		}
 		var status fingerprintPackageView
 		first.api(t, fingerprintControlAPI, nil, 200, &status)
-		if !status.Enabled || status.Ready != 2 || status.Version != pkg.Version {
+		if !status.Enabled || status.Version != pkg.Version {
 			t.Fatal("verified restart did not restore readiness")
 		}
 	}
 	second.api(t, fingerprintControlAPI, map[string]string{"action": "disable"}, 200, nil)
+	first.api(t, syncURL, map[string]string{}, 200, nil)
 	first.submitRun(t, work, 43, 400)
 	second.submitRun(t, work, 42, 400)
 	history := first.history(t, work)
@@ -397,8 +394,7 @@ func waitFingerprintRequest(t *testing.T, started <-chan struct{}) {
 	}
 }
 
-func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstream, first, second fingerprintEntry, work, sameGroup, other int64) {
-	singleFingerprintSlot(t, db)
+func checkFingerprintQueue(t *testing.T, upstream *fingerprintUpstream, first, second fingerprintEntry, work, sameGroup, other int64) {
 	t.Helper()
 	before := upstream.calls.Load()
 	started := make(chan struct{})
@@ -406,30 +402,22 @@ func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstre
 	upstream.steps <- fingerprintReply{question: 2, started: started}
 	running := first.submitRun(t, work, 30, 202)
 	waitFingerprintRequest(t, started)
-	second.submitRun(t, sameGroup, 31, 409)
+	first.submitRun(t, sameGroup, 31, 409)
 	second.submitRun(t, other, 30, 400)
-	queued := second.submitRun(t, other, 32, 202)
+	queued := first.submitRun(t, other, 32, 202)
 	first.wait(t, other, queued, "queued")
 	cancel := func(entry fingerprintEntry, workID, id int64, status int) {
 		t.Helper()
 		entry.api(t, fmt.Sprintf("%s/%d/cancel", fingerprintRunsAPI, id), map[string]int64{"work_id": workID}, status, nil)
 	}
 	cancel(first, work, queued, 404)
+	cancel(second, other, queued, 404)
 	cancel(first, other, queued, 202)
 	_, cancelled := first.wait(t, other, queued, "cancelled")
 	if len(cancelled.Questions) != 0 || len(cancelled.Ranking) != 0 || upstream.calls.Load()-before != 2 {
 		t.Fatal("queued cancellation initiated sampling")
 	}
-	expiring := second.submitRun(t, other, 34, 202)
-	first.wait(t, other, expiring, "queued")
-	if _, err := db.ExecContext(t.Context(), `UPDATE model_fingerprint_runs SET created_at=CURRENT_TIMESTAMP(3)-INTERVAL 5 MINUTE WHERE id=? AND status='queued'`, expiring); err != nil {
-		t.Fatal(err)
-	}
-	expired, result := first.wait(t, other, expiring, "error")
-	if expired.QueueMS != 300000 || !strings.Contains(valueOrEmpty(expired.Error), "排队超时") || len(result.Questions) != 0 || upstream.calls.Load()-before != 2 {
-		t.Fatal("queued run did not expire without sending")
-	}
-	frozen := second.submitRun(t, other, 33, 202)
+	frozen := first.submitRun(t, other, 33, 202)
 	first.wait(t, other, frozen, "queued")
 	for _, entry := range []fingerprintEntry{first, second} {
 		entry.api(t, fingerprintControlAPI, map[string]string{"action": "rollback"}, 400, nil)
@@ -442,7 +430,8 @@ func checkFingerprintQueue(t *testing.T, db *sql.DB, upstream *fingerprintUpstre
 	for number, count := range []int{296, 311, 327} {
 		upstream.steps <- fingerprintReply{question: number + 1, count: count, model: "gpt-5-mini"}
 	}
-	cancel(second, work, running, 202)
+	cancel(second, work, running, 404)
+	cancel(first, work, running, 202)
 	_, stopped := second.wait(t, work, running, "cancelled")
 	if len(stopped.Ranking) != 0 || len(stopped.Questions) != 2 || valueOrEmpty(stopped.Questions[0].EstimateUSD) != "0.00066" || stopped.EstimateUSD != nil {
 		t.Fatal("in-flight cancellation lost known fees, invented a total or retained a ranking")

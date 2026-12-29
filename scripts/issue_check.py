@@ -8,11 +8,19 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery_stats import stats
 
 
 class VerificationError(Exception):
     """未取得可核实的完整工单数据。"""
+
+
+class RequestDenied(VerificationError):
+    """请求被拒，禁止重试或继续写入。"""
 
 
 class NetworkError(VerificationError):
@@ -54,26 +62,97 @@ def check_draft(path):
     return len(items)
 
 
-def read_api(endpoint, *options, timeout=60):
-    command = ["gh", "api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json", endpoint, *options]
+BACKOFF = (0.25, 0.5)
+
+
+def rejected(diagnostic):
+    return re.search(rb"http(?:/[\d.]+)? 4\d\d\b|rate[ _-]?limit|forbidden|unauthorized|permission|bad credentials|"
+                     rb"not accessible|requires authentication", diagnostic, re.I)
+
+
+def _request(command, *, deadline, backoff, page=False, objects=None, payload=None):
+    retry = False
+    while True:
+        # 联合检查会汇总多项核验错误；拒绝或耗尽预算后，后续检查不得再发请求。
+        if stats.stopped.is_set():
+            raise VerificationError("已停止后续请求")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            with stats.request(page=page, retry=retry, objects=objects):
+                return subprocess.run(command, input=payload, capture_output=True, check=True, timeout=remaining).stdout
+        except subprocess.TimeoutExpired:
+            pass
+        except subprocess.CalledProcessError as error:
+            diagnostic = error.stderr.lower()
+            if rejected(diagnostic):
+                stats.stopped.set()
+                raise RequestDenied("GitHub 请求被拒绝，请检查权限和限流状态") from None
+            if not re.search(rb"timeout|timed out|connection (reset|refused)|temporary failure|"
+                             rb"\beof\b|stream error|broken pipe|network is unreachable|http (502|503|504)\b",
+                             diagnostic):
+                raise VerificationError("GitHub 查询失败，请检查 gh、网络和读取权限") from None
+        except OSError:
+            raise VerificationError("无法执行 gh，请检查安装和权限") from None
+        delay = next(backoff, None)
+        if delay is None or deadline - time.monotonic() <= delay:
+            break
+        stats.sleep(delay)
+        retry = True
+    stats.stopped.set()
+    raise NetworkError("GitHub 网络异常，重试次数或时间预算耗尽，无法核实")
+
+
+def _decode(body):
     try:
-        result = subprocess.run(command, capture_output=True, check=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise NetworkError("GitHub 网络查询超时") from None
-    except subprocess.CalledProcessError as error:
-        diagnostic = error.stderr.lower()
-        if re.search(rb"http 4\d\d\b", diagnostic):
-            raise VerificationError("GitHub 请求被拒绝，请检查目标和读取权限") from None
-        if re.search(rb"timeout|timed out|connection (reset|refused)|temporary failure|"
-                     rb"unexpected eof|network is unreachable|http (502|503|504)\b", diagnostic):
-            raise NetworkError("GitHub 网络暂时异常") from None
-        raise VerificationError("GitHub 查询失败，请检查 gh、网络和读取权限") from None
-    except OSError:
-        raise VerificationError("无法执行 gh，请检查安装和权限") from None
-    try:
-        return json.loads(result.stdout)
+        return json.loads(body)
     except ValueError:
         raise VerificationError("GitHub 返回的 JSON 无效或不完整") from None
+
+
+def read_graphql(query, variables, *, objects, timeout=60, page=False, backoff=None):
+    """只执行显式 query。每页调用一次，objects 为本页请求的业务对象数。"""
+    if (not isinstance(query, str) or not re.match(r"\s*query\b", query)
+            or re.search(r"\b(?:mutation|subscription)\b", query)
+            or not isinstance(variables, dict) or type(objects) is not int or objects < 1):
+        raise VerificationError("GraphQL 仅支持只读查询和明确的对象数")
+    if backoff is None:
+        backoff = iter(BACKOFF)
+    payload = json.dumps(dict(query=query, variables=variables)).encode()
+    raw = _request(["gh", "api", "graphql", "--input", "-"], payload=payload, objects=objects,
+                   deadline=time.monotonic() + min(60, timeout), backoff=backoff, page=page)
+    result = _decode(raw)
+    if not isinstance(result, dict) or result.get("errors") or not isinstance(result.get("data"), dict):
+        stats.stopped.set()
+        raise VerificationError("GraphQL 查询异常或数据不完整")
+    return result["data"]
+
+
+def read_api(endpoint, *options, timeout=60, retries=2):
+    deadline = time.monotonic() + min(60, timeout)
+    backoff = iter(BACKOFF[:max(0, retries)])
+    command = ["gh", "api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
+    if not options:
+        return _decode(_request([*command, endpoint], deadline=deadline, backoff=backoff))
+    if options != ("--paginate", "--slurp"):
+        raise VerificationError("未知的只读查询参数")
+    # 一次只取一页，失败只重试本页。绝不把响应里的 URL 直接交给 gh。
+    pages = []
+    target = endpoint
+    while True:
+        raw = _request([*command, target, "--include"], deadline=deadline, backoff=backoff, page=True)
+        headers, split, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
+        if not split or not re.match(rb"HTTP/\S+ 200\b", headers):
+            raise VerificationError("GitHub 分页响应头异常")
+        pages.append(_decode(body))
+        links = re.findall(rb"(?im)^link: *(.*)$", headers)
+        if not any(b'rel="next"' in link for link in links):
+            return pages
+        next_page = len(pages) + 1
+        if not re.search(rb'[?&]page=' + str(next_page).encode() + rb'(?:&[^>]*)?>;\s*rel="next"', b','.join(links)):
+            raise VerificationError("GitHub 分页不连续")
+        target = f"{endpoint}&page={next_page}"
 
 
 def list_rows(endpoint, label):

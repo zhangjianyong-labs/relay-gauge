@@ -67,6 +67,14 @@ func (h *benchmarkHandler) getCodexLive(w http.ResponseWriter, r *http.Request, 
 	if !validRealtimeScope(w, query, err) {
 		return
 	}
+	if r.URL.Path == "/api/codex/overview/rates" {
+		if h.workspace == nil {
+			writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
+			return
+		}
+		writeJSON(w, http.StatusOK, h.workspace.rates.snapshot(time.Now()))
+		return
+	}
 	minutes, err := strconv.Atoi(query.Get("minutes"))
 	if !trend && (len(query["minutes"]) != 1 || err != nil || minutes != 5 && minutes != 15 && minutes != 30 && minutes != 60) {
 		writeError(w, http.StatusBadRequest, "指标统计参数无效。")
@@ -76,12 +84,22 @@ func (h *benchmarkHandler) getCodexLive(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusServiceUnavailable, "中转概览暂不可用。")
 		return
 	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	if trend {
-		result, err := h.workspace.codexLiveTrend(r.Context(), now)
+		result, err := h.workspace.codexLiveTrend(r.Context(), time.Now().UTC().Truncate(time.Microsecond))
 		writeStoreResult(w, http.StatusOK, result, err)
 		return
 	}
+	revision := h.workspace.workbench.requestRevision()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	result, err := h.workspace.codexLiveSummary(r.Context(), minutes, now)
+	result.RequestRevision = revision
 	writeStoreResult(w, http.StatusOK, result, err)
+}
+
+// Read before taking either home snapshot, never after: a completion
+// racing the read must still be visible as a newer workbench event.
+func (m *workbenchMonitor) requestRevision() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.requests
 }

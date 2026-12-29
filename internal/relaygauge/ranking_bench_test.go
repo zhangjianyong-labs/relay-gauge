@@ -22,7 +22,7 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	if size < 1000 || size > 1000000 || os.Getenv("RELAYGAUGE_TEST_PARALLEL_DB") != "1" {
 		t.Fatal("requires temporary MySQL and 1000..1000000 rows")
 	}
-	s, db := openRelayTestStore(t)
+	s, _, db := testNodePair(t)
 	var first int64
 	for i := 0; i < 61; i++ {
 		name := fmt.Sprintf("bench%d", i)
@@ -103,14 +103,13 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		slices.Sort(d)
 		t.Logf("%s write p50=%v p95=%v", label, d[149], d[284])
 	}
-	write("legacy")
-	rankingMigration(t, db, "install")
-	if _, err := db.Exec("UPDATE group_ranking_meta SET serving=1"); err != nil {
+	write("daily")
+	exec("INSERT INTO codex_relay_request_nodes(request_id,node_id) SELECT id,? FROM codex_relay_requests WHERE node_id IS NULL", s.nodeID)
+	now := time.Now()
+	s.rankingDB = pool
+	if err := s.catchUpDays(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	write("trigger")
-	now := time.Now()
-	drainRanking(t, pool)
 	t.Logf("rows=%d backfill=%v", size, time.Since(now))
 	s.rankingDB = pool
 	s.rankingSummary = true

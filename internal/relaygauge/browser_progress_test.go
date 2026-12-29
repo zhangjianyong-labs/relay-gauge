@@ -123,6 +123,7 @@ func TestBrowserProgressMySQL(t *testing.T) {
 	call("prepare", "finish")
 	input.StationID, input.BatchJobID, input.BatchOwner = saved.StationID, "sync", "owner"
 	service.syncJob = &relaySyncJob{ID: "sync", Status: "running", browser: map[int64]*relaySyncBrowserWork{input.ConnectionID: {task: relaySyncBrowserTask{ConnectionID: input.ConnectionID}, owner: "owner", deadline: time.Now().Add(time.Minute)}}}
+	leaseTestBatch(t, service)
 	complete := true
 	input.CatalogComplete = &complete
 	input.PresentGroups = []browserRelayPresentGroup{{ID: "2", OfficialID: "2", Name: g.Name}, {ID: "3", OfficialID: "3", Name: missing.Name}}
@@ -198,21 +199,21 @@ func testMissingKeyRecovery(t *testing.T, site string) {
 	}
 	call("plan")
 	first := work()
-	if first.RecoveryOnly || first.RetryMissing || first.Name == "" {
+	if first.RecoveryOnly || first.Name == "" {
 		t.Fatal(first)
 	}
-	if got := work(); got.RetryMissing || !got.RecoveryOnly {
+	if got := work(); !got.RecoveryOnly {
 		t.Fatal(got)
 	}
 	call("finish")
 	input.Run = ""
 	call("plan")
-	if got := work(); !got.RetryMissing || !got.RecoveryOnly || got.Name != first.Name {
+	if got := work(); !got.RecoveryOnly || got.Name != first.Name {
 		t.Fatal(got)
 	}
 	service = newRelayService(db)
 	call("plan")
-	if got := work(); got.RetryMissing || !got.RecoveryOnly {
+	if got := work(); !got.RecoveryOnly {
 		t.Fatal(got)
 	}
 	call("finish")
@@ -220,11 +221,11 @@ func testMissingKeyRecovery(t *testing.T, site string) {
 	disabled := false
 	input.Keys = []browserRelayKey{{ID: "31", Name: first.Name, GroupID: g.ID, Usable: &disabled}}
 	call("plan")
-	if got := work(); got.RetryMissing || !got.RecoveryOnly {
+	if got := work(); !got.RecoveryOnly {
 		t.Fatal(got)
 	}
 	input.Keys[0].Usable = nil
-	if got := work(); got.KeyID != "31" || got.RetryMissing {
+	if got := work(); got.KeyID != "31" {
 		t.Fatal(got)
 	}
 }

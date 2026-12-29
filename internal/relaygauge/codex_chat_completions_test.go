@@ -187,6 +187,7 @@ func TestCodexChatCompletionsMySQL(t *testing.T) {
 		if _, err := db.Exec("UPDATE relay_group_bindings SET unavailable = 1 WHERE group_id = ?", secondGroup); err != nil {
 			t.Fatal(err)
 		}
+		configClient(t, store)(syncURL, "{}", 200)
 		valid := requestBody(textModel, "reply", false)
 		for _, tc := range []struct {
 			name, key, body, code string
@@ -206,7 +207,7 @@ func TestCodexChatCompletionsMySQL(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				// Keep structured error cases independent. A previous 429 or 5xx
 				// must not freeze the route before format validation runs.
-				resetCodexRouteHealth(t, db, textModel, firstGroup)
+				resetCodexRouteHealth(t, store, textModel, firstGroup)
 				before := upstreamCalls.Load()
 				res := post(t, tc.key, tc.body)
 				body := read(t, res, tc.status, "application/json")

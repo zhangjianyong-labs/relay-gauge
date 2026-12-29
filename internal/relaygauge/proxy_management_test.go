@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -360,6 +361,11 @@ func TestBoundMissingProxyNodeFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	configClient(t, store)(syncURL, "{}", 200)
+	view, err := store.egressView()
+	if err != nil || len(view.Sites) != 1 || !view.Sites[0].Blocked || view.Sites[0].Mode != "fixed" {
+		t.Fatal("missing fixed proxy not shown as blocked")
+	}
 	if _, err := store.stationTransport(stationID, false); err == nil ||
 		(!errors.Is(err, relaytransport.ErrNoRoute) && !errors.Is(err, relaytransport.ErrProxyUnavailable)) {
 		t.Fatalf("missing bound proxy node transport error = %v", err)
@@ -531,6 +537,7 @@ func TestVLESSSubscriptionMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if err := s.configureEgress(egressInput{StationID: station, Mode: "fixed", ProxyID: id}); err != nil {
 		t.Fatal(err)
 	}
@@ -545,6 +552,121 @@ func TestVLESSSubscriptionMySQL(t *testing.T) {
 	for _, relay := range []bool{true, false} {
 		if _, err := s.stationTransport(station, relay); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestProxySubscriptionDeltaMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	body := "http://a.example:8080#A\nhttp://b.example:8080#B"
+	s.proxySubscriptionFetcher = func(context.Context, string) ([]byte, error) { return []byte(body), nil }
+	h := newHandler(s, false)
+	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
+	post := func(path, data string) proxyManagementView {
+		t.Helper()
+		res := callWeb(h, newWebJSON("/api/proxy/subscriptions"+path, data), cookie)
+		var v proxyManagementView
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &v) != nil || len(v.Subscriptions) != 1 || v.Subscriptions[0].Status != "ready" {
+			t.Fatalf("订阅请求 %s 失败：%d", path, res.Code)
+		}
+		return v
+	}
+	v := post("", `{"name":"fixture","url":"https://subscription.example/list","auto_refresh_hours":0}`)
+	if len(v.Nodes) != 2 {
+		t.Fatal("未导入两个节点")
+	}
+	refresh := func() proxyManagementView {
+		return post("/refresh", `{"id":`+strconv.FormatInt(v.Subscriptions[0].ID, 10)+`}`)
+	}
+	id := v.Nodes[0].ID
+	var sealed []byte
+	if err := db.QueryRow("SELECT secret_ciphertext FROM proxy_nodes WHERE id=?", id).Scan(&sealed); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func() {
+		t.Helper()
+		var same bool
+		if err := db.QueryRow("SELECT secret_ciphertext=? FROM proxy_nodes WHERE id=?", sealed, id).Scan(&same); err != nil || !same {
+			t.Fatal("未变代理被重写", err)
+		}
+	}
+	refresh()
+	unchanged()
+	// Re-sealing the same configuration must not create a proxy change.
+	sealed, err := s.sealProxyValue("node", id, []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE proxy_nodes SET secret_ciphertext=? WHERE id=?", sealed, id); err != nil {
+		t.Fatal(err)
+	}
+	configClient(t, s)(syncURL, "{}", 200)
+	refresh()
+	unchanged()
+	body = "http://a.example:8080#A\nhttp://c.example:8080#C"
+	v = refresh()
+	unchanged()
+	if len(v.Nodes) != 2 || v.Nodes[0].ID != id || v.Nodes[1].Name != "C" {
+		t.Fatal("未按差异删除并新增节点")
+	}
+	body = "http://a.example:8080#Renamed\nhttp://c.example:8080#C"
+	v = refresh()
+	if len(v.Nodes) != 2 || v.Nodes[1].Name != "Renamed" || v.Nodes[1].ID != id {
+		t.Fatal("改名未保留稳定标识")
+	}
+}
+
+func TestProxySubscriptionDueMySQL(t *testing.T) {
+	s, db := openRelayTestStore(t)
+	var calls atomic.Int32
+	s.proxySubscriptionFetcher = func(context.Context, string) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			return []byte("http://a.example:8080#A\nhttp://b.example:8080#B"), nil
+		}
+		return []byte("http://c.example:8080#C\nhttp://b.example:8080#B"), nil
+	}
+	v, err := s.createProxySubscription(t.Context(), proxySubscriptionInput{Name: "fixture", URL: "https://subscription.example/list"})
+	if err != nil || len(v.Nodes) != 2 {
+		t.Fatal("订阅初始化失败", err)
+	}
+	old, retained := v.Nodes[0].ID, v.Nodes[1].ID
+	for i, id := range []string{old, retained} {
+		st, err := s.saveStation(sharedStationInput(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.configureEgress(egressInput{StationID: st.(stationView).ID, Mode: "fixed", ProxyID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = db.Exec("UPDATE proxy_subscriptions SET auto_refresh_hours=6,last_refresh_at=UTC_TIMESTAMP()-INTERVAL 7 HOUR WHERE id=?", v.Subscriptions[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	configClient(t, s)(syncURL, "{}", 200)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		v, err = s.proxyManagement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v.Nodes) == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("同步配置后未执行已到期订阅")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if calls.Load() != 2 || v.Nodes[0].Available || !v.Nodes[1].Available || v.Nodes[2].Name != "C" {
+		t.Fatal("已移除的绑定代理仍可用或其他节点异常")
+	}
+	if len(v.Bindings) != 2 {
+		t.Fatal("移除代理时覆盖了其他绑定")
+	}
+	for _, b := range v.Bindings {
+		_, err := s.stationTransport(b.StationID, true)
+		if b.ProxyNodeID == old && err == nil || b.ProxyNodeID == retained && err != nil {
+			t.Fatal("固定出口可用性未同步更新")
 		}
 	}
 }

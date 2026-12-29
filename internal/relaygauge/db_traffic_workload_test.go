@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -40,18 +41,19 @@ type trafficWork struct {
 }
 
 type trafficWorkload struct {
-	t            *testing.T
-	checkMeter   *dbtraffic.Meter
-	check        *sql.DB
-	nodes        [2]*benchmarkHandler
-	cookies      [2]*http.Cookie
-	clientKey    string
-	trafficGroup int64
-	seedTime     time.Time
-	generation   detectionTarget
-	upstream     *httptest.Server
-	closeOnce    sync.Once
-	billingCalls atomic.Int64
+	t               *testing.T
+	checkMeter      *dbtraffic.Meter
+	check           *sql.DB
+	nodes           [2]*benchmarkHandler
+	cookies         [2]*http.Cookie
+	clientKey       string
+	trafficGroup    int64
+	seedTime        time.Time
+	generation      detectionTarget
+	upstream        *httptest.Server
+	closeOnce       sync.Once
+	billingCalls    atomic.Int64
+	generationPhase int
 }
 
 type trafficTimings struct {
@@ -201,9 +203,11 @@ func newTrafficWorkloadWithPools(t *testing.T, meters [2]*dbtraffic.Meter, polic
 	work.seed(db)
 	for _, handler := range work.nodes {
 		storage := handler.workspace
-		storage.group.Add(2)
+		if err := storage.syncConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		storage.group.Add(1)
 		go storage.schedulePrices()
-		go storage.recoverCodexRequests()
 	}
 	return work
 }
@@ -300,6 +304,17 @@ func (work *trafficWorkload) seed(db *sql.DB) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The fixture writes historical request rows directly, bypassing the normal
+	// daily invalidation path. Rebuild every covered closed day for both owners
+	// so ranking reads see the same synthetic history as detail queries.
+	today := beijingDay(now)
+	for day := today.AddDate(0, 0, -7); day.Before(today); day = day.AddDate(0, 0, 1) {
+		for _, handler := range work.nodes {
+			if err := handler.workspace.rebuildDay(t.Context(), day, true); err != nil {
+				t.Fatalf("rebuild synthetic ranking history: %v", err)
+			}
+		}
+	}
 	exec(`UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY,fill=0 WHERE id=1`)
 }
 
@@ -310,7 +325,7 @@ type trafficSnapshot struct {
 func (work *trafficWorkload) snapshot() trafficSnapshot {
 	var snapshot trafficSnapshot
 	err := work.check.QueryRowContext(work.t.Context(), `SELECT
- (SELECT COUNT(*) FROM codex_relay_requests WHERE status<>'running' AND finished_at IS NOT NULL),
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status NOT IN ('running','active') AND finished_at IS NOT NULL),
  (SELECT COUNT(*) FROM codex_relay_requests WHERE status IN ('error','disconnected')),
  (SELECT COUNT(*) FROM codex_relay_billing),
  (SELECT COUNT(*) FROM codex_relay_billing WHERE status='matched'),
@@ -326,9 +341,9 @@ func (work *trafficWorkload) snapshot() trafficSnapshot {
 func (work *trafficWorkload) backlog() int {
 	var count int
 	err := work.check.QueryRowContext(work.t.Context(), `SELECT
- (SELECT COUNT(*) FROM codex_relay_requests WHERE status='running') +
+ (SELECT COUNT(*) FROM codex_relay_requests WHERE status IN ('running','active')) +
  (SELECT COUNT(*) FROM codex_relay_active_progress p WHERE NOT EXISTS
-   (SELECT 1 FROM codex_relay_requests r WHERE r.id=p.request_id AND r.status='running')) +
+   (SELECT 1 FROM codex_relay_requests r WHERE r.id=p.request_id AND r.status IN ('running','active'))) +
  (SELECT COUNT(*) FROM codex_relay_billing WHERE status IN ('pending','retrying')) +
  (SELECT COUNT(*) FROM generation_jobs WHERE phase<>'finished') +
  (SELECT COUNT(*) FROM auto_pelican_targets WHERE run_id IS NULL)`).Scan(&count)
@@ -349,6 +364,12 @@ func (work *trafficWorkload) relay(index int, model string) bool {
 
 func (work *trafficWorkload) read(ctx context.Context, index int, path string) bool {
 	request := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+	if os.Getenv("RELAYGAUGE_TEST_TRAFFIC_SMOKE") == "1" {
+		// The short warmup can fill node-local read caches for the entire smoke
+		// window. Refresh explicitly so the required per-node pool evidence is
+		// measured instead of treating cache hits as missing database traffic.
+		request.Header.Set("Cache-Control", "no-cache")
+	}
 	response := callWeb(work.nodes[index], request, work.cookies[index])
 	if response.Code != http.StatusOK {
 		return false
@@ -487,7 +508,30 @@ func (work *trafficWorkload) validRead(path string, data []byte, index int) bool
 		return json.Unmarshal(data, &stats) == nil && slices.ContainsFunc(stats.Channels, func(channel codexChannelView) bool { return channel.Requests > 0 && channel.Success > 0 })
 	case "/api/group-rankings":
 		var ranking groupRankings
-		return json.Unmarshal(data, &ranking) == nil && slices.ContainsFunc(ranking.Groups, func(group groupRanking) bool { return group.GroupID == work.trafficGroup && group.Total >= 15999 })
+		if json.Unmarshal(data, &ranking) != nil {
+			return false
+		}
+		from, err := time.Parse(time.RFC3339Nano, ranking.From)
+		if err != nil {
+			return false
+		}
+		to, err := time.Parse(time.RFC3339Nano, ranking.AsOf)
+		if err != nil {
+			return false
+		}
+		var expected int64
+		for n := 0; n < 15999; n++ {
+			started := work.seedTime.Add(-2*time.Second - time.Duration(n)*37*time.Second)
+			if !started.Before(from) && started.Before(to) {
+				expected++
+			}
+		}
+		// The ranking window also includes successful relay requests completed
+		// during warmup and sampling. The seeded history is the stable lower
+		// bound; requiring equality would reject legitimate in-window traffic.
+		return expected > 0 && slices.ContainsFunc(ranking.Groups, func(group groupRanking) bool {
+			return group.GroupID == work.trafficGroup && group.Total >= expected
+		})
 	}
 	return false
 }
@@ -573,13 +617,16 @@ func (work *trafficWorkload) run(scenario string, duration time.Duration) traffi
 		if _, err := work.check.ExecContext(work.t.Context(), `UPDATE auto_pelican_settings SET enabled=1 WHERE id=1`); err != nil {
 			work.t.Fatal(err)
 		}
-		target := work.generation
-		if _, err := work.check.ExecContext(work.t.Context(), `INSERT INTO pelican_progress(station_id,group_id,model,last_success_ms)
-			VALUES(?,?,?,UNIX_TIMESTAMP(CURRENT_TIMESTAMP - INTERVAL 2 HOUR)*1000)
-			ON DUPLICATE KEY UPDATE last_success_ms=VALUES(last_success_ms)`, target.StationID, target.GroupID, target.Model); err != nil {
-			work.t.Fatal(err)
+		// Detection validity is node-local. Use the other node for the next phase
+		// so the short warmup and work windows each exercise a fresh local
+		// first-use decision instead of sharing in-memory validity.
+		generationNode := work.generationPhase % len(work.nodes)
+		work.generationPhase++
+		if err := work.nodes[generationNode].workspace.syncConfig(work.t.Context()); err != nil {
+			work.t.Fatalf("sync mixed generation configuration: %v", err)
 		}
-		if err := work.nodes[0].workspace.pelicanChannelSelected(target); err != nil {
+		target := work.generation
+		if err := work.nodes[generationNode].workspace.pelicanChannelSelected(target); err != nil {
 			work.t.Fatal(err)
 		}
 		result.Due = 1

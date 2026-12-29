@@ -100,6 +100,7 @@ func TestResponsesUpstreamCapturesTheSelectedCostSnapshotMySQL(t *testing.T) {
 	if _, err := db.Exec(`UPDATE relay_group_quotes SET multiplier = '0.8' WHERE group_id = ?`, groupID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if err := s.saveCodexModelRoute(model, groupID); err != nil {
 		t.Fatal(err)
 	}
@@ -147,6 +148,7 @@ func TestCodexRequestCostSnapshotPersistsOnceWithIndependentEstimateMySQL(t *tes
 	if _, err := db.Exec(`UPDATE relay_group_quotes SET multiplier = '0.8' WHERE group_id = ?`, groupID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	if err := s.saveCodexModelRoute(model, groupID); err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +181,7 @@ func TestCodexRequestCostSnapshotPersistsOnceWithIndependentEstimateMySQL(t *tes
 	}
 	var storedQuote, storedStandard, storedEstimate string
 	if err := db.QueryRow(`SELECT group_multiplier, standard_amount, estimate_amount
-		FROM codex_relay_request_costs WHERE request_id = ?`, record.ID).Scan(&storedQuote, &storedStandard, &storedEstimate); err != nil {
+		FROM codex_relay_requests WHERE id = ?`, record.ID).Scan(&storedQuote, &storedStandard, &storedEstimate); err != nil {
 		t.Fatal(err)
 	}
 	if storedQuote != "0.80000000" || storedStandard != "1.2" || storedEstimate != "0.96" {
@@ -215,7 +217,7 @@ func TestCodexRequestCostSnapshotPersistsOnceWithIndependentEstimateMySQL(t *tes
 		t.Fatalf("request fee API = %s", encoded)
 	}
 	if err := db.QueryRow(`SELECT group_multiplier, standard_amount, estimate_amount
-		FROM codex_relay_request_costs WHERE request_id = ?`, record.ID).Scan(&storedQuote, &storedStandard, &storedEstimate); err != nil {
+		FROM codex_relay_requests WHERE id = ?`, record.ID).Scan(&storedQuote, &storedStandard, &storedEstimate); err != nil {
 		t.Fatal(err)
 	}
 	if storedQuote != "0.80000000" || storedStandard != "1.2" || storedEstimate != "0.96" {

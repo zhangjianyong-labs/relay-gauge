@@ -1,7 +1,8 @@
-"""双入口工作台：从双渠道通知处理质量暂停和恢复额度耗尽。"""
+"""双入口工作台：从双渠道通知处理持久关闭与手动恢复。"""
 import json
 import sys
 from importlib import import_module
+from importlib.metadata import version
 from tempfile import TemporaryDirectory
 
 from playwright.sync_api import expect, sync_playwright
@@ -85,53 +86,22 @@ def check(context, base, robot):
     assert worker.evaluate("mock.notices[0].id.split(':').pop()") == str(event["id"])
     paused.click()
     expect(row).to_be_visible()
-    expect(row).to_contain_text("无过关渠道")
     expect(row).to_have_attribute("aria-current", "true")
     expect(row.locator(".route-actions").get_by_role("button", name="复测")).to_be_visible()
     expect(row.get_by_role("button", name="修改")).to_be_visible()
-    expect(row).to_contain_text("恢复额度耗尽 · 剩余 0/3")
-    expect(channel).to_have_count(1)
     expect(channel).to_contain_text("人工：不过关")
-    manual = channel.get_by_role("checkbox", name="放行人工评审")
-    expect(manual).not_to_be_checked()
-    expect(channel.get_by_role("checkbox", name="放行指纹避让")).to_have_count(0)
-    duration = channel.get_by_role("combobox", name="放行时长")
-    expect(duration).to_have_value("30")
-    expect(duration.locator("option")).to_have_text(["15 分钟", "30 分钟", "60 分钟", "120 分钟"])
-    duration.select_option("15")
-    page.on("dialog", lambda dialog: dialog.accept())
-    grant = channel.get_by_role("button", name="临时放行")
-    grant.click()
-    expect(page.locator("#codex-relay-message")).to_contain_text("请勾选要放行的限制")
-    expect(row).to_contain_text("无过关渠道")
-    manual.check()
-    with page.expect_request(lambda request: request.url == base + "api/codex/quality/override" and request.method == "POST") as sent:
-        grant.click()
-    payload = sent.value.post_data_json
-    assert payload["manual"] is True and payload["fingerprint"] is False and payload["minutes"] == 15
-    expect(channel).to_contain_text("人工评审放行至")
-    expect(row).to_contain_text("临时放行中")
-    expect(row).to_contain_text("不过关")
-    expect(row).to_contain_text("恢复额度耗尽 · 剩余 0/3")
-    relay(200)
-    page.reload()
-    page.get_by_role("button", name="模型与接入").click()
-    channel.get_by_role("button", name="提前结束").click()
-    expect(manual).not_to_be_checked()
-    expect(row).to_contain_text("无过关渠道")
+    restore = channel.get_by_role("button", name="手动恢复人工评审")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    restore.click()
     relay(503)
-    page.reload()
-    page.locator("#notification-bell").click()
-    page.locator("#notification-exceptions").click()
-    exhausted = page.locator("#notification-list .notification-item").filter(has_text="恢复额度耗尽")
-    expect(exhausted).to_have_count(1)
-    expect(exhausted).to_contain_text("失败")
-    exhausted.click()
-    expect(row).to_have_attribute("aria-current", "true")
-    expect(row).to_contain_text("恢复额度耗尽 · 剩余 0/3")
-    row.get_by_role("button", name="重启恢复计划").click()
-    expect(row).to_contain_text("剩余 3/3")
-    print("质量暂停、放行与提前结束不补额度、耗尽通知定位和确认重启通过")
+    page.once("dialog", lambda dialog: dialog.accept())
+    with page.expect_request("**/api/workbench/quality/restore") as sent:
+        restore.click()
+    payload = sent.value.post_data_json
+    assert payload["reason"] == "manual" and payload["revision"] > 0
+    expect(restore).to_have_count(0)
+    expect(channel).to_contain_text("人工：不过关")
+    relay(200)
 
 
 with TemporaryDirectory() as tmp, sync_playwright() as playwright:
@@ -140,5 +110,8 @@ with TemporaryDirectory() as tmp, sync_playwright() as playwright:
     browser = desktop.desktop_context(playwright, tmp, base, password)
     try:
         check(browser, base, json.loads(config))
+        chromium_version = browser.browser.version
     finally:
         browser.close()
+
+print("browser_passed quality-override", chromium_version, version("playwright"))

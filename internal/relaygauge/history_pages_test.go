@@ -2,7 +2,7 @@ package relaygauge
 
 import (
 	"encoding/json"
-	"errors"
+
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -324,9 +324,7 @@ func TestHistoryRankingIncrementalMySQL(t *testing.T) {
 		exec(`INSERT INTO codex_relay_request_costs(request_id,currency,input_price_per_million,output_price_per_million,standard_amount) VALUES (?,'USD',5,30,IF(?='invalid','9','0.008'))`, id, id)
 		exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at) VALUES (?,JSON_OBJECT('version',2,'cached_price',IF(?='tier','2','0.5')),UTC_TIMESTAMP(6))`, id, id)
 	}
-	rankingMigration(t, db, "install")
-	drainRanking(t, db)
-	exec("UPDATE group_ranking_meta SET serving=1")
+
 	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: since, to: to, page: &HistoryPage{Page: 1, PageSize: 10}, inferStationFromGroup: true}}
 	read := func(want int64) {
 		t.Helper()
@@ -336,27 +334,17 @@ func TestHistoryRankingIncrementalMySQL(t *testing.T) {
 		}
 		slow, err := queryRankings(t.Context(), db, filter, false)
 		if err != nil || !sameRankings(slow, fast) || len(fast.Models) != 3 || len(fast.Groups) != 1 || fast.Groups[0].Total != want || fast.Groups[0].EstimatedCount != 3 || slow.Groups[0].EstimatedCount != 3 {
-			t.Fatalf("inconsistent boundary or overlay: %v", err)
+			t.Fatalf("inconsistent boundary or daily aggregation: %v", err)
 		}
 	}
 	read(6)
-	// The partial first hour still has its facts. A missing hourly key must
-	// not silently drop that model when the remaining keys are merged.
-	first := since.Truncate(time.Hour)
-	move := "UPDATE group_ranking_hourly SET bucket=? WHERE bucket=?"
-	exec(move, first.Add(-24*time.Hour), first)
-	if _, err := queryRankings(t.Context(), db, filter, true); !errors.Is(err, errRankingPending) {
-		t.Fatalf("missing first hour must not omit the boundary model: %v", err)
-	}
-	exec(move, first, first.Add(-24*time.Hour))
 	exec("UPDATE codex_relay_requests SET status='disconnected' WHERE id='pending'")
 	exec("INSERT INTO codex_relay_interruptions(request_id) VALUES ('pending')")
 	read(7)
-	drainRanking(t, db)
-	read(7)
-	exec("DELETE FROM group_ranking_hourly WHERE bucket=?", since.Add(2*time.Hour).Truncate(time.Hour))
-	if _, err := queryRankings(t.Context(), db, filter, true); !errors.Is(err, errRankingPending) {
-		t.Fatalf("missing hour must not rank as zero: %v", err)
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("RENAME TABLE codex_daily_stats TO offline_stats"); err != nil {
+		t.Fatal(err)
 	}
 	s.rankingSummary = true
 	got, err := s.rankings(t.Context(), filter)
@@ -379,9 +367,7 @@ func TestHistoryRankingSnapshotMySQL(t *testing.T) {
  ('a','gpt-5',?,'ranked',UTC_TIMESTAMP(6),'error'),('b','gpt-5',?,'ranked',UTC_TIMESTAMP(6),'running'),
  ('z','gpt-5',?,'ranked',UTC_TIMESTAMP(6),'success'),('pending','gpt-5',?,'other',UTC_TIMESTAMP(6),'running')`, group, group, group, other)
 	exec(`INSERT INTO codex_relay_request_costs(request_id,estimate_amount,currency) VALUES ('z','0','USD')`)
-	rankingMigration(t, db, "install")
-	drainRanking(t, db)
-	exec("UPDATE group_ranking_meta SET serving=1")
+
 	s.rankingSummary = true
 	get := historyReader(t, s)
 	const path = "/api/group-rankings?period=7d&page_size=1&exclude_failed=true"
@@ -438,23 +424,12 @@ func TestHistoryRankingSnapshotMySQL(t *testing.T) {
 	get(next, false, 409, nil)
 	get(drill, false, 409, nil)
 	read("b")
-	drainRanking(t, db)
+
 	get(next, false, 200, nil)
 	get(drill, false, 200, nil)
 
-	// A pre-upgrade v2 worker can rewrite an hour without row digests.
-	// Switching to live verification must keep the current snapshot valid.
-	exec(`UPDATE group_ranking_hourly SET data=JSON_OBJECT(
- CONCAT('{"Group":',?,',"Station":0,"HasStation":false,"Model":"gpt-5"}'),JSON_OBJECT('Total',2,'Success',1,'Failed',1),
- CONCAT('{"Group":',?,',"Station":0,"HasStation":false,"Model":"gpt-5"}'),JSON_OBJECT('Total',1))`, group, other)
-	get(next, false, 200, nil)
-	get(drill, false, 200, nil)
-
-	// Rebuild with the current worker. An interruption can be marked
-	// separately from the request table even after the queue drains.
-	exec("UPDATE group_ranking_meta SET price_epoch=price_epoch+1")
 	exec(`UPDATE codex_relay_requests SET status='disconnected' WHERE id='b'`)
-	drainRanking(t, db)
+
 	read("b")
 	exec(`INSERT INTO codex_relay_interruptions(request_id) VALUES ('b')`)
 	get(next, false, 409, nil)

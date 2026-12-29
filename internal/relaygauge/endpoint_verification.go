@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"relaygauge/internal/proxysub"
 	"relaygauge/internal/routeprobe"
 )
 
@@ -64,44 +65,77 @@ func (s *store) reserveEndpoint(ctx context.Context, in endpointAction) (station
 }
 
 type endpointCredential struct {
-	group int64
-	key   string
-	exit  string
+	group, selection int64
+	key, exit        string
+	credential       [32]byte
 }
 
-// The preflight and writeback both bind the credential to the reviewed
-// station account. A rotated credential cannot validate the new version.
-func (s *store) verificationInput(ctx context.Context, tx *sql.Tx, e stationEndpoint, in endpointAction, lock bool) (endpointCredential, error) {
+// Validation is for a reviewed candidate, not the production endpoint.
+// Retain the actual exit even when the production endpoint is unavailable.
+// A missing proxy is never permission to send directly.
+func (s *store) verificationInput(e stationEndpoint) (endpointCredential, *proxysub.Node, error) {
 	var input endpointCredential
-	scope, err := s.endpointScope(ctx, tx, e.StationID, lock)
+	p := &s.probes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c, err := s.currentConfig()
 	if err != nil {
-		return input, err
+		return input, nil, err
+	}
+	site := p.sites[e.StationID]
+	conn := c.connections[e.StationID]
+	ep, _ := c.endpoint(e.StationID, e.ID) // not yet verified
+	if site == nil || c.phase != "active" || ep.Version != e.Version || !ep.Authorized || ep.BaseURL != e.BaseURL ||
+		ep.ConnectionID != conn.ID || ep.AccountID != conn.AccountID || e.ConnectionID != conn.ID || e.AccountID != conn.AccountID {
+		return input, nil, endpointChanged
+	}
+	for _, id := range groupOrder(c.stations[e.StationID]) {
+		g := c.groups[id]
+		if g.stationID == e.StationID && g.active && g.key != "" && !g.RelayUnavailable && g.connectionID == e.ConnectionID && (input.group == 0 || id < input.group) {
+			input.group, input.key, input.credential = id, g.key, g.credential
+		}
+	}
+	input.exit, input.selection = site.Current, site.SelectionVersion
+	return input, copyProbeNode(c.nodes[site.Current]), nil
+}
+
+// Fence the administrative write against concurrent changes in the shared
+// account, reservation or credential. No transaction spans the network call.
+func (s *store) checkVerification(ctx context.Context, tx *sql.Tx, e stationEndpoint, in endpointAction, before endpointCredential) error {
+	after, _, err := s.verificationInput(e)
+	if err != nil {
+		return err
+	}
+	if after != before || ctx.Err() != nil {
+		return endpointChanged
+	}
+	scope, err := s.endpointScope(ctx, tx, e.StationID, true)
+	if err != nil {
+		return err
 	}
 	current := scope.find(e.ID, "")
 	if current.Version != e.Version || current.Name != e.Name || !current.Authorized || current.BaseURL != e.BaseURL || scope.connection != e.ConnectionID || scope.account != e.AccountID {
-		return input, endpointChanged
+		return endpointChanged
 	}
 	if in.ID != 0 && in.ID != e.ID && scope.find(in.ID, "").editVersion() != in.Version {
-		return input, endpointChanged
+		return endpointChanged
 	}
 	var sealed []byte
+	var group int64
 	err = tx.QueryRowContext(ctx, `SELECT g.id,k.ciphertext FROM station_groups g JOIN station_group_secrets k ON k.group_id=g.id
  LEFT JOIN relay_group_bindings b ON b.group_id=g.id
  WHERE g.station_id=? AND g.active=1 AND COALESCE(b.unavailable,0)=0 AND COALESCE(b.connection_id,0)=?
- ORDER BY g.id LIMIT 1`, e.StationID, e.ConnectionID).Scan(&input.group, &sealed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return input, nil
+ ORDER BY g.id LIMIT 1`, e.StationID, e.ConnectionID).Scan(&group, &sealed)
+	if errors.Is(err, sql.ErrNoRows) && before.group == 0 {
+		return nil
 	}
-	if err != nil {
-		return input, err
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
-	input.key, err = s.decryptGroupKey(input.group, sealed)
-	if err != nil {
-		return input, err
+	if group != before.group || credentialVersion(sealed) != before.credential {
+		return endpointChanged
 	}
-	route, err := s.readEgress(ctx, tx, e.StationID, false)
-	input.exit = route.Current
-	return input, err
+	return nil
 }
 
 var verificationMessages = map[string]string{
@@ -144,27 +178,15 @@ func (s *store) verifyEndpoint(ctx context.Context, in endpointAction) (string, 
 	if s.checkEndpointTarget(ctx, e.BaseURL) != nil {
 		return "", validationError("地址未通过安全检查，请核对后重试。")
 	}
-	var before endpointCredential
-	var transport http.RoundTripper
-	err = s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		before, err = s.verificationInput(ctx, tx, e, in, false)
-		if err != nil {
-			return err
-		}
-		// This is a candidate, not a use of the selected production endpoint.
-		// Keep the configured exit, even if the current endpoint is unavailable.
-		if before.exit == routeprobe.Direct {
-			transport = safeRelayTransport
-		} else if before.exit != "" {
-			if node, err := s.loadProxyNodeByID(ctx, tx, before.exit); err == nil {
-				transport, _ = stationNodeTransportSnapshot(node, true)
-			}
-		}
-		return nil
-	})
+	before, node, err := s.verificationInput(e)
 	if err != nil {
 		return "", err
+	}
+	var transport http.RoundTripper
+	if before.exit == routeprobe.Direct {
+		transport = safeRelayTransport
+	} else if node != nil {
+		transport, _ = stationNodeTransportSnapshot(node, true)
 	}
 	if ctx.Err() != nil {
 		return "", endpointChanged
@@ -191,12 +213,8 @@ func (s *store) verifyEndpoint(ctx context.Context, in endpointAction) (string, 
 	}
 	message := verificationMessages[e.Status]
 	err = s.workbenchWrite(ctx, configChanged, func(ctx context.Context, tx *sql.Tx) error {
-		after, err := s.verificationInput(ctx, tx, e, in, true)
-		if err != nil {
+		if err := s.checkVerification(ctx, tx, e, in, before); err != nil {
 			return err
-		}
-		if after != before || ctx.Err() != nil {
-			return endpointChanged
 		}
 		if e.Status == "ready" {
 			e.Enabled, e.Verified, e.ProbeAllowed, e.LegacyGeneration = !keepDisabled, true, true, false
@@ -224,12 +242,6 @@ func (s *store) verifyEndpoint(ctx context.Context, in endpointAction) (string, 
 		}
 		if err := s.saveStationEndpoint(ctx, tx, &e); err != nil {
 			return err
-		}
-		if e.Verified {
-			if replacing {
-				return s.retireEndpointRoutes(ctx, tx, e.StationID, in.ID)
-			}
-			return invalidateProbeInputs(ctx, tx, e.StationID)
 		}
 		return nil
 	})

@@ -4,6 +4,7 @@ import math
 import os
 import sys
 import traceback
+from importlib.metadata import version
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -133,16 +134,19 @@ async def main():
             await check_events([first, second])
             await second[0].close()
             await switch_nodes(first[0])
+            return browser.version
         finally:
             await browser.close()
 
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        chromium_version = asyncio.run(main())
     except Exception as error:
         # Playwright exceptions can contain form values, headers and local URLs.
         frames = traceback.extract_tb(error.__traceback__)
         lines = [frame.lineno for frame in frames if frame.filename == __file__]
         print(f"双节点浏览器验收失败: {type(error).__name__}，脚本行号 {lines}")
         sys.exit(1)
+
+    print("browser_passed service-nodes", chromium_version, version("playwright"))

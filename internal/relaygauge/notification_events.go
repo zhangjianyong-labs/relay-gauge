@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"slices"
+	"errors"
+	"math/rand/v2"
 	"strconv"
+	"strings"
 )
 
 func isNotificationTrigger(trigger string) bool {
@@ -16,20 +18,7 @@ func isNotificationTrigger(trigger string) bool {
 	return false
 }
 
-func setPelicanNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64) error {
-	var data []byte
-	err := tx.QueryRowContext(ctx, `SELECT reasons FROM pelican_demand_details WHERE run_id=?`, runID).Scan(&data)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var reasons []string
-	if err := json.Unmarshal(data, &reasons); err != nil {
-		return err
-	}
-	reasons = slices.DeleteFunc(reasons, func(reason string) bool { return !isNotificationTrigger(reason) })
+func savePelicanTriggers(ctx context.Context, tx *sql.Tx, runID int64, reasons []string) error {
 	if len(reasons) == 0 {
 		return nil
 	}
@@ -52,17 +41,87 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 	return err
 }
 
-func notifyQualityPaused(ctx context.Context, tx *sql.Tx, runID int64) error {
+// Each outage transaction creates at most one event. Its allocated ID
+// identifies the exact insert even when another node reports the same work.
+// Do not issue a second insert until a locking read proves rollback.
+func (s *store) writeRouteAlert(pending int64, write func(context.Context, *sql.Tx) error) (int64, error) {
+	if pending != 0 {
+		// A later request can reconcile history, not replay a past delivery.
+		if err := s.checkRouteAlert(pending); err != sql.ErrNoRows {
+			return pending, err
+		}
+	}
+	var created int64
+	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		if err := write(ctx, tx); err != nil {
+			return err
+		}
+		if ids := ctx.Value(notificationBatchKey{}).(*notificationBatch).ids; len(ids) == 1 {
+			created = ids[0]
+		}
+		return nil
+	})
+	if err == nil || created == 0 {
+		return 0, err
+	}
+	switch check := s.checkRouteAlert(created); check {
+	case nil:
+		s.notificationCommitted(created)
+		return 0, nil
+	case sql.ErrNoRows:
+		return 0, err
+	default:
+		return created, errors.Join(err, check)
+	}
+}
+
+func (s *store) checkRouteAlert(id int64) error {
+	return s.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		var found int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM workspace_notifications WHERE id=? FOR SHARE`, id).Scan(&found); err != nil {
+			return err
+		}
+		// An explicit read may already have counted this notification.
+		return refreshBell(ctx, tx, false)
+	})
+}
+
+// A node-local technical outage has no detection run. Use an independent
+// event ID and the existing frozen-target payload, without inventing evidence.
+func notifyTechnicalOutage(ctx context.Context, tx *sql.Tx, model string) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+		VALUES ('route_unavailable',?,'alert')`, rand.Int64())
+	if err != nil {
+		return err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	rememberNotificationID(ctx, id)
+	_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_notifications
+		(notification_id,station_id,station_name,group_id,group_name,model) VALUES (?,0,'',0,'',?)`, id, model)
+	return err
+}
+
+func notifyManualPause(ctx context.Context, tx *sql.Tx, closure qualityClosure) error {
+	// A peer may still reject using a restored revision. Serialize this claim
+	// with restoration (closure before pause), never reclaim its old slot.
 	claim, err := tx.ExecContext(ctx, `INSERT INTO codex_quality_pauses(model,source_id)
-		SELECT r.model,r.id FROM runs r JOIN run_detection d ON d.run_id=r.id
-		WHERE r.id=? AND d.judgment='fail' ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
+		SELECT model,run_id FROM quality_closures WHERE revision=? AND active=1 FOR SHARE
+		ON DUPLICATE KEY UPDATE source_id=source_id`, closure.Revision)
 	if err != nil {
 		return err
 	}
 	if created, err := claim.RowsAffected(); err != nil || created == 0 {
 		return err
 	}
-	return notifyReviewException(ctx, tx, "quality_paused", runID)
+	// The unique key is (kind, source_id). Keep source_id as the work for
+	// feed and delivery joins; the same work can close again after a restore.
+	kind := "quality_paused:" + strconv.FormatInt(closure.Revision, 10)
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+		VALUES (?,?,'fail') ON DUPLICATE KEY UPDATE source_id=source_id`, kind, closure.RunID)
+	return recordNotification(ctx, result, err)
 }
 
 func clearRecoveredPause(ctx context.Context, tx *sql.Tx, target detectionTarget) error {
@@ -78,25 +137,33 @@ func notifyRecoveryExhausted(ctx context.Context, tx *sql.Tx, runID int64) error
 }
 
 func notifyReviewException(ctx context.Context, tx *sql.Tx, kind string, runID int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
 		SELECT ?,r.id,CASE WHEN d.judgment='fail' THEN 'fail' WHEN d.timed_out THEN 'timeout' ELSE 'error' END
 		FROM runs r LEFT JOIN run_detection d ON d.run_id=r.id
 		WHERE r.id=? AND (d.judgment='fail' OR r.status='error')
 		ON DUPLICATE KEY UPDATE source_id=source_id`, kind, runID)
-	return err
+	return recordNotification(ctx, result, err)
 }
 
 func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
-		SELECT 'review_reminder',latest.id,'success' FROM (`+latestWorks+`) latest
-		LEFT JOIN run_detection d ON d.run_id=latest.id
-		WHERE latest.id=? AND latest.position_in_group=1 AND d.judgment IS NULL
+	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
+		SELECT 'review_reminder',r.id,'success' FROM runs r JOIN run_groups g ON g.run_id=r.id
+		LEFT JOIN run_detection d ON d.run_id=r.id
+		WHERE r.id=? AND `+latestPendingRun+`
 		ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
-	return err
+	return recordNotification(ctx, result, err)
 }
 
 func (item *notification) classify(automatic bool, trigger string) {
 	item.Link = "/#notification=" + strconv.FormatInt(item.ID, 10)
+	if strings.HasPrefix(item.Kind, "quality_paused:") {
+		item.Kind = "quality_paused"
+	}
+	if item.Kind == "route_unavailable" {
+		item.Event = item.Kind
+		item.Run.ID = 0
+		return
+	}
 	if fingerprintNotificationTitles[item.Kind] != "" {
 		item.Event = item.Kind
 		if item.Kind == "fingerprint_fallback" && item.Run.ID < 0 {

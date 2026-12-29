@@ -1,6 +1,8 @@
 """在隔离工作台用两个独立登录会话验收评审中心。"""
 import os
+import re
 from importlib import import_module
+from importlib.metadata import version
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -26,6 +28,124 @@ def seed(connection):
         """)
         works.append(tuple(map(int, ids.split())))
     return works
+
+
+def check_confirmation(page):
+    writes = []
+
+    def robot(route):
+        if route.request.method == "POST":
+            writes.append(route.request.post_data_json)
+        status = {"configured": not writes, "signed": not writes, "last_result": ""}
+        if not writes:
+            status["version"] = "fixture-version"
+        route.fulfill(json=status)
+
+    page.route("**/api/notifications/feishu", robot)
+    page.locator("#notification-bell").click()
+    page.locator("#notification-settings").click()
+    settings = page.locator("#notification-settings-dialog")
+    webhook = page.locator("#feishu-webhook")
+    secret = page.locator("#feishu-secret")
+    webhook.fill("fixture-address")
+    secret.fill("fixture-signature")
+    remove = page.locator("#feishu-remove")
+    expect(remove).to_have_attribute("aria-haspopup", "dialog")
+    dialog = page.get_by_role("dialog", name="移除飞书机器人？")
+    # close() 立即隐藏弹窗，原生 close 事件移除节点时才释放本次确认。
+    pending = page.locator("dialog.action-confirm")
+    cancel = dialog.get_by_role("button", name="取消")
+    confirm = dialog.get_by_role("button", name="移除机器人")
+    close = dialog.get_by_role("button", name="关闭")
+    for dismissal in ("Enter", "Escape", "关闭", "遮罩", "取消"):
+        remove.click()
+        expect(dialog).to_have_accessible_description(re.compile("危险操作.*订阅偏好.*保留"))
+        assert dialog.evaluate("d => d.matches(':modal') && !d.textContent.includes('fixture-')")
+        expect(cancel).to_be_focused()
+        webhook.focus()
+        expect(cancel).to_be_focused()
+        if dismissal == "关闭":
+            close.click()
+        elif dismissal == "遮罩":
+            page.mouse.click(2, 2)
+        elif dismissal == "取消":
+            cancel.click()
+        else:
+            page.keyboard.press(dismissal)
+        expect(pending).to_have_count(0)
+        expect(remove).to_be_focused()
+        expect(settings).to_be_visible()
+        expect(webhook).to_have_value("fixture-address")
+        expect(secret).to_have_value("fixture-signature")
+        assert not writes
+
+    # 从外层长按进入、内层长按退出：重复按键不能激活刚切换的焦点。
+    page.keyboard.down("Enter")
+    expect(cancel).to_be_focused()
+    page.keyboard.down("Enter")
+    page.keyboard.up("Enter")
+    expect(cancel).to_be_focused()
+    page.keyboard.down("Escape")
+    expect(remove).to_be_focused()
+    page.keyboard.down("Escape")
+    page.keyboard.up("Escape")
+    expect(pending).to_have_count(0)
+    expect(remove).to_be_focused()
+    assert not writes
+
+    remove.click()
+    expect(cancel).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(confirm).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(close).to_be_focused()
+    page.keyboard.press("Shift+Tab")
+    expect(confirm).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("#feishu-message")).to_contain_text("已移除")
+    assert writes == [{"webhook": "", "version": "fixture-version"}]
+    expect(webhook).to_be_focused()
+    settings.locator("[data-close]").click()
+
+
+def check_confirmation_content(page):
+    colors = set()
+    icons = set()
+    for width, risk, label in ((1280, "normal", "普通操作"), (390, "warning", "警告"), (320, "danger", "危险操作")):
+        page.set_viewport_size({"width": width, "height": 568})
+        page.evaluate("""risk => {
+            window.decision = confirmAction({
+                title: "更新所选分组？", risk, description: "说明".repeat(500), confirmText: "更新分组",
+                facts: [["名称", "<em>分组</em>" + "X".repeat(400)]],
+                warnings: ["当前路线将切换。", "原分组将不再接收新请求。"],
+                items: Array.from({length: 300}, (_, i) => "分组" + (i+1))
+            });
+        }""", risk)
+        dialog = page.get_by_role("dialog", name="更新所选分组？")
+        level = dialog.get_by_text(label, exact=True)
+        expect(level).to_be_visible()
+        color = level.evaluate("e => getComputedStyle(e).color")
+        colors.add(color)
+        icons.add(dialog.locator('[aria-hidden=true]').inner_text())
+        expect(dialog.locator("em")).to_have_count(0)
+        expect(dialog.locator("dd")).to_have_text("<em>分组</em>" + "X" * 400)
+        expect(dialog).to_have_accessible_description(re.compile("当前路线将切换。.*原分组将不再接收新请求。"))
+        expect(dialog.get_by_role("listitem")).to_have_count(300)
+        assert dialog.evaluate("""d => document.documentElement.scrollWidth <= innerWidth &&
+            [...d.querySelectorAll('*'), d].every(e => !e.clientWidth || e.scrollWidth <= e.clientWidth)""")
+        apply = dialog.get_by_role("button", name="更新分组")
+        expect(apply).to_be_in_viewport()
+        apply.hover()
+        assert apply.evaluate("e => getComputedStyle(e).backgroundColor") == color
+        end = dialog.get_by_text("分组300", exact=True)
+        expect(end).not_to_be_in_viewport()
+        page.keyboard.press("Shift+Tab")
+        page.keyboard.press("End")
+        expect(end).to_be_in_viewport()
+        expect(apply).to_be_in_viewport()
+        dialog.get_by_role("button", name="取消").click()
+        assert page.evaluate("window.decision") is False
+    assert len(colors) == len(icons) == 3
 
 
 def check(browser, works):
@@ -84,6 +204,9 @@ def check(browser, works):
     form.locator('input[value="manual"]').uncheck()
     form.locator('button[type="submit"]').click()
     expect(form.locator(".action-message")).to_contain_text("已保存")
+    observer.locator("#notification-settings-dialog [data-close]").click()
+    check_confirmation(observer)
+    check_confirmation_content(observer)
     print("评审中心登录返回、分类、已读未评、跨站连续评审、跨设备移除和历史评审通过")
 
 
@@ -98,6 +221,7 @@ with fixture.open_connection(CONFIG) as connection:
             ])
             try:
                 check(browser, records)
+                chromium_version = browser.version
             finally:
                 browser.close()
     finally:
@@ -108,3 +232,5 @@ with fixture.open_connection(CONFIG) as connection:
             DELETE FROM run_groups WHERE run_id IN ({ids});
             DELETE FROM runs WHERE id IN ({ids});
         """)
+
+print("browser_passed review", chromium_version, version("playwright"))

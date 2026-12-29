@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +59,13 @@ func requestFailureMessage(status int) string {
 	return fmt.Sprintf("API 请求失败（HTTP %d）。", status)
 }
 
+type TokenUsage struct {
+	InputTokens  *int64 `json:"input_tokens"`
+	CachedTokens *int64 `json:"cached_tokens"`
+	OutputTokens *int64 `json:"output_tokens"`
+	TotalTokens  *int64 `json:"total_tokens"`
+}
+
 type Metrics struct {
 	StartedAtMS       int64  `json:"started_at_ms"`
 	LastOutputAtMS    *int64 `json:"last_output_at_ms"`
@@ -71,6 +78,12 @@ type Metrics struct {
 	OutputTokens      *int64 `json:"output_tokens"`
 	FailureKind       string `json:"failure_kind"`
 	UpstreamRequestID string `json:"upstream_request_id,omitempty"`
+
+	PreviousUsage []TokenUsage `json:"-"`
+}
+
+func (m Metrics) Usage() TokenUsage {
+	return TokenUsage{m.InputTokens, m.CachedTokens, m.OutputTokens, m.TotalTokens}
 }
 
 type Completion struct {
@@ -139,7 +152,6 @@ func (completion *Completion) request(ctx context.Context, baseURL, model, apiKe
 	if err != nil {
 		return completion.fail("invalid_url", err)
 	}
-	requestID := randomRequestID()
 	input := map[string]any{
 		"model":  model,
 		"input":  []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": prompt}}}},
@@ -169,13 +181,7 @@ func (completion *Completion) request(ctx context.Context, baseURL, model, apiKe
 	request.Header.Set("Authorization", "Bearer "+apiKey)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	request.Header.Set("Originator", "relaygauge_pelican")
-	request.Header.Set("User-Agent", "relaygauge-pelican/1")
-	request.Header.Set("X-Client-Request-Id", requestID)
-	request.Header.Set("Session-Id", requestID)
-	request.Header.Set("Thread-Id", requestID)
-	request.Header.Set("X-Codex-Exclude", "truncation")
-	request.Header.Set("X-Codex-Exclude-Stream-Fields", "reasoning.encrypted_content")
+	setDetectionHeaders(request.Header)
 	// RoundTrip skips redirects. Omit GetBody so the transport cannot replay the POST.
 	request.GetBody = nil
 	if ctx.Err() != nil {
@@ -206,12 +212,28 @@ func (completion *Completion) request(ctx context.Context, baseURL, model, apiKe
 	return completion.readStream(ctx, response.Body, started, idle, progress, options.MaxResponseBytes)
 }
 
-func randomRequestID() string {
+// Match the stable headers observed with codex exec 0.180.0. Each detection
+// starts a fresh session without borrowing a user's environment or turn metadata.
+func setDetectionHeaders(header http.Header) {
+	id := detectionSessionID()
+	header.Set("Originator", "codex_exec")
+	header.Set("User-Agent", "codex_exec/0.180.0")
+	header.Set("X-Client-Request-Id", id)
+	header.Set("Session-Id", id)
+	header.Set("Thread-Id", id)
+	header.Set("X-Codex-Window-Id", id+":0")
+	header.Set("X-Codex-Exclude", "tools,usage.attribution")
+	header.Set("X-Codex-Exclude-Stream-Fields", "delta.sequence_number,reasoning.added.encrypted_content")
+}
+
+func detectionSessionID() string {
+	// UUIDv7 uses a 48-bit Unix millisecond timestamp and 74 random bits.
 	var value [16]byte
-	if _, err := rand.Read(value[:]); err == nil {
-		return hex.EncodeToString(value[:])
-	}
-	return fmt.Sprintf("%x", time.Now().UnixNano())
+	binary.BigEndian.PutUint64(value[:8], uint64(time.Now().UnixMilli())<<16)
+	rand.Read(value[6:])
+	value[6] = value[6]&0x0f | 0x70
+	value[8] = value[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", value[:4], value[4:6], value[6:8], value[8:10], value[10:])
 }
 
 func (completion *Completion) fail(kind string, err error) error {

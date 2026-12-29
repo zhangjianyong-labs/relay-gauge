@@ -46,15 +46,14 @@ func TestPelicanCountCombinedReasonsMySQL(t *testing.T) {
 	use(first, 400)
 	waitPelicanWorks(t, first, 1, "error")
 	setPelicanTestClock(t, start.Add(4*time.Minute), first, second)
-	use(second, 200)
+	use(first, 200)
 	waitPelicanWorks(t, first, 1, "error")
 	check := func(count int, reason string, at time.Time) {
 		t.Helper()
 		setPelicanTestClock(t, at, first, second)
 		var requests sync.WaitGroup
-		for index := range 8 {
-			entry := []*store{first, second}[index%2]
-			requests.Go(func() { use(entry, 400) })
+		for range 8 {
+			requests.Go(func() { use(first, 400) })
 		}
 		requests.Wait()
 		work := waitPelicanWorks(t, second, count, "success")
@@ -107,7 +106,7 @@ func TestPelicanCountTerminalMySQL(t *testing.T) {
 	}
 	other := countBusinessRecord("other", target)
 	other.CodexCLI = false
-	record(second, other)
+	record(first, other)
 	for index, different := range []detectionTarget{
 		{target.StationID + 1, target.GroupID, target.Model},
 		{target.StationID, target.GroupID + 1, target.Model},
@@ -121,7 +120,7 @@ func TestPelicanCountTerminalMySQL(t *testing.T) {
 	record(second, tool)
 	next := countBusinessRecord("result", target)
 	next.ToolResultCount = 1
-	record(second, next)
+	record(first, next)
 	waitPelicanWorks(t, first, 1, "success")
 	if code := pelicanBusinessRequest(first, target, true, func() int { return 200 }); code != 200 {
 		t.Fatalf("business status %d", code)
@@ -185,8 +184,10 @@ func TestPelicanCountFirstRequestAcrossRestartMySQL(t *testing.T) {
 	if code := pelicanBusinessRequest(entry, target, true, func() int { return 200 }); code != 200 {
 		t.Fatalf("second request status %d", code)
 	}
+	waitPelicanWorks(t, entry, 1, "success")
+	reviewBusinessRequest(t, entry, target, 200)
 	if !slices.Equal(waitPelicanWorks(t, entry, 2, "success").PelicanReasons, []string{"count"}) {
-		t.Fatal("first request completed after generation started and must carry over")
+		t.Fatal("restart should retain local validity but reset success progress")
 	}
 }
 
@@ -198,10 +199,12 @@ func TestPelicanCountSettingsMySQL(t *testing.T) {
 	}
 	const combined = `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":`
 	autoSettingsAPI(t, first, combined+`1,"auto_pelican_cooldown_minutes":1`)
+	configClient(t, second)(syncURL, "{}", 200)
 	saved := autoSettingsAPI(t, second, `,"auto_pelican_cooldown_minutes":120`)
 	if saved["auto_pelican_request_threshold"] != 1.0 || saved["auto_pelican_cooldown_minutes"] != 120.0 || saved["auto_pelican_enabled"] != true {
 		t.Fatal("cooldown-only save should preserve the schedule")
 	}
+	configClient(t, first)(syncURL, "{}", 200)
 	handler := newHandler(first, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	for _, fields := range []string{combined + "0", combined + "4294967296", `,"auto_pelican_cooldown_minutes":0`,
@@ -258,24 +261,24 @@ func TestPelicanCountSnapshotMySQL(t *testing.T) {
 			pass := func(count int) {
 				t.Helper()
 				work := waitPelicanWorks(t, second, count, "success")
-				if err := second.saveDetectionJudgment(work.ID, "pass"); err != nil {
+				if err := first.saveDetectionJudgment(work.ID, "pass"); err != nil {
 					t.Fatal(err)
 				}
 			}
 			use := func(status int) {
 				t.Helper()
-				if code := pelicanBusinessRequest(second, target, true, func() int { return status }); code != status {
+				if code := pelicanBusinessRequest(first, target, true, func() int { return status }); code != status {
 					t.Fatalf("business status %d, want %d", code, status)
 				}
 			}
 			batch := func(prefix string, size int) {
 				t.Helper()
 				var group sync.WaitGroup
-				for offset, entry := range []*store{first, second} {
+				for offset := range 2 {
 					group.Go(func() {
 						for index := offset; index < size; index += 2 {
 							item := countBusinessRecord(fmt.Sprintf("%s-%d", prefix, index), target)
-							if err := entry.recordCodexRequest(item); err != nil {
+							if err := first.recordCodexRequest(item); err != nil {
 								t.Error(err)
 								return
 							}
@@ -292,9 +295,7 @@ func TestPelicanCountSnapshotMySQL(t *testing.T) {
 			at(10)
 			batch("late", 200)
 			at(15)
-			if err := first.processAutoPelican(); err != nil {
-				t.Fatal(err)
-			}
+			first.wakeScheduler()
 			waitPelicanWorks(t, first, 1, "success")
 			at(20)
 			if scenario.manual {

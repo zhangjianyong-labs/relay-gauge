@@ -1,4 +1,6 @@
 """Integration checks only use throwaway repositories and generated fixtures."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -24,7 +26,7 @@ class SensitiveTests(unittest.TestCase):
                         GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                         PATH=os.environ['PATH'] + ':' + str(Path.home() / '.local/bin'))
         for name in ('.gitleaks.toml', '.gitignore', SCAN, INSTALL, 'scripts/check_sensitive.py',
-                     'scripts/reviewed-lines.json', '.githooks/pre-commit', '.githooks/commit-msg'):
+                     'scripts/reviewed-lines.json', '.githooks/pre-commit', '.githooks/commit-msg', '.githooks/pre-push'):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.cmd('git', 'init', '-q', '-b', 'main')
@@ -67,6 +69,7 @@ class SensitiveTests(unittest.TestCase):
         self.cmd(SCAN, 'working')
         self.cmd('git', 'check-ignore', '.trellis/workspace/person/journal-1.md')
         self.cmd('git', 'check-ignore', '.trellis/workspace/index.md', status=1)
+        self.cmd('git', 'check-ignore', 'reviewed-detector-match.json')
         self.cmd('git', 'check-ignore', 'deploy/config.example.env', status=1)
 
     def test_hidden_snapshot_files_and_unsafe_artifacts(self):
@@ -132,6 +135,47 @@ class SensitiveTests(unittest.TestCase):
         self.private.write_text('invalid')
         self.cmd(SCAN, 'staged', status=2)
         self.private.unlink()
+        self.cmd(SCAN, 'staged', status=2)
+
+    def test_detector_review_is_private_and_exact(self):
+        self.cmd(INSTALL, '--private')
+        name = 'internal/dubiaspackage/builtin/shared_detector.bin'
+        pattern = b':12345'
+        header = b'{"ranker"' + pattern + b'}'
+        data = len(header).to_bytes(4, 'little') + header + b'\x00fixture'
+        scanner = self.repo / 'scripts/check_sensitive.py'
+        scanner.write_text(scanner.read_text().replace(
+            hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), hashlib.sha256(data).hexdigest()))
+        self.private.write_text(json.dumps([pattern.decode(), self.secret]))
+        detector = self.repo / name
+        detector.parent.mkdir(parents=True)
+        detector.write_bytes(data)
+        self.cmd('git', 'add', name)
+        self.cmd(SCAN, 'staged', status=1)
+        review = self.private.with_name('reviewed-detector-match.json')
+        digest = hashlib.sha256(hashlib.sha256(data).digest() + pattern).hexdigest()
+        review.write_text(json.dumps([digest]))
+        review.chmod(0o600)
+        self.cmd(SCAN, 'staged')
+        candidate = self.home / 'candidate'
+        candidate.mkdir()
+        (candidate / review.name).write_text('[]')
+        self.assertIn('private-artifact', self.cmd(SCAN, 'snapshot', candidate, status=1))
+        self.fixture.write_bytes(data)
+        self.cmd('git', 'add', 'note.md')
+        self.cmd(SCAN, 'staged', status=1)
+        self.fixture.write_text('clean')
+        detector.write_bytes(data + b'!')
+        self.cmd('git', 'add', name, 'note.md')
+        self.cmd(SCAN, 'staged', status=1)
+        detector.write_bytes(data)
+        self.cmd('git', 'add', name)
+        self.private.write_text(json.dumps([pattern.decode(), 'ranker']))
+        self.assertIn('private-2', self.cmd(SCAN, 'staged', status=1))
+        review.chmod(0o644)
+        self.cmd(SCAN, 'staged', status=2)
+        review.chmod(0o600)
+        review.write_text(json.dumps([digest, digest]))
         self.cmd(SCAN, 'staged', status=2)
 
     def test_install_failure_rolls_back_and_protects_hooks(self):

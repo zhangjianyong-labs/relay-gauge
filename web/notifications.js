@@ -7,7 +7,7 @@ const fingerprintNotificationTitles = {
   fingerprint_budget: "模型指纹 · 每日自动检测额度不足",
   fingerprint_unsupported: "模型指纹 · 特征库不再收录该模型，恢复已暂停",
   fingerprint_released: "模型指纹 · 已人工解除避让",
-  fingerprint_paused: "模型指纹 · 严格模式已暂停转发",
+  fingerprint_paused: "模型指纹 · 因质量问题已暂停转发",
   fingerprint_fallback: "模型指纹 · 优先模式使用异常渠道兜底",
   fingerprint_grant_expired: "模型指纹 · 渠道临时放行已到期",
 };
@@ -25,18 +25,23 @@ const fingerprintNotificationTitles = {
   const endpoint = "/api/notifications";
   const titles = { success: "鹈鹕测试完成", error: "鹈鹕测试失败", timeout: "鹈鹕测试超时" };
   const views = ["pending", "exceptions", "all"];
+  const historyAttempts = 3;
   let view = "pending";
   let items = [];
+  // Shared deltas may already include IDs beyond the local summary.
+  let cursor;
   let latest;
   let unread;
   let judged;
   let timer;
   let polling = false;
   let pending = false;
+  let reconcile = { remaining: historyAttempts };
   let listVersion = 0;
   let refreshNeeded = true;
 
   function setStatus(message) {
+    if (reconcile?.remaining === 0) message = "未读数未能更新，请重新打开铃铛重试。" + message;
     status.textContent = message;
     status.hidden = !message;
   }
@@ -91,7 +96,7 @@ const fingerprintNotificationTitles = {
       } });
       return;
     }
-    if (item.event === "quality_paused" || item.event === "recovery_exhausted") {
+    if (item.event === "route_unavailable" || item.event === "quality_paused" || item.event === "recovery_exhausted") {
       openWorkspaceRoute(run.model);
       return;
     }
@@ -109,11 +114,17 @@ const fingerprintNotificationTitles = {
     button.dataset.unread = String(!item.read);
     button.addEventListener("click", () => void openItem(item));
     const details = [dateLabel(item.created_ms)];
+    if (item.event === "route_unavailable") {
+      button.dataset.status = "error";
+      button.append(element("strong", "", "模型路由 · 无可用渠道"),
+        element("span", "", run.model), element("small", "", details[0] + " · 查看模型与接入"));
+      return button;
+    }
     if (Object.hasOwn(fingerprintNotificationTitles, item.event)) {
       button.dataset.status = item.result === "resolved" ? "success" : "error";
       const target = item.event === "fingerprint_budget" ? "当日合并提醒 · 上海时间" : runTitle(run) + " · " + run.model;
       button.append(element("strong", "", fingerprintNotificationTitles[item.event]),
-        element("span", "", target), element("small", "", details[0] + " · 查看避让与恢复"));
+        element("span", "", target), element("small", "", details[0] + " · 查看异常与避让"));
       return button;
     }
     button.dataset.status = item.result === "fail" ? "error" : run.status;
@@ -122,7 +133,7 @@ const fingerprintNotificationTitles = {
     if (Number.isFinite(item.duration_ms)) details.push("耗时 " + durationLabel(item.duration_ms));
     if (run.error) details.push(run.error);
     let title = titles[run.status];
-    if (item.event === "quality_paused") title = "因质量暂停转发 · 无过关渠道";
+    if (item.event === "quality_paused") title = "因质量暂停转发 · 无可用渠道";
     else if (item.event === "recovery_exhausted") {
       title = "恢复额度耗尽 · " + (item.result === "fail" ? "仍不过关" : titles[run.status]);
       details.push("前往模型与接入处理计划");
@@ -174,7 +185,13 @@ const fingerprintNotificationTitles = {
     }
   }
 
-  async function poll(snapshot) {
+  async function poll(snapshot, { refresh = false, reviewed = false } = {}) {
+    // A changed judgment can leave all three summary fields unchanged.
+    if (refresh || reviewed) {
+      listVersion++;
+      refreshNeeded = true;
+    }
+    if (refresh) reconcile = { remaining: historyAttempts };
     window.clearTimeout(timer);
     if (document.visibilityState === "hidden") return;
     if (polling) {
@@ -182,10 +199,15 @@ const fingerprintNotificationTitles = {
       return;
     }
     polling = true;
+    const history = reconcile?.remaining ? reconcile : null;
+    let summary;
     try {
-      const summary = snapshot ?? await request(endpoint + "/summary");
+      summary = history || !snapshot ? await request(endpoint + "/summary", undefined, { refresh: !!history }) : snapshot;
+      // A later open may have requested another reconciliation in flight.
+      if (history === reconcile) reconcile = null;
       if (summary.latest_id !== latest) window.relaygaugeDesktop?.seen(summary.latest_id);
       if (summary.latest_id !== latest || summary.unread !== unread || summary.judged !== judged) refreshNeeded = true;
+      latest = summary.latest_id;
       judged = summary.judged;
       unread = summary.unread;
       count.hidden = !unread;
@@ -193,28 +215,33 @@ const fingerprintNotificationTitles = {
       bell.setAttribute("aria-label", unread ? "站内通知，" + unread + " 条未读" : "站内通知");
       readAll.disabled = !unread;
       // The first successful poll establishes a baseline without replaying history.
-      if (latest === undefined) latest = summary.latest_id;
-      while (latest < summary.latest_id && document.visibilityState !== "hidden") {
-        const page = await request(endpoint + "?after=" + latest + "&view=all");
+      cursor ??= latest;
+      while (cursor < latest && document.visibilityState !== "hidden") {
+        const page = await request(endpoint + "?after=" + cursor + "&view=all");
         for (const item of page.items) {
-          latest = item.id;
+          cursor = item.id;
           if (!item.read && panel.hidden && (item.result !== "success" || item.pending)) toast(item);
         }
+        if (page.blocked) throw new Error("等待较早通知提交");
         if (!page.more || !page.items.length) {
-          latest = Math.max(latest, summary.latest_id);
+          cursor = Math.max(cursor, latest);
           break;
         }
       }
       if (!panel.hidden && refreshNeeded) await loadPage();
     } catch {
-      // Keep the last known count and list. Retry on the next visible tick.
+      if (history && history === reconcile && --history.remaining === 0) {
+        setStatus("");
+        return;
+      }
+      // Once reconciled, retry a failed delta without reloading shared history.
+      if (document.visibilityState !== "hidden") timer = window.setTimeout(() => poll(summary), 5000);
     } finally {
       polling = false;
-      // The groups page already receives a counter snapshot in its change check.
-      if (document.visibilityState !== "hidden" && (pending || !watchingGroups())) {
-        timer = window.setTimeout(poll, pending ? 0 : 5000);
+      if (pending) {
+        pending = false;
+        void poll();
       }
-      pending = false;
     }
   }
 
@@ -223,7 +250,7 @@ const fingerprintNotificationTitles = {
     toasts.replaceChildren();
     panel.hidden = false;
     bell.setAttribute("aria-expanded", "true");
-    void loadPage();
+    void poll(undefined, { refresh: true });
   });
   for (const name of views) {
     byId("notification-" + name).addEventListener("click", () => {
@@ -235,7 +262,7 @@ const fingerprintNotificationTitles = {
       void loadPage();
     });
   }
-  readAll.addEventListener("click", () => void markRead(latest, true));
+  readAll.addEventListener("click", () => void markRead(cursor, true));
   more.addEventListener("click", () => void loadPage(true));
   document.addEventListener("click", event => {
     if (!root.contains(event.target)) closePanel();

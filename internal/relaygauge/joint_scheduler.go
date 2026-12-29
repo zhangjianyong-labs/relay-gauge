@@ -1,8 +1,6 @@
 package relaygauge
 
 import (
-	"context"
-	"database/sql"
 	"time"
 
 	"relaygauge/internal/routeprobe"
@@ -40,7 +38,7 @@ func (s *store) nextJoint(e *siteEgress, in probeInputs, active *probeJob, now t
 	if r := e.Routes[key]; e.Blocked || r == nil || r.Until != 0 || r.Removed {
 		key = ""
 	}
-	j := &probeJob{db: s, started: now, station: e.StationID, version: e.Version, seq: e.seq, current: key, inputs: in, state: e.State, paused: map[string]bool{}, recovery: recovery, limit: limit}
+	j := &probeJob{db: s, started: now, station: e.StationID, version: e.Version, seq: e.seq, current: key, inputs: in, state: e.clone().State, paused: map[string]bool{}, recovery: recovery, limit: limit}
 	for key, r := range e.Routes {
 		if r.Until != 0 {
 			j.paused[key] = true
@@ -83,15 +81,9 @@ func sameProbeSnapshot(j *probeJob, e *siteEgress, in probeInputs) bool {
 	return true
 }
 
-func (s *store) finishJoint(ctx context.Context, tx *sql.Tx, e *siteEgress, j *probeJob, in probeInputs, out probeResult, now time.Time) (bool, error) {
-	if in.frozen {
-		return false, nil
-	}
+func (s *store) finishJoint(e *siteEgress, j *probeJob, in probeInputs, out probeResult, now time.Time) {
 	if !sameProbeSnapshot(j, e, in) {
 		out = probeResult{status: "changed", reason: "配置或路线变化，丢弃旧结果"}
-		if in.fingerprint != j.inputs.fingerprint {
-			e.inputsChanged = true
-		}
 	} else if len(j.recovery) > 0 {
 		if out.complete {
 			s.finishEmergency(e, j, out, now)
@@ -132,14 +124,6 @@ func (s *store) finishJoint(ctx context.Context, tx *sql.Tx, e *siteEgress, j *p
 			}
 		}
 	}
-	var changed bool
-	if out.complete {
-		var err error
-		changed, err = s.publishCatalogs(ctx, tx, j, out)
-		if err != nil {
-			return false, err
-		}
-	}
 	phase := "未完成"
 	if out.complete {
 		phase = "已完成"
@@ -147,8 +131,4 @@ func (s *store) finishJoint(ctx context.Context, tx *sql.Tx, e *siteEgress, j *p
 	}
 	e.Probe.Status, e.Probe.Phase, e.Probe.Reason = out.status, phase, out.reason
 	e.Probe.UpdatedAt, e.Probe.CompletedAt = now.UnixMilli(), now.UnixMilli()
-	if j.ctx.Err() != nil {
-		return false, j.ctx.Err()
-	}
-	return changed, s.writeEgress(ctx, tx, *e)
 }

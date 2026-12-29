@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -102,24 +103,29 @@ func TestCodexRequestWriteCostMySQL(t *testing.T) {
 	}
 }
 
-// A failed selection transaction must leave acceptance durable and allow the
-// terminal snapshot to fill in the route without forwarding the request again.
-func TestCodexRequestRouteRollbackMySQL(t *testing.T) {
+func TestCodexRequestSelectionStaysLocalMySQL(t *testing.T) {
 	db := newTestDatabase(t)
-	// Reject the selected position until the first upstream call. The constraint
-	// exercises a real statement failure after earlier snapshot writes.
-	for _, query := range []string{
-		`CREATE TABLE available_positions (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB`,
-		`CREATE TABLE codex_relay_request_routes (
-			request_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-			position INT UNSIGNED NULL, auto_switched BOOLEAN NOT NULL, route_reason TEXT NULL,
-			FOREIGN KEY (position) REFERENCES available_positions(id)) ENGINE=InnoDB`,
-	} {
-		if _, err := db.Exec(query); err != nil {
-			t.Fatal(err)
+	s, meter := meteredRequestStore(t, db)
+	peer := secondRelayTestStore(t, db)
+	checkWrites := func(sample dbtraffic.Sample, phase string) {
+		t.Helper()
+		var own, attempts int64
+		for _, row := range sample.Rows {
+			if row.Kind == "write" && (row.Business == "requests" || row.Business == "cost") {
+				own += row.SQL
+			}
+			if row.Business == "request_attempts" {
+				attempts += row.SQL
+			}
+		}
+		wantAttempts := int64(0)
+		if phase == "finish" {
+			wantAttempts = 2
+		}
+		if own != 1 || attempts != wantAttempts {
+			t.Fatalf("%s: own writes=%d, retry SQL=%d", phase, own, attempts)
 		}
 	}
-	s, meter := meteredRequestStore(t, db)
 	h := newHandler(s, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: h.createSession()}
 	history := func() []codexRelayRequestView {
@@ -146,14 +152,15 @@ func TestCodexRequestRouteRollbackMySQL(t *testing.T) {
 				InputPricePerMillion: "2", OutputPricePerMillion: "5", GroupMultiplier: &multiplier}}, nil
 	}, relayTestTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
-		beforeForward := meter.Drain()
-		if calls == 1 {
-			if beforeForward.Total.Failed != 1 {
-				t.Fatal("expected a failed route write before forwarding")
-			}
-			if _, err := db.Exec(`INSERT INTO available_positions VALUES (1)`); err != nil {
-				t.Fatal(err)
-			}
+		checkWrites(meter.Drain(), "accept")
+		var active codexRequestListResult
+		historyReader(t, peer)("/api/codex/requests?scope=all&status=running", false, 200, &active)
+		if active.Total != 1 || len(active.Requests) != 1 {
+			t.Fatal("peer cannot see accepted request")
+		}
+		base := active.Requests[0]
+		if base.ID == "" || base.InstanceID != "write-node" || base.StartedAt == "" || base.Status != "running" || base.GroupID != 0 || base.StationID != nil || base.Model != "" {
+			t.Fatal("peer did not see just the accepted base")
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Request: r,
 			Body: io.NopCloser(strings.NewReader(`{"status":"completed","output":[],"usage":{"input_tokens":100000,"output_tokens":0}}`))}, nil
@@ -167,6 +174,7 @@ func TestCodexRequestRouteRollbackMySQL(t *testing.T) {
 		request.Header.Set("Authorization", "Bearer "+clientKey)
 		request.Header.Set("Idempotency-Key", "fixture-retry")
 		result := callWeb(h, request, nil)
+		checkWrites(meter.Drain(), "finish")
 		rows := history()
 		if result.Code != http.StatusOK || calls != attempt || len(rows) != attempt {
 			t.Fatalf("attempt %d: HTTP %d, calls %d, rows %d", attempt, result.Code, calls, len(rows))
@@ -180,5 +188,20 @@ func TestCodexRequestRouteRollbackMySQL(t *testing.T) {
 		if item.EgressMode != wantMode {
 			t.Fatalf("attempt %d has incorrect terminal egress", attempt)
 		}
+	}
+	before := history()
+	s.close()
+	peer.close()
+	rollbackRequestSnapshots(t, db)
+	after, err := queryCodexRequests(t.Context(), db, codexRequestOrder)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("rollback changed request history: before=%d after=%d err=%v", len(before), len(after), err)
+	}
+	var restored int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_requests r
+ JOIN codex_relay_request_nodes n ON n.request_id=r.id
+ JOIN codex_relay_request_costs c ON c.request_id=r.id
+ WHERE r.node_id IS NULL AND n.node_id='write-node'`).Scan(&restored); err != nil || restored != 3 {
+		t.Fatalf("rollback restored %d legacy snapshots: %v", restored, err)
 	}
 }

@@ -79,20 +79,20 @@ type requestSummary struct {
 }
 
 const historyJoins = ` FROM codex_relay_requests r LEFT JOIN codex_relay_request_stations s ON s.request_id=r.id` + codexRequestDetailsJoin
-const historyAmountSQL = `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(ce.basis,'$.amount')),'null'),fees.estimate_amount)`
+const historyAmountSQL = `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(IF(r.node_id IS NULL,ce.basis,r.basis),'$.amount')),'null'),IF(r.node_id IS NULL,fees.estimate_amount,r.estimate_amount))`
 const historyCostsSQL = ` LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id LEFT JOIN codex_cache_estimates ce ON ce.request_id=r.id`
 
 func queryRequestSummaries(ctx context.Context, tx *sql.Tx, ids string, args ...any) ([]requestSummary, error) {
 	// Limit before touching the per-request tables, including for a deep offset.
-	rows, err := tx.QueryContext(ctx, `SELECT r.id,d.protocol,r.model,x.reasoning_effort,x.request_id IS NOT NULL,`+codexRequestStationID+`,`+codexRequestStationName+`,`+codexRequestGroupID+`,r.group_name,
- e.mode,e.proxy_name,DATE_FORMAT(r.started_at,'%Y-%m-%dT%H:%i:%s.%fZ'),(`+codexRequestFirstByte+`)/1000e0,(`+codexRequestDuration+`)/1000e0,
- d.input_tokens,d.output_tokens,d.cached_tokens,
- COALESCE(u.input_status, CASE WHEN d.input_tokens IS NULL THEN 'missing' WHEN d.input_tokens < 0 THEN 'invalid' ELSE 'valid' END),
- COALESCE(u.cached_status, CASE WHEN d.cached_tokens IS NULL THEN 'missing' WHEN d.cached_tokens < 0 THEN 'invalid' ELSE 'valid' END),`+historyAmountSQL+`,fees.currency,fees.estimate_reason,`+codexRequestStatus+`,`+requestEndpointFields+historyJoins+`
+	rows, err := tx.QueryContext(ctx, `SELECT r.id,IF(r.node_id IS NULL,d.protocol,r.protocol),r.model,IF(r.node_id IS NULL,x.reasoning_effort,r.reasoning_effort),IF(r.node_id IS NULL,x.request_id IS NOT NULL,r.reasoning_captured),`+codexRequestStationID+`,`+codexRequestStationName+`,`+codexRequestGroupID+`,r.group_name,
+ IF(r.node_id IS NULL,e.mode,r.egress_mode),IF(r.node_id IS NULL,e.proxy_name,r.proxy_name),DATE_FORMAT(r.started_at,'%Y-%m-%dT%H:%i:%s.%fZ'),(`+codexRequestFirstByte+`)/1000e0,(`+codexRequestDuration+`)/1000e0,
+ IF(r.node_id IS NULL,d.input_tokens,r.input_tokens),IF(r.node_id IS NULL,d.output_tokens,r.output_tokens),IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens),
+ `+codexCacheInputStatus+`,
+ `+codexCacheCachedStatus+`,`+historyAmountSQL+`,IF(r.node_id IS NULL,fees.currency,r.currency),IF(r.node_id IS NULL,fees.estimate_reason,r.estimate_reason),`+codexRequestStatus+`,`+requestEndpointFields+historyJoins+`
  JOIN (`+ids+`) page ON page.id=r.id`+codexInterruptionJoin+historyCostsSQL+requestEndpointJoins+`
  LEFT JOIN codex_relay_request_reasoning x ON x.request_id=r.id
  LEFT JOIN codex_relay_request_egress e ON e.request_id=r.id
- LEFT JOIN codex_relay_request_usage u ON u.request_id=r.id`+codexRequestOrder, args...)
+`+codexCacheUsageJoin+codexRequestOrder, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +167,7 @@ func (s *store) readHistory(parent context.Context, q url.Values, page, size, of
 			// scans the whole index instead of seeking those ranges.
 			successSQL = `(SELECT COUNT(*) FROM codex_relay_requests FORCE INDEX (PRIMARY))
  - (SELECT COUNT(*) FROM codex_relay_requests WHERE started_at>=?) - COUNT(*)`
-			countWhere = " WHERE r.status IN ('running','error','disconnected','') AND r.started_at<?"
+			countWhere = " WHERE r.status IN ('running','active','error','disconnected','') AND r.started_at<?"
 			params = append(params, to)
 		}
 		// A late finish can replace an interruption without changing the

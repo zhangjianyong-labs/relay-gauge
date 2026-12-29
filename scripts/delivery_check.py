@@ -1,23 +1,40 @@
 """只读核对集成基线、父子工单、PR、合并提交 CI 与交付证据。"""
 
 import argparse
+import base64
+from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Optional
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery_stats import stats
 from issue_check import NetworkError, VerificationError, check_issues, list_rows, print_report, read_api
 
 
 ROOT = "repos/{owner}/{repo}"
 REQUIRED = ("Security checks", "Quick checks", "Full suite with isolated MySQL",
             "Browser acceptance with isolated MySQL")
+PARALLEL = ("Python delivery", "MySQL / full", "MySQL / traffic", "MySQL / race")
+
+
+NEXT_STEPS = {
+    "stop": "暂停并核对原因",
+    "baseline_checked": "基线已核对，合并授权与本机验收须另行核实",
+    "push_checked": "直接推送基线核验通过，仍须核对本机验收、授权与推送保护",
+    "merge_allowed": "允许合并：仅限已授权的冻结 PR 合入 reg；合并后另验实际提交 CI",
+    "merged_pending": "已合并待验收，工单保持开放。用 --ci-only --pr 编号 --wait 跟踪合并提交的 CI，通过后按工单层级验收",
+    "ci_accepted": "逐项验收，父单另须合入 main 并核实本地部署成功，关单前联合检查通过后按授权关闭并复核",
+}
 
 
 @dataclass
@@ -35,7 +52,7 @@ class AuditResult:
             raise VerificationError("；".join(self.errors))
         if self.blockers or self.pending:
             return 1
-        print("关单后复核通过" if phase == "after" else "关单前检查通过")
+        print("关单后复核通过：已验收关闭" if phase == "after" else "关单前检查通过")
         return 0
 
 
@@ -65,8 +82,10 @@ class VisibleBody(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in self.excluded:
             self.hidden += 1
-        elif tag in ("br", "p", "li", "div"):
+        elif tag == "br":
             self.parts.append("\n")
+        elif tag in ("p", "li", "div"):
+            self.parts.append("\n\n")
         elif tag == "a":
             if not self.hidden:
                 href = dict(attrs).get("href") or ""
@@ -82,10 +101,13 @@ class VisibleBody(HTMLParser):
         if tag in self.excluded or tag == "a":
             self.hidden = max(0, self.hidden - 1)
         if tag in ("p", "li", "div"):
-            self.parts.append("\n")
+            self.parts.append("\n\n")
 
     def handle_data(self, data):
         if not self.hidden:
+            # GitHub 的 <br> 后还可能有源码换行；不能因此划出新段落。
+            if self.parts and self.parts[-1] == "\n":
+                data = data.lstrip("\r\n")
             self.parts.append(data)
 
 
@@ -93,7 +115,7 @@ def numbers(values):
     return "、".join(f"#{number}" for number in sorted(values)) or "无"
 
 
-def check_scope(pr, issues, result):
+def check_scope(pr, issues, result, *, quiet=False):
     parent = issues[0]
     body = VisibleBody(pr.get("body_html"), parent.repository)
     declared = set()
@@ -109,7 +131,8 @@ def check_scope(pr, issues, result):
                 result.pending.append("PR 声明无法完整识别，请逐项使用 Refs #编号")
                 break
     local = {issue.number for issue in issues if issue.repository == parent.repository}
-    print(f"PR 声明：{numbers(declared)}；未声明：{numbers(local - declared)}")
+    if not quiet:
+        print(f"PR 声明：{numbers(declared)}；未声明：{numbers(local - declared)}")
     if parent.number not in declared:
         result.blockers.append("PR 未声明父工单")
     undeclared = local - declared - {parent.number}
@@ -186,13 +209,17 @@ def pages(endpoint, key, api=read_api):
     return rows
 
 
+def attempt_path(run_id, attempt):
+    return f"actions/runs/{run_id}/attempts/{attempt}"
+
+
 def run_path(run, repository, branch, commit):
     if (not positive(run.get("id")) or not positive(run.get("run_attempt"))
             or not isinstance(run.get("repository"), dict) or run["repository"].get("full_name") != repository
             or run.get("path") != ".github/workflows/ci.yml" or run.get("event") != "push"
             or run.get("head_branch") != branch or run.get("head_sha") != commit):
         raise VerificationError("CI 运行来源、提交或轮次不符")
-    return f"actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+    return attempt_path(run['id'], run['run_attempt'])
 
 
 OUTCOMES = {"missing": "未运行", "in_progress": "运行中", "waiting": "等待", "unknown": "未知",
@@ -229,6 +256,110 @@ def require_success(label, item, result):
         result.blockers.append(message)
 
 
+def job_steps(job):
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(step, dict) and isinstance(step.get("name"), str)
+                                              for step in steps):
+        raise VerificationError(f"{job['name']} 步骤数据缺失或无效")
+    return steps
+
+
+def workflow_version(commit, api):
+    """只按冻结提交选择规则，不能从返回的任务或步骤缺失推断旧版。"""
+    path = ".github/workflows/ci.yml"
+    if not sha(commit):
+        raise VerificationError("工作流提交无效")
+    try:
+        data = subprocess.check_output(
+            ["git", "--no-replace-objects", "cat-file", "blob", f"{commit}:{path}"],
+            env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL=""),
+            stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        file = api(f"{ROOT}/contents/{path}?ref={commit}")
+        if (not isinstance(file, dict) or file.get("path") != path or file.get("type") != "file"
+                or file.get("encoding") != "base64" or not isinstance(file.get("content"), str)):
+            raise VerificationError("无法核实冻结提交的工作流")
+        try:
+            data = base64.b64decode("".join(file["content"].splitlines()), validate=True)
+        except ValueError:
+            raise VerificationError("工作流内容无效") from None
+    lines = set(data.splitlines())
+    if b"scripts/ci_evidence.py" in data or b"--ci-role " in data:
+        return "round"
+    if {b"  delivery:", b"  mysql:", b"  full:", b"    needs: [security, delivery, mysql]",
+            b"      - name: Require parallel suites"} <= lines:
+        return "parallel"
+    if {b"  full:", b"      - name: Run full suite"} <= lines and not {b"  delivery:", b"  mysql:"} & lines:
+        if b"      - name: Verify race (" in data:
+            return "race"
+        if b"      - name: Select database traffic smoke coverage" in lines:
+            return "traffic"
+    raise VerificationError("无法识别冻结提交的工作流版本")
+
+
+def require_steps(job, *labels, expected="success"):
+    if outcome(job) == "success":
+        steps = job_steps(job)
+        for label in labels:
+            if [outcome(s) for s in steps if s["name"] == label] != [expected]:
+                raise VerificationError(f"{job['name']} 必需步骤缺失、重复或状态不符：{label}")
+
+
+def verify_round_steps(required, traffic_status, race_status):
+    summary = required["Full suite with isolated MySQL"]
+    upload = "Upload test report"
+    require_steps(summary, "Verify same-round evidence",
+                  *(f"Download {role} report" for role in ("delivery", "quick", "accept", "full")))
+    require_steps(required["Security checks"], "Select database traffic and race coverage",
+                  "Check all commits pending for main and current files")
+    require_steps(required["Python delivery"], upload)
+    require_steps(required["Quick checks"], "Test local deployment with mock commands", "Run quick suite", upload)
+    require_steps(required["Browser acceptance with isolated MySQL"], "Run browser acceptance suite", upload)
+    require_steps(required["MySQL / full"], "Record matrix identity", upload)
+    for role, status in (("traffic", traffic_status), ("race", race_status)):
+        job = required["MySQL / " + role]
+        require_steps(job, "Record matrix identity")
+        if status is not None:
+            require_steps(job, upload, expected=status)
+            require_steps(summary, f"Download {role} report", expected=status)
+            if role == "traffic":
+                require_steps(job, "Explain traffic exemption", expected="success" if status == "skipped" else "skipped")
+
+
+def verify_parallel_steps(required, *, same_round):
+    for name, expected in (
+            ("Full suite with isolated MySQL", ("Require parallel suites",)),
+            ("Python delivery", ("Verify and run all Python delivery suites",)),
+            ("MySQL / full", ("Run full suite", "Require real MySQL fault coverage"))):
+        require_steps(required[name], *expected)
+    traffic_status = race_status = None
+    traffic = required["MySQL / traffic"]
+    if outcome(traffic) == "success":
+        prefix = "Check paired database traffic smoke report ("
+        checks = [(s["name"], outcome(s)) for s in job_steps(traffic) if s["name"].startswith(prefix)]
+        if checks not in ([(prefix + "true)", "success")], [(prefix + "false)", "skipped")]):
+            raise VerificationError("数据库流量检查缺失、重复或结果与风险范围不符")
+        traffic_status = checks[0][1]
+    race = required["MySQL / race"]
+    if outcome(race) == "success":
+        race_status = verify_race_steps(race)
+    if same_round:
+        verify_round_steps(required, traffic_status, race_status)
+
+
+def verify_race_steps(job):
+    steps = job_steps(job)
+    runs = [step for step in steps if step["name"] == "Run full race suite"]
+    checks = [step for step in steps if step["name"].startswith("Verify race (")]
+    if len(runs) != 1 or len(checks) != 1 or outcome(checks[0]) != "success":
+        raise VerificationError("竞态执行或核验步骤缺失、重复或未通过")
+    expected = {"Verify race (exempt)": "skipped", "Verify race (required)": "success",
+                "Verify race (unknown)": "success"}
+    if outcome(runs[0]) != expected.get(checks[0]["name"]):
+        raise VerificationError("竞态执行结果与风险范围不符")
+    return outcome(runs[0])
+
+
 def required_jobs(run, path, api=read_api, *, strict=False):
     jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
     seen = set()
@@ -243,11 +374,21 @@ def required_jobs(run, path, api=read_api, *, strict=False):
                 or not positive(job.get("run_attempt")) or job["run_attempt"] != run["run_attempt"]):
             raise VerificationError("CI 任务来源、提交或轮次不符")
     required = {}
-    for name in REQUIRED:
+    version = workflow_version(run["head_sha"], api)
+    parallel = version in ("parallel", "round")
+    for name in REQUIRED + (PARALLEL if parallel else ()):
         matches = [job for job in jobs if job.get("name") == name]
         if len(matches) > 1:
             raise VerificationError(f"{name} 重复")
         required[name] = matches[0] if matches else None
+    full = required["Full suite with isolated MySQL"]
+    if parallel:
+        verify_parallel_steps(required, same_round=version == "round")
+    elif version == "traffic":
+        require_steps(required["Security checks"], "Select database traffic smoke coverage")
+        require_steps(full, "Run full suite")
+    elif outcome(full) == "success":
+        verify_race_steps(full)
     return required
 
 
@@ -286,9 +427,20 @@ def exact_run(runs_url, merge, api=read_api):
     return runs[0] if runs else None
 
 
-def check_ci(repository, branch, merge, merged_at, result):
+def checked_group_tip(merge, tips, previous=None):
+    """图查询分页可能跨越分支推进；每个新顶端都须包含原合并提交。"""
+    if not tips or not all(sha(tip) for tip in tips):
+        raise VerificationError("批量目标分支提交异常")
+    for tip in tips:
+        if tip != previous and tip != merge and not contains_merge(merge, tip, strict=True):
+            raise VerificationError("无法证明目标分支包含合并提交")
+        previous = tip
+    return tips[-1]
+
+
+def check_ci(repository, branch, merge, merged_at, result, *, tips=None, strict=False, include_candidates=True):
     print(f"已合并：{merge}")
-    tip = branch_tip(branch)
+    tip = branch_tip(branch) if tips is None else checked_group_tip(merge, tips)
     runs_url = workflow(branch)
     run = exact_run(runs_url, merge)
     if run is not None:
@@ -297,14 +449,22 @@ def check_ci(repository, branch, merge, merged_at, result):
     success = outcome(run) == "success"
     if not success:
         require_success("合并提交 CI", run, result)
+        if run is None or run.get("status") != "completed":
+            if run is not None:
+                verified_outcome(run, "合并提交 CI")
+            result.pending.append(NEXT_STEPS["merged_pending"])
+            return
     if run is not None:
-        for name, job in required_jobs(run, path).items():
+        for name, job in required_jobs(run, path, strict=strict).items():
             require_success(name, job, result)
     if not isinstance(merged_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", merged_at):
         raise VerificationError("缺少有效合并时间")
-    relations = {tip: tip == merge or contains_merge(merge, tip)}
+    relations = (dict.fromkeys(tips, True) if tips is not None else
+                 {tip: tip == merge or contains_merge(merge, tip, strict=strict)})
     if not relations[tip]:
         result.blockers.append("无法证明目标分支包含合并提交")
+    if not include_candidates:
+        return run
     candidates = pages(f"{runs_url}&created={quote('>=' + merged_at)}&per_page=100", "workflow_runs")
     seen = set()
     for candidate in candidates:
@@ -332,6 +492,7 @@ def check_ci(repository, branch, merge, merged_at, result):
         require_success("合并提交 CI", run, result)
     if tip != merge and not any(candidate["head_sha"] == tip for candidate in candidates):
         print(f"分支最新提交 CI：未运行 {tip}")
+    return run
 
 
 @dataclass(frozen=True)
@@ -365,6 +526,7 @@ class CIReport:
     url: Optional[str] = None
     jobs: dict = field(default_factory=lambda: dict.fromkeys(REQUIRED, "unknown"))
     result: str = "blocked"
+    decision: str = "stop"
     reasons: list[str] = field(default_factory=list)
     query_count: int = 1
     retries: int = 0
@@ -397,13 +559,17 @@ class CIReport:
     def output(self, machine):
         if machine:
             fields = asdict(self)
-            fields.update(fields.pop("run"))
+            fields["stats"] = stats.snapshot()
+            fields.update(fields.pop("run"), next_step=NEXT_STEPS[self.decision])
             for key in (("merge_sha", "contains_merge") if self.base_sha else ("base_sha", "head_sha")):
                 del fields[key]
             print(json.dumps(fields, ensure_ascii=False))
         else:
             if self.base_sha:
-                candidate = f"PR #{self.pr} 预期 head：{self.head_sha}" if self.pr else "仅预查，未核对 PR"
+                candidate = "仅预查，未核对 PR"
+                if self.head_sha:
+                    source = f"PR #{self.pr}" if self.pr else "直接推送"
+                    candidate = f"{source} 预期 head：{self.head_sha}"
                 print(f"{self.branch} 预期基线：{self.base_sha}，{candidate}；CI 仅对应基线")
             else:
                 relation = {None: "未知", True: "是", False: "否"}[self.contains_merge]
@@ -411,17 +577,22 @@ class CIReport:
             print(f"CI：{self.url or '无'} {self.run.status or ''} {self.run.conclusion or ''}")
             for name, state in self.jobs.items():
                 print(f"{name}：{OUTCOMES[state]}")
-            print(f"查询 {self.query_count} 次，网络重试 {self.retries} 次，耗时 {self.elapsed_seconds} 秒")
-            print({"passed": "CI 验收通过", "blocked": "阻塞", "unverified": "无法核实"}[self.result],
+            print(f"查询 {self.query_count} 轮；{stats.summary()}")
+            print({"passed": "CI 验收通过", "pending": "基线 CI 未完成", "blocked": "阻塞",
+                   "unverified": "无法核实"}[self.result],
                   "；".join(self.reasons))
-        return {"passed": 0, "blocked": 1, "unverified": 2}[self.result]
+            print(NEXT_STEPS[self.decision])
+        return {"passed": 0, "pending": 0, "blocked": 1, "unverified": 2}[self.result]
 
 
 class CIQuery:
     def __init__(self, minutes):
         self.started = time.monotonic()
         self.deadline = self.started + minutes * 60 if minutes else None
-        self.retries = 0
+
+    @property
+    def retries(self):
+        return stats.snapshot()["retries"]
 
     def remaining(self):
         if self.deadline is None:
@@ -432,34 +603,60 @@ class CIQuery:
         return seconds
 
     def pause(self):
-        time.sleep(min(30, self.remaining()))
+        stats.sleep(min(30, self.remaining()))
         self.remaining()
 
-    def once(self, endpoint, *options):
+    def once(self, endpoint, *options, retries=0):
         try:
-            return read_api(endpoint, *options, timeout=min(60, self.remaining()))
-        finally:
-            self.remaining()
+            result = read_api(endpoint, *options, timeout=self.remaining(), retries=retries)
+        except NetworkError:
+            self.remaining()  # 耗尽等待总时限才是等待超时，单次请求超时仍是网络异常。
+            raise
+        self.remaining()
+        return result
 
     def __call__(self, endpoint, *options):
-        while True:
-            try:
-                return self.once(endpoint, *options)
-            except NetworkError:
-                if self.deadline is None or self.retries >= 3:
-                    raise
-            self.pause()
-            self.retries += 1
+        return self.once(endpoint, *options, retries=max(0, 2 - self.retries))
+
+
+def check_push_candidate(report, api):
+    def git(*args):
+        try:
+            return subprocess.run(["git", "--no-replace-objects", *args], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=min(10, api.remaining()))
+        finally:
+            api.remaining()
+
+    try:
+        head = git("cat-file", "-t", report.head_sha)
+        head.check_returncode()
+        if head.stdout.strip() != b"commit":
+            raise VerificationError("冻结候选不是提交")
+        ancestor = git("merge-base", "--is-ancestor", report.base_sha, report.head_sha)
+        if ancestor.returncode == 1:
+            report.reasons.append("候选提交不包含冻结基线，请先同步并重评验收范围")
+        else:
+            ancestor.check_returncode()
+    except TimeoutError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        raise VerificationError("无法核实本地候选或提交包含关系，请检查本地历史") from None
 
 
 def check_baseline(args, repository, report, api):
-    if args.pre_merge:
+    if report.pr is not None:
         pr = api(f"{ROOT}/pulls/{args.pr}")
         result = AuditResult()
         check_target(pr, args, repository, result, strict=True)
         report.reasons.extend(result.blockers)
-        if pr["merged"] or pr["draft"] or pr["state"] != "open":
-            report.reasons.append("需要开放且非草稿的未合并 PR")
+        preview_draft = args.base_ci and pr["draft"]
+        state = pr.get("mergeable_state")
+        if pr["merged"] or pr["state"] != "open" or (args.pre_merge and pr["draft"]):
+            report.reasons.append("需要开放的未合并 PR，合并前不能是草稿")
+        elif pr.get("mergeable") is False or state in ("dirty", "behind", "blocked", "unstable"):
+            report.reasons.append("PR 存在冲突或合并受阻")
+        elif pr.get("mergeable") is not True or (state != "clean" and not (preview_draft and state == "draft")):
+            raise VerificationError("PR 可合并状态尚未核实")
         if (not sha(pr["base"].get("sha")) or not isinstance(pr.get("head"), dict)
                 or not sha(pr["head"].get("sha"))):
             raise VerificationError("PR 基线或源提交信息异常")
@@ -467,6 +664,8 @@ def check_baseline(args, repository, report, api):
             report.reasons.append("PR base 或 head 与冻结版本不符，请重新评估验收范围")
     if branch_tip(args.branch, api) != args.base_sha:
         report.reasons.append("目标分支顶端与冻结基线不符，请重新核对远端")
+    if args.pre_push and not report.reasons:
+        check_push_candidate(report, api)
 
 
 def inspect_ci(args, report, api):
@@ -474,19 +673,28 @@ def inspect_ci(args, report, api):
     repository = repo.get("full_name") if isinstance(repo, dict) else None
     if not isinstance(repository, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
         raise VerificationError("目标仓库信息异常")
+    if args.pre_push and repo.get("html_url") != f"https://github.com/{repository}":
+        raise VerificationError("无法确认查询仓库位于 github.com")
+    if args.push_repository and repository.lower() != args.push_repository.lower():
+        report.reasons.append("推送目标与 GitHub 查询仓库不符")
+        return
     if args.ci_only:
         result = AuditResult()
         report.merge_sha = check_pr(api(f"{ROOT}/pulls/{args.pr}"), args, repository, result)
         if result.blockers:
             report.reasons = result.blockers
             return
+    if args.authorized != args.local_verified:
+        report.reasons.append("合并资格检查须同时确认已有授权与冻结版本的本机验收")
+        return
+    qualified = args.pre_merge and args.authorized and args.local_verified
     previous = None
     while True:
         if report.base_sha:
             check_baseline(args, repository, report, api)
             if report.reasons:
                 return
-            if args.pre_merge and report.query_count == 1 and not contains_merge(args.base_sha, args.head_sha, api, strict=True):
+            if report.pr and report.query_count == 1 and not contains_merge(args.base_sha, args.head_sha, api, strict=True):
                 report.reasons.append("候选提交不包含冻结基线，请先同步并重评验收范围")
                 return
         else:
@@ -496,17 +704,30 @@ def inspect_ci(args, report, api):
             if not report.contains_merge:
                 report.reasons.append("目标分支不包含合并提交")
                 return
-        pending = inspect_run(repository, report, api)
-        if not pending and not report.reasons:
+        pending = inspect_run(repository, report, api, baseline=args.base_ci or args.pre_merge)
+        if pending and args.ci_only:
+            report.decision = "merged_pending"
+        # PR 基线可未完成，只有另行核实授权与本机验收时才报告允许合并。
+        allow_pending = (pending and not args.wait and (args.base_ci or args.pre_merge)
+                         and report.run.status in (None, "queued", "in_progress"))
+        if allow_pending or (not pending and not report.reasons):
             if report.base_sha:
                 retries = api.retries
+                before = len(report.reasons)
                 check_baseline(args, repository, report, api)
-                if report.reasons:
+                if len(report.reasons) != before:
                     return
                 if api.retries != retries:
                     report.query_count += 1
+                    report.reasons.clear()
                     continue
-            report.result = "passed"
+                if qualified:
+                    report.decision = "merge_allowed"
+                else:
+                    report.decision = "push_checked" if args.pre_push else "baseline_checked"
+            else:
+                report.decision = "ci_accepted"
+            report.result = "pending" if pending else "passed"
         if not args.wait or not pending:
             return
         progress = report.progress()
@@ -516,6 +737,7 @@ def inspect_ci(args, report, api):
         api.pause()
         report.query_count += 1
         report.reasons.clear()
+        report.decision = "stop"
 
 
 def read_run(repository, report, api):
@@ -531,7 +753,7 @@ def read_run(repository, report, api):
     return run, path, transition
 
 
-def inspect_run(repository, report, api):
+def inspect_run(repository, report, api, *, baseline=False):
     current = read_run(repository, report, api)
     if not current:
         report.reasons.append(f"{report.label} 未出现")
@@ -539,6 +761,9 @@ def inspect_run(repository, report, api):
     initial_attempt = report.run.run_attempt
     while True:
         run, path, _ = current
+        if not report.base_sha and api.deadline is None and report.run.status != "completed":
+            report.reasons.append(f"{report.label}：{OUTCOMES[outcome(run)]}")
+            return True
         failed_run = report.run.conclusion not in (None, "success")
         jobs = required_jobs(run, path, api.once if failed_run else api, strict=True)
         report.jobs = {name: verified_outcome(job, name) if job else "missing" for name, job in jobs.items()}
@@ -557,7 +782,8 @@ def inspect_run(repository, report, api):
             if failures:
                 report.reasons.extend(failures)
                 return False
-            if report.run.conclusion == "success" and api.deadline is not None:
+            # 同轮首次完成可重读一次任务；已完成后再变化由 conflict 拒绝。
+            if report.run.conclusion == "success" and (baseline or api.deadline is not None):
                 continue
             report.reasons.append(f"复查时 CI 状态或结论变化：{OUTCOMES[outcome(current[0])]}")
             return report.run.status != "completed"
@@ -610,6 +836,9 @@ UNRESOLVED = re.compile(
 
 CHANGE = re.compile(r"(?:改动|变更|修改|实现|修复|新增|摘要|交付内容|改动摘要|变更摘要)\s*[：:]")
 CONDITIONAL = re.compile(r"如果|假如|若|当(?!前|天|日|时)|只要|除非")
+HTTP_STATUS_PAIR = re.compile(
+    r"(?<![a-z0-9_])HTTP[ \t]+(?:状态码[ \t]*[：:]?[ \t]*)?[1-5][0-9]{2}\s*/\s*[1-5][0-9]{2}"
+    r"(?![\d/]|\s*(?:项|个|条|组|次|例|用例))", re.IGNORECASE)
 TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
 VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|失败恢复流程验证|affected|full|race|accept|\bCI)"
                       r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?=$|[\s，。；、：！,.;:!（(])", re.IGNORECASE)
@@ -633,9 +862,9 @@ def has_unresolved(text):
         return True
     if CONDITION_AFTER.search(text) or CONDITION_LINE.search(text):
         return True
-    return any(passed != total for line in text.splitlines()
-               if VERIFIED.search(line) or re.search(r"通过|更正|实际|仅|只", line)
-               for passed, total in TEST_COUNTS.findall(line))
+    return any(passed != total for paragraph in text.split("\n\n")
+               if VERIFIED.search(paragraph) or re.search(r"通过|更正|实际|仅|只", paragraph)
+               for passed, total in TEST_COUNTS.findall(HTTP_STATUS_PAIR.sub(" ", paragraph)))
 
 
 def needs_manual_review(issue, text):
@@ -687,10 +916,12 @@ def review_comments(issue, comments):
     return record, correction
 
 
-def check_record(issue, commits, result):
+def check_record(issue, commits, result, *, comments=None):
     repository, number = issue.repository, issue.number
     endpoint = f"{ROOT}/issues/{number}/comments?per_page=100"
-    record, correction = review_comments(issue, list_rows(endpoint, f"#{number} 评论"))
+    if comments is None:
+        comments = list_rows(endpoint, f"#{number} 评论")
+    record, correction = review_comments(issue, comments)
     if not record:
         result.pending.append(f"#{number} 缺少可信交付记录")
         return
@@ -707,6 +938,44 @@ def check_record(issue, commits, result):
     check_explanation(issue, body.text, result)
 
 
+def check_supplement(args, repository, merge, scope, result):
+    """只补充 CI 证据，PR 声明、提交和交付记录仍按原 PR 检查。"""
+    api = CIQuery(None)
+    original = CIReport(args.pr, "reg", merge_sha=merge)
+    if not read_run(repository, original, api) or original.run.conclusion != "cancelled":
+        result.blockers.append("仅原合并提交 CI 已取消时可补充验收")
+        return
+    print(f"原合并提交 CI：取消 {original.url}")
+    target = argparse.Namespace(pr=args.supplement_pr, branch="reg", ci_only=True)
+    successor = check_pr(api(f"{ROOT}/pulls/{target.pr}"), target, repository, result)
+    if not successor:
+        return
+    if successor == merge or not contains_merge(merge, successor, api, strict=True):
+        result.blockers.append("后继合并提交未包含原合并提交")
+        return
+    tip = branch_tip("reg", api)
+    if tip != successor and not contains_merge(successor, tip, api, strict=True):
+        result.blockers.append("reg 未包含后继合并提交")
+        return
+    evidence = CIReport(target.pr, "reg", merge_sha=successor)
+    inspect_run(repository, evidence, api)
+    print(f"后继 PR #{target.pr}：{successor} CI：{evidence.url or '未出现'}")
+    if evidence.reasons:
+        result.blockers.extend(f"后继 {reason}" for reason in evidence.reasons)
+        return
+    if read_run(repository, original, api)[2] != "stable":
+        result.blockers.append("原合并提交 CI 已变化，请重新核验")
+        return
+    binding = [repository, args.parent, sorted(scope), args.pr, merge, asdict(original.run),
+               target.pr, successor, asdict(evidence.run)]
+    digest = sha256(json.dumps(binding).encode()).hexdigest()
+    print(f"补充验收摘要：{digest}")
+    if not (args.diff_reviewed and args.coverage_reviewed and args.confirm_supplement == digest):
+        result.pending.append("须审查实际差异与测试覆盖，并取得用户对本批补充验收摘要的一次性确认")
+        return
+    print("补充验收通过，原 CI 仍为取消")
+
+
 def audit(args):
     issues = check_issues(args.parent)
     print_report(issues)
@@ -715,17 +984,23 @@ def audit(args):
     print(f"PR #{args.pr} 预期目标：{repository}:{args.branch}")
     pr = read_api(f"{ROOT}/pulls/{args.pr}")
     merge = check_pr(pr, args, repository, result)
-    scope = check_scope(pr, issues, result)
-    check_phase(args, issues, scope, result)
+    declared = check_scope(pr, issues, result)
+    check_phase(args, issues, declared, result)
+    scope = declared
+    if args.phase == "before" and len(issues) > 1 and (args.closing or args.parent) == args.parent:
+        print("父单另须核实合入 main 和本地部署成功，本检查不验证部署")
     if args.closing and args.closing != args.parent:
         print(f"本次仅检查 #{args.closing} 的交付记录，不代表父单可关闭")
-        scope &= {args.closing}
+        scope = declared & {args.closing}
     if not pr["merged"]:
         result.pending.append("合并后再核对 CI 与交付记录")
     if merge:
         print(f"永久链接：https://github.com/{repository}/commit/{merge}")
         try:
-            check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
+            if getattr(args, "supplement_pr", None):
+                check_supplement(args, repository, merge, declared, result)
+            else:
+                check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
         except VerificationError as error:
             result.errors.append(f"CI：{error}")
         try:
@@ -750,7 +1025,7 @@ class DeliveryParser(argparse.ArgumentParser):
         super().error(message)
 
 
-if __name__ == "__main__":
+def main(argv=None, *, push_repository=None):
     parser = DeliveryParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("parent", type=int, nargs="?", help="父工单编号")
     parser.add_argument("pr", type=int, nargs="?", help="PR 编号")
@@ -759,39 +1034,74 @@ if __name__ == "__main__":
     modes.add_argument("--ci-only", action="store_true", help="仅核实合并提交 CI")
     modes.add_argument("--base-ci", action="store_true", help="正式验收前仅预查 reg 基线 CI")
     modes.add_argument("--pre-merge", action="store_true", help="合并前核对开放 PR、冻结版本与 reg 基线 CI")
+    modes.add_argument("--pre-push", action="store_true", help="直接推送前核对本地候选提交与 reg 基线 CI")
+    parser.add_argument("--authorized", action="store_true", help="确认已获本次 PR 合入 reg 的授权")
+    parser.add_argument("--local-verified", action="store_true", help="确认已核验冻结版本的全部必要本机报告")
     parser.add_argument("--base-sha", help="预期 reg 基线完整 SHA")
-    parser.add_argument("--head-sha", help="预期 PR 源提交完整 SHA")
+    parser.add_argument("--head-sha", help="预期候选提交完整 SHA")
     parser.add_argument("--wait", action="store_true", help="等待对应 CI 完成")
     parser.add_argument("--timeout-minutes", type=int, help="等待总时限（默认 60 分钟）")
     parser.add_argument("--pr", type=int, dest="ci_pr", help="独立验收的 PR 编号")
-    parser.add_argument("--json", action="store_true", help="以 JSON 输出独立验收结果")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出检查结果和请求统计")
     parser.add_argument("--branch", default="reg", help="预期目标分支（默认 reg）")
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
-    args = parser.parse_args()
+    parser.add_argument("--supplement-pr", type=int, help="原 CI 取消时用于补充验收的后继 PR")
+    parser.add_argument("--diff-reviewed", action="store_true", help="已核实取消原因并审查实际差异")
+    parser.add_argument("--coverage-reviewed", action="store_true", help="已审查后继测试对原验收要求的覆盖")
+    parser.add_argument("--confirm-supplement", help="经用户集中确认的本批补充验收摘要")
+    args = parser.parse_args(argv)
+    args.push_repository = push_repository
     if args.timeout_minutes is not None and (not args.wait or not 1 <= args.timeout_minutes <= sys.maxsize):
         parser.invalid("--timeout-minutes 仅限 --wait，须为正整数")
-    if args.base_ci or args.pre_merge:
+    if (args.authorized or args.local_verified) and not args.pre_merge:
+        parser.invalid("合并资格声明仅限 --pre-merge")
+    if args.base_ci or args.pre_merge or args.pre_push:
         if args.branch != "reg" or not sha(args.base_sha):
             parser.invalid("基线检查需要 reg 和完整 --base-sha")
-        if args.pre_merge and (not sha(args.head_sha) or args.head_sha == args.base_sha):
-            parser.invalid("--pre-merge 需要与基线不同的完整 --head-sha")
+        if (args.pre_merge or args.pre_push) and (not sha(args.head_sha) or args.head_sha == args.base_sha):
+            parser.invalid("候选检查需要与基线不同的完整 --head-sha")
+        if args.pre_push and args.ci_pr is not None:
+            parser.invalid("--pre-push 不接受 PR 编号")
         if args.base_ci and (args.ci_pr is not None or args.head_sha is not None):
-            parser.invalid("--base-ci 不核对 PR，合并前请用 --pre-merge")
+            if not positive(args.ci_pr) or not sha(args.head_sha) or args.head_sha == args.base_sha:
+                parser.invalid("预查 PR 时须同时指定有效的 --pr 和 --head-sha")
     elif args.base_sha is not None or args.head_sha is not None:
         parser.invalid("冻结版本参数仅用于基线检查")
-    independent = args.ci_only or args.base_ci or args.pre_merge
+    independent = args.ci_only or args.base_ci or args.pre_merge or args.pre_push
     if independent:
         if any(value is not None for value in (args.parent, args.phase, args.closing)):
             parser.invalid("独立检查不接受工单和阶段参数")
         args.pr = args.ci_pr
-    elif args.pr is None or not args.phase or args.ci_pr is not None or args.json or args.wait:
+    elif args.pr is None or not args.phase or args.ci_pr is not None or args.wait:
         parser.invalid("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
+    if args.supplement_pr is not None:
+        if independent or args.branch != "reg" or not positive(args.supplement_pr) or args.pr == args.supplement_pr:
+            parser.invalid("补充验收只适用于 reg 联合检查，须指定不同的后继 PR")
+    elif args.diff_reviewed or args.coverage_reviewed or args.confirm_supplement is not None:
+        parser.invalid("补充验收声明需要 --supplement-pr")
     if args.closing is not None and (args.phase != "before" or args.closing < 1):
         parser.invalid("--closing 仅限关单前的正整数编号")
-    if (not args.base_ci and not positive(args.pr)) or not re.fullmatch(r"[\w./-]+", args.branch):
+    if (not (args.base_ci or args.pre_push) and not positive(args.pr)) or not re.fullmatch(r"[\w./-]+", args.branch):
         parser.invalid("PR 编号或分支名无效")
+    stats.reset("ci" if independent else args.phase)
+    if independent:
+        return ci_only(args)
     try:
-        raise SystemExit(ci_only(args) if independent else audit(args))
+        with redirect_stdout(None if args.json else sys.stdout):
+            code = audit(args)
     except VerificationError as error:
-        print(f"无法核实：{error}", file=sys.stderr)
-        raise SystemExit(2)
+        if not args.json:
+            print(f"无法核实：{error}", file=sys.stderr)
+        code = 2
+    if args.json:
+        report = dict(result=("passed", "blocked", "unverified")[code], phase=args.phase, stats=stats.snapshot())
+        if code == 0 and args.phase == "after":
+            report["decision"] = "accepted_closed"
+        print(json.dumps(report))
+    else:
+        print(stats.summary())
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

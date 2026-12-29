@@ -176,6 +176,31 @@ test("uses the same-group name once to recover a timed out create from the compl
   ), [{ body: { name, group_id: 8 }, idempotency: name }]);
 });
 
+test("Sub2API preserves refusal and cooldown during post-timeout lookup, then reuses the committed Key", async () => {
+  for (const [status, code] of [[403, "site_permission_denied"], [429, "site_rate_limited"]]) {
+    let created = false;
+    let blocked = true;
+    const { send, prepare, calls } = harness({
+      "GET /api/v1/keys": () => {
+        if (!created) return page([]);
+        return blocked ? response(status)() : page([record]);
+      },
+      "POST /api/v1/keys": () => {
+        created = true;
+        throw Object.assign(new Error(), { name: "TimeoutError" });
+      },
+    });
+    assert.deepEqual(await prepare(), { ok: false, code, stage: "prepare" });
+    blocked = false;
+    const listed = await send({ batch: true });
+    assert.deepEqual(listed.keys, [{ id: "17", name, group_id: "8", usable: true }]);
+    const recovered = await prepare({ recovery_only: true });
+    assert.deepEqual(recovered.key, listed.keys[0]);
+    assert.ok(recovered.secret === record.key);
+    assert.equal(calls.filter(call => call.route === "POST /api/v1/keys").length, 1);
+  }
+});
+
 test("stops after an ambiguous timeout or unreadable pagination", async () => {
   let attempted = false;
   const uncertain = harness({

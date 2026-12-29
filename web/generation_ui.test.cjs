@@ -19,6 +19,7 @@ class Element extends EventTarget {
     super();
     this.tagName = tag.toUpperCase();
     this.children = [];
+    if (this.tagName === "SELECT") this.options = this.children;
     this.dataset = {};
     this.className = "";
     this.classList = { toggle() {}, add() {}, remove() {} };
@@ -215,8 +216,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     node_name: "node-a", node_id_short: "01234567", proxy_url: "",
     detection_timeouts: { total_timeout_ms: 600000, idle_timeout_ms: 120000 },
     auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
-    auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
-    auto_pelican_pending_limit: true, auto_pelican_recovery_enabled: true,
+    auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3,
+    auto_pelican_pending_limit: true,
   };
   const workspaceSaves = [];
   let saveError;
@@ -228,6 +229,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   let runs = initialRuns;
   let demands = [];
   let conclusions = [];
+  let fingerprintState = {};
   let nextRead;
   let now = Date.now();
   function updateState(updatedRuns, updatedConclusions = conclusions, updatedGroups = groups, updatedDemands = []) {
@@ -239,7 +241,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
   const ordered = () => [...runs].sort((a,b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id);
   const active = work => ["running", "queued"].includes(work.status);
   const state = () => Response.json({
-    config: JSON.stringify(groups), works: JSON.stringify(runs.map(({id,status}) => [id,status])),
+    ...fingerprintState, config: JSON.stringify(groups), works: JSON.stringify(runs.map(({id,status}) => [id,status])),
     reviews: JSON.stringify([conclusions,runs.map(w => w.judgment)]), runs: runs.filter(active), pelican_demands: demands,
   });
   function workbench(path) {
@@ -252,7 +254,8 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
       return {group_id, judgment: success.find(w => w.judgment)?.judgment, pending: !success[0]?.judgment};
     });
     switch (pathname) {
-      case "/api/workbench/config": return Response.json({stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", config: JSON.stringify(groups)});
+      case "/api/workbench/sync-config":
+      case "/api/workbench/config": return Response.json({node_config:{node:"测试节点",last_sync:"2026-01-01T00:00:00Z"},stations: [{ ...station, groups }], prompt: "鹈鹕骑自行车", config: JSON.stringify(groups)});
       case "/api/workbench/changes": {
         const read = nextRead;
         nextRead = undefined;
@@ -288,7 +291,18 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     }
   }
 
+  const streams = [];
+  const streamPaths = [];
+  class EventSource extends EventTarget {
+    constructor(path) {
+      super();
+      streamPaths.push(path);
+      if (path === "/api/workbench/events") streams.push(this);
+    }
+    close() { this.closed = true; }
+  }
   const context = vm.createContext({
+    EventSource,
     createOfficialPrices: () => ({ open() {}, leave() {} }),
     document, window, Option, AbortController, URL, URLSearchParams, IntersectionObserver,
     localStorage: {
@@ -344,7 +358,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
         case "/api/relay/sync/status": return Response.json({ status: "idle" });
         case "/api/codex/relay-settings": return Response.json({ routes: {}, groups: [] });
         default: {
-          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, package: { version: "builtin-fixture", enabled: true, ready_nodes: 2, required_nodes: 2, models: [{ id: "alpha" }, { id: "beta" }] }, current_route: { mode: "direct", node_name: "current" } });
+          if (path.startsWith("/api/model-fingerprint/status?work_id=")) return Response.json({ enabled: true, package: { version: "builtin-fixture", enabled: true, models: [{ id: "alpha" }, { id: "beta" }] }, current_route: { mode: "direct", node_name: "current" } });
           if (path.startsWith("/api/model-fingerprint/runs?work_id=")) {
             const workID = Number(path.split("=")[1]);
             return Response.json(fingerprintRuns.filter(run => run.work_id === workID));
@@ -371,7 +385,7 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
           if (!review) throw new Error(`Unexpected request ${path}`);
           const body = JSON.parse(options.body);
           reviews.push({ runId: Number(review[1]), ...body });
-          return Response.json(body);
+          return Response.json({ ...body, judgment_revision: body.judgment_revision + 1 });
         }
       }
     },
@@ -396,13 +410,27 @@ async function generationPage(initialRuns = [], groups = [primary], readRankings
     workspaceSettings,
     workspaceSaves,
     rejectDefault(message) { saveError = message; },
-    async pollFingerprint(expected = 1) {
-      const scheduled = [...timers].filter(([, timer]) => timer.delay === 2500);
-      assert.equal(scheduled.length, expected);
+    streams,
+    streamPaths,
+    timers,
+    async event(name, revision, stream = streams.at(-1)) {
+      assert.ok(stream);
+      stream.dispatchEvent(Object.assign(new Event(name), { data: String(revision) }));
+      for (const [id, timer] of [...timers]) {
+        if (timer.delay !== 100) continue;
+        timers.delete(id);
+        await timer.callback();
+      }
+      await settle();
+    },
+    async fingerprintEvent(revision, fingerprints, fingerprint_results = 0, name = "change") {
+      fingerprintState = { revision, fingerprints, fingerprint_results };
+      await this.event(name, revision);
+    },
+    async finishFingerprint(expected = 1) {
+      assert.ok(![...timers.values()].some(t => t.delay === 2500));
       if (!expected) return;
-      const [[id, timer]] = scheduled;
-      timers.delete(id);
-      await timer.callback();
+      vm.runInContext("receiveWorkbench({fingerprints: [], fingerprint_results: (workbenchSnapshot?.fingerprint_results || 0) + 1})", context);
       await settle();
     },
     fireRankingTimer() {
@@ -516,7 +544,38 @@ test("作品预览可发起并取消活动模型指纹运行", async () => {
   await settle();
   assert.deepEqual(page.fingerprintCancellations, [{ id: 100, work_id: 4 }]);
   assert.match(page.node("preview-fingerprint-status").textContent, /正在取消/);
+  const historyReads = () => page.requests.filter(path => path.startsWith("/api/model-fingerprint/runs?") || path.startsWith("/api/workbench/review?"));
+  const before = historyReads();
+  page.hide();
+  await page.refresh([current]);
+  assert.deepEqual(historyReads(), before);
   page.node("preview-dialog").close();
+});
+
+function groupsPageWithResponder(runs, groups, respond) {
+  return generationPage(runs, groups, undefined, undefined, undefined, undefined, false, { respond });
+}
+
+test("作品预览：重连漏过整轮旁证时只补本作品历史，不重读路线或评审", async () => {
+  const current = run(4, primary);
+  const records = [];
+  const page = await groupsPageWithResponder([current], [primary], path => {
+    if (path === "/api/model-fingerprint/runs?work_id=4") return Response.json(records);
+  });
+  page.openRow(primary);
+  await settle();
+  page.historyRow(primary).cards.get(4).preview.click();
+  await settle();
+  const start = page.requests.length;
+  records.push(fpRun(18, primary, "cancelled", { work_id: 4, source: "work", batch_id: undefined }));
+  await page.fingerprintEvent(7, [], 1, "ready");
+  assert.match(page.node("preview-fingerprint-status").textContent, /已取消/);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes", "/api/model-fingerprint/runs?work_id=4"]);
+  await page.fingerprintEvent(8, [], 1);
+  assert.equal(page.requests.slice(start).length, 3);
+  page.node("preview-dialog").close();
+  await page.fingerprintEvent(9, [], 2);
+  assert.deepEqual(page.requests.slice(start + 3), ["/api/workbench/changes"]);
 });
 
 test("workspace settings enable combined checks without overwriting other entries", async () => {
@@ -582,11 +641,10 @@ test("combined checks share a base threshold and cap cooldown at the current val
   assert.equal(cooldown.value, "5");
 });
 
-test("combined checks save and restore each review switch independently", async () => {
+test("combined checks save and restore pending limit independently", async () => {
   const page = await generationPage();
-  const slowdown = page.node("auto-pelican-pass-slowdown");
+  assert.doesNotMatch(indexSource, /auto-pelican-pass-slowdown|连续过关降频/);
   const limit = page.node("auto-pelican-pending-limit");
-  const recovery = page.node("auto-pelican-recovery-enabled");
   const open = async () => {
     page.node("detection-timeout-open").click();
     await settle();
@@ -598,30 +656,15 @@ test("combined checks save and restore each review switch independently", async 
   };
   await open();
   assert.match(indexSource, /<div id="auto-pelican-review-fields">/);
-  assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, true);
-  assert.equal(recovery.checked, true);
-  slowdown.checked = false;
-  const first = await save();
-  assert.equal(first.auto_pelican_pass_slowdown, false);
-  assert.equal(first.auto_pelican_pending_limit, undefined);
-  assert.equal(first.auto_pelican_enabled, undefined);
   limit.checked = false;
   const second = await save();
   assert.equal(second.auto_pelican_pending_limit, false);
   assert.equal(second.auto_pelican_pass_slowdown, undefined);
-  recovery.checked = false;
-  const third = await save();
-  assert.equal(third.auto_pelican_recovery_enabled, false);
-  assert.equal(third.auto_pelican_pending_limit, undefined);
   page.node("detection-timeout-close").click();
-  page.workspaceSettings.auto_pelican_pass_slowdown = true;
   page.workspaceSettings.auto_pelican_pending_limit = false;
-  page.workspaceSettings.auto_pelican_recovery_enabled = false;
   await open();
-  assert.equal(slowdown.checked, true);
   assert.equal(limit.checked, false);
-  assert.equal(recovery.checked, false);
 });
 
 test("workspace settings save retry-only changes without overwriting the shared threshold", async () => {
@@ -1110,7 +1153,7 @@ test("only saving changes the selected group default", async () => {
   page.selectModel(group, manual);
   row.saveDefault.click();
   await settle();
-  assert.deepEqual(page.defaultSaves, [{ station_id: station.id, group_id: primary.id, model: manual }]);
+  assert.deepEqual(page.defaultSaves, [{ station_id: station.id, group_id: primary.id, model: manual, expected: "" }]);
   assert.equal(row.model.value, manual);
   assert.equal(otherRow.model.value, secondary.model);
   assert.equal(row.defaultNote.hidden, false);
@@ -1438,7 +1481,8 @@ test("the workbench exposes import, direct routing and generation controls witho
   const page = await generationPage([run(1, primary)]);
   assert.equal(page.navigation("detection"), undefined);
   assert.deepEqual(page.startupRequests.filter(path => path.startsWith("/api/workbench/")), ["/api/workbench/config"]);
-  for (const name of ["overview/live", "overview/period", "active-requests", "relay-settings"]) {
+  assert.ok(page.streamPaths.includes("/api/codex/active-requests/events?scope=current"));
+  for (const name of ["overview/live", "overview/period", "relay-settings"]) {
     assert.equal(page.startupRequests.filter(path => path.split("?")[0] === `/api/codex/${name}`).length, 1);
   }
   const row = page.openRow(primary);
@@ -1847,7 +1891,12 @@ test("failed and timed-out cards retry their original model in place and respect
   await settle();
   const firstRow = page.historyRow(secondary);
   const retestRow = page.historyRow(primary);
-  const preview = retestRow.cards.get(old.id).preview.querySelector("iframe");
+  const reviewed = retestRow.cards.get(old.id);
+  const preview = reviewed.preview.querySelector("iframe");
+  assert.equal(reviewed.model.textContent, old.model);
+  assert.equal(reviewed.multiplier.textContent, `倍率 ×${old.group_multiplier}`);
+  assert.equal(reviewed.multiplier.hidden, false);
+  assert.equal(reviewed.judgment.textContent, "过关");
   const work = page.node("history").querySelector(".history-latest-work");
   assert.equal(work.querySelector("iframe").src, "/api/runs/1/preview");
   assert.match(retestRow.conclusion.textContent, /过关/);
@@ -1920,7 +1969,7 @@ test("group detection expands and focuses its model without submitting", async (
 });
 
 test("opening and changing a historical review keeps the newer conclusion and follows later server changes", async () => {
-  const oldest = { ...run(1, primary), judgment: "fail" };
+  const oldest = { ...run(1, primary), judgment: "fail", judgment_revision: 4 };
   const judged = { ...run(2, primary), judgment: "pass" };
   const pending = run(3, primary);
   const page = await generationPage([pending, judged, oldest], [primary]);
@@ -1941,11 +1990,11 @@ test("opening and changing a historical review keeps the newer conclusion and fo
   assert.equal(node("single-preview").src, "/api/runs/1/preview");
   assert.match(node("preview-judgment").textContent, /不过关/);
   node("preview-pass").click();
-  assert.deepEqual(page.reviews, [{ runId: 1, judgment: "pass" }]);
-  await page.refresh([pending, judged, { ...oldest, judgment: "pass" }], [conclusion]);
+  assert.deepEqual(page.reviews, [{ runId: 1, judgment: "pass", judgment_revision: 4 }]);
+  await page.refresh([pending, judged, { ...oldest, judgment: "pass", judgment_revision: 5 }], [conclusion]);
   assert.equal(node("preview-pass").getAttribute("aria-pressed"), "true");
   assert.match(page.historyRow(primary).conclusion.textContent, /上次过关 · 新作品待判断/);
-  await page.refresh([pending, judged, oldest], [conclusion]);
+  await page.refresh([pending, judged, { ...oldest, judgment_revision: 6 }], [conclusion]);
   assert.equal(node("preview-fail").getAttribute("aria-pressed"), "true");
   node("preview-dialog").close();
   assert.equal(node("page-groups").hidden, false);
@@ -1971,7 +2020,7 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
 
   page.node("preview-pass").click();
   await settle();
-  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass" }]);
+  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass", judgment_revision: 0 }]);
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
   assert.equal(page.node("preview-title").textContent, alternative.model);
   assert.equal(page.node("preview-detail").textContent.includes("主分组"), true);
@@ -1980,7 +2029,7 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
   page.node("preview-next").click();
   await settle();
   assert.equal(page.node("single-preview").src, "/api/runs/1/preview");
-  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass" }]);
+  assert.deepEqual(page.reviews, [{ runId: 3, judgment: "pass", judgment_revision: 0 }]);
   page.node("preview-previous").click();
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
 });
@@ -1996,10 +2045,42 @@ test("没有更多待判断作品时保留当前预览并明确提示", async ()
   page.historyRow(primary).cards.get(2).preview.click();
   page.node("preview-pass").click();
   await settle();
-  assert.deepEqual(page.reviews, [{ runId: 2, judgment: "pass" }]);
+  assert.deepEqual(page.reviews, [{ runId: 2, judgment: "pass", judgment_revision: 0 }]);
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
   assert.match(page.node("preview-review-message").textContent, /已保存判断/);
   assert.match(page.node("preview-review-message").textContent, /没有更多待判断作品/);
+});
+
+test("评审冲突仅重读当前作品，重新核对后才能主动改判", async () => {
+  const work = run(1, primary);
+  const page = await generationPage([work], [primary]);
+  const originalFetch = page.context.fetch;
+  const posts = [];
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/runs/1/judgment") {
+      posts.push(JSON.parse(options.body));
+      if (posts.length === 1) return Response.json({ error: "判断已变化" }, { status: 409 });
+      return Response.json({ judgment: "fail", judgment_revision: 2 });
+    }
+    if (path === "/api/workbench/review?id=1" && posts.length) {
+      return Response.json({ current: { ...work, judgment: "pass", judgment_revision: 1 } });
+    }
+    return originalFetch(path, options);
+  };
+  page.navigation("groups").click();
+  await settle();
+  page.openRow(primary);
+  await settle();
+  page.historyRow(primary).cards.get(1).preview.click();
+  page.node("preview-fail").click();
+  await settle();
+  assert.deepEqual(posts, [{ judgment: "fail", judgment_revision: 0 }]);
+  assert.match(page.node("preview-review-message").textContent, /判断已变化/);
+  assert.equal(page.node("preview-pass").getAttribute("aria-pressed"), "true");
+  page.node("preview-fail").click();
+  await settle();
+  assert.deepEqual(posts[1], { judgment: "fail", judgment_revision: 1 });
+  assert.equal(page.node("preview-fail").getAttribute("aria-pressed"), "true");
 });
 
 test("保存判断失败时不切换预览作品", async () => {
@@ -2058,6 +2139,486 @@ test("通知设置独立加载与保存补提醒，拒绝越界间隔，关闭�
   assert.equal(enabled.checked, false);
   assert.equal(interval.value, "1440");
   assert.equal(interval.disabled, true);
+});
+
+test("鹈鹕取消：其他任务触发重绘，提交中和受理后都不能重复取消", async () => {
+  const a = run(52, primary, "running");
+  const b = run(53, secondary, "queued");
+  const held = deferred();
+  const page = await groupsPageWithResponder([a, b], [primary, secondary], path => {
+    if (path === "/api/runs/52/cancel") return held.promise;
+  });
+  const cancel = () => page.jobList.children.find(row => row.textContent.includes(primary.name)).querySelector("button");
+  const start = page.requests.length;
+  const original = cancel();
+  original.click();
+  page.updateState([a, { ...b, status: "running" }]);
+  await page.event("change", 1);
+  assert.notEqual(cancel(), original);
+  cancel().click();
+  assert.equal(cancel().disabled, true);
+  held.resolve(Response.json({ id: 52 }, { status: 202 }));
+  await settle();
+  page.updateState([a, b]);
+  await page.event("change", 2);
+  assert.equal(cancel().disabled, true);
+  assert.match(cancel().textContent, /正在取消/);
+  assert.equal(page.requests.slice(start).filter(path => path.endsWith("/cancel")).length, 1);
+});
+
+test("鹈鹕取消：断线后先核对本节点快照，核对失败保持禁用，不重放请求", async () => {
+  const running = run(52, primary, "running");
+  let offline = false;
+  const page = await groupsPageWithResponder([running], [primary], path => {
+    if (path === "/api/runs/52/cancel") return Promise.reject(new TypeError("网络中断"));
+    if (offline && path === "/api/workbench/changes") throw new TypeError("尚未恢复");
+  });
+  const start = page.requests.length;
+  offline = true;
+  const cancel = () => page.jobList.querySelector("button");
+  cancel().click();
+  await settle();
+  assert.equal(cancel().disabled, true);
+  assert.match(page.node("load-error").textContent, /尚未恢复/);
+  offline = false;
+  const finish = page.delayState();
+  const read = page.event("change", 5);
+  await settle();
+  cancel().click();
+  finish([running]);
+  await read;
+  assert.equal(cancel().disabled, false);
+  assert.match(page.node("action-message").textContent, /取消未确认.*网络中断/);
+  assert.deepEqual(page.requests.slice(start), ["/api/runs/52/cancel", "/api/workbench/changes", "/api/workbench/changes"]);
+  page.updateState([{ ...running, cancel_requested: true }]);
+  cancel().click();
+  await settle();
+  assert.equal(cancel().disabled, true);
+  assert.equal(page.node("action-message").textContent, "");
+  assert.deepEqual(page.requests.slice(start + 3), ["/api/runs/52/cancel", "/api/workbench/changes"]);
+});
+
+test("鹈鹕取消：旧任务迟到的错误不覆盖新操作提示，切页再返回不补过时提示", async () => {
+  const a = run(52, primary, "running");
+  const b = run(53, secondary, "running");
+  const first = deferred();
+  const second = deferred();
+  const third = deferred();
+  const attempts = [first, third];
+  const page = await groupsPageWithResponder([a, b], [primary, secondary], path => {
+    if (path === "/api/runs/52/cancel") return attempts.shift().promise;
+    if (path === "/api/runs/53/cancel") return second.promise;
+  });
+  const cancel = group => page.jobList.children.find(row => row.textContent.includes(group.name)).querySelector("button");
+  const message = page.node("action-message");
+  cancel(primary).click();
+  cancel(secondary).click();
+  second.resolve(Response.json({ error: "新操作" }, { status: 503 }));
+  await settle();
+  assert.match(message.textContent, /新操作/);
+  first.resolve(Response.json({ error: "旧操作" }, { status: 503 }));
+  await settle();
+  assert.match(message.textContent, /新操作/);
+  assert.equal(cancel(primary).disabled, false);
+  cancel(primary).click();
+  page.navigation("stations").click();
+  await settle();
+  page.navigation("groups").click();
+  await settle();
+  assert.equal(cancel(primary).disabled, true);
+  third.resolve(Response.json({ error: "已离开的页面" }, { status: 503 }));
+  await settle();
+  assert.equal(cancel(primary).disabled, false);
+  assert.equal(message.textContent, "");
+});
+
+test("鹈鹕取消：后续事件确认取消时清除该任务的未确认提示", async () => {
+  const running = run(52, primary, "running");
+  const page = await groupsPageWithResponder([running], [primary], path => {
+    if (path === "/api/runs/52/cancel") return Promise.reject(new TypeError("断线"));
+  });
+  page.jobList.querySelector("button").click();
+  await settle();
+  assert.match(page.node("action-message").textContent, /取消未确认/);
+  page.updateState([{ ...running, cancel_requested: true }]);
+  await page.event("change", 6);
+  assert.equal(page.node("action-message").textContent, "");
+  assert.equal(page.jobList.querySelector("button").disabled, true);
+});
+
+test("鹈鹕任务通过本机事件显示取消中，不重读作品或评审", async () => {
+  const running = run(52, primary, "running");
+  const page = await generationPage([running]);
+  let cancelled = false;
+  const fetch = page.context.fetch;
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/runs/52/cancel" && options.method === "POST") {
+      cancelled = true;
+      return Response.json({});
+    }
+    return fetch(path, options);
+  };
+  const button = page.jobList.querySelector("button");
+  assert.ok(button);
+  button.click();
+  await settle();
+  assert.ok(cancelled);
+  const start = page.requests.length;
+  page.updateState([{ ...running, cancel_requested: true }]);
+  await page.event("change", 42);
+  assert.match(page.jobList.textContent, /正在取消/);
+  assert.equal(page.jobList.querySelector("button").disabled, true);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
+test("首页双标签：重连补齐错过的完成事件，后续心跳只更新内存指标", async () => {
+  let revision = 0, requests = 0;
+  const rates = { as_of: "2026-12-11T06:26:27Z", rpm: 1, tpm: 23 };
+  function respond(path) {
+    if (path === "/api/workbench/changes") return Response.json({ revision, requests, runs: [], fingerprints: [] });
+    if (path.startsWith("/api/codex/overview/rates?")) return Response.json(rates);
+    if (path.startsWith("/api/codex/overview/live?")) return Response.json({
+      ...rates, request_revision: requests, cache_rate: null,
+      output_tps: { samples: 0, average_tps: null }, duration: { samples: 0, average_ms: null },
+    });
+    if (path.startsWith("/api/codex/overview/period?")) {
+      const count = requests + 1;
+      const tokens = known_sum => ({ known_count: count, missing_count: 0, known_sum });
+      return Response.json({
+        as_of: rates.as_of, period: "today", request_revision: requests,
+        requests: { total: count, success: count, error: 0, disconnected: 0, interrupted: 0, running: 0 },
+        input_tokens: tokens(requests ? "24" : "20"), output_tokens: tokens(requests ? "4" : "3"), total_tokens: tokens(requests ? "28" : "23"),
+        estimated_requests: 0, unestimated_requests: count,
+      });
+    }
+  }
+  const storage = new Map();
+  const open = () => generationPage([], [primary], undefined, undefined, storage, undefined, true, { respond });
+  const tabs = await Promise.all([open(), open()]);
+  async function tick(page, delay) {
+    const [id, timer] = [...page.timers].find(([, entry]) => entry.delay === delay);
+    page.timers.delete(id);
+    timer.callback();
+    await settle();
+  }
+  function check(page, rpm, tpm) {
+    const overview = page.node("relay-overview");
+    const cards = overview.querySelectorAll("button");
+    const value = key => cards.find(b => b.dataset.metric === key).querySelector("strong").textContent;
+    assert.deepEqual([value("rpm"), value("tpm")], [rpm, tpm]);
+    assert.match(overview.textContent, /时段更新/);
+    assert.match(overview.textContent, requests ? /成功 2 · 失败 0/ : /成功 1 · 失败 0/);
+  }
+  for (const page of tabs) {
+    await page.event("ready", revision);
+    await tick(page, 1000);
+    check(page, "1", "23");
+    assert.deepEqual(page.requests.slice(page.startupRequests.length), ["/api/workbench/changes"]);
+    page.requests.length = 0;
+  }
+  revision++;
+  requests++;
+  Object.assign(rates, { as_of: "2026-12-11T06:26:42Z", rpm: 2, tpm: 28 });
+  await tabs[0].event("change", revision);
+  await tabs[1].event("ready", revision);
+  for (const page of tabs) {
+    await tick(page, 1000);
+    check(page, "2", "28");
+    assert.deepEqual(page.requests.map(path => path.split("?")[0]).sort(), [
+      "/api/codex/overview/live", "/api/codex/overview/period", "/api/workbench/changes",
+    ]);
+    page.requests.length = 0;
+  }
+  revision++; // 非请求变化，重连与心跳都只能校准当前版本。
+  Object.assign(rates, { as_of: "2026-12-11T06:26:57Z", rpm: 1, tpm: 5 });
+  for (const page of tabs) {
+    await page.event("heartbeat", revision);
+    await page.event("ready", revision);
+    await tick(page, 1000);
+    await tick(page, 15000);
+    check(page, "1", "5");
+    assert.deepEqual(page.requests, ["/api/workbench/changes", "/api/codex/overview/rates?scope=current"]);
+  }
+});
+
+test("工作台全页共享一条事件流，重连与心跳不读历史，隐藏后只补一次通知", async () => {
+  const page = await generationPage([], [primary], undefined, undefined, undefined, undefined, true);
+  const { node, context, timers, streams } = page;
+  let revision = 1;
+  const reads = [];
+  const toasts = node("notification-toasts");
+  toasts.prepend = child => toasts.insertBefore(child, toasts.firstElementChild);
+  node("notification-panel").hidden = true;
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    reads.push(path);
+    const notifications = { latest_id: revision, unread: revision };
+    if (path === "/api/notifications/summary") return Response.json(notifications);
+    if (path === "/api/workbench/changes") return Response.json({ revision, notifications, runs: [], fingerprints: [] });
+    if (path.startsWith("/api/notifications?after=")) return Response.json({ items: [{ id: revision, created_ms: Date.now(), run: run(7, primary) }] });
+    return fetch(path, options);
+  };
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  await page.event("ready", 1);
+  assert.equal(streams.length, 1);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+  reads.length = 0;
+  await page.event("heartbeat", 1);
+  await page.event("ready", 1);
+  assert.deepEqual(reads, []);
+  revision++;
+  await page.event("change", revision);
+  assert.equal(toasts.children.length, 1);
+  assert.deepEqual(reads, ["/api/workbench/changes", "/api/notifications?after=1&view=all"]);
+  page.hide();
+  assert.ok(streams[0].closed);
+  revision++;
+  await page.event("change", revision, streams[0]);
+  assert.equal(toasts.children.length, 1);
+  await page.refresh([]);
+  await page.event("ready", revision);
+  assert.equal(streams.length, 2);
+  assert.equal(toasts.children.length, 2);
+  assert.equal(node("notification-count").textContent, "3");
+});
+
+test("站内增量在途时收到新事件，保留未决编号并补齐后页且不重复提醒", async () => {
+  const page = await generationPage([], [primary], undefined, undefined, undefined, undefined, true);
+  const { node, context, window } = page;
+  const held = deferred();
+  const reads = [];
+  const toasts = node("notification-toasts");
+  toasts.prepend = child => toasts.insertBefore(child, toasts.firstElementChild);
+  node("notification-panel").hidden = true;
+  let latest = 1;
+  const item = id => ({ id, created_ms: Date.now(), run: run(id, primary) });
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/notifications/summary") return Response.json({ latest_id: latest, unread: latest });
+    if (!path.startsWith("/api/notifications?after=")) return fetch(path, options);
+    reads.push(Number.parseInt(path.split("=")[1], 10));
+    if (reads.length === 1) return held.promise;
+    return Response.json({ items: [item(reads.length)], more: reads.length === 2 });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+  const first = window.relaygaugeBellUpdate({ latest_id: 2, unread: 2 });
+  latest = 3;
+  await window.relaygaugeBellUpdate({ latest_id: 3, unread: 3 });
+  held.resolve(Response.json({ blocked: true, items: [] }));
+  await first;
+  await settle();
+  await window.relaygaugeBellUpdate({ latest_id: 3, unread: 3 });
+  assert.deepEqual(reads, [1, 1, 2]);
+  assert.equal(toasts.children.length, 2);
+  assert.equal(node("notification-count").textContent, "3");
+});
+
+async function startBell(node, context) {
+  node("notification-panel").hidden = true;
+  vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
+  await settle();
+}
+
+test("铃铛增量读到其他节点的更大编号，连续两轮空闲检查不再读列表", async () => {
+  const page = await generationPage();
+  const { node, context } = page;
+  const reads = [];
+  const items = [];
+  const notifications = { latest_id: 0, unread: 0, judged: 0 };
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/workbench/changes") {
+      const state = await (await fetch(path, options)).json();
+      return Response.json({ ...state, notifications });
+    }
+    if (!path.startsWith("/api/notifications")) return fetch(path, options);
+    reads.push(path);
+    if (path.endsWith("/summary")) return Response.json(notifications);
+    return Response.json({ items: path.includes("?after=") ? items : items.toReversed() });
+  };
+  await startBell(node, context);
+  node("notification-bell").click();
+  await settle();
+  notifications.latest_id = notifications.unread = 1;
+  items.push(...[1, 2].map(id => ({ id, created_ms: Date.now(), run: run(id, id === 1 ? primary : secondary), pending: true })));
+  reads.length = 0;
+  await page.poll([], 30000);
+  assert.deepEqual(reads, ["/api/notifications?after=0&view=all", "/api/notifications?view=pending"]);
+  assert.equal(node("notification-list").children.length, 2);
+  reads.length = 0;
+  await page.poll([], 30000);
+  await page.poll([], 30000);
+  assert.deepEqual(reads, []);
+});
+
+test("首页改判事件更新铃铛全部和当前预览，未读数不变时也不漏判或重发", async () => {
+  let current = { ...run(7, primary), judgment: "fail", judgment_revision: 1 };
+  const page = await generationPage([current], [primary], undefined, undefined, undefined, undefined, true);
+  const { node, context, window } = page;
+  const notifications = { latest_id: 1, unread: 0, judged: 1 };
+  const reads = [];
+  const seen = [];
+  window.relaygaugeDesktop = { seen(id) { seen.push(id); } };
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/workbench/changes") {
+      const revision = current.judgment_revision;
+      return Response.json({ revision, reviews: revision, notifications, runs: [], fingerprints: [] });
+    }
+    if (path.startsWith("/api/notifications") || path.startsWith("/api/workbench/review")) reads.push(path);
+    if (path.endsWith("/notifications/summary")) return Response.json(notifications);
+    if (path.endsWith("?view=pending")) return Response.json({ items: [] });
+    if (path.endsWith("?view=all")) return Response.json({ items: [
+      { id: 1, created_ms: Date.now(), run: current, read: true, result: "success" },
+    ] });
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  await page.event("ready", 1);
+  node("notification-bell").click();
+  await settle();
+  node("notification-all").click();
+  await settle();
+  const list = node("notification-list");
+  assert.match(list.textContent, /不过关/);
+  reads.length = 0;
+  current = { ...current, judgment: "pass", judgment_revision: 2 };
+  page.updateState([current]);
+  await page.event("change", 2);
+  assert.match(list.textContent, /已过关/);
+  assert.deepEqual(reads, ["/api/notifications?view=all"]);
+  list.children[0].click();
+  await settle();
+  assert.equal(node("preview-pass").disabled, true);
+  reads.length = 0;
+  current = { ...current, judgment: "fail", judgment_revision: 3 };
+  page.updateState([current]);
+  await page.event("change", 3);
+  await page.event("heartbeat", 3);
+  assert.equal(node("preview-fail").disabled, true);
+  assert.deepEqual(reads, ["/api/workbench/review?id=7"]);
+  assert.deepEqual(seen, [1]);
+  node("preview-pass").click();
+  await settle();
+  assert.deepEqual(page.reviews, [{ runId: 7, judgment: "pass", judgment_revision: 3 }]);
+});
+
+test("铃铛共享校准失败保留刷新意图，校准成功后增量失败只补增量", async () => {
+  const { node, context, timers } = await generationPage();
+  const headers = [];
+  const deltas = [];
+  const item = { id: 1, created_ms: Date.now(), run: run(1, primary), pending: true };
+  let cached = { latest_id: 0, unread: 0, judged: 0 };
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/notifications/summary") {
+      const cache = options.headers?.["Cache-Control"];
+      headers.push(cache);
+      if (headers.length === 2) throw new Error("断线");
+      if (headers.length > 2 && cache === "no-cache") cached = { ...cached, latest_id: 1, unread: 1 };
+      return Response.json(cached);
+    }
+    if (path.includes("/notifications?after=")) {
+      deltas.push(path);
+      if (deltas.length === 1) throw new Error("断线");
+      return Response.json({ items: [item] });
+    }
+    if (path.endsWith("?view=pending")) return Response.json({ items: [item] });
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  node("notification-bell").click();
+  await settle();
+  await retryBell(timers);
+  assert.deepEqual(headers, ["no-cache", "no-cache", "no-cache"]);
+  await retryBell(timers);
+  assert.equal(headers.length, 3);
+  assert.deepEqual(deltas, Array(2).fill("/api/notifications?after=0&view=all"));
+  assert.equal(node("notification-count").textContent, "1");
+  assert.equal(node("notification-read-all").disabled, false);
+  assert.equal(node("notification-list").children.length, 1);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+});
+
+async function retryBell(timers) {
+  const retries = [...timers].filter(([, timer]) => timer.delay === 5000);
+  assert.equal(retries.length, 1);
+  const [[id, timer]] = retries;
+  timers.delete(id);
+  await timer.callback();
+  await settle();
+}
+
+test("首次校准连续失败后停止自动查库，重新打开铃铛可恢复", async () => {
+  const page = await generationPage();
+  const { node, context, timers } = page;
+  const headers = [];
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path === "/api/notifications/summary") {
+      headers.push(options.headers?.["Cache-Control"]);
+      if (headers.length <= 6) throw new Error("断线");
+      return Response.json({ latest_id: 1, unread: 1, judged: 0 });
+    }
+    if (path.endsWith("?view=pending")) return Response.json({ items: [] });
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  await retryBell(timers);
+  await retryBell(timers);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+  assert.deepEqual(headers, Array(3).fill("no-cache"));
+  node("notification-bell").click();
+  await settle();
+  await retryBell(timers);
+  await retryBell(timers);
+  assert.match(node("notification-status").textContent, /重新打开铃铛/);
+  assert.ok(![...timers.values()].some(timer => timer.delay === 5000));
+  node("notification-bell").click();
+  node("notification-bell").click();
+  await settle();
+  assert.deepEqual(headers, Array(7).fill("no-cache"));
+  assert.doesNotMatch(node("notification-status").textContent, /重新打开铃铛/);
+  assert.equal(node("notification-count").textContent, "1");
+  assert.equal(node("notification-read-all").disabled, false);
+});
+
+test("重新打开铃铛时旧列表迟到，不能覆盖共享历史中摘要不变的改判", async () => {
+  const { node, context } = await generationPage();
+  const held = deferred();
+  const work = run(7, primary);
+  const history = judgment => Response.json({ items: [{
+    id: 1, created_ms: Date.now(), read: true, run: { ...work, judgment, judgment_revision: judgment === "fail" ? 1 : 2 },
+  }] });
+  let reads = 0;
+  const fetch = context.fetch;
+  context.fetch = async (path, options) => {
+    if (path.endsWith("/notifications/summary")) return Response.json({ latest_id: 1, unread: 0, judged: 1 });
+    if (path.endsWith("?view=pending")) return Response.json({ items: [] });
+    if (path.endsWith("?view=all")) {
+      reads++;
+      if (reads === 2) return held.promise;
+      return history(reads === 1 ? "fail" : "pass");
+    }
+    return fetch(path, options);
+  };
+  await startBell(node, context);
+  const bell = node("notification-bell");
+  bell.click();
+  await settle();
+  node("notification-all").click();
+  await settle();
+  bell.click();
+  bell.click();
+  await settle();
+  assert.equal(reads, 2);
+  bell.click();
+  bell.click();
+  held.resolve(history("fail"));
+  await settle();
+  assert.match(node("notification-list").textContent, /已过关/);
 });
 
 test("站内通知只弹出新增消息，点击打开对应作品，全部已读限定在列表最新编号", async () => {
@@ -2152,20 +2713,28 @@ test("铃铛分类保留已读异常和历史，评审后跨组合继续，不�
   assert.match(node("preview-review-message").textContent, /没有更多待评审作品/);
 });
 
-test("耗尽通知显示最后结果并直达模型路由处理", async () => {
+test("技术不可用与历史耗尽通知直达模型路由处理", async () => {
   const latest = run(8, primary);
   const { node, context } = await generationPage([latest]);
   const originalFetch = context.fetch;
   context.fetch = async (path, options) => {
     if (!path.startsWith("/api/notifications")) return originalFetch(path, options);
     if (path.endsWith("/summary")) return Response.json({ latest_id: 1, unread: 0, judged: 1 });
-    return Response.json({ items: [{ id: 1, run: latest, event: "recovery_exhausted", result: "fail", read: true, created_ms: Date.now() }] });
+    return Response.json({ items: [
+      { id: 2, run: { id: 0, model: latest.model }, event: "route_unavailable", result: "alert", read: true, created_ms: Date.now() },
+      { id: 1, run: latest, event: "recovery_exhausted", result: "fail", read: true, created_ms: Date.now() },
+    ] });
   };
   node("notification-panel").hidden = true;
   vm.runInContext(readFileSync(join(__dirname, "notifications.js"), "utf8"), context);
   node("notification-bell").click();
   await settle();
-  const item = node("notification-list").children[0];
+  const [outage, item] = node("notification-list").children;
+  assert.match(outage.textContent, /无可用渠道.*查看模型与接入/);
+  assert.ok(outage.textContent.includes(latest.model));
+  outage.click();
+  await settle();
+  assert.equal(node("page-crumb").textContent, "模型与接入");
   assert.match(item.textContent, /恢复额度耗尽.*仍不过关.*处理计划/);
   item.click();
   await settle();
@@ -2215,17 +2784,232 @@ test("指纹通知链接和铃铛直达避让与恢复，预算汇总不限定�
   assert.deepEqual(read, ["/api/notifications/1/read", "/api/notifications/2/read"]);
 });
 
+const confirmation = document => document.body.querySelectorAll("dialog").find(dialog => dialog.open);
+const actionButton = (dialog, label) => dialog.querySelectorAll("button").find(button => button.textContent === label);
+
+test("工作台确认：取消不继续，只有明确激活指定操作才返回确认", async () => {
+  const { context, document } = await generationPage();
+  const options = {
+    title: "切换分组？", description: "新请求将使用新分组。", confirmText: "切换分组", cancelText: "继续编辑",
+    facts: [["目标", "备用组"]], warnings: ["可能改变费用。"], items: ["模型甲", "模型乙"],
+  };
+  const first = context.confirmAction(options);
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /切换分组？/);
+  assert.match(dialog.textContent, /新请求将使用新分组/);
+  assert.equal(dialog.querySelector("dd").textContent, "备用组");
+  assert.match(dialog.getAttribute("aria-describedby"), /confirm-warnings/);
+  assert.match(dialog.textContent, /可能改变费用/);
+  assert.deepEqual(dialog.querySelectorAll("li").map(item => item.textContent), ["模型甲", "模型乙"]);
+  actionButton(dialog, "继续编辑").click();
+  assert.equal(await first, false);
+  const next = context.confirmAction(options);
+  actionButton(confirmation(document), "切换分组").click();
+  assert.equal(await next, true);
+  assert.equal(confirmation(document), undefined);
+});
+
+test("工作台确认：并发请求直接取消，上下文撤销或旧按钮连击都不能批准下一次操作", async () => {
+  const { context, document } = await generationPage();
+  const controller = new AbortController();
+  const first = { title: "移除甲？", description: "甲将停用。", confirmText: "移除甲", signal: controller.signal };
+  const second = { title: "移除乙？", description: "乙将停用。", confirmText: "移除乙" };
+  const pending = context.confirmAction(first);
+  const old = actionButton(confirmation(document), "移除甲");
+  const concurrent = context.confirmAction(second);
+  assert.equal(document.body.querySelectorAll("dialog").filter(dialog => dialog.open).length, 1);
+  assert.equal(await concurrent, false);
+  controller.abort();
+  assert.equal(await pending, false);
+  assert.equal(await context.confirmAction(first), false);
+  const current = context.confirmAction(second);
+  old.click();
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /移除乙？/);
+  dialog.close();
+  assert.equal(await current, false);
+});
+
+test("工作台确认：离开页面撤销未决操作，返回后不能沿用旧确认", async () => {
+  const { context, window, document } = await generationPage();
+  const pending = context.confirmAction({ title: "暂停同步？", description: "本批次将暂停。", confirmText: "暂停同步" });
+  const button = actionButton(confirmation(document), "暂停同步");
+  window.dispatchEvent(new Event("pagehide"));
+  button.click();
+  assert.equal(await pending, false);
+  assert.equal(confirmation(document), undefined);
+});
+
+test("飞书机器人移除：保留订阅和取消前的输入，关闭设置使确认失效，重复确认只发送一次移除", async () => {
+  const { context, document, node } = await generationPage();
+  const posts = [];
+  const removed = deferred();
+  context.fetch = async (path, options) => {
+    if (options.body) {
+      posts.push([path, JSON.parse(options.body)]);
+      return removed.promise;
+    }
+    return Response.json({ configured: true, version: "fixture-version", signed: true, last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  const outer = node("notification-settings-dialog");
+  const remove = node("feishu-remove");
+  function openSettings() {
+    outer.showModal();
+    node("notification-settings").click();
+    return settle();
+  }
+  await openSettings();
+  node("feishu-webhook").value = "fixture-address";
+  node("feishu-secret").value = "fixture-signature";
+  remove.click();
+  remove.click();
+  const dialog = confirmation(document);
+  assert.match(dialog.textContent, /订阅偏好.*保留/);
+  assert.doesNotMatch(dialog.textContent, /fixture-/);
+  actionButton(dialog, "取消").click();
+  await settle();
+  assert.equal(node("feishu-webhook").value, "fixture-address");
+  assert.equal(node("feishu-secret").value, "fixture-signature");
+  assert.equal(remove.disabled, false);
+  remove.click();
+  const stale = actionButton(confirmation(document), "移除机器人");
+  outer.close();
+  await openSettings();
+  stale.click();
+  await settle();
+  assert.deepEqual(posts, []);
+  remove.click();
+  const confirm = actionButton(confirmation(document), "移除机器人");
+  confirm.click();
+  confirm.click();
+  await settle();
+  remove.click();
+  assert.equal(confirmation(document), undefined);
+  assert.deepEqual(posts, [["/api/notifications/feishu", { webhook: "", version: "fixture-version" }]]);
+  removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
+  await settle();
+  assert.equal(remove.disabled, true);
+  assert.match(node("feishu-message").textContent, /已移除/);
+});
+
+test("飞书机器人移除：写入期间重开设置，旧响应不回写或抢焦点，写完再读最新配置", async () => {
+  const { context, document, node } = await generationPage();
+  const removed = deferred();
+  const fresh = deferred();
+  const requests = [];
+  context.fetch = async (path, options) => {
+    requests.push(options.method || "GET");
+    if (options.body) return removed.promise;
+    if (requests.length > 1) return fresh.promise;
+    return Response.json({ configured: true, signed: true, version: "first", last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  const outer = node("notification-settings-dialog");
+  const remove = node("feishu-remove");
+  const message = node("feishu-message");
+  outer.showModal();
+  node("notification-settings").click();
+  await settle();
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  outer.close();
+  outer.showModal();
+  node("notification-settings").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "POST"]);
+  removed.resolve(Response.json({ configured: false, signed: false, last_result: "" }));
+  await settle();
+  assert.doesNotMatch(message.textContent, /已移除/);
+  assert.equal(document.activeElement, document.body);
+  assert.equal(node("feishu-save").disabled, true);
+  assert.deepEqual(requests, ["GET", "POST", "GET"]);
+  fresh.resolve(Response.json({ configured: true, signed: false, version: "new", last_result: "" }));
+  await settle();
+  assert.equal(message.textContent, "");
+  assert.equal(remove.disabled, false);
+  assert.equal(node("feishu-clear-label").hidden, true);
+});
+
+test("飞书机器人移除：冲突后重读并重新确认，断线后只核对状态不重试", async () => {
+  const { context, document, node } = await generationPage();
+  const requests = [];
+  let version = "before";
+  context.fetch = async (path, options) => {
+    if (!options.body) {
+      requests.push("GET");
+      return Response.json({ configured: Boolean(version), signed: version === "before", version, last_result: "" });
+    }
+    requests.push(JSON.parse(options.body).version);
+    if (version === "before") {
+      version = "after";
+      return Response.json({ error: "飞书机器人配置已变化，请刷新后重新确认。" }, { status: 409 });
+    }
+    version = undefined;
+    throw new TypeError("Failed to fetch");
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
+  node("notification-settings").click();
+  await settle();
+  const remove = node("feishu-remove");
+  const message = node("feishu-message");
+  node("feishu-webhook").value = "fixture-draft";
+  node("feishu-clear").checked = true;
+  node("feishu-robot").dispatchEvent(new Event("input"));
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "before", "GET"]);
+  assert.match(message.textContent, /配置已变化.*重新确认/);
+  assert.equal(node("feishu-webhook").value, "fixture-draft");
+  assert.equal(node("feishu-secret").disabled, false);
+  remove.click();
+  actionButton(confirmation(document), "移除机器人").click();
+  await settle();
+  assert.deepEqual(requests, ["GET", "before", "GET", "after", "GET"]);
+  assert.equal(remove.disabled, true);
+  assert.match(message.textContent, /未配置/);
+});
+
+test("飞书机器人移除：冲突后本节点仍是旧版本，提示同步配置而不沿用旧确认", async () => {
+  const { context, document, node } = await generationPage();
+  const requests = [];
+  context.fetch = async (path, options) => {
+    requests.push([path, options.method || "GET"]);
+    if (options.body) return Response.json({ error: "配置已变化" }, { status: 409 });
+    return Response.json({ configured: true, signed: true, version: "stale", last_result: "" });
+  };
+  vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
+  node("notification-settings").click();
+  await settle();
+  const remove = node("feishu-remove");
+  remove.click();
+  const dialog = confirmation(document);
+  actionButton(dialog, "移除机器人").click();
+  await settle();
+  assert.match(node("feishu-message").textContent, /同步配置/);
+  assert.match(dialog.textContent, /其他节点.*同步/);
+  assert.equal(remove.disabled, true);
+  assert.equal(node("feishu-test").disabled, true);
+  assert.equal(node("feishu-save").disabled, true);
+  assert.deepEqual(requests, ["GET", "POST", "GET"].map(method => ["/api/notifications/feishu", method]));
+});
+
 test("飞书机器人配置不回填凭据，测试只使用已保存的地址并展示失败", async () => {
   const { node, context } = await generationPage();
   const posts = [];
   context.fetch = async (path, options) => {
     if (options.body) posts.push([path, JSON.parse(options.body)]);
-    return Response.json({ configured: posts.length > 0, signed: posts.length > 0,
+    return Response.json({ configured: posts.length > 0, signed: posts.length > 0, version: posts.length ? "saved" : undefined,
       origin: "https://workspace.example.test", last_ms: posts.length === 2 ? Date.now() : 0,
       last_result: posts.length === 2 ? "测试失败：连接飞书超时。" : "" });
   };
   assert.match(indexSource, /src="\/feishu.js"/);
   vm.runInContext(readFileSync(join(__dirname, "feishu.js"), "utf8"), context);
+  node("notification-settings-dialog").showModal();
   node("notification-settings").click();
   await settle();
   assert.equal(node("feishu-test").disabled, true);
@@ -2504,7 +3288,7 @@ test("旁证历史分别显示不同首位，回看旧包不替换最新运行�
   history.at(-1).status = "error";
   await page.refresh([run(8, primary), run(7, primary)]);
   assert.equal(page.node("preview-fingerprint-package").textContent, "fixture-41");
-  assert.match(page.node("preview-fingerprint-library").textContent, /builtin-fixture.*2\/2.*2 个模型/);
+  assert.match(page.node("preview-fingerprint-library").textContent, /本节点.*builtin-fixture.*就绪.*2 个模型/);
   assert.match(page.node("preview-fingerprint-models").textContent, /alpha.*beta/);
   assert.equal(page.node("preview-fingerprint-start").textContent, "再次发起旁证");
   assert.equal(page.fingerprintSubmissions.length, 0);
@@ -3126,7 +3910,7 @@ async function fingerprintPage({ groups = [primary, secondary], work = [], recor
         group_id: group.id, station_id: station.id, models: group.models || [group.model],
       })));
       if (route === "package") return Response.json({ version: "fixture", enabled, calibrated: true,
-        ready_nodes: 1, required_nodes: 1, models: [{ id: primary.model }] });
+        models: [{ id: primary.model }] });
       if (route === "batches") return Response.json({ batch_id: data.submission_id, run_ids: [1] });
       if (route === "batches/cancel") return Response.json({ cancelled: true });
       if (route === "history") {
@@ -3159,7 +3943,7 @@ async function fingerprintPage({ groups = [primary, secondary], work = [], recor
     input.dispatchEvent(new Event(input.type === "search" ? "input" : "change"));
   };
   const click = (parent, pattern) => {
-    const action = fp(parent).querySelectorAll("button").find(node => pattern.test(node.textContent));
+    const action = fp(parent).querySelectorAll("button").find(node => pattern.exec(node.textContent));
     assert.ok(action, `${pattern} in ${parent}`);
     action.click();
   };
@@ -3175,7 +3959,7 @@ test("独立指纹：全部分组预选当前模型，不要求作品，不改�
   page.row(primary).parent.parent.querySelector(".history-group-fingerprint").click();
   await settle();
   assert.equal(page.node("page-crumb").textContent, "模型指纹检测");
-  assert.match(fp("library").textContent, /fixture.*就绪.*1\/1/);
+  assert.match(fp("library").textContent, /本节点.*fixture.*就绪.*其他节点.*同步.*重启/);
   assert.equal(fp("catalog").textContent, primary.model);
   const model = fp("models").querySelector("input");
   assert.equal(model.value, "gpt-7-custom");
@@ -3235,6 +4019,100 @@ test("独立指纹：两目录分别核对、重复模型去重，两目标三�
   assert.equal(writes[0].data.rounds, 3);
 });
 
+test("指纹历史：跨窗新增和逐题进度只合并本页，翻页不混入新任务", async () => {
+  const records = Array.from({ length: 100 }, (_, i) => fpRun(100 - i, primary, "success"));
+  const page = await fingerprintPage({ records });
+  const { fp, click } = page;
+  await page.enter();
+  fp("records").click();
+  await settle();
+  const reads = () => page.requests.filter(path => path.includes("model-fingerprint/history"));
+  const live = fpRun(101, primary, "running", { result: { questions: [{ completed: true }] } });
+  await page.fingerprintEvent(1, [live]);
+  const list = fp("runs");
+  assert.equal(list.children[0].dataset.runId, "101");
+  assert.match(list.children[0].textContent, /第 2\/3 题/);
+  assert.equal(list.children.length, 100);
+  assert.equal(list.children.at(-1).dataset.runId, "2");
+  await page.fingerprintEvent(2, [{ ...live, cancel_requested: true }]);
+  assert.match(list.children[0].textContent, /正在取消/);
+  assert.equal(reads().length, 1);
+  click("pages", /下一页/);
+  await settle();
+  assert.match(reads().at(-1), /before_id=2/);
+  assert.deepEqual(list.children.map(row => row.dataset.runId), ["1"]);
+});
+
+test("指纹历史：跨窗插入不会关闭已展开的旧轮次或重新获取明细", async () => {
+  const page = await fingerprintPage({ records: [fpRun(10, primary, "success")] });
+  await page.enter();
+  page.fp("records").click();
+  await settle();
+  const list = page.fp("runs");
+  const detail = list.children[0].querySelector("details");
+  detail.open = true;
+  detail.dispatchEvent(new Event("toggle"));
+  await settle();
+  const start = page.requests.length;
+  await page.fingerprintEvent(1, [fpRun(11, secondary, "running")]);
+  assert.equal(list.children[1].querySelector("details"), detail);
+  assert.equal(detail.open, true);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
+test("指纹历史：跨窗生效的分组、模型、来源及批次筛选与历史接口一致", async () => {
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch });
+  const { fp } = page;
+  const work = { source: "workspace_admin", work_id: 7, work_available: false, batch_id: undefined, round: 0 };
+  await page.fingerprintEvent(1, [
+    fpRun(20, primary, "queued"),
+    fpRun(21, primary, "queued", work),
+    fpRun(22, secondary, "running", { ...work, work_id: 8, model: primary.model }),
+    fpRun(23, primary, "running", { ...work, work_id: 9, model: secondary.model }),
+  ]);
+  const ids = () => fp("runs").children.map(row => row.dataset.runId);
+  assert.deepEqual(ids(), ["20"]);
+  fp("history-group").value = String(primary.id);
+  fp("history-model").value = primary.model;
+  fp("history-source").value = "work";
+  fp("filter").click();
+  await settle();
+  assert.deepEqual(ids(), ["21"]);
+  assert.match(fp("runs").textContent, /作品旁证.*关联作品 #7/);
+});
+
+test("指纹历史：重连合并跨窗终态与新进度，旧页没有活动行也按原版本增量校准", async () => {
+  const reads = [];
+  const page = await fingerprintPage({ respond(route, query) {
+    if (route !== "history") return;
+    reads.push(Object.fromEntries(query));
+    if (!query.has("known")) return Response.json({ version: "A".repeat(16), ids: [1], runs: [fpRun(1, primary, "success")] });
+    return Response.json({ version: "B".repeat(32) + "A".repeat(16), ids: [3, 2, 1], runs: [
+      fpRun(3, secondary, "queued"), fpRun(2, primary, "cancelled"), fpRun(1, primary, "success"),
+    ] });
+  } });
+  await page.enter();
+  page.fp("records").click();
+  await settle();
+  const live = [fpRun(3, secondary, "running")];
+  await page.fingerprintEvent(10, live, 2, "ready");
+  assert.deepEqual(reads, [{ view: "summary" }, { view: "summary", known: "A".repeat(16) }]);
+  const list = page.fp("runs");
+  assert.deepEqual(list.children.map(row => row.dataset.runId), ["3", "2", "1"]);
+  assert.match(list.textContent, /采样中.*已取消.*已完成/);
+  await page.fingerprintEvent(10, live, 2, "heartbeat");
+  await page.fingerprintEvent(11, live, 2);
+  assert.equal(reads.length, 2);
+});
+
+test("指纹历史：整批均已归档，其他任务终态不重读该批", async () => {
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch, records: [fpRun(1, primary, "success")] });
+  assert.match(page.fp("progress").textContent, /已结束 1 \/ 1 轮/);
+  const start = page.requests.length;
+  await page.fingerprintEvent(1, [], 1);
+  assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
 test("指纹历史：每轮先读所测模型及其名次，另列不同的首位，不为列表加载明细", async () => {
   const runs = [
     fpRun(3, primary, "success", { result: { first: "alpha", probability: 0.916,
@@ -3276,6 +4154,22 @@ test("指纹历史：区分零值、极小正值与不可用原因，保留可�
   assert.doesNotMatch(outside.textContent, /第 -1 名/);
 });
 
+test("指纹历史在隐藏期间返回，恢复可见后展示同一结果而不重复查库", async () => {
+  const pending = deferred();
+  let queries = 0;
+  const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch, respond(route) {
+    if (route === "history") {
+      queries++;
+      return pending.promise;
+    }
+  } });
+  page.hide();
+  pending.resolve(Response.json({ ids: [1], runs: [fpRun(1, primary, "error")] }));
+  await page.refresh([]);
+  assert.equal(page.fp("runs").children.length, 1);
+  assert.equal(queries, 1);
+});
+
 test("指纹历史：批次轮数和采样题次分列，三答后等待评分，取消与失败不展示概率", async () => {
   const records = [fpRun(4, primary, "running", { round: 2, result: { questions: [{ completed: true }, { completed: false }] } }),
     fpRun(3, secondary, "running", { result: { questions: Array(3).fill({ completed: true }) } }),
@@ -3311,7 +4205,7 @@ test("独立指纹：单轮明细拒绝混入其他组合或额外轮次，重�
   assert.deepEqual(reads, ["8", "8"]);
 });
 
-test("独立指纹：300 轮只取一份摘要，轮询按版本合并，展开按编号取一次完整明细", async () => {
+test("独立指纹：300 轮只取一份摘要，终态事件按版本合并，展开按编号取一次完整明细", async () => {
   const records = Array.from({ length: 300 }, (_, i) => fpRun(300 - i, primary, "queued"));
   records[0] = fpRun(300, primary, "success", { ...savedFingerprint(300), work_id: 0,
     sampling_route: { mode: "proxy", node_id: "proxy-b", node_name: "worker-b", instance_id: "worker-b",
@@ -3328,7 +4222,7 @@ test("独立指纹：300 轮只取一份摘要，轮询按版本合并，展开�
     ];
     return Response.json({ ids: records.map(run => run.id), version, runs, has_more: false });
   } });
-  const { fp, pollFingerprint } = page;
+  const { fp, finishFingerprint } = page;
   const summary = { view: "summary", batch_id: fpBatch };
   assert.deepEqual(reads, [summary]);
   assert.match(fp("progress").textContent, /已结束 1 \/ 300 轮/);
@@ -3339,13 +4233,13 @@ test("独立指纹：300 轮只取一份摘要，轮询按版本合并，展开�
   details.dispatchEvent(new Event("toggle"));
   await settle();
   assert.match(details.textContent, /完整候选排名.*gamma/);
-  await pollFingerprint();
+  await finishFingerprint();
   assert.deepEqual(reads, [summary, { run_id: "300" }, { ...summary, known: "first" }]);
   assert.match(fp("progress").textContent, /已结束 1 \/ 300 轮/);
   version = "finished";
   for (const run of records.slice(1)) run.status = "cancelled";
   records[299].status = "error";
-  await pollFingerprint();
+  await finishFingerprint();
   assert.equal(reads.length, 4);
   assert.deepEqual(reads.at(-1), { ...summary, known: "first" });
   assert.equal(fp("runs").children[0].querySelector("details") === details, true);
@@ -3353,7 +4247,7 @@ test("独立指纹：300 轮只取一份摘要，轮询按版本合并，展开�
   assert.doesNotMatch(details.textContent, /作品路线/);
   assert.match(fp("progress").textContent, /已结束 300 \/ 300 轮.*失败 1 轮.*已取消 298 轮/);
   assert.match(fp("batch-actions").textContent, /仅重测失败目标（1）/);
-  await pollFingerprint(0);
+  await finishFingerprint(0);
 });
 
 test("独立指纹：按批次刷新找回全部轮次，取消仅发组合或整批，失败重测不扩大成笛卡尔积", async () => {
@@ -3531,7 +4425,7 @@ test("独立指纹：最多 100 组合，单目标多轮也须确认，提交响
 
 test("独立指纹：来源筛选沿用到分页和增量读取，换来源或清空不复用旧版本", async () => {
   const reads = [];
-  const { enter, fp, click, pollFingerprint } = await fingerprintPage({ respond(route, query) {
+  const { enter, fp, click, finishFingerprint } = await fingerprintPage({ respond(route, query) {
     if (route !== "history") return;
     reads.push(Object.fromEntries(query));
     if (query.get("source") !== "review") return;
@@ -3548,7 +4442,7 @@ test("独立指纹：来源筛选沿用到分页和增量读取，换来源或�
   click("pages", /下一页/);
   await settle();
   assert.equal(source.value, "review");
-  await pollFingerprint();
+  await finishFingerprint();
   source.value = "work";
   fp("filter").click();
   await settle();
@@ -3561,7 +4455,7 @@ test("独立指纹：来源筛选沿用到分页和增量读取，换来源或�
     { ...summary, source: "work" }, summary]);
 });
 
-test("独立指纹：迟到历史不覆盖新筛选，后台暂停刷新，前台只恢复当前查询", async () => {
+test("独立指纹：迟到历史不覆盖新筛选，回到前台不读历史，终态事件只更新当前查询", async () => {
   const late = deferred();
   const page = await fingerprintPage({ records: [fpRun(9, secondary, "running")], respond(route, query) {
     if (route === "history" && !query.has("model")) return late.promise;
@@ -3580,6 +4474,8 @@ test("独立指纹：迟到历史不覆盖新筛选，后台暂停刷新，前�
   page.hide();
   assert.equal(reads().length, 2);
   await page.refresh([]);
+  assert.equal(reads().length, 2);
+  await page.finishFingerprint();
   assert.equal(reads().length, 3);
   assert.equal(reads().at(-1), `/api/model-fingerprint/history?view=summary&model=${secondary.model}`);
   page.navigation("stations").click();
@@ -3627,9 +4523,9 @@ function fpOverview() {
     avoiding: true, paused: false, successes: 25, plan_limit: 4, plan_used: 2, target_used: 3, next_ms: 1735693200000 };
   return {
     policy: { revision: 3, enabled: true, all_clients: false, validity_minutes: 120, success_threshold: 200,
-      cooldown_minutes: 15, review_minutes: 5, daily_limit: 30, target_limit: 12, reserve_percent: 20, concurrency: 2,
-      confidence_percent: 90, mismatch_threshold: 2, recovery_threshold: 2, window_hours: 24 },
-    used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1, quality_policy: "strict", paused_models: [],
+      cooldown_minutes: 15, review_minutes: 5, concurrency: 2,
+      confidence_percent: 90, mismatch_threshold: 2, window_hours: 24 },
+    used: 8, ordinary: 6, requests: 23, estimate_usd: "0.01234000", unknown_costs: 1,
     targets: [target, { ...target, group_id: secondary.id, model: secondary.model, avoiding: false, affecting_run_id: 0,
       matches: 0, mismatches: 1, last_verdict: "uncertain", plan_limit: 0, plan_used: 0 }],
   };
@@ -3684,8 +4580,8 @@ test("自动检测：保存鹈鹕开关不提交指纹和时限草稿，撤销�
     auto_pelican_enabled: true, proxy_url: "", total_timeout_ms: 600000, idle_timeout_ms: 120000,
     expected_auto_pelican: {
       auto_pelican_enabled: false, auto_pelican_validity_minutes: 120, auto_pelican_cooldown_minutes: 15,
-      auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3, auto_pelican_pass_slowdown: true,
-      auto_pelican_pending_limit: true, auto_pelican_recovery_enabled: true,
+      auto_pelican_request_threshold: 200, auto_pelican_retry_count: 3,
+      auto_pelican_pending_limit: true,
     },
   } }]);
   assert.match(node("auto-pelican-saved").textContent, /已开启/);
@@ -3850,7 +4746,7 @@ test("自动检测：鹈鹕保存结果不确定时不能拿旧状态继续编�
 
 test("自动检测：无效开关或缺少判定参数不能当成关闭或可保存配置", async () => {
   const view = fpOverview();
-  delete view.policy.daily_limit;
+  delete view.policy.success_threshold;
   const { node, fp, workspaceSettings } = await fpManagementPage(view);
   workspaceSettings.auto_pelican_enabled = 0;
   fp("settings").click();
@@ -3878,7 +4774,7 @@ test("自动检测：两个入口读取各自开关，打开设置不发起检�
   fp("save").click();
   assert.equal(fp("approval").open, true);
   assert.ok(!fp("approval").closest("[hidden]"));
-  assert.match(fp("approval-detail").textContent, /严格模式.*测试站.*主分组.*gpt-5-nano/);
+  assert.match(fp("approval-detail").textContent, /不解除已有关闭/);
   fp("dismiss").click();
   assert.equal(fp("approval").open, false);
   assert.equal(node("detection-timeout-dialog").open, true);
@@ -3974,7 +4870,6 @@ test("指纹策略：提交结果未知时刷新原概览，设置仍待核对�
 test("指纹策略：校验整数、冷却和阈值，确认停转及费用后按读取版本保存，手动清单不丢失", async () => {
   const view = fpOverview();
   view.policy.enabled = false;
-  view.paused_models = [primary.model];
   const { node, fp, change, writes, requests } = await fpManagementPage(view, (route, data) => {
     if (route === "policy" && data) return Response.json({ ...view, policy: { ...data.policy, revision: 4 } });
   });
@@ -3983,12 +4878,12 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   change(fp("rounds"), "3");
   fp("auto").click();
   await settle();
-  assert.match(fp("metrics").textContent, /8\/30.*剩余22 轮.*6\/24.*待测1.*疑似降智1.*避让中1/);
+  assert.match(fp("metrics").textContent, /今日自动轮数8.*普通轮数6.*待测1.*疑似降智1.*避让中1/);
   assert.match(fp("expense").textContent, /23 次.*0\.01234000 USD.*未知费用 1/);
   assert.doesNotMatch(fp("expense").textContent, /重置|账单/);
-  assert.match(fp("routing").textContent, /严格模式.*避让不参与选路/);
+  assert.match(fp("routing").textContent, /关闭.*手动恢复/);
   assert.doesNotMatch(fp("routing").textContent, /置信度/);
-  assert.match(fp("thresholds").textContent, /90%.*24 小时.*2 次避让.*2 次恢复/);
+  assert.match(fp("thresholds").textContent, /90%.*24 小时.*2 次关闭/);
   fp("settings").click();
   await settle();
   change(node("auto-pelican-enabled"), true);
@@ -4000,16 +4895,17 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   };
   change(fp("enabled"), true);
   change(fp("clients"), "all");
+  assert.doesNotMatch(fp("fields").textContent, /每日全局|每日单组合|预留/);
   for (const [field, invalid, valid] of [["cooldown-minutes", "121", "15"], ["confidence-percent", "79", "95"],
-    ["recovery-threshold", "1.5", "3"], ["reserve-percent", "", "25"], ["concurrency", "5", "4"]]) {
+    ["concurrency", "5", "4"]]) {
     edit(field, invalid);
     assert.equal(fp("save").disabled, true);
     edit(field, valid);
     assert.equal(fp("save").disabled, false);
   }
   fp("save").click();
-  assert.match(fp("approval-detail").textContent, /1 个避让组合.*主分组.*gpt-5-nano.*避让依据 #12/);
-  assert.match(fp("approval-detail").textContent, /全部符合条件.*暂停转发.*gpt-5-nano.*清零.*90 次额外请求.*普通最多 22 轮/);
+  assert.match(fp("approval-detail").textContent, /不解除已有关闭/);
+  assert.match(fp("approval-detail").textContent, /全部符合条件.*清零.*无每日轮数上限.*3 次额外请求/);
   change(fp("ack"), true);
   fp("dismiss").click();
   assert.match(fp("saved").textContent, /已关闭.*未保存/);
@@ -4020,94 +4916,29 @@ test("指纹策略：校验整数、冷却和阈值，确认停转及费用后�
   fp("apply").click();
   fp("apply").click();
   await settle();
-  assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, paused_models: view.paused_models,
-    quality_policy: "strict", affected_targets: [{ station_id: 7, group_id: 9, model: primary.model, affecting_run_id: 12 }], policy: { ...view.policy, enabled: true, all_clients: true,
-    confidence_percent: 95, recovery_threshold: 3, reserve_percent: 25, concurrency: 4 } } }]);
+  assert.deepEqual(writes, [{ route: "policy", data: { confirmed: true, policy: { ...view.policy, enabled: true, all_clients: true,
+    confidence_percent: 95, concurrency: 4 } } }]);
   assert.match(fp("saved").textContent, /已开启/);
   assert.doesNotMatch(fp("saved").textContent, /未保存/);
   assert.equal(node("auto-pelican-enabled").checked, true);
   assert.match(fp("policy-title").textContent, /已开启/);
   change(fp("enabled"), false);
   fp("save").click();
-  assert.match(fp("approval-detail").textContent, /关闭.*保留避让记录.*手动结果只留历史.*可能重新参与选路.*主分组.*gpt-5-nano/);
+  assert.match(fp("approval-detail").textContent, /关闭.*不解除已有关闭/);
   fp("dismiss").click();
   node("detection-timeout-close").click();
   fp("new").click();
   assert.match(fp("cost").textContent, /1 个目标 × 3 轮.*影响选路/);
 });
 
-test("指纹恢复：筛选、暂停、继续、重启费用与人工解除均绑定当前组合和两项证据编号", async () => {
+test("指纹关闭后复测匹配仍提示在路由中手动恢复", async () => {
   const view = fpOverview();
-  const t = view.targets[0];
-  const { fp, click, change, writes, requests } = await fpManagementPage(view, (route, data) => {
-    if (route !== "action") return;
-    t.paused = data.action === "pause";
-    if (data.action === "resume") t.plan_used = t.plan_limit;
-    if (data.action === "restart") t.plan_used = 0;
-    if (data.action === "release") t.avoiding = false;
-    return Response.json({ saved: true });
-  });
+  Object.assign(view.targets[0], { last_verdict: "match", matches: 2, avoiding: true });
+  const { fp } = await fpManagementPage(view);
   fp("recovery").click();
   await settle();
-  assert.equal(fp("targets").children.length, 2);
-  change(fp("state"), "避让中");
-  assert.equal(fp("targets").children.length, 1);
-  assert.match(fp("detail").textContent, /恢复观察中.*质量限制.*#18 匹配.*#12.*恢复匹配 1\/2.*剩余 2 轮.*自动恢复/);
-  change(fp("state"), "人工暂停");
-  assert.equal(fp("targets").children.length, 0);
-  fp("clear-filters").click();
-  for (const [label, action, warning] of [[/暂停计划/, "pause", /不解除避让/], [/继续计划/, "resume", /6 次额外请求/],
-    [/重新启动计划/, "restart", /30 分钟.*4 轮、12 次额外请求.*不重置每日额度/], [/人工解除/, "release", /可能重新参与中转.*不改写为匹配/]]) {
-    const count = writes.length;
-    click("detail", label);
-    assert.match(fp("approval-detail").textContent, /主分组.*gpt-5-nano.*#18 匹配.*#12/);
-    assert.match(fp("approval-detail").textContent, warning);
-    assert.equal(fp("apply").disabled, true);
-    change(fp("ack"), true);
-    if (action === "release") {
-      change(fp("release-reason"), "invalid");
-      fp("apply").click();
-      assert.equal(writes.length, count);
-      change(fp("release-reason"), "false_positive");
-    }
-    fp("apply").click();
-    await settle();
-    assert.deepEqual(writes[count], { route: "action", data: { action, confirmed: true, reason: action === "release" ? "false_positive" : "",
-      station_id: station.id, group_id: primary.id, model: primary.model, last_run_id: 18, affecting_run_id: 12,
-      ...(action === "restart" ? { policy_revision: 3, plan_limit: 4 } : {}) } });
-  }
-  assert.equal(requests.filter(path => path === "/api/model-fingerprint/policy").length, 5);
-  assert.equal(fp("targets").children.length, 1);
-  assert.match(fp("targets").textContent, /备用分组.*疑似降智/);
-  assert.doesNotMatch(fp("detail").textContent, /主分组|人工解除/);
-});
-
-test("指纹放行：明确时长及单一范围，保留人工限制，刷新后不重复放行", async () => {
-  const view = fpOverview();
-  const { fp, click, change, writes } = await fpManagementPage(view, route => {
-    if (route === "/api/codex/quality/override") {
-      view.targets[0].override_until = "2026-01-01T00:00:00Z";
-      return Response.json({});
-    }
-  });
-  fp("recovery").click();
-  await settle();
-  const duration = fp("detail").querySelector("select");
-  change(duration, "9");
-  click("detail", /临时放行/);
-  assert.ok(!fp("approval").open);
-  change(duration, "60");
-  click("detail", /临时放行/);
-  assert.match(fp("approval-detail").textContent, /仅放行指纹限制 60 分钟.*人工评审限制.*恢复计划/);
-  assert.equal(writes.length, 0);
-  change(fp("ack"), true);
-  fp("apply").click();
-  await settle();
-  assert.deepEqual(writes, [{ route: "/api/codex/quality/override", data: {
-    station_id: station.id, group_id: primary.id, model: primary.model, minutes: 60, manual: false, fingerprint: true,
-  } }]);
-  assert.match(fp("detail").textContent, /人工评审不过关.*指纹放行至/);
-  assert.doesNotMatch(fp("detail").textContent, /临时放行/);
+  assert.match(fp("detail").textContent, /避让依据 #12.*手动恢复/);
+  assert.doesNotMatch(fp("detail").textContent, /临时放行|重新启动计划|继续计划|暂停计划/);
 });
 
 test("指纹判定：按服务端采纳结论呈现，不按显示概率重算；历史定位组合并安全预填复测", async () => {
@@ -4155,32 +4986,6 @@ test("指纹通知定位：已恢复目标不误跳到其他避让；预算入�
   assert.equal(writes.length, 0);
 });
 
-test("指纹策略：迟到响应不污染新视图，过期证据写入失败后须重新读取，不能重复执行", async () => {
-  const view = fpOverview(), late = deferred();
-  let first = true;
-  const { fp, change, click, writes } = await fpManagementPage(view, route => {
-    if (route === "policy" && first) { first = false; return late.promise; }
-    if (route === "action") return Response.json({ error: "最近结果已变化" }, { status: 400 });
-  });
-  fp("auto").click();
-  fp("recovery").click();
-  await settle();
-  late.resolve(Response.json({ ...view, targets: [] }));
-  await settle();
-  click("detail", /人工解除/);
-  change(fp("release-reason"), "other");
-  change(fp("ack"), true);
-  fp("apply").click();
-  await settle();
-  assert.match(fp("message").textContent, /刷新核对.*最近结果已变化/);
-  assert.equal(fp("management").hidden, true);
-  fp("apply").click();
-  fp("refresh").click();
-  await settle();
-  assert.equal(fp("management").hidden, false);
-  assert.equal(writes.length, 1);
-});
-
 test("指纹历史：逐轮列出管理操作、时间、依据和解除原因，空判定不伪造匹配", async () => {
   const actions = ["pause", "resume", "restart", "release"].map((action, i) => ({
     action, reason: action === "release" ? "unsupported" : "", last_run_id: 30,
@@ -4199,19 +5004,6 @@ test("指纹历史：逐轮列出管理操作、时间、依据和解除原因�
   assert.equal(writes.length, 0);
 });
 
-test("指纹恢复：末轮已占额度但仍在执行，可暂停且不能重启", async () => {
-  const view = fpOverview();
-  Object.assign(view.targets[0], { plan_used: 4, running_recovery_id: 23, next_ms: 0 });
-  const { fp, click } = await fpManagementPage(view);
-  fp("recovery").click();
-  await settle();
-  assert.match(fp("detail").textContent, /末轮执行中 #23/);
-  assert.doesNotMatch(fp("detail").textContent, /计划额度耗尽|重新启动计划/);
-  assert.match(fp("metrics").textContent, /计划额度耗尽0/);
-  click("detail", /暂停计划/);
-  assert.match(fp("approval-detail").textContent, /末轮执行中 #23.*停止后续自动恢复/);
-});
-
 test("指纹概览：所测模型与首位分列，最新轮未采纳仍保留当前避让，刷新失败轮不沿用旧概率", async () => {
   const view = fpOverview();
   const target = view.targets[0];
@@ -4223,7 +5015,7 @@ test("指纹概览：所测模型与首位分列，最新轮未采纳仍保留�
   fp("auto").click();
   await settle();
   const [ignored, adopted] = fp("targets").children;
-  assert.match(ignored.textContent, /测试站.*主分组.*gpt-5-nano.*恢复观察中.*新请求.*质量限制/);
+  assert.match(ignored.textContent, /测试站.*主分组.*gpt-5-nano.*避让中.*新请求.*质量限制/);
   assert.match(ignored.textContent, /08:04:00.*有排名.*未采纳/);
   assert.match(ignored.textContent, /所测模型.*库内概率.*8\.40%.*第 2 名.*首位.*alpha.*91\.60%/);
   assert.match(adopted.textContent, /疑似降智.*已采纳.*0\.00%.*第 4 名/);
@@ -4231,7 +5023,7 @@ test("指纹概览：所测模型与首位分列，最新轮未采纳仍保留�
   fp("refresh").click();
   await settle();
   const failed = fp("targets").children[0];
-  assert.match(failed.textContent, /恢复观察中.*质量限制.*#19.*失败.*无排名.*未采纳/);
+  assert.match(failed.textContent, /避让中.*质量限制.*#19.*失败.*无排名.*未采纳/);
   assert.doesNotMatch(failed.textContent, /%|alpha/);
   assert.equal(requests.some(path => path.includes("/model-fingerprint/history")), false);
   assert.equal(writes.length, 0);
@@ -4265,9 +5057,9 @@ test("指纹排查：最近失败仍保留有效判定，对照原首选和新�
   const view = fpOverview();
   const target = view.targets[1];
   Object.assign(target, { mismatches: 0, last_status: "error", last_verdict: "error", effective_run_id: 16, effective_verdict: "match" });
-  const route = { model: target.model, group_id: primary.id, selected_group_id: target.group_id, quality_status: "override", channels: [
+  const route = { model: target.model, group_id: primary.id, selected_group_id: target.group_id, quality_status: "pass", channels: [
     { station_id: station.id, group_id: primary.id, status: "available", judgment: "fail", impact: "质量限制" },
-    { station_id: station.id, group_id: target.group_id, status: "available", judgment: "fail", override_until: "2026-01-01T00:30:00Z", impact: "当前首选 · 临时放行" },
+    { station_id: station.id, group_id: target.group_id, status: "available", judgment: "pass", impact: "当前首选" },
   ] };
   const { fp, change } = await fpManagementPage(view, path => path === "/api/codex/routes" && Response.json({ routes: [route] }));
   fp("recovery").click();
@@ -4275,7 +5067,7 @@ test("指纹排查：最近失败仍保留有效判定，对照原首选和新�
   change(fp("state"), "最近失败");
   await settle();
   const detail = fp("detail").textContent;
-  assert.match(detail, /备用分组.*匹配.*当前首选.*临时放行.*人工放行至/);
+  assert.match(detail, /备用分组.*匹配.*当前首选/);
   assert.match(detail, /有效判定 #16.*匹配/);
   assert.match(detail, /原首选.*主分组.*新请求首选.*备用分组/);
   assert.doesNotMatch(detail, /实际渠道|暂停计划|人工解除/);
@@ -4317,14 +5109,12 @@ test("指纹恢复：队列仅为选中组合显示详情和操作，刷新后�
   assert.match(fp("detail").textContent, /主分组.*避让依据 #12/);
   click("targets", /备用分组/);
   assert.equal(fp("targets").querySelectorAll("button")[1].getAttribute("aria-pressed"), "true");
-  assert.match(fp("detail").textContent, /备用分组.*避让依据 #42.*plan-b.*创建.*剩余 3 轮/);
+  assert.match(fp("detail").textContent, /备用分组.*避让依据 #42.*手动恢复/);
   assert.doesNotMatch(fp("detail").textContent, /主分组/);
   fp("refresh").click();
   await settle();
-  click("detail", /人工解除/);
-  assert.match(fp("approval-detail").textContent, /备用分组.*#43.*#42/);
-  fp("dismiss").click();
-  change(fp("state"), "人工暂停");
+  assert.match(fp("detail").textContent, /备用分组.*#42/);
+  change(fp("state"), "疑似降智");
   assert.equal(fp("detail").hidden, true);
   assert.doesNotMatch(fp("detail").textContent, /人工解除/);
 });
@@ -4416,8 +5206,7 @@ test("指纹恢复：特征库未就绪不误报模型移除，刷新后再按�
   view.targets[0].supported = false;
   let ready = false;
   const { fp, change } = await fpManagementPage(view, route => {
-    if (route === "package") return Response.json({ enabled: ready, version: "fixture", ready_nodes: ready ? 2 : 1,
-      required_nodes: 2, models: ready ? [{ id: secondary.model }] : [] });
+    if (route === "package") return Response.json({ enabled: ready, version: "fixture", models: ready ? [{ id: secondary.model }] : [] });
   });
   fp("recovery").click();
   await settle();
@@ -4428,7 +5217,7 @@ test("指纹恢复：特征库未就绪不误报模型移除，刷新后再按�
   ready = true;
   fp("refresh").click();
   await settle();
-  assert.match(fp("library").textContent, /就绪.*2\/2/);
+  assert.match(fp("library").textContent, /本节点.*就绪.*1 个模型/);
   assert.match(fp("detail").textContent, /未收录或校准不可用/);
 });
 
@@ -4449,7 +5238,7 @@ test("指纹历史：计划创建、开始与结束时间分开显示，零时�
   assert.doesNotMatch(waiting.textContent, /开始于|结束于|1970/);
 });
 
-for (const event of ["fingerprint_fallback", "fingerprint_grant_expired"]) test(`指纹通知：${event} 定位当时的评审作品，不把作品编号当成指纹轮次`, async () => {
+async function fingerprintNotification(event) {
   const view = fpOverview();
   const work = run(8, primary);
   const { context, fp, click, window, requests, node } = await fingerprintPage({ work: [work], respond(route) {
@@ -4470,4 +5259,20 @@ for (const event of ["fingerprint_fallback", "fingerprint_grant_expired"]) test(
   await settle();
   assert.equal(node("single-preview").src, "/api/runs/8/preview");
   assert.equal(requests.some(path => path.includes("before_id=9")), false);
+}
+
+test("指纹通知：fingerprint_fallback 定位当时的评审作品，不把作品编号当成指纹轮次", () => fingerprintNotification("fingerprint_fallback"));
+test("指纹通知：fingerprint_grant_expired 定位当时的评审作品，不把作品编号当成指纹轮次", () => fingerprintNotification("fingerprint_grant_expired"));
+
+test("同步配置仅由管理员显式触发，并提示逐节点撤权", async () => {
+  const page = await generationPage([], [primary]);
+  const get = id => page.document.getElementById(id);
+  assert.equal(page.requests.includes("/api/workbench/sync-config"), false);
+  get("config-sync-open").click();
+  assert.match(get("config-sync-status").textContent, /测试节点.*上次成功/);
+  assert.match(indexSource, /撤权延迟没有固定上限/);
+  get("config-sync").click();
+  await settle();
+  assert.equal(page.requests.filter(p => p === "/api/workbench/sync-config").length, 1);
+  assert.match(get("config-sync-result").textContent, /当前节点已同步/);
 });

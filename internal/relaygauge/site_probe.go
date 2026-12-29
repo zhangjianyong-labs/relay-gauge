@@ -159,12 +159,6 @@ func (p *probeScheduler) requestSample(j *probeJob, id, key, base string, group 
 			}
 			return sample{reason: "地址校验未通过"}
 		}
-		if err := j.checkSend(ctx, ep, id, group, key); err != nil {
-			return sample{reason: "授权、配置或地址校验变化"}
-		}
-		if ctx.Err() != nil {
-			return sample{}
-		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -175,7 +169,7 @@ func (p *probeScheduler) requestSample(j *probeJob, id, key, base string, group 
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	node := j.inputs.nodes[id]
+	node := copyProbeNode(j.inputs.nodes[id])
 	var rt http.RoundTripper
 	switch {
 	case p.transport != nil:
@@ -186,6 +180,12 @@ func (p *probeScheduler) requestSample(j *probeJob, id, key, base string, group 
 		rt = newProxyProbeTransport(node)
 	}
 	defer closeIdleConnections(rt)
+	if j.db == nil || j.checkSend(ctx, ep, id, group, key) != nil {
+		return sample{reason: "授权、配置或地址校验变化"}
+	}
+	if ctx.Err() != nil {
+		return sample{}
+	}
 	defer func() { out.attempted = true }()
 	start := time.Now()
 	res, err := rt.RoundTrip(req)
@@ -274,7 +274,8 @@ func (p *probeScheduler) measure(j *probeJob) probeResult {
 			ok := 0
 			if len(j.inputs.groups) > 0 {
 				for i := range 3 {
-					if p.sample(j, id, j.inputs.groups[i%len(j.inputs.groups)].key, j.inputs.groups[i%len(j.inputs.groups)].baseURL).elapsed > 0 {
+					g := j.inputs.groups[i%len(j.inputs.groups)]
+					if p.requestSample(j, id, g.key, g.baseURL, g.id).elapsed > 0 {
 						ok++
 					}
 				}
@@ -346,7 +347,7 @@ func (p *probeScheduler) measure(j *probeJob) probeResult {
 			t := samples[id]
 			group := routeprobe.Group{Name: g.name, Reason: "连续失败，停止采样"}
 			for i := 0; i < 3 && t.failures < 3 && j.ctx.Err() == nil; i++ {
-				a := p.sample(j, id, g.key, g.baseURL)
+				a := p.requestSample(j, id, g.key, g.baseURL, g.id)
 				if a.elapsed > 0 {
 					t.values[g.id] = append(t.values[g.id], a.elapsed)
 					t.failures = 0
@@ -385,7 +386,7 @@ func (p *probeScheduler) measure(j *probeJob) probeResult {
 				}
 				confirmed := true
 				for range 3 {
-					a := p.sample(j, id, g.key, g.baseURL)
+					a := p.requestSample(j, id, g.key, g.baseURL, g.id)
 					if a.elapsed > 0 {
 						t.values[g.id] = append(t.values[g.id], a.elapsed)
 						t.failures = 0

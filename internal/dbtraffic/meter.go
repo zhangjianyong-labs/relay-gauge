@@ -120,7 +120,7 @@ func (meter *Meter) StartReporting() func() {
 var categories = []struct{ match, name string }{
 	{"codex_relay_active", "progress"}, {"_lock(", "lease"}, {"group_ranking_", "ranking"},
 	{"codex_relay_billing", "billing"}, {"codex_relay_request_cost", "cost"},
-	{"codex_relay_request", "requests"}, {"codex_", "routing"}, {"official_", "prices"},
+	{"codex_relay_request_attempt_groups", "request_attempts"}, {"codex_relay_request", "requests"}, {"codex_", "routing"}, {"official_", "prices"},
 	{"auto_pelican", "auto"}, {"model_fingerprint", "fingerprint"}, {"generation_", "generation"},
 	{"runs", "generation"}, {"run_", "generation"}, {"proxy_", "proxy"}, {"workspace_", "workspace"},
 	{"relay_", "stations"}, {"station", "stations"},

@@ -23,16 +23,20 @@ import time
 import db_traffic
 import mysql_repeat
 import runner_coordination
+import runner_docs
 import runner_evidence as evidence
+import runner_frontend
+import runner_node
 import runner_preflight
-from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests
+from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests, verify_ci_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
-from test_manifest import (FULL_RUNNER_PATHS, NON_DELIVERY_SCRIPTS, OPTIONAL_TESTS,
+from test_manifest import (CI_ROLES, BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
+                           ENDPOINT_FILTER, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           classify_go_path, go_packages, verify_python_suites)
+                           browser_scenarios, self_test_cases, classify_go_path, framework_cases, go_command, go_packages, single_browser,
+                           verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
-OPTIONAL = frozenset(OPTIONAL_TESTS)
 ADMIN = "relaygauge_test_admin"
 WORKSPACE = evidence.WORKSPACE
 CLI_SMOKE_TIMEOUT = 180
@@ -64,20 +68,23 @@ def measured_stage(report, name):
         stage["duration_seconds"] = round(time.monotonic() - stage_started, 3)
 
 
-def git_changed_files(base):
-    offline = dict(test_environment(os.environ, "affected"), GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+def git_changed_files(base, head=None):
+    # 不能只看工作区净差异：暂存后还原、改名两端也影响选测。
+    env = test_environment(os.environ, "affected")
 
     def paths(*args):
-        try:
-            return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL,
-                                           env=offline, timeout=10).split("\0")
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("Git 选测超时，请核对本地仓库和 --base") from None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise RuntimeError("无法取得选测范围，请核对 Git、本地仓库和 --base") from None
+        return evidence.git(*args, env=env).split("\0")
 
-    files = set(paths("diff", "--name-only", "--no-renames", "-z", "--end-of-options", base or "HEAD", "--"))
-    files.update(paths("ls-files", "--others", "--exclude-standard", "-z"))
+    diff = ("--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-z",
+            "--end-of-options", base)
+    try:
+        files = set(paths("diff", *diff, "--"))
+        files.update(paths("diff", "--cached", *diff, "--"))
+        if head and head != base:
+            files.update(paths("diff", *diff, head, "--"))
+        files.update(paths("ls-files", "--others", "--exclude-standard", "-z"))
+    except RuntimeError:
+        raise RuntimeError("无法取得选测范围，请核对 Git、本地仓库和 --base") from None
     return sorted(files - {""})
 
 
@@ -96,164 +103,164 @@ def go_companion_test_names(path, snapshot=None):
     if not (test_file.is_file() if snapshot is None else str(test_file) in snapshot):
         return None
     text = test_file.read_text(encoding="utf-8") if snapshot is None else snapshot.read(str(test_file))
-    names = sorted(set(re.findall(r"^func (Test[A-Z][A-Za-z0-9_]*)\s*\(",
-                                  text, re.MULTILINE)))
+    names = sorted(set(evidence.GO_TEST.findall(text)) - {"TestMain"})
     return (str(test_file), names) if names else None
 
 
-def node_companion_test(path, snapshot=None):
-    """Return the same-stem Node test file when the source has an unambiguous companion."""
-    source = Path(path)
-    if source.name.endswith(".test.cjs"):
-        candidate = source
-    else:
-        candidate = source.with_name(source.stem + ".test.cjs")
-    exists = candidate.is_file() if snapshot is None else str(candidate) in snapshot
-    return str(candidate) if exists else None
+def concurrency_risk(path, source):
+    if re.search(r"(?:^|_)(?:concurrent|shared|worker|background|scheduler|queue|transaction|lock)(?:_|\.)", Path(path).name):
+        return True
+    if not (Path(path).is_file() if source is None else path in source):
+        return False
+    text = Path(path).read_text(encoding="utf-8") if source is None else source.read(path)
+    return bool(re.search(r"\bgo\s+\w+|\b(?:sync|atomic)\.|\bchan\b|\.(?:R?Lock|BeginTx|Begin)\(|\bFOR UPDATE\b", text))
 
 
 def affected_selection(paths, source=None):
-    whole_package = False
+    go_patterns = defaultdict(set)
+    race_patterns = defaultdict(set)
     python_tests = set()
+    framework = set()
+    node_suites = {}
+    browser_scenarios = set()
     selection = {
         "paths": paths, "node": False, "go": False, "needs_mysql": False,
         "go_packages": set(), "go_regex": [], "go_test_files": set(),
         "node_files": set(), "node_all": False, "reasons": [], "full": False,
-        "tooling": False, "accept": False,
+        "tooling": False, "accept": False, "framework_tests": [], "gaps": [], "frontend_static": set(),
     }
 
     def reason(message):
         if message not in selection["reasons"]:
             selection["reasons"].append(message)
 
+    def add_go(package, pattern="", *, mysql=False, race=False):
+        # 空筛选只扩大当前包。不同来源的数据库需求只累加。
+        go_patterns[package].add(pattern)
+        if race:
+            race_patterns[package].add(pattern)
+            reason(f"{path} 涉及并发、共享状态或锁 → {package} 定向 -race")
+        selection["go"] = True
+        selection["needs_mysql"] |= mysql
+
     for raw_path in paths:
         path = raw_path.replace("\\", "/")
+        scenarios = runner_frontend.browser_scenarios(path)
+        if scenarios:
+            browser_scenarios.update(scenarios)
+            reason(f"{path} → 浏览器场景 " + "、".join(sorted(scenarios)))
         suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
-        if path in FULL_RUNNER_PATHS or path == ".github/workflows/ci.yml":
-            reason(f"{path} 编排或 CI 改动 → 全部 Python 专项")
-            python_tests.update(PYTHON_SUITES)
-        elif suites:
+        cases = framework_cases(path)
+        if cases:
+            framework.update(cases)
+            reason(f"{path} → 编排器定向自测，含临时仓库选测和真实入口冒烟")
+        if not (cases or suites or scenarios) and path.startswith("scripts/"):
+            module = Path(path).stem.replace("-", "_")
+            suites = {name for name in PYTHON_SUITES if module == Path(name).stem.removeprefix("test_")}
+            if not suites:
+                suites = {name for name in PYTHON_SUITES
+                          if module.startswith(Path(name).stem.removeprefix("test_") + "_")}
+            if suites:
+                reason(f"{path} 未登记依赖 → 扩至同名或同模块 Python 专项")
+                selection["gaps"].append(f"{path} 未登记专项依赖，需确认相关行为覆盖")
+        if suites:
             for suite in sorted(suites):
                 reason(f"{path} → Python 专项 {suite}")
             python_tests.update(suites)
-        elif path.startswith(("scripts/", ".githooks/")) and path not in NON_DELIVERY_SCRIPTS:
-            reason(f"{path} 未归类 → 全部 Python 专项")
-            python_tests.update(PYTHON_SUITES)
-        if path == "requirements.txt":
-            selection["accept"] = True
-            reason("requirements.txt → 浏览器验收依赖")
-        if path.startswith(("web/", "browser-extension/", "scripts/accept-", "scripts/seed-codex-overview-",
-                            "cmd/", "internal/testupstream/", "internal/routeprobe/", "testdata/test-upstream")) or (
-                path.startswith("internal/relaygauge/") and re.search(
-                    r"(http|browser|site_egress|station_egress|overview|route_fixture|local_workspace|app_startup|workspace_auth|codex_routes)", path)):
-            selection["accept"] = True
         if path.startswith(("web/", "browser-extension/")):
-            selection["node"] = True
-            target = node_companion_test(path, source)
-            if target:
-                selection["node_files"].add(target)
-                reason(f"{path} → 同名 Node 测试 {target}")
-            else:
-                selection["node_all"] = True
-                reason(f"{path} 无唯一同名 Node 测试 → 全部前端和扩展 Node 测试")
+            runner_frontend.select_asset(path, source, node_suites, selection, reason, scenarios)
             continue
-        if path in {"go.mod", "go.sum"} or path.startswith(("cmd/", "internal/")) and path.endswith(".go"):
-            selection["go"] = True
-        if path in FULL_RUNNER_PATHS:
-            selection["full"] = True
-            selection["go"] = True
+        if (path.startswith("scripts/") and path.endswith((".py", ".sh"))
+                and (path in source if source is not None else Path(path).is_file())):
             selection["tooling"] = True
-            reason("测试编排器改动 → 编排器自测和完整回归")
-        elif path.startswith("scripts/"):
-            selection["tooling"] = True
-            reason("辅助脚本改动 → 编排器自测与改动脚本语法检查")
+            reason("辅助脚本改动 → 改动脚本语法检查")
         if path.startswith("deploy/"):
             selection["deploy_local"] = "deploy/test-deploy-local.sh"
             reason("部署文件改动 → 本机模拟部署与回滚回归")
             if "ranking" in path or path.endswith(".sql"):
-                selection["go"] = True
-                selection["needs_mysql"] = True
-                selection["go_packages"].add("./internal/relaygauge")
-                selection["go_regex"].append(FILTERS["billing"])
+                add_go(TRAFFIC_PACKAGE, FILTERS["billing"], mysql=True)
                 reason("数据库/排名部署脚本改动 → billing 专项")
             continue
-        if path in {"go.mod", "go.sum"} or path.startswith("cmd/") and path.endswith(".go"):
-            selection["full"] = True
-            selection["needs_mysql"] = True
-            selection["go_packages"] = {"./..."}
-            selection["go_regex"] = []
-            reason("Go 入口或依赖改动 → 全部 Go 回归")
+        if path in {"go.mod", "go.sum"}:
+            for command, (package, pattern) in COMMAND_SMOKE.items():
+                add_go(command)
+                add_go(package, pattern)
+            reason(f"{path} → 编译 Go 入口并运行各业务包冒烟用例")
+            selection["gaps"].append(f"{path} 依赖影响可能跨包，完整回归由 CI 覆盖")
             continue
-        if path.startswith("internal/relaygauge/") and path.endswith(".go"):
-            selection["go"] = True
-            selection["go_packages"].add("./internal/relaygauge")
-            domain = classify_go_path(path)
-            if domain and domain["name"] == "relaygauge_core":
-                whole_package = True
-                selection["accept"] = True
-                selection["needs_mysql"] = True
-                selection["go_regex"] = []
-                reason(f"{path} 属于 relaygauge_core 公共入口 → relaygauge 全包测试")
-            else:
-                target = go_companion_test_names(path, source)
-                if target:
-                    test_file, names = target
-                    selection["go_test_files"].add(test_file)
-                    selection["go_regex"].append("^(" + "|".join(re.escape(name) for name in names) + ")$")
-                    # Unknown relaygauge domains may still use database fixtures.
-                    selection["needs_mysql"] = True if domain is None else bool(domain.get("mysql"))
-                    reason(f"{path} → 同名 Go 测试 {test_file}（{len(names)} 个顶层用例）")
-                elif domain and domain.get("regex"):
-                    selection["needs_mysql"] = bool(domain.get("mysql"))
-                    selection["go_regex"].append(domain["regex"])
-                    reason(f"{path} 无同名测试文件 → {domain['name']} 测试域专项")
+        if path.startswith("cmd/") and path.endswith(".go"):
+            command = "./" + str(Path(path).parent)
+            add_go(command)
+            if command in COMMAND_SMOKE:
+                package, _ = COMMAND_SMOKE[command]
+                if command == "./cmd/relaygauge":
+                    add_go(package, COMMAND_PREFLIGHT, mysql=True)
                 else:
-                    # Unknown changes can affect database-backed behavior; fail safe.
-                    whole_package = True
-                    selection["needs_mysql"] = True
-                    selection["go_regex"] = []
-                    reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
+                    add_go(package)
+                reason(f"{path} → 编译入口和 {package} 关联测试")
+            else:
+                reason(f"{path} → 入口包测试")
             continue
-        domain = classify_go_path(path) if path.endswith(".go") else None
-        if domain and domain["kind"] == "go_package":
-            selection["go"] = True
-            selection["needs_mysql"] |= bool(domain.get("mysql"))
-            selection["go_packages"].update(domain["packages"])
-            reason(f"{path} 属于 {domain['name']} 测试域 → {domain['name']} 包测试")
+        embedded_catalog = path in {"internal/responses/catalog/models.json", "internal/responses/catalog/astra.json"}
+        if not (path.startswith("internal/") and path.endswith(".go") or embedded_catalog):
+            if not (cases or suites or scenarios):
+                selection["gaps"].append(f"{path} 无对应的同名、模块或包测试，行为未验证")
             continue
-        if path.startswith("internal/") and path.endswith(".go"):
-            package = "./" + "/".join(Path(path).parts[:2])
-            selection["go"] = True
-            selection["go_packages"].add(package)
-            reason(f"{path} → {package} 测试")
+        package = "./" + str(Path(path).parent)
+        domain = classify_go_path(path)
+        target = None if embedded_catalog else go_companion_test_names(path, source)
+        race = not embedded_catalog and concurrency_risk(path, source)
+        if package == "./internal/dbtraffic":
+            add_go(TRAFFIC_PACKAGE, TRAFFIC_FILTER, mysql=True)
+            reason(f"{path} → MySQL 流量校准")
+        store_cases = STORE_CASES.get(Path(path).name) if package == TRAFFIC_PACKAGE else None
+        if store_cases:
+            add_go(package, "^Test(" + store_cases + ")$", mysql=True, race=race)
+            reason(f"{path} → 存储关联 MySQL 测试")
+        if target:
+            test_file, names = target
+            race |= any(re.search(r"Concurrent|Shared|Background|Transaction|Lock(?:[A-Z]|$)", name) for name in names)
+            selection["go_test_files"].add(test_file)
+            mysql = package == TRAFFIC_PACKAGE and any(
+                name.endswith("MySQL") or name in DATABASE_TESTS_WITHOUT_SUFFIX for name in names)
+            add_go(package, "^(" + "|".join(re.escape(name) for name in names) + ")$", mysql=mysql, race=race)
+            reason(f"{path} → 同名 Go 测试 {test_file}（{len(names)} 个顶层用例）")
+        elif store_cases:
+            continue
+        elif package == TRAFFIC_PACKAGE:
+            if domain and domain.get("regex"):
+                add_go(package, domain["regex"], mysql=bool(domain.get("mysql")), race=race)
+                reason(f"{path} 无同名测试文件 → {domain['name']} 测试域专项")
+            else:
+                add_go(package, mysql=True, race=race)
+                reason(f"{path} 无法细分 → 带临时 MySQL 的 relaygauge 全包测试")
+        elif path == "internal/openai/endpoint.go":
+            add_go(package, ENDPOINT_FILTER, race=race)
+            reason(f"{path} → 对话和模型端点测试")
+        elif package in GO_CONSUMERS:
+            for consumer in GO_CONSUMERS[package]:
+                add_go(consumer, race=race)
+            reason(f"{path} 无同名测试 → 调用方包测试")
+        elif embedded_catalog:
+            add_go("./internal/responses", CATALOG_FILTER)
+            reason(f"{path} → responses 模型目录、能力和展示测试")
+        else:
+            add_go(package, race=race)
+            reason(f"{path} 无同名测试 → {package} 包测试")
 
-    if selection["full"]:
-        selection["node"] = True
-        selection["node_all"] = True
-        selection["node_files"].clear()
-        selection["go_test_files"].clear()
-        selection["accept"] = True
-        reason("完整回归范围 → 全部 Go 与 Node 测试")
-    if selection["accept"]:
-        reason("涉及工作台或验收流程 → 本地浏览器、扩展及路线验收")
-        selection["needs_mysql"] = True
-        selection["go"] = True
-        selection["go_packages"].add("./internal/relaygauge")
-        selection["go_regex"].append(f"^{WORKSPACE}$")
-    if selection["go"] and not selection["go_packages"]:
-        selection["go_packages"].add("./internal/relaygauge")
-    if any(package != "./internal/relaygauge" for package in selection["go_packages"]):
-        selection["go_regex"] = []
-        reason("包含独立 Go 包改动 → 该包运行全部测试")
-    if selection["go_regex"] and not selection["full"] and not whole_package:
-        selection["go_regex"] = [join_test_regex(selection["go_regex"])]
-    else:
-        selection["go_regex"] = []
-    if selection["full"]:
-        selection["go_packages"] = {"./..."}
-        selection["needs_mysql"] = True
-    if whole_package:
-        selection["go_test_files"].clear()
+    selection["browser_scenarios"] = sorted(browser_scenarios)
+    selection["accept"] = bool(browser_scenarios)
+    if selection["accept"] and not any(re.search(pattern, WORKSPACE) for pattern in go_patterns.get(TRAFFIC_PACKAGE, ())):
+        add_go(TRAFFIC_PACKAGE, f"^{WORKSPACE}$", mysql=True)
+    filters = {package: "" if "" in parts else join_test_regex(parts) for package, parts in sorted(go_patterns.items())}
+    selection["go_filters"] = filters
+    selection["race_filters"] = {package: "" if "" in parts else join_test_regex(parts)
+                                 for package, parts in sorted(race_patterns.items())}
+    selection["go_packages"] = set(filters)
+    if len(filters) == 1:
+        selection["go_regex"] = list(filter(None, filters.values()))
+    selection["go_test_files"] = {file for file in selection["go_test_files"] if filters.get("./" + str(Path(file).parent))}
+    selection["framework_tests"] = sorted(framework)
     selection["python_tests"] = sorted(python_tests)
     return selection
 
@@ -618,6 +625,7 @@ def test_environment(source, mode):
     env = {k: v for k, v in source.items() if (k in allowed or not k.startswith(("PELICAN_", "MYSQL_", "RELAYGAUGE_")))
            and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "pythonoptimize")}
     env["GOFLAGS"] = ""
+    env.pop("GORACE", None)
     env["TZ"] = "UTC"
     return env
 
@@ -676,25 +684,45 @@ def unexpected_skips(tests, mode="full", inputs=()):
 
 
 def run_go(args, env, selection, report):
-    timeout = "0" if args.mode == "serve" else "40m"
-    command = ["go", "test", "-json", "-trimpath", f"-timeout={timeout}", f"-parallel={args.parallel}"]
-    if args.mode != "quick" or report.get("formal"):
-        command.append("-count=1")
     if args.mode != "quick":
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
+    if "ci" in report and args.mode in ("quick", "full"):
+        import ci_go
+        ci_go.verify_local_build(report["ci"], env)
+        commands = ci_go.commands(report["ci"])
+        execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
+        return
+    command = go_command(args.mode, args.parallel, fresh=args.mode != "quick" or report.get("formal"))
     if args.mode == "race":
         command.extend(["-race", db_traffic.race_view_overlay(Path(env["TMPDIR"]).resolve())])
     if args.mode in ("serve", "accept"):
         command.extend(["-run", f"^{WORKSPACE}$"])
     elif args.mode in FILTERS:
         command.extend(["-run", FILTERS[args.mode]])
-    elif args.mode == "affected" and selection and selection.get("go_regex"):
-        command.extend(["-run", selection["go_regex"][0]])
     if args.shuffle:
-        command.append("-shuffle=on")
-    command.extend(go_packages(args.mode, selection))
-    print(" ".join("-overlay=<views>" if arg.startswith("-overlay=") else arg for arg in command), flush=True)
-    execute_go(command, args, env, selection, report)
+        # affected 可能把同包拆成普通与竞态两次启动，统一指定可复现的顺序。
+        command.append(f"-shuffle={secrets.randbits(63)}" if args.mode == "affected" else "-shuffle=on")
+    if args.mode == "affected" and selection.get("go_filters"):
+        commands = []
+        races = selection.get("race_filters", {})
+        for package, pattern in selection["go_filters"].items():
+            skip = []
+            if package in races:
+                race = races[package]
+                commands.append(command + ["-race"] + (["-run", race] if race else []) + [package])
+                if race == pattern:
+                    continue
+                # 同包的低风险用例保留普通执行，交集只在 -race 下运行一次。
+                skip = ["-skip", race]
+            commands.append(command + (["-run", pattern] if pattern else []) + skip + [package])
+        execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
+        try:
+            evidence.verify_go(report, evidence.expected_go(args.mode, selection, None), report)
+        except evidence.Rejected as error:
+            raise RuntimeError(str(error)) from None
+    else:
+        command.extend(go_packages(args.mode, selection))
+        execute_go(command, args, env, selection, report)
 
 
 def go_events(proc, sampling):
@@ -714,10 +742,68 @@ def go_events(proc, sampling):
         yield event
 
 
-def execute_go(command, args, env, selection, report, *, compiled_test=None, compiled_cwd=None):
+def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
+    diagnostic = args.mode == "mysql-repeat"
+    for command in commands:
+        if not compiled_test:
+            print(" ".join("-overlay=<views>" if arg.startswith("-overlay=") else arg for arg in command), flush=True)
+        expected_seed = next((arg.split("=")[1] for arg in command if str(arg).startswith("-shuffle=")), None)
+        ran_test = seed_seen = False
+        child_env = env
+        if args.mode == "affected" and command[-1] not in (TRAFFIC_PACKAGE, "./..."):
+            child_env = env.copy()
+            child_env.pop("RELAYGAUGE_TEST_SESSION", None)
+        proc = subprocess.Popen(command, env=child_env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                                stderr=subprocess.DEVNULL if diagnostic else None,
+                                cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
+        try:
+            if "go_commands" in report:
+                report["go_commands"].append(command)
+            for event in go_events(proc, compiled_test in (TRAFFIC_WINDOW, TRAFFIC_VIEWS)):
+                test = event.get("Test", "")
+                if args.mode == "affected" and expected_seed and not test:
+                    seed_seen |= event.get("Output", "").strip() == f"-test.shuffle {expected_seed}"
+                if ((args.mode == "affected" or (args.mode == "race" and "ci" in report))
+                        and event["Action"] == "run" and test and "/" not in test):
+                    ran_test = True
+                    if "-race" in command:
+                        report.setdefault("race_started", []).append(event["Package"] + "/" + test)
+                yield event
+            status = proc.wait()
+            if not status and ran_test and expected_seed and not seed_seen:
+                raise RuntimeError("Go 进程未回显指定的洗牌种子")
+        finally:
+            if diagnostic and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            if proc.poll() is None:
+                if args.mode == "serve" and (Path(env["TMPDIR"]) / "workspace").is_dir():
+                    (Path(env["TMPDIR"]) / "workspace" / "stop").touch()
+                else:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    # Keep draining go test's JSON output during graceful teardown.
+                    proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+            proc.stdout.close()
+            report["go_exit"] = proc.returncode
+        if status:
+            break
+
+
+def execute_go(command, args, env, selection, report, *, remaining=(), compiled_test=None, compiled_cwd=None):
     tests, phases, logs = {}, Counter(), defaultdict(list)
     diagnostic = args.mode == "mysql-repeat"
     report.update(shuffle_seeds={}, go_packages={}, go_started=[])
+    if "ci" in report and args.mode in ("quick", "full"):
+        report.update(go_commands=[], go_cached=[])
+        if "go_review" in report["ci"]:
+            report["go_subtests_started"] = []
     parallel = [int(arg.split("=")[1]) for arg in command if str(arg).startswith(("-parallel=", "-test.parallel="))]
     if len(parallel) == 1:
         report["go_parallel"] = parallel[0]
@@ -726,11 +812,9 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None, com
     started = time.monotonic()
     measure_ddl = args.mode not in ("quick", "disk") and not (args.mode == "affected" and selection and not selection["needs_mysql"])
     ddl_before = create_table_seconds(env) if measure_ddl else 0
-    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True, start_new_session=True,
-                            stderr=subprocess.DEVNULL if diagnostic else None,
-                            cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
+    events = go_command_events([command, *remaining], args, env, report, compiled_test, compiled_cwd)
     try:
-        for event in go_events(proc, compiled_test in (TRAFFIC_WINDOW, TRAFFIC_VIEWS)):
+        for event in events:
             if diagnostic:
                 mysql_repeat.observe(report, event)
             package = event.get("Package", "")
@@ -740,14 +824,23 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None, com
             output = event.get("Output", "")
             if action == "run" and test and "/" not in test:
                 report["go_started"].append(name)
+            elif action == "run" and "/" in test and "go_subtests_started" in report:
+                report["go_subtests_started"].append(name)
             if not test and action in ("pass", "fail", "skip"):
+                if "ci" in report and package in report["go_packages"]:
+                    raise RuntimeError("Go 包重复结束，无法核实结果")
                 report["go_packages"][package] = action
+            if action == "build-fail" and "go_commands" in report:
+                raise RuntimeError("普通 Go 编译失败")
             if action == "build-output" and not diagnostic:
                 print(output, file=sys.stderr, end="")
                 continue
             if output:
-                if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") == "accept":
-                    browser = re.fullmatch(r"browser_passed (workspace|route) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
+                if "go_cached" in report and not test and "(cached)" in output:
+                    report["go_cached"].append(package)
+                if (env.get("RELAYGAUGE_TEST_SESSION") == "accept" and package == TRAFFIC_GO_PACKAGE
+                        and test.partition("/")[0] == WORKSPACE):
+                    browser = re.fullmatch(r"browser_passed ([a-z-]+) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
                     if browser:
                         report["browser"]["scenarios"].append(dict(scenario=browser[1], version=browser[2],
                                                                   playwright_version=browser[3]))
@@ -790,29 +883,12 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None, com
                     if args.mode != "quick" and not diagnostic:
                         print(f"跳过 {test}  {reason}")
                 logs.pop(name, None)
-        status = proc.wait()
     finally:
-        if diagnostic and proc.returncode is None:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        if proc.poll() is None:
-            if args.mode == "serve" and (Path(env["TMPDIR"]) / "workspace").is_dir():
-                (Path(env["TMPDIR"]) / "workspace" / "stop").touch()
-            else:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                # Keep draining go test's JSON output during graceful teardown.
-                proc.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-        proc.stdout.close()
-        report.update(tests=tests, go_exit=proc.returncode,
+        events.close()
+        report.update(tests=tests,
                       phases={phase: value / 1e6 if diagnostic else round(value / 1e6, 3)
                               for phase, value in phases.items()})
+    status = report["go_exit"]
     elapsed = round(time.monotonic() - started, 3)
     seconds = report['phases']
     ddl = round(create_table_seconds(env) - ddl_before, 3) if measure_ddl else None
@@ -841,6 +917,10 @@ def execute_go(command, args, env, selection, report, *, compiled_test=None, com
         report["browser"]["status"] = report["accept"]
         if report["accept"] != "pass":
             raise RuntimeError("本地工作台验收未执行或失败")
+        if not evidence.browser_passed(report, selection):
+            report["accept"] = report["browser"]["status"] = "fail"
+            raise RuntimeError("浏览器实际执行不完整或版本不一致")
+        print("浏览器场景通过：" + "、".join(browser_scenarios(selection)))
     if status or not tests:
         raise RuntimeError(f"Go 测试未通过或没有执行用例 ({status})")
     requires_database = args.mode not in ("quick",) and not (args.mode == "affected" and selection and not selection["needs_mysql"])
@@ -901,6 +981,8 @@ def parse_args(argv=None):
     parser = evidence.SafeParser(prog="./scripts/test.sh", allow_abbrev=False,
                                      epilog="只读核验：verify-report --help；隔离诊断：mysql-repeat --help 或 cli-smoke --help")
     parser.add_argument("mode", choices=[*evidence.MODES, "serve"])
+    parser.add_argument("--ci-role", choices=CI_ROLES, help="仅 reg 推送工作流：核验固定分工，生成待汇总分片")
+    parser.add_argument("--scenario", choices=BROWSER_SCENARIOS, help="accept 仅运行指定浏览器场景")
     parser.add_argument("--baseline", help="db-traffic 对照的本地可信 Git 提交，默认同版本自对照")
     parser.add_argument("--smoke", action="store_true", help="db-traffic 短窗诊断，不能用于验收")
     traffic_mode = parser.add_mutually_exclusive_group()
@@ -914,7 +996,9 @@ def parse_args(argv=None):
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
-    parser.add_argument("--formal", action="store_true", help="正式验收，要求干净版本和新报告")
+    parser.add_argument("--formal", action="store_true", help="正式验收，要求干净版本和正式报告")
+    parser.add_argument("--reuse-report", type=Path, help="仅正式 affected，核验并复用已有报告，失败时不自动重跑")
+    parser.add_argument("--no-new-risk", action="store_true", help="确认已复核无新增风险，仅与 --reuse-report 合用")
     parser.add_argument("--wait-seconds", type=int, help="重型回归冲突时限时等待，默认立即失败")
     parser.add_argument("--parallel-verification", action="store_true", help="仅用于并发隔离与清理验证，必须记录报告")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
@@ -922,6 +1006,8 @@ def parse_args(argv=None):
     action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     action.add_argument("--preflight", action="store_true", help="只预检本轮依赖（full 指定 CLI 时含离线窄测），不启动数据库")
     args = parser.parse_args(argv)
+    if args.scenario and args.mode != "accept":
+        parser.error("--scenario 只适用于 accept")
     if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 86400:
         parser.error("--wait-seconds 应为 1 至 86400 秒")
     if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
@@ -942,7 +1028,12 @@ def parse_args(argv=None):
         parser.error("断点目录必须是已有目录下的新目录")
     if args.resume and not (args.resume / 'manifest.json').is_file():
         parser.error("未找到流量断点清单")
-    if args.formal and (not args.report or args.preflight or args.dry_run or args.smoke or args.resume or args.mode == "serve"):
+    if args.reuse_report or args.no_new_risk:
+        if (not args.reuse_report or not args.no_new_risk or not args.formal or args.mode != "affected"
+                or args.report or args.wait_seconds is not None):
+            parser.error("复用需正式 affected 和无新增风险确认，不能同时写新报告或排队")
+    if args.formal and (not (args.report or args.reuse_report) or args.preflight or args.dry_run
+                        or args.smoke or args.resume or args.mode == "serve"):
         parser.error("正式验收要求 --report 新文件，不能仅预检、预览、冒烟、续跑或手动调试")
     if args.formal and args.mode == "affected" and not args.base:
         parser.error("正式 affected 必须提供 --base")
@@ -956,13 +1047,23 @@ def parse_args(argv=None):
     return args
 
 
-def selected_files(paths, source=None):
+def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
+    scheduled = any(selection.get(key) for key in (
+        "go", "node", "tooling", "python_tests", "deploy_local", "framework_tests", "frontend_static"))
+    if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
+        selection["gaps"].clear()
+        selection["documentation_only"] = True
+        selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
+    elif not scheduled:
+        selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}
 
 
 def select_tests(args, report):
     selection = None
+    if args.mode == "accept" and args.scenario:
+        selection = single_browser(args.scenario)
     if args.mode in ("affected", "delivery"):
         verify_python_suites()
     if args.mode == "delivery":
@@ -975,7 +1076,13 @@ def select_tests(args, report):
                 raise
         if args.formal and report["base"] == report["commit"]:
             raise RuntimeError("正式 affected 不允许与自身比较")
-        selection = selected_files(git_changed_files(report["base"] or args.base))
+        base = report["base"] or args.base or "HEAD"
+        if args.formal:
+            source = evidence.Snapshot(report["commit"])
+            selection = selected_files(source.changes(base), source, base)
+        else:
+            head = report.get("commit") or ("HEAD" if report["base"] else None)
+            selection = selected_files(git_changed_files(base, head), base=base)
     return selection
 
 
@@ -986,7 +1093,22 @@ def announce_selection(selection):
     print("affected 测试选择:")
     for reason in selection["reasons"] or ["没有匹配到代码改动"]:
         print(f"  - {reason}")
+    for gap in selection["gaps"]:
+        print(f"  - 覆盖缺口：{gap}")
     print(json.dumps({key: value for key, value in selection.items() if key != "paths"}, ensure_ascii=False, sort_keys=True))
+
+
+def prepare(args, report):
+    evidence.checkpoint(report, "before_selection")
+    selection = report["selection"] = select_tests(args, report)
+    plan = runner_preflight.scope(args.mode, selection)
+    env = test_environment(os.environ, args.mode if plan['needs_mysql'] else 'quick')
+    if args.mode == 'mysql-repeat':
+        env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
+    report.update(optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env))
+    if plan['needs_mysql']:
+        report['mysql_environment'] = evidence.mysql_environment(env)
+    return selection, plan, env
 
 
 def main():
@@ -996,7 +1118,8 @@ def main():
         sys.exit(evidence.review(sys.argv[2:], selected_files))
     args = parse_args()
     started = time.monotonic()
-    report = dict(format_version=1, run_id=secrets.token_hex(16), started_at=timestamp(), formal=args.formal,
+    report = dict(format_version=evidence.FORMAT_VERSION, policy_version=evidence.POLICY_VERSION,
+                  run_id=secrets.token_hex(16), started_at=timestamp(), formal=args.formal,
                   evidence=dict(valid=False, reasons=[] if args.formal else ["development"]), checkpoints=[],
                   mode=args.mode, parallel=args.parallel, shuffle=args.shuffle, base=None, baseline=None,
                   python_counts={}, checked_scripts=[], stages=[], planned_stages=[], preflight={},
@@ -1004,30 +1127,32 @@ def main():
                   selection=None, status="fail", cleanup="not_started",
                   preflight_only=args.preflight,
                   host_os=platform.system(), python_version=platform.python_version())
+    ci = None
+    if getattr(args, "ci_role", None):
+        import ci_evidence
+        ci = report["ci"] = ci_evidence.begin(args)
+        report["evidence"] = dict(valid=False, reasons=["pending_round"])
     if args.mode == "mysql-repeat":
         report["diagnostic"] = mysql_repeat.plan(args)
     if args.dry_run:
         announce_selection(select_tests(args, report))
         return
+    if getattr(args, "reuse_report", None):
+        _, _, env = prepare(args, report)
+        return evidence.reuse(args, report, env, selected_files)
     try:
-        evidence.checkpoint(report, "before_selection")
-        selection = report["selection"] = select_tests(args, report)
-        plan = runner_preflight.scope(args.mode, selection)
-        env = test_environment(os.environ, args.mode if plan['needs_mysql'] else 'quick')
-        if args.mode == 'mysql-repeat':
-            env.update(GOPROXY="off", GOSUMDB="off", GOVCS="*:off", RELAYGAUGE_TEST_DIAGNOSTIC="1")
-        report.update(optional_inputs=evidence.optional_inputs(env), ranking_rows=evidence.ranking_rows(env))
-        if plan['needs_mysql']:
-            report['mysql_environment'] = evidence.mysql_environment(env)
+        selection, plan, env = prepare(args, report)
         selected = plan['accept']
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
-        report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight)
+        report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight, ci=ci)
         with runner_coordination.coordinate(args, report, select_tests), child_scope(report):
             if args.mode == "affected":
                 announce_selection(selection)
             with measured_stage(report, "orchestrator"):
                 with measured_stage(report, "preflight"):
                     runner_preflight.check(args, selection, env, report, run_cli_smoke)
+                    if args.formal or ci:
+                        report["environment_digest"] = evidence.environment_digest(report, env)
                     report["baseline"] = report["preflight"].get("baseline", {}).get("commit")
                 if args.preflight:
                     report["status"] = "preflight_only"
@@ -1055,19 +1180,29 @@ def main():
         report["end_to_end_seconds"] = report["seconds"]
         if args.mode == "mysql-repeat":
             mysql_repeat.summarize(report)
-        evidence.finalize(report, selected_files)
+        evidence.finalize(report, selected_files, ci=ci)
         print("阶段耗时基线:")
         for stage in report.get("stages", []):
             print(f'  {stage["name"]}: {stage["status"]}, {stage["duration_seconds"]:.3f}s '
                   f'({stage["started_at"]} – {stage["finished_at"]})')
         print(f'  end_to_end: {report["status"]}, {report["end_to_end_seconds"]:.3f}s '
               f'({report["started_at"]} – {report["finished_at"]})')
+        timing = report["timing"]
+        if timing["target_seconds"] is not None:
+            print(f"  等待 {timing['wait_seconds']:.3f}s，执行 {timing['execution_seconds']:.3f}s，"
+                  f"目标 {timing['target_seconds']}s，偏差 {timing['delta_seconds']:+.3f}s")
+            if timing["delta_seconds"] > 0:
+                print("验证超出耗时目标，请结合阶段耗时排查，执行结果单独判定。")
         if args.report:
             with args.report.open("x") as stream:
                 json.dump(report, stream, indent=2, sort_keys=True)
     if report["status"] == "fail":
         raise RuntimeError("正式证据无效：" + "；".join(report["evidence"]["reasons"]))
     result = f"执行完成，流量判定：{report['traffic']['verdict']}" if args.mode == 'db-traffic' else '通过'
+    if args.mode == "affected" and selection["gaps"]:
+        result = f"已选检查通过，仍有 {len(selection['gaps'])} 项覆盖缺口"
+    if ci:
+        result += "（仅本任务实跑，待同轮汇总核验）"
     print(f"{args.mode} {result}，共 {report['seconds']:.2f} 秒")
 
 
@@ -1082,15 +1217,21 @@ def captured(command, env, *, stderr=None):
 def run_node(files, env, report):
     counts = Counter()
     report.update(node="fail", node_files=files, node_results=[], node_counts=counts)
+    source = evidence.Snapshot(report["commit"]) if "ci" in report else None
     for path in files:
+        if source:
+            expected = runner_node.declarations(path, source)
         with child_scope(report):
-            node = captured(["node", "--test", "--test-reporter=tap", path], env, stderr=subprocess.DEVNULL)
+            node = captured(["node", "--test", "--test-reporter=tap", path], env,
+                            stderr=subprocess.PIPE if "ci" in report else subprocess.DEVNULL)
         summary = re.findall(r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)
         totals = {key: int(value) for key, value in summary}
         names = re.findall(r"^\s*ok \d+ - (.+)$", node.stdout, re.MULTILINE)
         cases = sum(name not in (path, './' + path, os.path.abspath(path)) for name in names)
         counts.update(totals)
         report["node_results"].append(dict(file=path, exit=node.returncode, counts=totals, cases=cases))
+        if source:
+            runner_node.collect(report["node_results"][-1], node.stdout, node.stderr.decode(errors="replace"), expected)
         if len(summary) != 6 or not evidence.node_passed(report["node_results"][-1]):
             raise RuntimeError(f"Node 失败、空跑、跳过或缺少完整结果：{path}")
     report["node"] = "pass"
@@ -1108,8 +1249,17 @@ def execute(args, selection, env, report):
             with database(args.mode, env, report, deadline=deadline) as inventory, measured_stage(report, "go_tests"):
                 mysql_repeat.sample(run, inventory, execute_go, timestamp)
         return
-    with measured_stage(report, "orchestrator_tests"), child_scope(report):
-        report["orchestrator_passed"] = run_framework_tests()
+    if args.mode == "affected" and selection.get("documentation_only"):
+        with measured_stage(report, "documentation_only"), child_scope(report):
+            report["documentation_only"] = runner_docs.check(evidence.git, report, env)
+        return
+    stages = evidence.stages(args.mode, selection, ci=report.get("ci"))
+    if "orchestrator_tests" in stages:
+        with measured_stage(report, "orchestrator_tests"), child_scope(report):
+            if "ci" in report:
+                run_framework_tests(ci_report=report)
+            else:
+                report["orchestrator_passed"] = run_framework_tests((selection or {}).get("framework_tests"))
     if args.mode in ("affected", "delivery"):
         if selection.get("deploy_local"):
             with measured_stage(report, "deploy_local"), child_scope(report):
@@ -1134,7 +1284,8 @@ def execute(args, selection, env, report):
         if args.mode == "delivery":
             return
     if args.mode == "db-traffic":
-        report['orchestrator_count'] = len(report['orchestrator_passed'])
+        if 'orchestrator_passed' in report:
+            report['orchestrator_count'] = len(report['orchestrator_passed'])
         frozen = db_traffic.freeze(report['baseline'], args.smoke)
 
         def invoke(binary, environment, test, *, cwd=None):
@@ -1164,7 +1315,10 @@ def execute(args, selection, env, report):
         experiment.run(args, env, report, invoke, frozen, traffic_database())
         return
     plan = runner_preflight.scope(args.mode, selection)
-    if plan["node"]:
+    if selection and selection.get("frontend_static"):
+        with measured_stage(report, "frontend_static"):
+            report["frontend_static"] = runner_frontend.check_static(selection["frontend_static"])
+    if "node_tests" in stages:
         with measured_stage(report, "node_tests"):
             if args.mode == "affected" and selection and not selection.get("node_all"):
                 files = sorted(selection.get("node_files", ()))
@@ -1176,24 +1330,37 @@ def execute(args, selection, env, report):
     if plan["go"]:
         db_mode = args.mode if plan["needs_mysql"] else "quick"
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
-        fault_tests = db_mode in ("full", "disk") or bool(selection and selection["full"])
+        if plan["accept"]:
+            env["RELAYGAUGE_TEST_BROWSER_SCENARIOS"] = ",".join(browser_scenarios(selection))
+        fault_tests = db_mode in ("full", "disk") or bool(selection and selection.get("full"))
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
-    if args.mode == "affected" and not (plan["node"] or plan["go"] or selection["tooling"]
+    if args.mode == "affected" and not (plan["node"] or plan["go"] or report.get("checked_scripts")
+                                        or selection.get("frontend_static") or selection["framework_tests"]
                                         or selection["python_tests"] or selection.get("deploy_local")):
-        print("affected 未发现需要执行的代码测试。")
+        raise RuntimeError("affected 没有执行任何定向检查，不能判定通过")
 
 
-def run_framework_tests():
+def run_framework_tests(cases=None, *, ci_report=None):
     """Test the test-selection and safety logic before invoking project tests."""
-    result = captured([sys.executable, "scripts/test_run_tests.py"], test_environment(os.environ, "quick"))
-    result.check_returncode()
+    options = ["--ci-results"] if ci_report is not None else cases or ()
+    result = captured([sys.executable, "-B", "scripts/test_run_tests.py", *options],
+                      test_environment(os.environ, "quick"))
+    if ci_report is None:
+        result.check_returncode()
     try:
-        passed = json.loads(result.stdout)
+        passed = json.loads(result.stdout, object_pairs_hook=evidence.unique_fields)
     except ValueError:
         raise RuntimeError("编排器自测缺少有效结果") from None
-    verify_self_tests(passed)
+    if ci_report is not None:
+        if not isinstance(passed, dict) or set(passed) != {"started", "passed"}:
+            raise RuntimeError("编排器自测缺少逐项结果")
+        ci_report.update(orchestrator_started=passed["started"], orchestrator_passed=passed["passed"])
+        verify_ci_self_tests(ci_report, self_test_cases())
+        result.check_returncode()
+        return
+    verify_self_tests(passed, cases)
     return passed
 
 

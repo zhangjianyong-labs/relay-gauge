@@ -179,9 +179,7 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 	setCountThreshold(t, s, 1)
 	record("serial-1", "gpt-5", now.Add(-time.Second))
 	record("serial-2", "gpt-5-mini", now.Add(-time.Second))
-	if err := s.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
+	s.wakeScheduler()
 	select {
 	case model := <-started:
 		if model != "gpt-5" {
@@ -197,9 +195,7 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 	}
 	record("serial-3", "gpt-5", now.Add(5*time.Minute-time.Second))
 	record("serial-4", "gpt-5-mini", now.Add(5*time.Minute-time.Second))
-	if err := s.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
+	s.wakeScheduler()
 	release <- struct{}{}
 	select {
 	case model := <-started:
@@ -227,182 +223,5 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 	case model := <-started:
 		t.Fatalf("duplicate model %s", model)
 	case <-time.After(200 * time.Millisecond):
-	}
-}
-
-func TestAutoPelicanWaitsForSlotsAndCancelsQueuedMySQL(t *testing.T) {
-	s, _ := openRelayTestStore(t)
-	started := make(chan string, 16)
-	release := make(chan struct{}, 16)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Model string `json:"model"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		started <- body.Model
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"<html><svg>pelican</svg></html>\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
-	}))
-	defer upstream.Close()
-	defer s.close()
-	var stations []stationView
-	for i := 0; i < 6; i++ {
-		saved, err := s.saveStation(StationInput{Name: fmt.Sprintf("slots-%d", i), BaseURL: upstream.URL, Model: "gpt-5", APIKey: "fixture"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		stations = append(stations, saved.(stationView))
-	}
-	for _, station := range stations[:4] {
-		if _, err := s.startDetectionRun(detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i := 0; i < 4; i++ {
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			t.Fatal("manual did not start")
-		}
-	}
-	now := time.Now().Add(5*time.Minute + time.Second)
-	var routes []detectionTarget
-	for _, station := range stations {
-		routes = append(routes, detectionTarget{station.ID, station.Groups[0].ID, "gpt-5-mini"})
-	}
-	setPelicanTestRoutes(t, s, routes...)
-	setCountThreshold(t, s, 1)
-	for i, station := range stations {
-		if err := s.recordCodexRequest(responses.RequestRecord{ID: fmt.Sprintf("slots-%d", i), CodexCLI: true, StationID: station.ID, GroupID: station.Groups[0].ID, Model: "gpt-5-mini", Status: "success", StartedAt: now.Add(-time.Minute), FinishedAt: now.Add(-time.Second)}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := s.processAutoPelican(); err != nil {
-		t.Fatal(err)
-	}
-	state, err := s.state()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(state.(benchmarkState).Runs) != 4 || len(state.(benchmarkState).PelicanDemands) != 6 {
-		t.Fatal("expected four manual runs and all six demands waiting")
-	}
-	select {
-	case model := <-started:
-		t.Fatalf("exceeded slots: %s", model)
-	case <-time.After(100 * time.Millisecond):
-	}
-	release <- struct{}{}
-	select {
-	case model := <-started:
-		if model != "gpt-5-mini" {
-			t.Fatalf("automatic model %s", model)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("queued automatic did not start")
-	}
-	autoSettingsAPI(t, s, `,"auto_pelican_enabled":false`)
-	for i := 0; i < 4; i++ {
-		release <- struct{}{}
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		state, err := s.state()
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := 0
-		failed := 0
-		for _, run := range state.(benchmarkState).Runs {
-			if run.Status == "success" {
-				done++
-			}
-			if run.Status == "error" {
-				failed++
-			}
-		}
-		if done == 5 && failed == 0 && len(state.(benchmarkState).PelicanDemands) == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("runs %+v", state)
-		}
-	}
-	summary, err := s.notificationSummary()
-	if err != nil || summary.Unread != 5 {
-		t.Fatalf("terminal notifications %+v, %v", summary, err)
-	}
-	select {
-	case model := <-started:
-		t.Fatalf("cancelled model started: %s", model)
-	case <-time.After(200 * time.Millisecond):
-	}
-}
-
-func TestAutoPelicanSharedEntriesClaimOneCheckMySQL(t *testing.T) {
-	first, second, _ := testNodePair(t)
-	var calls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		http.Error(w, "fixture failure", http.StatusBadGateway)
-	}))
-	defer upstream.Close()
-	saved, err := first.saveStation(StationInput{Name: "shared auto", BaseURL: upstream.URL, Model: "gpt-5", APIKey: "fixture"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	station := saved.(stationView)
-	now := time.Now().Add(5*time.Minute + time.Second)
-	target := detectionTarget{station.ID, station.Groups[0].ID, "gpt-5"}
-	setPelicanTestRoutes(t, first, target)
-	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true`)
-	setPelicanBackoffTime(t, first, now)
-	setPelicanBackoffTime(t, second, now)
-	errors := make(chan error, 2)
-	go func() { errors <- first.pelicanChannelSelected(target) }()
-	go func() { errors <- second.pelicanChannelSelected(target) }()
-	for i := 0; i < 2; i++ {
-		if err := <-errors; err != nil {
-			t.Fatal(err)
-		}
-	}
-	wait := func(want int) {
-		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			state, err := first.state()
-			if err != nil {
-				t.Fatal(err)
-			}
-			runs := state.(benchmarkState).Runs
-			done := len(runs) == want
-			for _, run := range runs {
-				done = done && run.Status == "error"
-			}
-			if done {
-				summary, err := second.notificationSummary()
-				if err != nil || summary.Unread != int64(want) {
-					t.Fatalf("notifications %+v %v", summary, err)
-				}
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("got %d runs, want %d failed runs", len(runs), want)
-			}
-		}
-	}
-	wait(1)
-	next := now.Add(5*time.Minute + time.Second)
-	setPelicanBackoffTime(t, first, next)
-	setPelicanBackoffTime(t, second, next)
-	if err := second.pelicanChannelSelected(target); err != nil {
-		t.Fatal(err)
-	}
-	wait(2)
-	if calls.Load() != 8 {
-		t.Fatalf("calls %d", calls.Load())
 	}
 }

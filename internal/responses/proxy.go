@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"relaygauge/internal/gptmodel"
@@ -36,7 +37,7 @@ var (
 	ErrServiceStopping    = errors.New("中转服务停止，请求已中断。")
 	ErrUnauthorized       = errors.New("RelayGauge 客户端 Key 无效。")
 	ErrUnavailable        = errors.New("当前中转分组不可用或不支持该模型。")
-	ErrQualityUnavailable = errors.New("没有符合质量策略的可用渠道，严格模式已暂停转发。请联系管理员在「模型与接入」复测、修改路由或临时放行。")
+	ErrQualityUnavailable = errors.New("可用渠道因质量问题已关闭。请联系管理员在「模型与接入」复测、修改路由或手动恢复。")
 	ErrUnconfigured       = errors.New("模型未配置中转分组。")
 )
 
@@ -47,26 +48,30 @@ type EndpointSnapshot struct {
 
 type Upstream struct {
 	EndpointSnapshot
-	BeforeSend      func(context.Context) error `json:"-"`
-	Observe         func(RequestRecord, bool)   `json:"-"`
-	Health          func(HealthResult)          `json:"-"`
-	BaseURL         string
-	APIKey          string
-	Models          []string
-	StationID       int64
-	StationName     string
-	GroupID         int64
-	GroupName       string
-	RoutePosition   int
-	RouteSwitched   bool
-	RouteReason     string
-	EgressMode      string
-	ProxyNodeID     string
-	ProxyName       string
-	RequestIDHeader string
-	CostSnapshot    CostSnapshot
-	Transport       http.RoundTripper `json:"-"`
-	NotificationErr error             `json:"-"`
+	// Prepare can wait for target validation. Only a rejected, unsent
+	// candidate may be replaced. BeforeSend is the final local veto.
+	Prepare           func(context.Context) error `json:"-"`
+	Backup            func() (Upstream, error)    `json:"-"`
+	BeforeSend        func(context.Context) error `json:"-"`
+	Observe           func(RequestRecord, bool)   `json:"-"`
+	Health            func(HealthResult)          `json:"-"`
+	BaseURL           string
+	APIKey            string
+	Models            []string
+	StationID         int64
+	StationName       string
+	GroupID           int64
+	GroupName         string
+	RoutePosition     int
+	RouteSwitched     bool
+	RouteReason       string
+	EgressMode        string
+	ProxyNodeID       string
+	ProxyName         string
+	RequestIDHeader   string
+	CostSnapshot      CostSnapshot
+	Transport         http.RoundTripper `json:"-"`
+	NotifyUnavailable func() error      `json:"-"`
 }
 
 // HealthResult is emitted after a request has finished using one selected
@@ -176,6 +181,12 @@ const (
 	RouteAfterAcceptance
 	FinishAfterRoute
 )
+
+// Accepted distinguishes a proxy terminal without a selected route from
+// a self-contained snapshot. It must never recreate a missing admission.
+func (record RequestRecord) Accepted() bool {
+	return record.snapshotID != "" && record.snapshotID == record.ID && record.writeStep != AcceptRequest
+}
 
 func (record RequestRecord) WriteStep() RequestWriteStep {
 	if record.snapshotID == "" || record.snapshotID != record.ID {
@@ -386,26 +397,33 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	textSettings := map[string]json.RawMessage{}
-	if len(input.Text) > 0 {
-		_ = json.Unmarshal(input.Text, &textSettings)
-	}
-	capabilityRequested := input.Reasoning.Effort != nil && *input.Reasoning.Effort != ""
-	if rawVerbosity := textSettings["verbosity"]; len(rawVerbosity) > 0 && string(rawVerbosity) != "null" {
-		capabilityRequested = true
-	}
-	if chat {
-		capabilityRequested = input.ReasoningEffort != nil
-	}
 	entry.Model = input.Model
 	entry.RetryGroup = requestRetryGroup(key, r.Header.Get("Idempotency-Key"), body)
+	ctx, cancel := context.WithTimeout(r.Context(), p.totalTimeout)
+	defer cancel()
 	upstream, err := p.lookup(key, input.Model)
-	if upstream.NotificationErr != nil {
-		phase := "notify_quality_fallback"
-		if errors.Is(err, ErrQualityUnavailable) {
-			phase = "notify_quality_paused"
+	if err == nil && upstream.Prepare != nil {
+		err = upstream.Prepare(ctx)
+		if (errors.Is(err, ErrUnavailable) || errors.Is(err, ErrQualityUnavailable)) && ctx.Err() == nil && upstream.Backup != nil {
+			upstream, err = upstream.Backup()
+			if err == nil && upstream.Prepare != nil {
+				err = upstream.Prepare(ctx)
+			}
 		}
-		entry.WarnStorageFailure("codex.quality_notification_failed", phase, upstream.NotificationErr)
+	}
+	// Selection and both send checks are read-only. Publish only after a
+	// terminal rejection, never for a primary replaced by a usable backup.
+	notifyUnavailable := func(err error) {
+		if upstream.NotifyUnavailable == nil || !(errors.Is(err, ErrUnavailable) || errors.Is(err, ErrQualityUnavailable)) {
+			return
+		}
+		if failure := upstream.NotifyUnavailable(); failure != nil {
+			phase := "notify_route_unavailable"
+			if errors.Is(err, ErrQualityUnavailable) {
+				phase = "notify_quality_paused"
+			}
+			entry.WarnStorageFailure("codex.quality_notification_failed", phase, failure)
+		}
 	}
 	entry.StationID, entry.StationName = upstream.StationID, upstream.StationName
 	entry.GroupID, entry.GroupName = upstream.GroupID, upstream.GroupName
@@ -421,6 +439,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		notifyUnavailable(err)
 		reason = relayFailureReason(err)
 		writeRelayLookupError(w, err, input.Model)
 		return
@@ -446,8 +465,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !chat {
 		endpoint = strings.TrimSuffix(endpoint, "/chat/completions") + "/responses"
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), p.totalTimeout)
-	defer cancel()
 	requestCtx, cancelRequest := context.WithCancelCause(ctx)
 	defer cancelRequest(nil)
 	idleWatch := newUpstreamIdleWatch(p.idleTimeout, cancelRequest)
@@ -486,6 +503,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if upstream.BeforeSend != nil {
 		if err := upstream.BeforeSend(requestCtx); err != nil {
+			if r.Context().Err() != nil {
+				result, reason = "disconnected", "客户端在上游响应前断开。"
+				return
+			}
+			notifyUnavailable(err)
 			reason = relayFailureReason(err)
 			writeRelayLookupError(w, err, input.Model)
 			return
@@ -542,7 +564,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		relayError(w, http.StatusBadGateway, "upstream_error", "无法读取上游响应。")
 		return
 	}
-	defer response.Body.Close()
 	bodyReader := io.Reader(&upstreamActivityReader{Reader: response.Body, activity: idleWatch.reset})
 	var observedBody *observedResponseBody
 	if track {
@@ -552,27 +573,56 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	contentType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		// Cancellation stops the HTTP transport. Also close a streaming body
+		// that may be waiting independently of the request context.
+		closeBody := sync.OnceFunc(func() { _ = response.Body.Close() })
+		defer closeBody()
+		stopRead := func() {
+			cancel()
+			closeBody()
+		}
 		healthKind, healthStatus = "http", response.StatusCode
 		status := response.StatusCode
 		code, message := "upstream_error", "上游请求失败。"
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		if capabilityRequested && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		candidate := status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+		rejected := chat && candidate && input.ReasoningEffort != nil
+		// Only Responses validation failures need a sample before the client error.
+		classify := !chat && candidate && contentType != "text/event-stream"
+		if classify {
+			upstreamError := sampleErrorResponse(bodyReader, stopRead, contentType, &entry)
+			param := jsonString(jsonObject(upstreamError)["param"])
+			switch param {
+			case "reasoning.effort":
+				rejected = input.Reasoning.Effort != nil && *input.Reasoning.Effort != ""
+			case "text.verbosity":
+				rejected = jsonString(jsonObject(input.Text)["verbosity"]) != ""
+			default:
+				rejected = rejectedImageDetail(param, body)
+			}
+		}
+		if rejected {
 			code, message = "upstream_capability_rejected", "上游拒绝了请求中的模型能力字段。请核对该渠道支持的推理强度、verbosity、上下文和工具能力。"
 		}
 		relayError(w, status, code, message)
 		if track {
-			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
+			_ = writer.Flush()
+			if !classify {
+				sampleErrorResponse(bodyReader, stopRead, contentType, &entry)
+			}
 		}
 		reason = fmt.Sprintf("上游返回 HTTP %d。", response.StatusCode)
 		return
 	}
+	defer response.Body.Close()
 	if contentType != accept {
 		healthKind = "format"
 		relayError(w, http.StatusBadGateway, "upstream_error", "上游响应格式与请求不符。")
 		if track {
-			readErrorResponse(writer, bodyReader, cancel, contentType, &entry)
+			_ = writer.Flush()
+			sampleErrorResponse(bodyReader, cancel, contentType, &entry)
 		}
 		reason = "上游响应格式与请求不符。"
 		return

@@ -1,14 +1,15 @@
 package relaygauge
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"errors"
+	"maps"
+	"slices"
 	"time"
 )
 
-// All entries take this row before assigning a run ID or changing a slot.
-// The lock ends at commit, so both ID order and slot order agree across entries.
+// Legacy configuration writers still use this row. Local dispatch never takes it.
 func lockGenerationScheduler(ctx context.Context, tx *sql.Tx) error {
 	var id int
 	return tx.QueryRowContext(ctx, "SELECT id FROM generation_scheduler WHERE id = 1 FOR UPDATE").Scan(&id)
@@ -16,198 +17,186 @@ func lockGenerationScheduler(ctx context.Context, tx *sql.Tx) error {
 
 func (s *store) wakeScheduler() {
 	signalBackground(s.schedulerWake)
-	signalBackground(s.autoWake)
 }
 
 func (s *store) scheduleGenerations() {
 	defer s.group.Done()
-	runBackground(s.ctx, s.schedulerWake, func() (time.Time, error) {
-		start := time.Now()
-		var err error
-		for {
-			more, e := s.dispatchNextGeneration()
-			if !more {
-				err = e
-				break
+	for {
+		review := s.submitDetections()
+		for s.dispatchNextGeneration() {
+		}
+		next, _ := s.fingerprintTick()
+		next = earlier(next, review)
+		var deadline <-chan time.Time
+		var timer *time.Timer
+		if !next.IsZero() {
+			timer = time.NewTimer(time.Until(next))
+			deadline = timer.C
+		}
+		select {
+		case <-s.ctx.Done():
+			if timer != nil {
+				timer.Stop()
 			}
+			return
+		case <-s.schedulerWake:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-deadline:
 		}
-		next, fpErr := s.fingerprintTick()
-		err = errors.Join(err, fpErr)
-		s.queueMu.Lock()
-		defer s.queueMu.Unlock()
-		switch {
-		case len(s.pendingTasks)+len(s.fingerprintPending) > 0:
-			// Another owner may release a global slot without a local event.
-			return earlier(next, start.Add(900*time.Millisecond)), err
-		case len(s.fingerprintCancels) > 0:
-			return earlier(next, start.Add(1900*time.Millisecond)), err
-		}
-		return next, err
-	})
-}
-
-// A peer can accept and die between two ordinary discovery rounds. Only the
-// indexed existence check is unconditional; never infer death from a timeout.
-func (s *store) instanceTick() (time.Time, error) {
-	next := time.Now().Add(5 * time.Second)
-	var active bool
-	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		return c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM generation_jobs WHERE phase IN ('running','queued')) OR EXISTS(SELECT 1 FROM model_fingerprint_runs WHERE status IN ('running','queued'))`).Scan(&active)
-	})
-	if err == nil && active {
-		err = s.reapStoppedInstances()
 	}
-	return next, err
 }
 
-func (s *store) dispatchNextGeneration() (bool, error) {
+// Capacity and group ownership last through the terminal write. A queued
+// cancellation does not consume a slot or wait for a runner to exit.
+func (s *store) fingerprintTick() (time.Time, error) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	if s.closed || s.ctx.Err() != nil || len(s.pendingTasks) == 0 {
-		return false, nil
+	var next time.Time
+	if s.closed || s.ctx.Err() != nil {
+		return next, nil
 	}
-	var task runTask
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
+	capacity := s.fingerprintSlots
+	if capacity == 0 {
+		c, err := s.currentConfig()
+		if err == nil {
+			capacity = max(1, c.fingerprint.Concurrency)
 		}
-		// A settings save can cancel queued automatic jobs on another entry.
-		// Drop their in-memory credentials before looking for executable work.
-		rows, err := tx.QueryContext(ctx, "SELECT run_id FROM generation_jobs WHERE instance_id = ? AND phase = 'queued'", s.instanceID)
-		if err != nil {
-			return err
+	}
+	busy := map[int64]bool{}
+	now := time.Now().UTC()
+	var queue []fingerprintTask
+	stopped := map[string][]int64{}
+	for id, task := range s.fingerprintPending {
+		if task.live.StartedAt != nil {
+			busy[task.GroupID] = true
+			capacity--
+			continue
 		}
-		queued := make(map[int64]bool)
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			queued[id] = true
+		if task.finishing {
+			continue
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		for id := range s.pendingTasks {
-			if !queued[id] {
-				delete(s.pendingTasks, id)
+		deadline := task.live.CreatedAt.Add(fingerprintQueueTimeout)
+		if task.stopReason == "" && !task.review.until.IsZero() {
+			if s.reviewExpiredLocked(task) {
+				task.stopReason = fingerprintReviewExpired
+			} else {
+				deadline = earlier(deadline, now.Add(task.review.until.Sub(s.detections.now())))
 			}
 		}
-		var running int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM generation_jobs WHERE phase = 'running'").Scan(&running); err != nil {
-			return err
+		if task.stopReason == "" && !now.Before(deadline) {
+			task.stopReason = "模型指纹排队超时。"
 		}
-		if running >= workerCount {
-			return nil
+		if task.stopReason != "" {
+			task.finishing = true
+			s.fingerprintPending[id] = task
+			stopped[task.stopReason] = append(stopped[task.stopReason], id)
+			continue
 		}
-		var id int64
-		err = tx.QueryRowContext(ctx, "SELECT run_id FROM generation_jobs WHERE phase = 'queued' ORDER BY run_id LIMIT 1").Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+		queue = append(queue, task)
+		next = earlier(next, deadline)
+	}
+	for reason, ids := range stopped {
+		s.group.Go(func() { s.archiveQueuedFingerprints(ids, reason) })
+	}
+	priority := func(t fingerprintTask) int {
+		tier := 0
+		if t.live.Source == "batch" {
+			tier = 2
+		} else if len(t.triggers) > 0 {
+			tier = 1
+			if !slices.Contains(t.triggers, fpReview) && !slices.Contains(t.triggers, fpRecovery) {
+				tier = 3
+			}
 		}
-		if err != nil {
-			return err
+		return max(0, tier-int(now.Sub(t.live.CreatedAt)/(2*time.Minute)))
+	}
+	slices.SortFunc(queue, func(a, b fingerprintTask) int {
+		if order := cmp.Compare(priority(a), priority(b)); order != 0 {
+			return order
 		}
-		// Only the accepting instance holds the original request and its credentials.
-		var mine bool
-		task, mine = s.pendingTasks[id]
-		if !mine {
-			return nil
-		}
-		return startPelicanRun(ctx, tx, id)
+		return cmp.Compare(a.ID, b.ID)
 	})
-	if err != nil || task.id == 0 {
-		return false, err
+	for _, task := range queue {
+		if capacity <= 0 {
+			break
+		}
+		if busy[task.GroupID] {
+			continue
+		}
+		busy[task.GroupID] = true
+		capacity--
+		task.ctx, task.cancel = context.WithTimeout(s.ctx, task.Total)
+		task.covered = s.detections.progress(detectionKey{task.target(), true}).successes
+		started := s.detections.now().UTC()
+		task.live.StartedAt = &started
+		task.live.Status = "running"
+		s.fingerprintPending[task.ID] = task
+		s.group.Go(func() { s.executeFingerprint(task) })
+		s.signalWorkbench()
+	}
+	return next, nil
+}
+
+func (s *store) dispatchNextGeneration() bool {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.closed || s.ctx.Err() != nil {
+		return false
+	}
+	var next runTask
+	running := 0
+	for _, task := range s.pendingTasks {
+		if task.live.Status == "running" {
+			running++
+			continue
+		}
+		if !task.finishing && (next.id == 0 || next.automatic && !task.automatic || next.automatic == task.automatic && task.id < next.id) {
+			next = task
+		}
+	}
+	if next.id == 0 || running >= s.pelicanSlots {
+		return false
+	}
+	next.covered = s.detections.progress(next.detectionKey()).successes
+	next.live.Status = "running"
+	s.pendingTasks[next.id] = next
+	s.group.Go(func() { s.completeRun(next) })
+	s.signalWorkbench()
+	return true
+}
+
+func (s *store) cancelGeneration(id int64) error {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	task, ok := s.pendingTasks[id]
+	if !ok || task.finishing {
+		return sql.ErrNoRows
+	}
+	task.cancel()
+	task.live.CancelRequested = true
+	s.pendingTasks[id] = task
+	if task.live.Status == "queued" {
+		// Do not wait for capacity to archive an unstarted cancellation.
+		task.finishing = true
+		s.pendingTasks[id] = task
+		s.group.Go(func() { s.completeRun(task) })
 	}
 	s.signalWorkbench()
-	delete(s.pendingTasks, task.id)
-	s.group.Go(func() { s.completeRun(task) })
-	return true, nil
+	return nil
 }
 
-func failInstanceRuns(ctx context.Context, tx *sql.Tx, instance string) error {
-	if err := interruptFingerprintRuns(ctx, tx, instance); err != nil {
-		return err
+func (s *store) localDetections() map[string]any {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	runs := make([]runView, 0, len(s.pendingTasks))
+	for _, id := range slices.Sorted(maps.Keys(s.pendingTasks)) {
+		runs = append(runs, s.pendingTasks[id].live)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE c FROM model_fingerprint_cancel_requests c
-		JOIN model_fingerprint_runs r ON r.id=c.run_id WHERE r.accepted_instance=?`, instance); err != nil {
-		return err
+	fps := make([]fingerprintRunView, 0, len(s.fingerprintPending))
+	for _, id := range slices.Sorted(maps.Keys(s.fingerprintPending)) {
+		fps = append(fps, s.fingerprintPending[id].live)
 	}
-
-	if _, err := tx.ExecContext(ctx, `UPDATE run_generation_metrics m JOIN runs r ON r.id = m.run_id
-		JOIN run_owners o ON o.run_id = r.id
-		SET m.duration_ms = GREATEST(0, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS SIGNED) - m.started_at_ms),
-			m.failure_kind = 'cancelled'
-		WHERE o.instance_id = ? AND r.status = 'running' AND m.duration_ms IS NULL`, instance); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE runs JOIN run_owners ON run_owners.run_id = runs.id
-		SET runs.status = 'error', runs.error = ?, runs.html = NULL
-		WHERE run_owners.instance_id = ? AND runs.status = 'running'`, stoppedMessage, instance); err != nil {
-		return err
-	}
-	if err := finishInterruptedPelicanRuns(ctx, tx, instance); err != nil {
-		return err
-	}
-	if err := notifyInterruptedRuns(ctx, tx, instance); err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE generation_jobs SET phase = 'finished'
-		WHERE instance_id = ? AND phase IN ('queued', 'running')`, instance)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err == nil && n > 0 {
-		_, err = tx.ExecContext(ctx, worksChanged)
-	}
-	return err
-}
-
-func (s *store) reapStoppedInstances() error {
-	var changed bool
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT instance_id FROM (SELECT instance_id FROM generation_jobs WHERE phase IN ('queued', 'running')
-			UNION SELECT accepted_instance FROM model_fingerprint_runs WHERE status IN ('queued','running')) owners
-            WHERE IS_FREE_LOCK(CONCAT(CAST(? AS CHAR CHARACTER SET ascii), instance_id)) = 1`, instanceLockPrefix)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		var stopped []string
-		for rows.Next() {
-			var instance string
-			if err := rows.Scan(&instance); err != nil {
-				return err
-			}
-			stopped = append(stopped, instance)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if len(stopped) == 0 {
-			return nil
-		}
-		if err := lockGenerationScheduler(ctx, tx); err != nil {
-			return err
-		}
-		for _, instance := range stopped {
-			if err := failInstanceRuns(ctx, tx, instance); err != nil {
-				return err
-			}
-		}
-		changed = true
-		return nil
-	})
-	if err == nil && changed {
-		s.signalWorkbench()
-		s.wakeScheduler()
-		signalBackground(s.feishuWake)
-	}
-	return err
+	return map[string]any{"runs": runs, "fingerprints": fps, "pelican_demands": s.pendingPelicanDemands()}
 }

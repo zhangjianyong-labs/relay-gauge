@@ -112,13 +112,33 @@ test("reject and history use the selected model and price errors stay visible", 
   f.ui.leave();
 });
 
-test("sync and backfill progress poll until completion and stop on leaving", async () => {
+test("a price event supersedes a late initial schedule without reading history or polling", async () => {
+  const f = fixture();
+  let resolve;
+  f.response = new Promise(done => { resolve = done; });
+  const opening = f.ui.open();
+  f.response = { prices: [], schedule: { enabled: false, time: "03:00" } };
+  await f.ui.changed();
+  resolve({ prices: [], schedule: { enabled: true, time: "03:00" } });
+  await opening;
+  assert.match(f.byId("official-prices").textContent, /自动核查已关闭/);
+  assert.equal(f.timers.size, 0);
+  f.ui.leave();
+  await f.ui.changed();
+  assert.deepEqual(f.calls.map(c => c.path), ["/api/official-prices", "/api/official-prices"]);
+});
+
+test("sync and backfill progress update from node events without polling", async () => {
   const f = fixture();
   f.response = { prices: [], running: true, backfilling: true };
   await f.ui.open();
   assert.equal(f.byId("official-prices-sync").disabled, true);
   assert.match(f.byId("official-prices").textContent, /正在补算/);
-  assert.equal(f.timers.size, 1);
+  assert.equal(f.timers.size, 0);
+  f.response = { prices: [], running: false, backfilling: false, proxy: { available: true } };
+  await f.ui.changed();
+  assert.equal(f.byId("official-prices-sync").disabled, false);
+  assert.doesNotMatch(f.byId("official-prices").textContent, /正在补算/);
   f.ui.leave();
   assert.equal(f.timers.size, 0);
 });
@@ -191,5 +211,30 @@ test("newer GPT versions lead the price list after searching and filtering", asy
   filter.value = "active";
   filter.dispatchEvent(new Event("change"));
   assert.deepEqual(models(), expected.slice(0, 4));
+  f.ui.leave();
+});
+
+test("local schedule and backfill are independent of the price proxy", async () => {
+  const f = fixture();
+  f.response = { prices: [], schedule: { enabled: false, time: "08:15" }, proxy: { available: false } };
+  await f.ui.open();
+  assert.match(f.byId("official-prices").textContent, /自动核查已关闭/);
+  f.button("核查计划").click();
+  const content = f.byId("official-price-dialog-content");
+  const enabled = f.descendants(content).find(n => n.type === "checkbox");
+  const time = f.descendants(content).find(n => n.type === "time");
+  assert.equal(enabled.checked, false);
+  assert.equal(time.value, "08:15");
+  enabled.checked = true;
+  time.value = "04:30";
+  f.button("保存计划", content).click();
+  await settle();
+  const call = f.calls.find(c => c.path.endsWith("/schedule"));
+  assert.equal(call.data.enabled, true);
+  assert.equal(call.data.time, "04:30");
+  f.button("补算历史").click();
+  await settle();
+  assert.equal(f.calls.filter(c => c.path.endsWith("/backfill")).length, 1);
+  assert.equal(f.calls.filter(c => c.path.endsWith("/sync")).length, 0);
   f.ui.leave();
 });

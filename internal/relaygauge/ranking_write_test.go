@@ -1,7 +1,6 @@
 package relaygauge
 
 import (
-	"database/sql"
 	"fmt"
 	"os"
 	"slices"
@@ -17,23 +16,7 @@ type rankingWriteMode string
 const (
 	rankingPlain       rankingWriteMode = "plain"
 	rankingSummaryOnly rankingWriteMode = "summary"
-	rankingIndexed     rankingWriteMode = "indexed"
 )
-
-func (mode rankingWriteMode) install(t *testing.T, db *sql.DB) {
-	t.Helper()
-	if mode != rankingPlain {
-		rankingMigration(t, db, "install")
-	}
-	if mode == rankingIndexed {
-		if err := rankingMarkerIndex(t, db, "install"); err != nil {
-			t.Fatal(err)
-		}
-		checkMarkerIndexes(t, db, 6)
-	} else {
-		checkMarkerIndexes(t, db, 0)
-	}
-}
 
 type rankingWriteLoad struct {
 	gate          bool
@@ -49,7 +32,7 @@ func TestGroupRankingsWriteGateMySQL(t *testing.T) {
 	runRankingWrites(t, rankingWriteLoad{gate: true, warm: 50, samples: 1000})
 }
 
-// Exercise the same migrations, writers and sample checks, not the latency gate.
+// Exercise the same daily schedule, writers and sample checks, not the latency gate.
 func TestGroupRankingsCurrentWritesMySQL(t *testing.T) {
 	runRankingWrites(t, rankingWriteLoad{warm: 1, samples: 4})
 }
@@ -70,7 +53,7 @@ func runRankingWrites(t *testing.T, load rankingWriteLoad) {
 }
 
 func (writer rankingWriter) compare(t *testing.T, load rankingWriteLoad) {
-	modes := []rankingWriteMode{rankingPlain, rankingSummaryOnly, rankingIndexed}
+	modes := []rankingWriteMode{rankingPlain, rankingSummaryOnly}
 	results := map[rankingWriteMode]map[string][]time.Duration{}
 	for _, mode := range modes {
 		results[mode] = make(map[string][]time.Duration)
@@ -103,7 +86,7 @@ func (writer rankingWriter) compare(t *testing.T, load rankingWriteLoad) {
 		return
 	}
 	for _, pair := range [][2]rankingWriteMode{
-		{rankingPlain, rankingSummaryOnly}, {rankingSummaryOnly, rankingIndexed}, {rankingPlain, rankingIndexed},
+		{rankingPlain, rankingSummaryOnly},
 	} {
 		for _, name := range writer.scenarios {
 			before, after := results[pair[0]][name], results[pair[1]][name]
@@ -117,12 +100,16 @@ func (writer rankingWriter) compare(t *testing.T, load rankingWriteLoad) {
 	}
 }
 
-// Standalone snapshots and direct updates: keep the original writer and
-// prepared statement round trips, with no queue or worker on this node.
+// Standalone snapshots and direct updates on the current schema. Keep the
+// prepared statement round trips and wait for startup before timing.
 func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLoad) map[string][]time.Duration {
 	warm, samples := load.warm, load.samples
-	s, db := openRelayTestStore(t)
-	mode.install(t, db)
+	s, _, db := testNodePair(t)
+	s.rankingSummary = mode != rankingPlain
+	if s.rankingSummary {
+		s.startRankingWorker()
+		waitDailyReady(t, db, 1)
+	}
 	times := map[string][]time.Duration{}
 	measure := func(name string, i int, fn func() error) {
 		start := time.Now()
@@ -158,8 +145,8 @@ func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLo
 		r.UpstreamRequest = responses.UpstreamRequest{ID: id, Source: "newapi", IDStatus: "protocol", Forwarding: "forwarded", HTTPStatus: 200}
 		measure("finish", i, func() error { return s.recordCodexRequest(r) })
 		for _, item := range []struct{ name, q string }{
-			{"cost", "UPDATE codex_relay_request_costs SET standard_amount='1.21' WHERE request_id=?"},
-			{"cache", `UPDATE codex_cache_estimates SET basis='{"version":2,"cached_price":"0.45"}' WHERE request_id=?`},
+			{"cost", "UPDATE codex_relay_requests SET standard_amount='1.21' WHERE id=?"},
+			{"cache", `UPDATE codex_relay_requests SET basis='{"version":2,"cached_price":"0.45"}' WHERE id=?`},
 		} {
 			measure(item.name, i, func() error {
 				result, err := db.Exec(item.q, id)
@@ -179,7 +166,7 @@ func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLo
 		wg.Go(func() {
 			for i := 0; i < warm+samples/4; i++ {
 				start := time.Now()
-				result, err := db.Exec("UPDATE codex_relay_request_costs SET standard_amount=IF(standard_amount='0.3','0.4','0.3') WHERE request_id=?", fmt.Sprintf("w-%06d", (4*i+j)%(samples+warm)))
+				result, err := db.Exec("UPDATE codex_relay_requests SET standard_amount=IF(standard_amount='0.3','0.4','0.3') WHERE id=?", fmt.Sprintf("w-%06d", (4*i+j)%(samples+warm)))
 				if err != nil {
 					t.Error(err)
 					return
@@ -198,15 +185,6 @@ func legacyRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteLo
 	wg.Wait()
 	for _, d := range writes {
 		times["concurrent"] = append(times["concurrent"], d...)
-	}
-	if mode == rankingIndexed {
-		if err := rankingMarkerIndex(t, db, "rollback"); err != nil {
-			t.Fatal(err)
-		}
-		checkMarkerIndexes(t, db, 0)
-	}
-	if mode != rankingPlain {
-		rankingMigration(t, db, "rollback")
 	}
 	return times
 }
@@ -250,17 +228,4 @@ func rankingWriteWithinGate(before, after []time.Duration) bool {
 	slices.Sort(before)
 	slices.Sort(after)
 	return before[2] > 0 && after[2] > 0 && after[2]*10 <= before[2]*11
-}
-
-func TestGroupRankingsWriteOverlap(t *testing.T) {
-	// A discovery read or an entirely deferred worker isn't a concurrent write load.
-	if rankingWorkerCovered(true, true, 0, 8) || rankingWorkerCovered(true, true, 0, 0) {
-		t.Fatal("formal sample without worker updates during writes")
-	}
-	if !rankingWorkerCovered(true, true, 10, 0) || !rankingWorkerCovered(true, false, 0, 8) {
-		t.Fatal("missing worker coverage for an already drained gate or a short smoke run")
-	}
-	if rankingWorkerCovered(false, true, 0, 5) {
-		t.Fatal("plain baseline unexpectedly consumed ranking events")
-	}
 }

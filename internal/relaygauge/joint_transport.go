@@ -2,14 +2,16 @@ package relaygauge
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"time"
 
+	"relaygauge/internal/proxysub"
 	"relaygauge/internal/relaytransport"
+	"relaygauge/internal/routeprobe"
 )
 
 // Waiting for rate-limit windows must not occupy the instance's network
@@ -59,36 +61,52 @@ func resolutionFailed(err error) bool {
 	return errors.Is(err, relaytransport.ErrUnavailable) || errors.As(err, &dns)
 }
 
-// Check the actual target, account and credential together just before the
-// send. Never retain the transaction while waiting for an upstream response.
+// Check after all waits and target validation, immediately before RoundTrip.
+// The same fence applies to legacy probes, including credentialed recovery.
 func (j *probeJob) checkSend(ctx context.Context, ep stationEndpoint, node string, group int64, key string) error {
-	return j.db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		current, err := j.db.authorizedEndpoint(ctx, tx, j.station, ep.ID)
-		if err != nil {
-			return err
-		}
-		if current.Version != ep.Version || current.BaseURL != ep.BaseURL || !current.ProbeAllowed || current.Compatibility {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p := &j.db.probes
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c, err := j.db.currentConfig()
+	if err != nil {
+		return err
+	}
+	site := p.sites[j.station]
+	if p.jobs[j.station] != j || site == nil || site.Mode != "auto" || site.Version != j.version || site.seq != j.seq || site.inputs.frozen ||
+		site.inputs.fingerprint != j.inputs.fingerprint || site.SelectionVersion != j.state.SelectionVersion {
+		return endpointChanged
+	}
+	if node != routeprobe.Direct && (c.nodes[node] == nil || !reflect.DeepEqual(c.nodes[node], j.inputs.nodes[node])) {
+		return endpointChanged
+	}
+	if j.inputs.joint {
+		current, ok := c.endpoint(j.station, ep.ID)
+		if !ok || current.Version != ep.Version || current.BaseURL != ep.BaseURL || !current.ProbeAllowed || current.Compatibility {
 			return endpointChanged
 		}
-		var allowed bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM station_egress_settings e JOIN endpoint_migration m ON m.id=1 AND m.phase='active'
-  WHERE e.station_id=? AND e.node_id=? AND e.mode='auto' AND e.config_version=? AND e.sequence_no=?
-  AND (?='direct' OR EXISTS(SELECT 1 FROM proxy_nodes p WHERE p.node_id=e.node_id AND p.id=? AND p.available=1)))`, j.station, j.db.nodeID, j.version, j.seq, node, node).Scan(&allowed)
-		if err != nil {
-			return err
-		}
-		if !allowed {
+	} else if c.stations[j.station].BaseURL != j.inputs.base {
+		return endpointChanged
+	}
+	if group != 0 || key != "" {
+		g := c.groups[group]
+		if !g.active || g.stationID != j.station || g.RelayUnavailable || key == "" || key != g.key {
 			return endpointChanged
 		}
-		if group != 0 {
-			saved, _, err := j.db.readGroupCredentials(ctx, tx, j.station, group, j.inputs.base)
-			if err != nil {
-				return err
-			}
-			if saved == "" || saved != key {
-				return endpointChanged
-			}
-		}
+	}
+	return nil
+}
+
+func copyProbeNode(node *proxysub.Node) *proxysub.Node {
+	if node == nil {
 		return nil
-	})
+	}
+	n := *node
+	if n.VLESS != nil {
+		v := *n.VLESS
+		n.VLESS = &v
+	}
+	return &n
 }

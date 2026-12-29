@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
-
 	"relaygauge/internal/dbtraffic"
 )
 
@@ -156,7 +154,10 @@ func TestGenerationFingerprintBatchCancelAndHistoryMySQL(t *testing.T) {
 	if _, err := owner.startFingerprintBatch(in); !errors.Is(err, errGroupRunActive) {
 		t.Fatal("busy combination must not be resubmitted")
 	}
-	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID, GroupID: group, Model: mini}); err != nil {
+	if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID}); err != sql.ErrNoRows {
+		t.Fatal("remote cancellation accepted")
+	}
+	if err := owner.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: batch.BatchID, GroupID: group, Model: mini}); err != nil {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, batch.RunIDs[3], "success")
@@ -278,20 +279,68 @@ func TestGenerationFingerprintWholeBatchCancelAndRotatedKeyMySQL(t *testing.T) {
 	if _, err = db.ExecContext(t.Context(), `UPDATE station_group_secrets SET ciphertext=? WHERE group_id=?`, sealed, group); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := peer.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: first.BatchID}); err != nil {
-			t.Fatal(err)
-		}
+	if err := owner.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.cancelFingerprintBatch(fingerprintCancelBatch{BatchID: first.BatchID}); err != nil {
+		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, other.RunIDs[0], "error")
 	page, err := peer.fingerprintHistory(fingerprintHistoryQuery{GroupID: group})
-	if err != nil || len(page.Runs) != 4 || attempts.Load() != 2 || authorized.Load() != 1 {
+	if err != nil || len(page.Runs) != 4 || attempts.Load() != 1 || authorized.Load() != 1 {
 		t.Fatal("wrong number of attempted or authorized rounds")
 	}
 	for i, status := range []string{"error", "cancelled", "cancelled", "cancelled"} {
 		if page.Runs[i].Status != status {
 			t.Fatalf("round %d: want %s, got %s", i, status, page.Runs[i].Status)
 		}
+	}
+}
+
+func TestFingerprintHistoryTimeZoneMySQL(t *testing.T) {
+	for _, zone := range []string{"+00:00", "+08:00"} {
+		t.Run(zone, func(t *testing.T) {
+			db := newTestDatabaseInZone(t, zone)
+			key := bytes.Repeat([]byte{72}, 32)
+			s, err := startTestStore(t, db, enrollTestDatabase(t, db, key), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.close()
+			created := time.Date(2026, 1, 1, 15, 59, 59, 123000000, time.UTC)
+			if _, err := db.Exec(`INSERT INTO model_fingerprint_runs
+				(submission_id,station_id,group_id,model,initiator,accepted_instance,base_url,source_egress_json,sampling_egress_json,
+				parameters_json,price_json,question_set_sha256,package_version,queue_timeout_ms,total_timeout_ms,idle_timeout_ms,
+				status,created_at,started_at,finished_at)
+				VALUES (UUID(),1,2,'gpt-5-mini','manual','fixture','','{}','{}','{}','{}','','fixture',1,1,1,
+				'error',FROM_UNIXTIME(?/1000),created_at + INTERVAL 1 SECOND,created_at + INTERVAL 2 SECOND)`, created.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO model_fingerprint_actions(affecting_run_id,last_run_id,action,reason,snapshot,created_at)
+				SELECT id,id,'pause','',JSON_OBJECT(),finished_at + INTERVAL 1 SECOND FROM model_fingerprint_runs`); err != nil {
+				t.Fatal(err)
+			}
+			for _, summary := range []bool{true, false} {
+				page, err := s.fingerprintHistory(fingerprintHistoryQuery{Summary: summary})
+				if err != nil || len(page.Runs) != 1 || len(page.Runs[0].Actions) != 1 {
+					t.Fatalf("missing history or action: %v", err)
+				}
+				run := page.Runs[0]
+				for i, got := range []*time.Time{&run.CreatedAt, run.StartedAt, run.FinishedAt, &run.Actions[0].CreatedAt} {
+					want := created.Add(time.Duration(i) * time.Second)
+					if got == nil || !got.Equal(want) {
+						t.Errorf("summary=%v timestamp %d = %v, want %v", summary, i, got, want)
+					}
+				}
+			}
+			view, err := s.fingerprintOverview()
+			if err != nil || len(view.Targets) != 1 {
+				t.Fatalf("missing overview: %v", err)
+			}
+			if got := view.Targets[0].LastFinishedAt; got == nil || !got.Equal(created.Add(2*time.Second)) {
+				t.Errorf("wrong last finish time: %v", got)
+			}
+		})
 	}
 }
 
@@ -306,7 +355,7 @@ func TestFingerprintHistoryReadsMySQL(t *testing.T) {
 	}
 	defer pool.Close()
 	reader := &store{ctx: owner.ctx, db: pool, target: owner.target, cipher: owner.cipher,
-		instanceID: owner.instanceID, leaseConnectionID: owner.leaseConnectionID}
+		instanceID: owner.instanceID}
 	h := benchmarkHandler{store: reader, workspace: reader}
 	read := func(query string, status int, out any, wantSQL int64) {
 		t.Helper()
@@ -570,6 +619,8 @@ func testFingerprintEndpointChange(t *testing.T, change string) {
 	if err := selectUsageEndpoint(owner, target.StationID, selected); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, peer)(syncURL, "{}", 200)
+	configClient(t, owner)(syncURL, "{}", 200)
 	var attempts atomic.Int32
 	owner.queueMu.Lock()
 	owner.fingerprintPackage = testFingerprintPackage()
@@ -611,6 +662,12 @@ func testFingerprintEndpointChange(t *testing.T, change string) {
 			if err := writer.modifyEndpoint(ctx, endpointAction{StationID: task.StationID, ID: task.endpoint.EndpointID, Version: view.Endpoints[1].Version, Action: "revoke"}); err != nil {
 				t.Error(err)
 				return result, err
+			}
+			if change == "peer" {
+				if err := owner.syncConfig(ctx); err != nil {
+					t.Error(err)
+					return result, err
+				}
 			}
 			if change == "local" {
 				if ctx.Err() == nil {
@@ -654,7 +711,7 @@ func checkFingerprintRouteLocks(t *testing.T, owner *store, db *sql.DB, task fin
 		if err := owner.recheckFingerprintTarget(ctx, tx, task); err != nil {
 			return err
 		}
-		// A concurrent change must serialize with the in-flight marker.
+		// Per-question authorization must not lock any shared route row.
 		other, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -665,10 +722,10 @@ func checkFingerprintRouteLocks(t *testing.T, owner *store, db *sql.DB, task fin
 			`SELECT station_id FROM station_egress_settings WHERE node_id=? AND station_id=? FOR UPDATE NOWAIT`: {owner.nodeID, task.StationID},
 		} {
 			var id int64
-			var conflict *mysql.MySQLError
+
 			err := other.QueryRowContext(ctx, query, args...).Scan(&id)
-			if !errors.As(err, &conflict) || conflict.Number != 3572 {
-				t.Errorf("send check did not protect %s: %v", query, err)
+			if err != nil {
+				t.Errorf("send check locked %s: %v", query, err)
 			}
 		}
 		return nil

@@ -2,6 +2,8 @@ package relaygauge
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +12,19 @@ import (
 	"testing"
 	"time"
 )
+
+// Test fixtures making a new decision first read the current work revision.
+func (s *store) saveDetectionJudgment(id int64, judgment string) error {
+	var revision int64
+	err := s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT `+judgmentRevisionSQL+` FROM run_detection d`+judgmentRevisionJoin+`WHERE d.run_id=?`, id).Scan(&revision)
+	})
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	_, err = s.saveDetectionJudgmentAt(id, judgment, revision)
+	return err
+}
 
 func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 	db := newTestDatabase(t)
@@ -125,8 +140,9 @@ func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 			}
 		}
 	}
+	versions := make(map[int64]int64)
 	judgeRequest := func(id int64, judgment string) *http.Request {
-		return newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", id), fmt.Sprintf(`{"judgment":%q}`, judgment))
+		return newWebJSON(fmt.Sprintf("/api/runs/%d/judgment", id), fmt.Sprintf(`{"judgment":%q,"judgment_revision":%d}`, judgment, versions[id]))
 	}
 	requireStatus := func(response *httptest.ResponseRecorder, want int) {
 		t.Helper()
@@ -179,12 +195,13 @@ func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 	}
 	oldID := start(a, sessionA, left)
 	old := waitForUpstream()
-	conflict := callWeb(b, startRequest(left, "gpt-5-mini"), sessionB)
+	conflict := callWeb(a, startRequest(left, "gpt-5-mini"), sessionA)
 	requireStatus(conflict, http.StatusConflict)
 	if !bytes.Contains(conflict.Body.Bytes(), []byte(`"code":"group_run_active"`)) {
 		t.Fatalf("missing busy code: %s", conflict.Body)
 	}
 	requireStatus(callWeb(b, judgeRequest(oldID, "pass"), sessionB), http.StatusNotFound)
+	configClient(t, second)(syncURL, "{}", 200)
 	rightID := start(b, sessionB, right)
 	waitForUpstream().result <- http.StatusOK
 	old.result <- http.StatusOK
@@ -204,7 +221,9 @@ func TestDetectionWorksAndJudgmentsMySQL(t *testing.T) {
 	waitStatus(newID, "success")
 	requireConclusion(oldID, newID, "pass", true)
 	requireStatus(callWeb(a, judgeRequest(newID, "fail"), sessionA), http.StatusOK)
+	versions[oldID] = 1
 	requireStatus(callWeb(a, judgeRequest(oldID, "fail"), sessionA), http.StatusOK)
+	versions[oldID] = 2
 	requireStatus(callWeb(a, judgeRequest(oldID, "pass"), sessionA), http.StatusOK)
 	requireConclusion(newID, newID, "fail", false)
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -22,14 +23,11 @@ type browserCheckpoint struct {
 }
 type browserProgress struct {
 	Plan                []string
-	GroupName, Stage    string
+	GroupName, Stage    string `json:"-"`
 	Updated, RetryUntil int64
-	LockName            string
-	LockID              uint64
 	Managed             map[string]managedCheckpoint `json:",omitempty"`
 	SingleReveal        bool                         `json:",omitempty"`
 	Run                 string
-	CreateIssued        map[string]bool `json:",omitempty"`
 	Limited             bool
 	Done                map[string]browserCheckpoint
 }
@@ -38,7 +36,7 @@ func (s *store) loadBrowserProgress(ctx context.Context, id int64) (browserProgr
 	p := browserProgress{Done: map[string]browserCheckpoint{}}
 	err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var data []byte
-		err := tx.QueryRowContext(ctx, "SELECT state FROM relay_browser_progress WHERE connection_id=? AND (pending OR expires_ms>?)", id, time.Now().UnixMilli()).Scan(&data)
+		err := tx.QueryRowContext(ctx, "SELECT state FROM relay_node_sync_progress WHERE node_id=? AND connection_id=? AND (pending OR expires_ms>?)", s.nodeID, id, time.Now().UnixMilli()).Scan(&data)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -55,9 +53,6 @@ func (s *store) saveBrowserProgress(ctx context.Context, id int64, p browserProg
 	if until > 0 {
 		p.RetryUntil = until
 	}
-	if lock, _ := ctx.Value(relayStationLockContextKey{}).(*storeNamedLock); lock != nil {
-		p.LockName, p.LockID = lock.name, lock.connectionID
-	}
 	if p.Run == "" {
 		p.Plan = nil
 		p.GroupName = ""
@@ -70,10 +65,14 @@ func (s *store) saveBrowserProgress(ctx context.Context, id int64, p browserProg
 		return err
 	}
 	expires := max(time.Now().UnixMilli(), until) + browserCacheTTL
-	return s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO relay_browser_progress(connection_id,expires_ms,pending,state) VALUES (?,?,?,?) AS v ON DUPLICATE KEY UPDATE expires_ms=v.expires_ms,pending=v.pending,state=v.state`, id, expires, p.Run != "", data)
+	err = s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO relay_node_sync_progress(node_id,connection_id,expires_ms,pending,state) VALUES (?,?,?,?,?) AS v ON DUPLICATE KEY UPDATE expires_ms=v.expires_ms,pending=v.pending,state=v.state`, s.nodeID, id, expires, p.Run != "", data)
 		return err
 	})
+	if err == nil {
+		s.showProgress(id, p)
+	}
+	return err
 }
 
 func browserFingerprint(c relayConnection, r browserRelayRequest, g browserRelayGroup, keys []relayprotocol.Key) [32]byte {
@@ -101,7 +100,6 @@ func (s *store) browserPlan(ctx context.Context, c relayConnection, r browserRel
 	}
 	if !resume {
 		p.Run = rand.Text()
-		p.CreateIssued = nil
 		p.Limited = false
 		p.SingleReveal = false
 	}
@@ -180,7 +178,6 @@ func (s *store) browserControl(ctx context.Context, c relayConnection, r browser
 			}
 		}
 		p.Run = ""
-		p.CreateIssued = nil
 		for id, v := range p.Done {
 			if v.Result.Code != "no_gpt_models" {
 				delete(p.Done, id)
@@ -224,51 +221,37 @@ func (s *store) browserControl(ctx context.Context, c relayConnection, r browser
 	return nil
 }
 
-func browserStationFlags(ctx context.Context, tx *sql.Tx) (map[int64]map[string]any, error) {
-	connections, err := listRelaySyncConnections(ctx, tx)
+// Stages are transient. Publish only scalar summaries, never maps being filled
+// by the worker or a reference into the configuration snapshot.
+type browserProgressView map[string]any
+
+func (s *store) showProgress(id int64, p browserProgress) {
+	if p.Run == "" {
+		s.syncProgress.Delete(id)
+		return
+	}
+	s.syncProgress.Store(id, browserProgressView{
+		"pending": true, "management": p.Managed != nil,
+		"group_name": p.GroupName, "stage": p.Stage,
+		"processed_groups": len(p.Done) + len(p.Managed), "total_groups": len(p.Plan),
+		"updated_ms": p.Updated, "retry_until": p.RetryUntil,
+	})
+}
+
+func (s *relayService) browserStationFlags() (map[int64]map[string]any, error) {
+	config, err := s.db.currentConfig()
 	if err != nil {
 		return nil, err
 	}
 	flags := map[int64]map[string]any{}
-	for _, c := range connections {
-		if _, ok := browserRelaySiteForConnection(c); ok {
-			flags[c.StationID] = map[string]any{"pending": false}
+	for station, c := range config.connections {
+		if v, ok := s.db.syncProgress.Load(c.ID); ok {
+			flag := maps.Clone(v.(browserProgressView))
+			_, flag["running"] = s.stationLocks.Load(c.ID)
+			flags[station] = flag
+		} else if _, ok := browserRelaySiteForConnection(c); ok {
+			flags[station] = map[string]any{"pending": false}
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.station_id,p.state FROM relay_browser_progress p JOIN relay_connections c ON c.id=p.connection_id WHERE c.station_id IS NOT NULL AND p.pending`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	pending := map[int64]browserProgress{}
-	for rows.Next() {
-		var id int64
-		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, err
-		}
-		var p browserProgress
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
-		pending[id] = p
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for id, p := range pending {
-		var running bool
-		if p.LockID != 0 {
-			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(IS_USED_LOCK(?) = ?,0)", p.LockName, p.LockID).Scan(&running); err != nil {
-				return nil, err
-			}
-		}
-		flags[id] = map[string]any{
-			"pending": true, "running": running, "management": p.Managed != nil,
-			"group_name": p.GroupName, "stage": p.Stage,
-			"processed_groups": len(p.Done) + len(p.Managed), "total_groups": len(p.Plan),
-			"updated_ms": p.Updated, "retry_until": p.RetryUntil,
-		}
-	}
-	return flags, rows.Err()
+	return flags, nil
 }

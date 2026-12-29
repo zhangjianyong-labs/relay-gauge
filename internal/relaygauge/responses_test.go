@@ -1,20 +1,25 @@
 package relaygauge
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"relaygauge/internal/responses"
+	"relaygauge/internal/responses/catalogtest"
 )
 
 func TestResponsesCodexCLI(t *testing.T) {
@@ -25,6 +30,7 @@ func TestResponsesCodexCLI(t *testing.T) {
 	if os.Getenv("PELICAN_TEST_MYSQL_SOCKET") == "" {
 		t.Fatal("Codex acceptance requires a disposable MySQL socket")
 	}
+	version := codexCLIVersionNumber(fixtureCLIVersion(t, bin))
 	store, db := openRelayTestStore(t)
 	const model = "gpt-6.3-astra"
 	const catalogFixtureModel = "gpt-5.5"
@@ -50,18 +56,34 @@ func TestResponsesCodexCLI(t *testing.T) {
 	if err := store.bootstrapCodexRelay(dir); err != nil {
 		t.Fatal(err)
 	}
-	recorded := make(map[string]bool)
+	configClient(t, store)(syncURL, "{}", 200)
+	readAudit := newResponsesAuditReader(t, store)
 	for _, tc := range []struct {
 		name    string
 		calls   int32
 		success bool
+		reject  int
 	}{
-		{"text", 1, true}, {"tool", 2, true}, {"badkey", 0, false}, {"failed", 1, false}, {"incomplete", 1, false}, {"cut", 1, false},
+		{"text", 1, true, 0}, {"tool", 2, true, 0}, {"badkey", 0, false, 0},
+		{"failed", 1, false, 0}, {"incomplete", 1, false, 0}, {"cut", 1, false, 0},
+		{"reject_400", 1, false, http.StatusBadRequest},
+		{"reject_422", 1, false, http.StatusUnprocessableEntity},
+		{"agent_recovery", 5, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var calls atomic.Int32
+			agentRecovery := tc.name == "agent_recovery"
+			var calls, inbound, parents atomic.Int32
+			// A unique marker per HTTP arrival distinguishes a CLI reconnect from
+			// proxy replay even when both payloads are byte-for-byte identical.
+			var pending sync.Map
+			var rejectedEffort atomic.Value
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
+				want, found := pending.LoadAndDelete(r.Header.Get("X-Fixture-Inbound"))
+				body, readErr := io.ReadAll(r.Body)
+				if !found || readErr != nil || want != sha256.Sum256(body) {
+					t.Error("unmatched, replayed or modified inbound request")
+				}
 				var req struct {
 					Model  string `json:"model"`
 					Stream bool   `json:"stream"`
@@ -81,9 +103,10 @@ func TestResponsesCodexCLI(t *testing.T) {
 					ParallelToolCalls *bool           `json:"parallel_tool_calls"`
 					Reasoning         struct {
 						Summary *string `json:"summary"`
+						Effort  string  `json:"effort"`
 					} `json:"reasoning"`
 				}
-				decodeErr := json.NewDecoder(r.Body).Decode(&req)
+				decodeErr := json.Unmarshal(body, &req)
 				hasUserText := false
 				for _, item := range req.Input {
 					if item.Type != "message" || item.Role != "user" {
@@ -106,6 +129,17 @@ func TestResponsesCodexCLI(t *testing.T) {
 					req.Reasoning.Summary != nil && *req.Reasoning.Summary != "auto" {
 					t.Error("Codex upstream request did not match the Responses base shape")
 					w.WriteHeader(400)
+					return
+				}
+				if tc.reject != 0 {
+					rejectedEffort.Store(req.Reasoning.Effort)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.reject)
+					io.WriteString(w, `{"error":{"code":"unsupported_value","param":"reasoning.effort"}}`)
+					return
+				}
+				if agentRecovery {
+					serveAgentAudit(t, w, r, body, &parents)
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -178,10 +212,48 @@ func TestResponsesCodexCLI(t *testing.T) {
 			}
 			h.responses.SetTransportOverride(transport)
 			h.responses.SetRecorder(store.recordCodexRequest)
+			streamRetries := 0
+			if agentRecovery {
+				streamRetries = 1
+				h.responses.SetCapabilityProfile("experimental")
+				// Synthetic rate for the otherwise unpriced model in this disposable database.
+				const price = `{"active":{"input":"2","cached":"1","output":"5"},"version":"audit-fixture","kind":"confirmed","observed_at":"2026-12-17T12:00:00Z"}`
+				if _, err := db.Exec(`INSERT INTO official_model_prices(model,data) VALUES (?,?)`, model, price); err != nil {
+					t.Fatal(err)
+				}
+				configClient(t, store)(syncURL, "{}", 200)
+			}
 			var catalogs atomic.Int32
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 					catalogs.Add(1)
+					if tc.reject != 0 && r.URL.Query().Get("client_version") != version {
+						t.Error("rejection fixture catalog version differs from CLI")
+					}
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/responses" {
+					id := fmt.Sprint(inbound.Add(1))
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error("cannot read CLI input")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					pending.Store(id, sha256.Sum256(body))
+					r.Header.Set("X-Fixture-Inbound", id)
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					if tc.reject != 0 {
+						result := httptest.NewRecorder()
+						h.ServeHTTP(result, r)
+						var terminal struct{ Error struct{ Code string } }
+						if result.Code != tc.reject || json.Unmarshal(result.Body.Bytes(), &terminal) != nil || terminal.Error.Code != "upstream_capability_rejected" {
+							t.Errorf("CLI did not receive expected capability rejection (HTTP %d)", result.Code)
+						}
+						if err := writeCLIResponse(w, result, result.Body.Bytes()); err != nil {
+							t.Error("cannot deliver CLI rejection")
+						}
+						return
+					}
 				}
 				h.ServeHTTP(w, r)
 			}))
@@ -197,10 +269,10 @@ env_key = "RELAYGAUGE_API_KEY"
 wire_api = "responses"
 supports_websockets = false
 request_max_retries = 0
-stream_max_retries = 0
+stream_max_retries = %d
 [analytics]
 enabled = false
-`, model, proxy.URL, proxy.URL)
+`, model, proxy.URL, proxy.URL, streamRetries)
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -235,42 +307,73 @@ enabled = false
 					t.Fatalf("CLI did not load the RelayGauge model catalog after %d directory requests", catalogs.Load())
 				}
 			}
-			cmd := codexFixtureCommand(ctx, bin, home, "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "Protocol check")
+			args := []string{"exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"}
+			if agentRecovery {
+				args = append(args, "--enable", "multi_agent_v2", "--subagents", "-c", `model_reasoning_effort="high"`)
+			}
+			if tc.reject != 0 {
+				args = append(args, "-c", `model_reasoning_effort="max"`)
+			}
+			cmd := codexFixtureCommand(ctx, bin, home, append(args, "Protocol check")...)
 			cmd.Env = append(cmd.Env, "RELAYGAUGE_API_KEY="+key)
 			output, err := cmd.CombinedOutput()
-			if ctx.Err() != nil || (err == nil) != tc.success || calls.Load() != tc.calls || tc.success && !strings.Contains(string(output), "relaygauge-ok") {
-				t.Fatalf("CLI exit %v, calls %d: %s", err, calls.Load(), output)
-			}
 			// Wait for the relay handler to finish recording after its last flush.
 			proxy.Close()
-			rows, err := store.listCodexRequests()
-			if err != nil || len(rows) != len(recorded)+int(tc.calls) {
-				t.Fatalf("records after %s: got %d, had %d, upstream calls %d, err %v", tc.name, len(rows), len(recorded), tc.calls, err)
+			final := bytes.Contains(output, []byte("relaygauge-ok"))
+			if ctx.Err() != nil || (err == nil) != tc.success || calls.Load() != tc.calls ||
+				inbound.Load() != max(tc.calls, 1) || tc.success && !final {
+				t.Fatalf("CLI exit %v, inbound=%d upstream=%d, final marker=%t", err, inbound.Load(), calls.Load(), final)
 			}
+			if tc.reject != 0 {
+				fixture, astra, want := catalogtest.Basic[0].Model, ultraAstra, "max"
+				if version != "0.180.0" {
+					fixture = cliCatalogModel{Slug: catalogFixtureModel}
+					astra = cliCatalogModel{Slug: model, Levels: catalogtest.Levels[1:3], Default: "high"}
+					want = "high" // Legacy two-level control, not baseline acceptance.
+				}
+				if err := verifyCLICatalog(home, fixture, astra); err != nil {
+					t.Fatal(err)
+				}
+				if catalogs.Load() == 0 || rejectedEffort.Load() != want || final {
+					t.Fatalf("rejected CLI request: catalogs=%d, expected effort=%s, success marker=%t", catalogs.Load(), want, final)
+				}
+			}
+			rows := readAudit(t, tc.calls)
 			withUsage := 0
 			for _, row := range rows {
-				if recorded[row.ID] {
+				if row.Protocol == nil || *row.Protocol != "responses" || row.Node == nil || *row.Node == "" ||
+					row.GroupID != group.ID || row.StationID == nil || *row.StationID <= 0 || row.Model != model || row.FirstByteAt == nil {
+					t.Fatalf("unexpected %s request record", tc.name)
+				}
+				if agentRecovery {
 					continue
 				}
-				recorded[row.ID] = true
 				wantStatus := "error"
 				if tc.success {
 					wantStatus = "success"
 				}
-				if row.Protocol == nil || *row.Protocol != "responses" || row.Node == nil || *row.Node == "" ||
-					row.GroupID != group.ID || row.StationID == nil || *row.StationID <= 0 || row.Model != model ||
-					row.Status != wantStatus || row.FinishedAt == nil || row.FirstByteAt == nil {
-					t.Fatalf("unexpected %s request record: %+v", tc.name, row)
+				if row.Status != wantStatus || row.RetryAttempt != 1 {
+					t.Error("unexpected request status or attempt number")
+				}
+				if tc.reject != 0 {
+					if row.FailureKind != "upstream_http" || row.UpstreamRequest == nil || row.UpstreamRequest.HTTPStatus != tc.reject ||
+						!row.ReasoningEffortRecorded || row.ReasoningEffort == nil || *row.ReasoningEffort == "" || *row.ReasoningEffort != rejectedEffort.Load() {
+						t.Fatal("missing CLI capability rejection audit")
+					}
+					checkMissingUsage(t, row)
+					t.Logf("HTTP %d: CLI capability rejection, payload preserved, attempts=%d", tc.reject, calls.Load())
 				}
 				if row.OutputTokens != nil {
 					withUsage++
 					if *row.OutputTokens != 2 || row.CachedTokens == nil || *row.CachedTokens != 0 ||
 						row.CostAmount == nil || *row.CostAmount != "0.001" || row.CostUnit == nil || *row.CostUnit != "USD" {
-						t.Fatalf("unexpected upstream usage: %+v", row)
+						t.Fatal("unexpected upstream usage")
 					}
 				}
 			}
-			if tc.success && withUsage != 1 {
+			if agentRecovery {
+				checkAgentAudit(t, rows)
+			} else if tc.success && withUsage != 1 {
 				t.Fatalf("%d records have usage, want the single response that reported it", withUsage)
 			}
 		})
@@ -278,6 +381,7 @@ enabled = false
 	if _, err := db.Exec("UPDATE relay_group_bindings SET unavailable=1 WHERE group_id=?", group.ID); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, store)(syncURL, "{}", 200)
 	if _, err := store.responsesUpstream("fixture-client", model); !errors.Is(err, responses.ErrUnavailable) {
 		t.Fatal("unavailable group selected")
 	}

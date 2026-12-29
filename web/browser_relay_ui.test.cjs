@@ -536,29 +536,26 @@ test("NexoToken shortcut updates usable groups independently and shows blocked g
 });
 
 test("NexoToken shortcut keeps local groups when the final directory or account cannot be verified", async (t) => {
-  for (const [name, final, expected] of [
-    ["older extension", nexoListing({ catalog_complete: undefined, present_groups: undefined }), /请下载新版扩展/],
-    ["incomplete directory", nexoListing({ groups: [], present_groups: [], catalog_complete: false }), /官网分组目录不完整/],
-    ["changed account", nexoListing({ account_id: "other", official_account_id: "43" }), /官网登录账号已变更/],
-    ["permission denied", { ok: false, code: "site_permission_denied" }, /官网拒绝了此操作/],
-  ]) {
-    await t.test(name, async () => {
-      let listed = false;
-      const app = browser({ extension(message) {
-        if (message.action !== "list") return nexoExtension(message);
-        if (listed) return final;
-        listed = true;
-        return nexoListing({ groups: [], present_groups: [] });
-      }, backend(path) {
-        assert.ok(path.endsWith("/sites"));
-        return { sites: [nexoTask] };
-      } });
-      await clickNexoShortcut(app);
-      assert.match(app.nodes.get("browser-relay-message").textContent, expected);
-      assert.equal(app.backendCalls.length, 1);
-      app.nodes.get("browser-relay-close").listeners.click();
-    });
-  }
+  const check = (final, expected) => async () => {
+    let listed = false;
+    const app = browser({ extension(message) {
+      if (message.action !== "list") return nexoExtension(message);
+      if (listed) return final;
+      listed = true;
+      return nexoListing({ groups: [], present_groups: [] });
+    }, backend(path) {
+      assert.ok(path.endsWith("/sites"));
+      return { sites: [nexoTask] };
+    } });
+    await clickNexoShortcut(app);
+    assert.match(app.nodes.get("browser-relay-message").textContent, expected);
+    assert.equal(app.backendCalls.length, 1);
+    app.nodes.get("browser-relay-close").listeners.click();
+  };
+  await t.test("older extension", check(nexoListing({ catalog_complete: undefined, present_groups: undefined }), /请下载新版扩展/));
+  await t.test("incomplete directory", check(nexoListing({ groups: [], present_groups: [], catalog_complete: false }), /官网分组目录不完整/));
+  await t.test("changed account", check(nexoListing({ account_id: "other", official_account_id: "43" }), /官网登录账号已变更/));
+  await t.test("permission denied", check({ ok: false, code: "site_permission_denied" }, /官网拒绝了此操作/));
 });
 
 test("NexoToken shortcut preserves the selected connection through resume and stops for a different saved account", async () => {
@@ -723,24 +720,21 @@ test("Shuai batch retries recovered groups by official ID and reports genuine Ke
 });
 
 test("Shuai batch preserves the preparation error when it cannot verify the final account or catalog", async (t) => {
-  for (const [name, final, message] of [
-    ["catalog unavailable", { ok: false, code: "site_api_unavailable" }, /暂无法读取官网接口/],
-    ["account changed", { account_id: "other-account" }, /账号已变更/],
-  ]) {
-    await t.test(name, async () => {
-      const app = shuaiBatch({ initial: {}, final,
-        prepare: () => ({ ok: false, code: "group_prerequisite" }),
-        backend(path) {
-          assert.ok(path.endsWith("prepare"));
-          return { create: [{ group_id: group.id, name: "relaygauge-fixture" }] };
-        },
-      });
-      const results = await app.run(undefined, shuaiTask);
-      assert.deepEqual(Array.from(results, item => [item.kind, item.status]), [["group", "skipped"], ["station", "failed"]]);
-      assert.match(results[0].message, /在官网核对.*使用资格/);
-      assert.match(results[1].message, message);
+  const check = (final, message) => async () => {
+    const app = shuaiBatch({ initial: {}, final,
+      prepare: () => ({ ok: false, code: "group_prerequisite" }),
+      backend(path) {
+        assert.ok(path.endsWith("prepare"));
+        return { create: [{ group_id: group.id, name: "relaygauge-fixture" }] };
+      },
     });
-  }
+    const results = await app.run(undefined, shuaiTask);
+    assert.deepEqual(Array.from(results, item => [item.kind, item.status]), [["group", "skipped"], ["station", "failed"]]);
+    assert.match(results[0].message, /在官网核对.*使用资格/);
+    assert.match(results[1].message, message);
+  };
+  await t.test("catalog unavailable", check({ ok: false, code: "site_api_unavailable" }, /暂无法读取官网接口/));
+  await t.test("account changed", check({ account_id: "other-account" }, /账号已变更/));
 });
 
 test("a failed preparation does not prevent updating the remaining group", async () => {
@@ -814,6 +808,36 @@ const fastTimers = {
     return setTimeout(callback, delay === 90000 || delay === 8000 ? delay : 0);
   }, clearTimeout,
 };
+
+test("Sub2API first import without checkpoints only looks up a pending Key after cooldown or reload", async () => {
+  const site = { site_id: "sub2api", origin, gateway: origin + "/v1", name: "测试站" };
+  const modes = [];
+  let saved;
+  const options = { timers: fastTimers, extension(message) {
+    if (["open", "resume"].includes(message.action)) return { ...site, ok: true, session: "fixture-session" };
+    if (message.action === "list") return listing({ site_id: site.site_id, account_id: "browser:sub2api:account" });
+    if (message.action === "prepare") {
+      if (!modes.length) saved = app.stored;
+      modes.push(message.recovery_only);
+      return { ok: false, code: modes.length === 1 ? "site_rate_limited" : "create_uncertain" };
+    }
+    return rateExtension(message);
+  }, backend(path) {
+    if (path.endsWith("/discover")) return { ...site, status: "verify_login", proof: "fixture" };
+    assert.ok(path.endsWith("/prepare"));
+    return { create: [{ group_id: group.id, name: "relaygauge-fixture" }] };
+  } };
+  const app = browser(options);
+  app.nodes.get("browser-relay-address").value = origin;
+  app.nodes.get("browser-relay-address-form").listeners.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(modes, [false, true]);
+  assert.match(app.progressCalls.at(-1).results[0].message, /暂时无法确认/);
+  browser({ ...options, resumed: saved });
+  await new Promise(setImmediate);
+  assert.deepEqual(modes, [false, true, true]);
+});
 
 test("a limited fifth model query resumes that group and preserves the other 35 results", async () => {
   const groups = Array.from({ length: 36 }, (_, i) => ({ id: String(i), official_id: String(i), name: "组" + i }));
@@ -1109,7 +1133,7 @@ test("a paused browser lease keeps polling until active server stations finish",
   await app.context.readRelaySync();
   assert.equal(cells()[0].children[0].textContent, "更新成功");
   assert.equal(app.nodes.get("station-sync-error").hidden, true);
-  assert.equal(app.timers.filter(timer => !timer.cleared && timer.delay === 30000).length, 1);
+  assert.equal(app.timers.filter(timer => !timer.cleared && timer.delay === 30000).length, 0);
 });
 
 test("reading status never starts a browser executor and paused state exposes resume", async () => {
@@ -1744,8 +1768,8 @@ test("a long cooldown resumes the same manual run without repeating force-full",
   assert.equal(app.stationCalls.at(-1).results[0].status, "updated");
 });
 
-for (const target of [task, shuaiTask]) {
-  test(target.site_id + " retry keeps recovery_only and requires site-specific extension support", async () => {
+function legacyMissingKeyLookup(target) {
+  return async () => {
     for (const supported of [true, false]) {
       const app = browser({
         extension(message) {
@@ -1765,12 +1789,16 @@ for (const target of [task, shuaiTask]) {
       });
       const results = await app.run(undefined, target);
       const requests = app.extensionCalls.filter(item => item.action === "prepare");
-      assert.equal(requests.length, supported ? 1 : 0);
-      if (supported) assert.ok(requests[0].retry_missing && requests[0].recovery_only);
-      assert.match(results[0].message, supported ? /按原名补建/ : target === task ? /1\.10\.1/ : /1\.11\.2/);
+      assert.equal(requests.length, 1);
+      assert.ok(requests[0].recovery_only);
+      assert.equal(requests[0].retry_missing, undefined);
+      assert.match(results[0].message, /待核实/);
     }
-  });
+  };
 }
+
+test("newapi legacy missing-key plans are lookup only, regardless of extension version", legacyMissingKeyLookup(task));
+test("shuai legacy missing-key plans are lookup only, regardless of extension version", legacyMissingKeyLookup(shuaiTask));
 
 test("personal token import bypasses the extension and clears the password field", async () => {
   const app = browser({ extension });
@@ -1858,12 +1886,34 @@ test("a slow quote page can become ready after ten seconds, and always closes", 
   assert.equal(app.extensionCalls.at(-1).action, "batch_close");
 });
 
+test("quote status refreshes rankings only on a new multiplier change", async () => {
+  const window = {};
+  const calls = [];
+  let row = { ...task, checked_ms: 0, changed: 0 };
+  vm.runInNewContext(readFileSync(join(__dirname, "relay-quotes.js"), "utf8"), {
+    window, hasLoaded: false, workspaceDataPage: "groups", renderStationList() {},
+    rankingGroups: [], renderHistory() {}, request: async () => [row],
+    invalidateGroupRankings() { calls.push("invalidate"); },
+    async loadState() { calls.push("state"); },
+    async loadGroupRankings() { calls.push("groups"); },
+  });
+  await window.relaygaugeRefreshQuoteStatus();
+  row = { ...row, checked_ms: 1 };
+  await window.relaygaugeRefreshQuoteStatus();
+  assert.deepEqual(calls, []);
+  row = { ...row, checked_ms: 2, changed: 1 };
+  await window.relaygaugeRefreshQuoteStatus();
+  await window.relaygaugeRefreshQuoteStatus();
+  assert.deepEqual(calls, ["invalidate", "state", "groups"]);
+});
+
 test("quote check explains the failing step and names unverified groups in the station row", async () => {
   for (const [failure, expected] of [
     ["site_permission_denied", /官网拒绝/],
     ["device_verification_required", /设备验证/],
     ["not_ready", /页面.*加载/],
     ["site_timeout", /超时/],
+    ["config_conflict", /同步配置/],
     ["missing_quote", /福利组.*保留/],
   ]) {
     const window = { relaygaugeQuoteCapability: async () => true, relaygaugeReadQuotes: async () => listing() };

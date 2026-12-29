@@ -72,34 +72,40 @@ func (h *benchmarkHandler) stationEndpointAction(w http.ResponseWriter, r *http.
 }
 
 func (s *store) endpointSettings(ctx context.Context, id int64) (endpointSettings, error) {
-	var view endpointSettings
-	err := s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		view.Active, err = s.endpointsActive(ctx, tx)
-		if err != nil || !view.Active {
-			return err
+	c, err := s.currentConfig()
+	if err != nil || c.phase != "active" && c.phase != "frozen" {
+		return endpointSettings{}, err
+	}
+	view := endpointSettings{Active: true, Endpoints: append([]stationEndpoint{}, c.endpoints[id]...)}
+	conn := c.connections[id]
+	for i := range view.Endpoints {
+		e := &view.Endpoints[i]
+		e.Version = e.editVersion()
+		if e.ConnectionID != conn.ID || e.AccountID != conn.AccountID {
+			e.Authorized, e.Verified, e.Status = false, false, "conflict"
 		}
-		view.Endpoints, err = s.stationEndpoints(ctx, tx, id, false)
-		if err != nil {
-			return err
-		}
-		route, err := s.siteEgressNode(ctx, tx, id)
-		if err != nil && !errors.Is(err, relaytransport.ErrNoRoute) {
-			return err
-		}
-		view.Current, view.Blocked = route.endpointID, err != nil
-		conn, account, bindErr := s.endpointBinding(ctx, tx, id)
-		for i := range view.Endpoints {
-			e := &view.Endpoints[i]
-			e.Version = e.editVersion()
-			if bindErr != nil || e.ConnectionID != conn || e.AccountID != account {
-				e.Authorized, e.Verified, e.Status = false, false, "conflict"
-			}
-		}
-		view.Backups, err = s.egressBackupCount(ctx, tx, id)
-		return err
-	})
-	return view, err
+	}
+	// Liveness and backup counts belong to the route selector. A selected
+	// target outside this generation cannot be shown as a usable endpoint.
+	s.probes.mu.Lock()
+	defer s.probes.mu.Unlock()
+	site := s.probes.sites[id]
+	if site == nil || s.config.current.Load() != c {
+		return endpointSettings{}, endpointChanged
+	}
+	route, err := c.routeSnapshot(site.siteEgress)
+	if err != nil && !errors.Is(err, relaytransport.ErrNoRoute) {
+		return endpointSettings{}, err
+	}
+	view.Current, view.Blocked = route.endpointID, err != nil
+	index := slices.IndexFunc(view.Endpoints, func(e stationEndpoint) bool { return e.ID == view.Current })
+	if index < 0 {
+		view.Current, view.Blocked = 0, true
+	} else if e := view.Endpoints[index]; !e.Authorized || !e.Enabled || !e.Verified {
+		view.Blocked = true
+	}
+	view.Backups = countRanked(site.siteEgress, site.inputs.targets, time.Now(), site.EndpointID)
+	return view, nil
 }
 
 func (s *store) modifyEndpoint(ctx context.Context, in endpointAction) error {
@@ -170,10 +176,7 @@ func (s *store) modifyEndpoint(ctx context.Context, in endpointAction) error {
 		if err := s.saveStationEndpoint(ctx, tx, &e); err != nil {
 			return err
 		}
-		if in.Action == "enable" {
-			return invalidateProbeInputs(ctx, tx, e.StationID)
-		}
-		return s.retireEndpointRoutes(ctx, tx, e.StationID, e.ID)
+		return nil
 	})
 	if err == nil && in.Action != "rename" {
 		if in.Action != "default" {
@@ -185,61 +188,4 @@ func (s *store) modifyEndpoint(ctx context.Context, in endpointAction) error {
 		s.wakeScheduler()
 	}
 	return err
-}
-
-// Commit the revocation and any required takeover together. Only affected
-// automatic instances need a synchronous rebuild, using their own proxy pool
-// and the same qualification rules as the scheduler. No network I/O or keys.
-func (s *store) retireEndpointRoutes(ctx context.Context, tx *sql.Tx, station int64, removed ...int64) error {
-	if err := invalidateProbeInputs(ctx, tx, station); err != nil {
-		return err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT node_id,config_version,sequence_no,fingerprint,snapshot FROM station_egress_settings WHERE station_id=? AND mode='auto' FOR UPDATE`, station)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	type affected struct {
-		node string
-		e    siteEgress
-	}
-	var records []affected
-	for rows.Next() {
-		var a affected
-		var data []byte
-		e := &a.e
-		if err := rows.Scan(&a.node, &e.Version, &e.seq, &e.fingerprint, &data); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(data, &e.State); err != nil {
-			return err
-		}
-		if slices.Contains(removed, e.EndpointID) {
-			e.StationID, e.Mode = station, "auto"
-			records = append(records, a)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, a := range records {
-		in, err := s.probeInputsForNode(ctx, tx, station, true, a.node, false)
-		if err != nil {
-			// A conflicting account must never prevent revocation or authorize a backup.
-			var invalid validationError
-			if errors.As(err, &invalid) {
-				continue
-			}
-			return err
-		}
-		e := a.e
-		e.resetJoint(in, time.Now())
-		if !e.Probe.AwaitingMigrationProbe() {
-			e.Probe.Status = "waiting"
-		}
-		if err := writeNodeEgress(ctx, tx, a.node, e); err != nil {
-			return err
-		}
-	}
-	return nil
 }

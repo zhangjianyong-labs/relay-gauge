@@ -1,17 +1,27 @@
 package relaygauge
 
 import (
-	"context"
-	"database/sql"
 	"log/slog"
+	"sync"
 	"time"
 
 	"relaygauge/internal/logging"
 )
 
-func nextPriceCheck(now time.Time, failures int) time.Time {
+type priceRuntime struct {
+	mu                        sync.Mutex
+	plan                      priceSchedule
+	next                      time.Time
+	failures                  int
+	running, filling, pending bool
+	last, message, fillError  string
+	counts                    map[string]priceCounts
+}
+
+func nextPriceCheck(now time.Time, at string, failures int) time.Time {
 	t := now.In(time.FixedZone("CST", 8*3600))
-	next := time.Date(t.Year(), t.Month(), t.Day(), 3, 0, 0, 0, t.Location()).UTC()
+	clock, _ := time.Parse("15:04", at)
+	next := time.Date(t.Year(), t.Month(), t.Day(), clock.Hour(), clock.Minute(), 0, 0, t.Location()).UTC()
 	if !next.After(now) {
 		next = next.Add(24 * time.Hour)
 	}
@@ -24,208 +34,165 @@ func nextPriceCheck(now time.Time, failures int) time.Time {
 	return next
 }
 
-// Row 1 serializes the schedule, manual decisions and each backfill batch.
-// Subsequent rows are the audit log of individual fetches.
+func (c *nodeConfig) priceProxyReady() bool {
+	return c.priceProxy.Available && c.nodes[c.priceProxy.ID] != nil
+}
+
+func (c *nodeConfig) effectivePriceSchedule() priceSchedule {
+	plan := c.priceSchedule
+	plan.Enabled = plan.Enabled && c.priceProxyReady()
+	return plan
+}
+
+// The list only previews the deadline. A reader with an older configuration
+// must never move a timer or discard a pending retry.
+func (p *priceRuntime) preview(plan priceSchedule, now time.Time) time.Time {
+	if !plan.Enabled || p.running {
+		return time.Time{}
+	}
+	if plan == p.plan && !p.next.IsZero() {
+		return p.next
+	}
+	return nextPriceCheck(now, plan.Time, 0)
+}
+
+// Caller holds mu. A wake without a schedule change preserves the deadline,
+// including a retry or a check that has already become due.
+func (p *priceRuntime) deadline(c *nodeConfig, now time.Time) time.Time {
+	plan := c.effectivePriceSchedule()
+	if plan != p.plan {
+		p.plan, p.failures, p.next = plan, 0, time.Time{}
+	}
+	if p.running {
+		return time.Time{}
+	}
+	p.next = p.preview(plan, now)
+	return p.next
+}
+
 func (s *store) schedulePrices() {
 	defer s.group.Done()
-	runBackground(s.ctx, s.priceWake, func() (time.Time, error) {
-		next, err := s.priceTick()
-		if err != nil && s.ctx.Err() == nil {
-			// A duplicate-key message can contain the request ID.
-			slog.Error("official_price.task_failed", append([]any{"event", "official_price.task_failed"}, logging.ErrorMetadata(err)...)...)
-		}
-		return next, err
-	})
-}
-
-func (s *store) priceTick() (time.Time, error) {
-	var delay sql.NullInt64
-	var fill bool
-	// Match the lease and same-node grace in claimPriceCheck. An unbound
-	// worker can still backfill estimates, but must not spin on a past check.
-	err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		return c.QueryRowContext(ctx, `SELECT IF(EXISTS(SELECT 1 FROM official_price_proxy_bindings b JOIN proxy_nodes n
-   ON n.id=b.proxy_node_id AND n.node_id=b.node_id WHERE b.node_id=? AND n.available),
-   TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(6),GREATEST(COALESCE(lease_until,next_at),
-   IF(attempt>0 AND node=?,next_at+INTERVAL 30 SECOND,next_at))),NULL),fill
-   FROM official_price_sync_runs WHERE id=1`, s.nodeID, s.nodeID).Scan(&delay, &fill)
-	})
-	if err != nil {
-		return time.Time{}, err
-	}
-	now := time.Now()
-	var next time.Time
-	due := delay.Valid && delay.Int64 <= 0
-	if delay.Valid && !due {
-		next = now.Add(time.Duration(delay.Int64) * time.Microsecond)
-	}
-	if !due && !fill && s.nextEstimateSweep.After(now) {
-		return earlier(next, s.nextEstimateSweep), nil
-	}
-	more, err := s.runPriceBatch(due, fill)
-	if err != nil {
-		return next, err
-	}
-	if more || due {
-		return earlier(next, time.Now().Add(250*time.Millisecond)), nil
-	}
-	return earlier(next, s.nextEstimateSweep), nil
-}
-
-func (s *store) runPriceBatch(due, fill bool) (bool, error) {
-	conn, release, err := s.borrow(s.ctx, s.db, true)
-	if err != nil {
-		return false, err
-	}
-	defer release()
-	defer conn.Close()
-	if err = s.target.checkConnection(s.ctx, conn); err != nil {
-		return false, err
-	}
-	if due {
-		var check *priceCheck
-		err = inTransaction(s.ctx, conn, func(ctx context.Context, tx *sql.Tx) error {
-			var claimErr error
-			check, claimErr = s.claimPriceCheck(ctx, tx, false)
-			return claimErr
-		})
-		if err != nil {
-			return false, err
-		}
-		if check != nil {
-			conn.Close()
-			return true, s.runPriceCheck(check)
-		}
-	}
-
-	// Run the historical sweep at startup, then periodically for records
-	// written by older nodes during a rolling upgrade.
-	if !fill && time.Now().Before(s.nextEstimateSweep) {
-		return false, nil
-	}
-	tx, err := conn.BeginTx(s.ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	if err = tx.QueryRowContext(s.ctx, "SELECT fill FROM official_price_sync_runs WHERE id=1 FOR UPDATE").Scan(&fill); err != nil {
-		return false, err
-	}
-	if !fill {
-		n, err := s.backfillCacheEstimates(s.ctx, tx)
-		if err != nil {
-			return false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return false, err
-		}
-		if n > 0 {
-			signalBackground(s.rankingWake)
-		}
-		if n < 200 {
-			s.nextEstimateSweep = time.Now().Add(10 * time.Minute)
-		}
-		return n >= 200, nil
-	}
-	n, err := s.backfillPrices(s.ctx, tx)
-	if err != nil {
-		return false, err
-	}
-	if n < 200 {
-		if _, err = tx.ExecContext(s.ctx, "UPDATE official_price_sync_runs SET fill=0 WHERE id=1"); err != nil {
-			return false, err
-		}
-	}
-	err = tx.Commit()
-	if err == nil && n > 0 {
-		signalBackground(s.rankingWake)
-	}
-	return true, err
-}
-
-func (s *store) finishPriceCheck(owner string, rates map[string]priceRate, fetchErr error) error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var now time.Time
-		var failures int
-		err := tx.QueryRowContext(ctx, `SELECT UTC_TIMESTAMP(6),attempt FROM official_price_sync_runs WHERE id=1 AND owner=? AND lease_until>UTC_TIMESTAMP(6) FOR UPDATE`, owner).Scan(&now, &failures)
-		if err != nil {
-			return err
-		}
-		message := ""
-		if fetchErr != nil {
-			failures++
-			message = fetchErr.Error()
-			slog.Warn("official_price.check_failed", append([]any{"event", "official_price.check_failed"}, logging.ErrorMetadata(fetchErr)...)...)
-		} else {
-			failures = 0
-			prices, err := readPrices(ctx, tx)
-			if err != nil {
-				return err
-			}
-			for model := range rates {
-				if prices[model] == nil {
-					prices[model] = &modelPrice{Model: model}
-				}
-			}
-			var changes []priceChange
-			for model, p := range prices {
-				var observed *priceRate
-				if r, ok := rates[model]; ok {
-					observed = &r
-				}
-				changes = append(changes, p.observe(observed, priceTime(now))...)
-			}
-			if err = savePrices(ctx, tx, prices, changes); err != nil {
-				return err
+	s.requestPriceBackfill()
+	for s.ctx.Err() == nil {
+		var tick <-chan time.Time
+		var timer *time.Timer
+		if c, err := s.currentConfig(); err == nil {
+			p := &s.priceState
+			p.mu.Lock()
+			due := p.deadline(c, time.Now())
+			p.mu.Unlock()
+			if !due.IsZero() {
+				timer = time.NewTimer(time.Until(due))
+				tick = timer.C
 			}
 		}
-		next := nextPriceCheck(now, failures)
-		if failures >= 4 || next.Equal(nextPriceCheck(now, 0)) {
-			failures = 0
+		select {
+		case <-s.ctx.Done():
+		case <-s.priceWake:
+		case <-tick:
+			_ = s.configurePrices(nil, false)
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE official_price_sync_runs SET finished=?,message=?,attempt=?,node=?,next_at=?,lease_until=NULL,owner=NULL,
- last_success=IF(?, ?,last_success),fill=fill OR ? WHERE id=1`, now, message, failures, s.nodeID, next, fetchErr == nil, now, fetchErr == nil)
-		if err != nil {
-			return err
+		if timer != nil {
+			timer.Stop()
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO official_price_sync_runs(started,finished,message,node,next_at) SELECT started,finished,message,node,next_at FROM official_price_sync_runs WHERE id=1`)
-		return err
-	})
-	if err == nil && fetchErr == nil {
-		signalBackground(s.rankingWake)
 	}
-	return err
 }
 
-func (s *store) changePrice(action, model, id string) error {
-	err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-		var now time.Time
-		if err := tx.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(6) FROM official_price_sync_runs WHERE id=1 FOR UPDATE").Scan(&now); err != nil {
-			return err
-		}
-		prices, err := readPrices(ctx, tx)
-		if err != nil {
-			return err
-		}
-		p := prices[model]
-		if p == nil {
-			return validationError("未找到模型。")
-		}
-		c, err := p.decide(id, action == "confirm", priceTime(now))
-		if err != nil {
-			return err
-		}
-		if err = savePrices(ctx, tx, map[string]*modelPrice{model: p}, []priceChange{c}); err != nil {
-			return err
-		}
-		if action == "confirm" {
-			_, err = tx.ExecContext(ctx, "UPDATE official_price_sync_runs SET fill=1 WHERE id=1")
-		}
-		return err
-	})
-	if err == nil {
-		signalBackground(s.rankingWake)
+// A nil binding with manual=false is the timer path. Reserve a local slot
+// before "save and check" so a busy response never changes the binding.
+func (s *store) configurePrices(binding *string, manual bool) error {
+	if binding != nil && !manual {
+		err := s.savePriceProxy(*binding)
 		s.wakePrices()
+		return err
 	}
-	return err
+	c, err := s.currentConfig()
+	if err != nil {
+		return err
+	}
+	p := &s.priceState
+	p.mu.Lock()
+	if p.running {
+		p.mu.Unlock()
+		return validationError("已有核查正在进行，请稍后重试。")
+	}
+	if !manual {
+		if due := p.deadline(c, time.Now()); due.IsZero() || due.After(time.Now()) {
+			p.mu.Unlock()
+			return nil
+		}
+	}
+	if binding == nil && !c.priceProxyReady() || binding != nil && *binding == "" {
+		p.mu.Unlock()
+		return validationError("请先为当前服务配置可用的核查代理。")
+	}
+	p.running = true
+	p.mu.Unlock()
+	if binding != nil {
+		if err = s.savePriceProxy(*binding); err != nil {
+			p.mu.Lock()
+			p.running = false
+			p.mu.Unlock()
+			s.wakePrices()
+			return err
+		}
+	}
+	s.workbench.advance(&s.workbench.prices)
+	s.group.Go(func() {
+		err := s.checkPrices(manual)
+		now := time.Now()
+		p.mu.Lock()
+		p.running = false
+		current, configErr := s.currentConfig()
+		p.next = time.Time{}
+		if configErr == nil {
+			plan := current.effectivePriceSchedule()
+			if manual || p.plan != plan {
+				p.failures = 0
+			}
+			p.plan = plan
+		}
+		if err != nil {
+			p.failures++
+			p.message = "核查失败，请检查代理和官方价格来源，或同步配置后重试。"
+		} else {
+			p.failures, p.last, p.message = 0, priceTime(now), ""
+		}
+		if configErr == nil && p.plan.Enabled {
+			p.next = nextPriceCheck(now, p.plan.Time, p.failures)
+			if p.next.Equal(nextPriceCheck(now, p.plan.Time, 0)) {
+				p.failures = 0
+			}
+		}
+		p.mu.Unlock()
+		if err != nil && s.ctx.Err() == nil {
+			logPriceError(err)
+		}
+		s.wakePrices()
+		s.workbench.advance(&s.workbench.prices)
+	})
+	return nil
+}
+
+func logPriceError(err error) {
+	slog.Warn("official_price.task_failed", append([]any{"event", "official_price.task_failed"}, logging.ErrorMetadata(err)...)...)
+}
+
+func (s *store) checkPrices(manual bool) error {
+	c, err := s.currentConfig()
+	if err != nil {
+		return err
+	}
+	if !c.priceProxyReady() || !manual && !c.priceSchedule.Enabled {
+		return errConfigConflict
+	}
+	transport, err := stationNodeTransportSnapshot(c.nodes[c.priceProxy.ID], false)
+	if err != nil {
+		return err
+	}
+	rates, err := fetchPrices(s.ctx, transport)
+	if err != nil {
+		return err
+	}
+	return s.observePrices(c, rates, priceTime(time.Now()))
 }

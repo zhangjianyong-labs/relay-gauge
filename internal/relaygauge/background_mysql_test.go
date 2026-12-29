@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/proxysub"
@@ -61,9 +64,21 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-5"}]}`))}, nil
 				})
 			}
-			cost := func(label string) {
+			cost := func(label string) dbtraffic.Counts {
+				t.Helper()
 				got := meter.Drain().Total
-				t.Logf("%s (including fixture writes and observations): SQL=%d bytes=%d requests=%d", label, got.SQL, got.Sent+got.Received, requests.Load())
+				t.Logf("%s: SQL=%d failed=%d bytes=%d requests=%d", label, got.SQL, got.Failed, got.Sent+got.Received, requests.Load())
+				return got
+			}
+			checkStable := func(label string, want int64) {
+				t.Helper()
+				got := cost(label)
+				if got.SQL != 0 || got.Failed != 0 || got.Sent != 0 || got.Received != 0 {
+					t.Fatalf("%s: unchanged route should have no database traffic", label)
+				}
+				if n := requests.Load(); n != want {
+					t.Fatalf("%s: got %d requests, want %d", label, n, want)
+				}
 			}
 			meter.Drain()
 			var input StationInput
@@ -117,9 +132,7 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 				s.probes.wakeUp()
 				time.Sleep(15 * time.Millisecond)
 			}
-			if got := meter.Drain().Total; got.SQL != 0 || requests.Load() != first {
-				t.Fatalf("not due: %d SQL, %d bytes, %d requests", got.SQL, got.Sent+got.Received, requests.Load())
-			}
+			checkStable("not due", first)
 			input.ID = &id
 			input.Groups[0].APIKey = "changed-fixture"
 			if _, err := s.saveStation(input); err != nil {
@@ -131,118 +144,151 @@ func TestBackgroundProbeCacheMySQL(t *testing.T) {
 			}
 			cost("change")
 			// Move just the next five-minute boundary into this short window.
-			var version int64
-			due := time.Now().Add(400 * time.Millisecond)
-			if err := s.transaction(func(ctx context.Context, tx *sql.Tx) error {
-				e, err := s.readEgress(ctx, tx, id, true)
-				if err != nil {
-					return err
-				}
-				if d := time.Until(time.UnixMilli(e.Next)); d < 295*time.Second || d > 300*time.Second {
-					return fmt.Errorf("period after change: %v", d)
-				}
-				version = e.Version
-				e.Next = due.UnixMilli()
-				return s.writeEgress(ctx, tx, e)
-			}); err != nil {
+			view, err := s.egressView()
+			if err != nil {
 				t.Fatal(err)
 			}
-			s.probes.invalidate(false)
+			var current siteEgress
+			for _, site := range view.Sites {
+				if site.StationID == id {
+					current = site
+				}
+			}
+			if d := time.Until(time.UnixMilli(current.Next)); d < 295*time.Second || d > 300*time.Second {
+				t.Fatalf("period after change: %v", d)
+			}
+			due := time.Now().Add(400 * time.Millisecond)
+			armProbe(s, id, due)
 			wait(first + 2*round)
-			if late := time.Since(due); late < -time.Millisecond || late > time.Second || requests.Load() != first+2*round {
+			if late := time.Since(due); late < -time.Millisecond || late > time.Second {
 				t.Fatalf("periodic refresh: offset=%v requests=%d", late, requests.Load())
 			}
-			cost("due")
-			s.observeTrip(trafficKey{station: id, version: version}, egressSnapshot{}, &routeTrip{status: 500}, false, 0)
+			checkStable("due", first+2*round)
+			s.observeTrip(trafficKey{station: id, version: current.Version}, egressSnapshot{selectionVersion: current.SelectionVersion}, &routeTrip{status: 500}, false, 0)
 			wait(first + 3*round)
-			if requests.Load() != first+3*round {
-				t.Fatal("early test should only affect failed station")
-			}
-			cost("early")
+			checkStable("early", first+3*round)
 		})
 	}
 }
 
 func TestBackgroundRankingMySQL(t *testing.T) {
-	s, db := openRelayTestStore(t)
-	rankingMigration(t, db, "install")
-	drainRanking(t, db)
-	s.rankingDB, s.rankingSummary = db, true
-	r := responses.RequestRecord{ID: "rank-stages", Model: "gpt-5", Protocol: "responses", Status: "running", StartedAt: time.Now().UTC()}
-	for _, stage := range []string{"accept", "route", "terminal"} {
-		want := 0
-		switch stage {
-		case "route":
-			r.GroupID, r.GroupName = 1, "fixture"
-		case "terminal":
-			r.Status, r.FinishedAt = "disconnected", time.Now().UTC()
-			want = 1
-		}
-		if err := s.recordCodexRequest(r); err != nil {
+	s, other, db := testNodePair(t)
+	s.rankingDB = db
+	day := beijingDay(time.Now()).Add(-72 * time.Hour)
+	for _, node := range []*store{s, other} {
+		if err := node.recordCodexRequest(responses.RequestRecord{ID: node.nodeID, Model: "gpt-5", Protocol: "responses", StartedAt: day, Status: "success", FinishedAt: day.Add(time.Second)}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec("DELETE FROM codex_daily_state"); err != nil {
+		t.Fatal(err)
+	}
+	s.startRankingWorker()
+	waitDailyReady(t, db, 2)
+	now := time.Now().UTC()
+	if err := s.recordCodexRequest(responses.RequestRecord{ID: "today", StartedAt: now, Status: "error", FinishedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	var valid bool
+	if err := db.QueryRow("SELECT COUNT(*)=2 AND MIN(node_id)=? AND MAX(node_id)=? AND MIN(start_day)=? AND MAX(start_day)=? FROM codex_daily_state", s.nodeID, s.nodeID, dayName(day), dayName(day.Add(48*time.Hour))).Scan(&valid); err != nil || !valid {
+		t.Fatal("expected only own missing day and empty yesterday", err)
+	}
+	if err := db.QueryRow("SELECT SUM(requests)=1 FROM codex_daily_stats").Scan(&valid); err != nil || !valid {
+		t.Fatal("expected historical day", err)
+	}
+}
+
+func waitDailyReady(t *testing.T, db *sql.DB, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
 		var n int
-		if err := db.QueryRow("SELECT COUNT(*) FROM group_ranking_dirty").Scan(&n); err != nil || n != want {
-			t.Fatalf("%s: %d ranking events, want %d: %v", stage, n, want, err)
+		if err := db.QueryRow("SELECT COUNT(*) FROM codex_daily_state WHERE complete AND published_revision=revision").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == want {
+			return
 		}
 	}
-	s.group.Go(func() { s.runRanking(1500 * time.Millisecond) })
-	time.Sleep(400 * time.Millisecond)
-	start := time.Now().UTC()
-	if err := s.recordCodexRequest(responses.RequestRecord{ID: "rank-wake", GroupID: 1, GroupName: "fixture", Model: "gpt-5", Protocol: "responses", Status: "success", StartedAt: start, FinishedAt: start.Add(time.Millisecond)}); err != nil {
-		t.Fatal(err)
+	t.Fatal("missing completed node-days")
+}
+
+// "requests" includes schema checks as well as actual request reads. Observe
+// the startup statements on their way to the real, metered MySQL connection.
+type startupReadConnector struct {
+	driver.Connector
+	cutover, schema, recovery, rates atomic.Int64
+}
+
+type startupReadConn struct {
+	dbtraffic.MySQLConn
+	reads *startupReadConnector
+}
+
+func (c *startupReadConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
 	}
-	// Foreground rankings also overlay pending rows, so check the durable
-	// publication boundary rather than accepting a correct fallback read.
-	wait := func(id string, timeout time.Duration) {
-		t.Helper()
-		for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
-			var published bool
-			if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM group_ranking_facts WHERE request_id=?) AND NOT EXISTS(SELECT 1 FROM (`+rankingPendingSQL+`) p)`, id).Scan(&published); err != nil {
-				t.Fatal(err)
-			}
-			if published {
-				return
-			}
-		}
-		t.Fatalf("ranking not published: %s", id)
+	return &startupReadConn{conn.(dbtraffic.MySQLConn), c}, nil
+}
+
+func (c *startupReadConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	switch {
+	case strings.Contains(q, "information_schema.tables") && strings.Contains(q, "'independent_node_cutover'"):
+		c.reads.cutover.Add(1)
+	case strings.Contains(q, localRunning):
+		c.reads.recovery.Add(1)
+	case strings.Contains(q, "r.status='success' AND r.finished_at BETWEEN") && strings.Contains(q, codexNodeScopeSQL):
+		c.reads.rates.Add(1)
 	}
-	wait("rank-wake", time.Second)
-	// An older peer can commit a marker without any queue event or wake
-	// after startup. Frequent local activity must not postpone discovery.
-	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,status) VALUES ('rank-peer','gpt-5',1,'fixture',UTC_TIMESTAMP(6),'error')`); err != nil {
-		t.Fatal(err)
+	return c.MySQLConn.QueryContext(ctx, q, args)
+}
+
+func (c *startupReadConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(q, "FROM codex_relay_requests LIMIT 0") {
+		c.reads.schema.Add(1)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				signalBackground(s.rankingWake)
-			}
-		}
-	}()
-	wait("rank-peer", 2500*time.Millisecond)
+	return c.MySQLConn.ExecContext(ctx, q, args)
 }
 
 func TestBackgroundRecoveryMySQL(t *testing.T) {
-	s, meter := meteredScheduler(t)
-	time.Sleep(300 * time.Millisecond)
-	if err := s.db.PingContext(t.Context()); err != nil {
+	db := newTestDatabase(t)
+	key := bytes.Repeat([]byte{8}, 32)
+	settings := preflightTestTarget(t, db)
+	target := enrollTestDatabase(t, db, key)
+	cfg := mysql.NewConfig()
+	cfg.Net, cfg.Addr = "unix", settings.Socket
+	cfg.DBName, cfg.User, cfg.Passwd = settings.Database, settings.User, settings.Password
+	cfg.InterpolateParams, cfg.ParseTime = true, true
+	meter := new(dbtraffic.Meter)
+	connector, err := meter.Connector(t.Context(), cfg, false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	meter.Drain()
-	_, n, err := s.recoverCodexBatch(t.Context(), nil)
-	if err != nil || n != 0 {
-		t.Fatalf("idle recovery %d: %v", n, err)
+	reads := &startupReadConnector{Connector: connector}
+	pool := sql.OpenDB(reads)
+	defer pool.Close()
+	s, err := startTestStoreOnNode(t, pool, target, key, "background")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := meter.Drain().Total; got.SQL > 2 {
-		t.Fatalf("idle recovery exceeded identity + candidate read: %d SQL", got.SQL)
+	defer s.close()
+
+	var total int64
+	for _, row := range meter.Drain().Rows {
+		if row.Business == "requests" && row.Kind == "read" {
+			total += row.SQL
+		}
+	}
+	cutover, schema := reads.cutover.Load(), reads.schema.Load()
+	recovery, rates := reads.recovery.Load(), reads.rates.Load()
+	// The cutover metadata read no longer names the requests table.
+	if total != 3 || cutover != 1 || schema != 1 || recovery != 1 || rates != 1 {
+		t.Fatalf("empty startup: %d request reads, want 3; cutover=%d schema=%d recovery=%d rates=%d, want one each", total, cutover, schema, recovery, rates)
+	}
+	time.Sleep(time.Second)
+	if got := meter.Drain().Total.SQL; got != 0 {
+		t.Fatalf("idle after startup: %d SQL", got)
 	}
 }
 
@@ -265,9 +311,14 @@ func TestBackgroundPriceDeadlineMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err = db.Exec(`UPDATE official_price_sync_runs SET next_at=UTC_TIMESTAMP(6)+INTERVAL 600000 MICROSECOND,attempt=0,lease_until=NULL WHERE id=1`); err != nil {
+	if _, err = db.Exec("UPDATE official_price_sync_runs SET lease_until=UTC_TIMESTAMP()+INTERVAL 1 DAY WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}
+	// Set a near local deadline without waiting for a wall-clock minute.
+	s.priceState.mu.Lock()
+	s.priceState.plan = priceSchedule{true, "03:00"}
+	s.priceState.next = start.Add(600 * time.Millisecond)
+	s.priceState.mu.Unlock()
 	s.group.Add(1)
 	go s.schedulePrices()
 	select {

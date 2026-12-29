@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -229,7 +228,11 @@ func TestConnectionFallbackMySQL(t *testing.T) {
 	}
 	defer s.close()
 	saveCodexFixtureGroup(t, s, "fallback", "gpt-5")
-	rankingMigration(t, db, "install")
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("RENAME TABLE codex_daily_stats TO offline_stats"); err != nil {
+		t.Fatal(err)
+	}
 	p.SummaryWorker = false
 	config.Socket = t.TempDir() + "/missing"
 	if err := s.configureRanking(t.Context(), config, p); err != nil {
@@ -289,7 +292,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 	defer s.rankingDB.Close()
 	ctx := t.Context()
 	config.meter.Drain()
-	if _, err = s.listCodexRequestsPage(ctx, 1, 200, 0, false, false); err != nil {
+	if _, err = s.listCodexRequestsPage(ctx, 1, 200, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.readHistory(ctx, nil, 1, 200, 0); err != nil {
@@ -338,7 +341,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 	if ranking.Load()-before != 4 {
 		t.Fatal("missing bulk routing for aggregates")
 	}
-	if _, err = s.workbenchRead(httptest.NewRequestWithContext(ctx, "GET", "/api/workbench/changes", nil), nil); err != nil {
+	if _, err = s.codexLiveSummary(ctx, 15, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.withConnection(func(ctx context.Context, c *sql.Conn) error { return c.PingContext(ctx) }); err != nil {
@@ -348,7 +351,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 		t.Fatal("incomplete wait observations")
 	}
 	// A lost read may restart the whole snapshot on the verified normal pool,
-	// never the lease connection and never with a fresh timeout budget.
+	// never the work connection and never with a fresh timeout budget.
 	var attempts int
 	var deadline time.Time
 	err = s.withCodexChannelRead(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -363,7 +366,7 @@ func TestConnectionSelectiveMySQL(t *testing.T) {
 		if err := tx.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
 			return err
 		}
-		if id == s.leaseConnectionID {
+		if id == workSessionID(t, s) {
 			t.Fatal("borrowed work session")
 		}
 		if _, err := db.Exec(fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
@@ -424,31 +427,24 @@ func TestConnectionLockReserveMySQL(t *testing.T) {
 	if first == nil || first.checkOwner(probe) != nil {
 		t.Fatal("lock holders starved ownership checks")
 	}
-	if _, _, err := s.recoverCodexBatch(probe, nil); err != nil {
-		t.Fatal("lock holders starved recovery")
-	}
-	// A different session holding the same instance name is not our lease.
-	if err := s.withConnection(func(ctx context.Context, c *sql.Conn) error {
-		return releaseLock(ctx, c, instanceLockPrefix+s.instanceID)
-	}); err != nil {
+	// A migration lock is tied only to the session that acquired it.
+	if err := releaseLock(probe, first.conn, first.name); err != nil {
 		t.Fatal(err)
 	}
-	other, err := db.Conn(t.Context())
+	other, err := db.Conn(probe)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer discardConnection(other)
 	var held int
-	if err := other.QueryRowContext(t.Context(), "SELECT GET_LOCK(?,0)", instanceLockPrefix+s.instanceID).Scan(&held); err != nil || held != 1 {
+	if err := other.QueryRowContext(probe, "SELECT GET_LOCK(?,0)", first.name).Scan(&held); err != nil || held != 1 {
 		t.Fatal("replacement lock unavailable")
 	}
-	if first.checkOwner(probe) == nil {
-		t.Fatal("accepted replacement instance lock")
+	if first.checkOwner(probe) == nil || first.checkSession(probe) == nil {
+		t.Fatal("accepted a replacement migration lock")
 	}
-	select {
-	case <-s.lost():
-	case <-time.After(time.Second):
-		t.Fatal("continued after observing a replacement instance lock")
+	if _, err := s.state(); err != nil {
+		t.Fatal("migration session loss stopped independent work")
 	}
 }
 
@@ -481,13 +477,14 @@ func TestConnectionWorkLossMySQL(t *testing.T) {
 	if err := lock.checkSession(t.Context()); err != nil {
 		t.Fatal("lifetime evicted held lock")
 	}
+	id := workSessionID(t, s)
 	calls := 0
 	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		calls++
 		if _, err := tx.ExecContext(ctx, "UPDATE relaygauge_database_identity SET database_id=database_id WHERE id=1"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(fmt.Sprintf("KILL CONNECTION %d", s.leaseConnectionID)); err != nil {
+		if _, err := db.Exec(fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
 			t.Fatal(err)
 		}
 		return nil
@@ -504,7 +501,7 @@ func TestConnectionWorkLossMySQL(t *testing.T) {
 		t.Fatal("did not reject work")
 	}
 	if _, err := s.codexLiveSummary(t.Context(), 15, time.Now()); err == nil {
-		t.Fatal("served pooled read after lease loss")
+		t.Fatal("served pooled read after work session loss")
 	}
 }
 
@@ -524,13 +521,13 @@ func TestConnectionSummaryWorkerMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	s, err := startTestStore(t, pool, config.Target, key)
+	s, err := startTestStoreOnNode(t, pool, config.Target, key, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.close()
 	saveCodexFixtureGroup(t, s, "worker", "gpt-5")
-	rankingMigration(t, db, "install")
+
 	config.Socket = t.TempDir() + "/missing"
 	if err := s.configureRanking(t.Context(), config, p); err != nil {
 		t.Fatal(err)
@@ -546,22 +543,26 @@ func TestConnectionSummaryWorkerMySQL(t *testing.T) {
 		}
 	}
 	s.startRankingWorker()
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(25 * time.Millisecond) {
-		var ready bool
-		if err := db.QueryRow("SELECT ready FROM group_ranking_meta WHERE id=1").Scan(&ready); err != nil {
-			t.Fatal(err)
-		}
-		if ready {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("read switch also disabled worker")
-		}
-	}
+	waitDailyReady(t, db, 1)
 	for _, row := range config.meter.Drain().Rows {
 		if row.Business == "pool_fallback" && row.Pool == "main" && row.Kind == "write" && row.SQL > 0 {
 			return
 		}
 	}
 	t.Fatal("missing ranking worker fallback cost")
+}
+
+// The pool pressure fixture checks the original migration session from a second connection.
+func (lock *storeNamedLock) checkOwner(ctx context.Context) error {
+	var owned bool
+	conn, _, err := lock.owner.borrow(ctx, lock.owner.db, false)
+	if err != nil {
+		return errStoreUnavailable
+	}
+	defer conn.Close()
+	err = conn.QueryRowContext(ctx, `SELECT COALESCE(IS_USED_LOCK(?) = ?, 0)`, lock.name, lock.connectionID).Scan(&owned)
+	if err != nil || !owned {
+		return errStoreUnavailable
+	}
+	return nil
 }

@@ -1,0 +1,363 @@
+{
+  "schema": "527-identity-attribution-v1",
+  "purpose": "脱敏旁证：逐行标记正式 A 原件中 Stage=unattributed 的数据库身份检查 SQL；不改写原件、不改变比较器判定，成本继续计入 T。其他非身份且仍未归因的业务行不作此归因。",
+  "sql": "SELECT @@server_uuid, DATABASE(), CURRENT_USER()",
+  "source": {
+    "commit": "d2e78e82d214286ccf395d2c2b28139b5eca57b6",
+    "path": "internal/relaygauge/db_identity.go",
+    "sha256": "0a48d6e4285b2537a96e00dc67c52ad734b6d54874c79f5e4088899a00e97c23"
+  },
+  "diagnostics": [
+    {
+      "scenario": "quiet",
+      "run_id": "d6b3c1137ff09ab5fd1cdbb108c577f5",
+      "checksum": "cb70ca7eb7414eb94810e09b10bec374c7cb533ac580debd836eb840a8954133",
+      "role": "diagnostic-only SQL/bytes fingerprint; not a formal window"
+    },
+    {
+      "scenario": "relay",
+      "run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "role": "diagnostic-only SQL/bytes fingerprint; not a formal window"
+    }
+  ],
+  "idle_limit": "idle 的每节点 66 次由 relay 诊断每节点 11 次指纹按 6 倍映射，并结合冻结源码与调度证据；没有 idle 独立堆栈诊断，不证明 A/B idle 工作负载等价，也不构成 idle 达标。",
+  "mappings": [
+    {
+      "run_id": "08f987d1dccd5d29d8e54baf69da8370",
+      "checksum": "e731b617c018591cdbb04ce8fe3f76edb36e9fd679a2e6af2a270924e58e1acb",
+      "scenario": "idle",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 66,
+        "Sent": 3498,
+        "Received": 15972
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 6,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "08f987d1dccd5d29d8e54baf69da8370",
+      "checksum": "e731b617c018591cdbb04ce8fe3f76edb36e9fd679a2e6af2a270924e58e1acb",
+      "scenario": "idle",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 66,
+        "Sent": 3498,
+        "Received": 15972
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 6,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "4b2beadc9e5951c21935b9953be6f259",
+      "checksum": "c2a2e09db787fcba4720260263e797b3a9fd707d3fe745ed6a64319dd9158a9e",
+      "scenario": "quiet",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 2,
+        "Sent": 106,
+        "Received": 484
+      },
+      "diagnostic_run_id": "d6b3c1137ff09ab5fd1cdbb108c577f5",
+      "diagnostic_checksum": "cb70ca7eb7414eb94810e09b10bec374c7cb533ac580debd836eb840a8954133",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "4b2beadc9e5951c21935b9953be6f259",
+      "checksum": "c2a2e09db787fcba4720260263e797b3a9fd707d3fe745ed6a64319dd9158a9e",
+      "scenario": "quiet",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 2,
+        "Sent": 106,
+        "Received": 484
+      },
+      "diagnostic_run_id": "d6b3c1137ff09ab5fd1cdbb108c577f5",
+      "diagnostic_checksum": "cb70ca7eb7414eb94810e09b10bec374c7cb533ac580debd836eb840a8954133",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "4bb11e1086a29f9074ec25caf7956f28",
+      "checksum": "7f893d45e132fc247979008e4e73bc7ab1fa5bc32c4efb26b7dcc5fe78fad119",
+      "scenario": "relay",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 11,
+        "Sent": 583,
+        "Received": 2662
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "4bb11e1086a29f9074ec25caf7956f28",
+      "checksum": "7f893d45e132fc247979008e4e73bc7ab1fa5bc32c4efb26b7dcc5fe78fad119",
+      "scenario": "relay",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 11,
+        "Sent": 583,
+        "Received": 2662
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "ea001d22569b5913eda4c3bc92edce6f",
+      "checksum": "718d15288aebedb220a4179a70a217660d20458e2b5517fb3900da360ef9af9e",
+      "scenario": "idle",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 66,
+        "Sent": 3498,
+        "Received": 15972
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 6,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "ea001d22569b5913eda4c3bc92edce6f",
+      "checksum": "718d15288aebedb220a4179a70a217660d20458e2b5517fb3900da360ef9af9e",
+      "scenario": "idle",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 66,
+        "Sent": 3498,
+        "Received": 15972
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 6,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "5cfc546b61ac1541af3eafa1357b6f66",
+      "checksum": "bdb0eb724aab55d507357d53f9f2f5ada41966d94d3c24763ebe273349180a61",
+      "scenario": "relay",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 11,
+        "Sent": 583,
+        "Received": 2662
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "5cfc546b61ac1541af3eafa1357b6f66",
+      "checksum": "bdb0eb724aab55d507357d53f9f2f5ada41966d94d3c24763ebe273349180a61",
+      "scenario": "relay",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 11,
+        "Sent": 583,
+        "Received": 2662
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "0e1f96d92461ecc3d61ff8bab1a61edf",
+      "checksum": "08c72ac685077cc4dbc046dba45cb8effbc56250d63ed8a7adfb56e22fd943b8",
+      "scenario": "idle",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 66,
+        "Sent": 3498,
+        "Received": 15972
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 6,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "0e1f96d92461ecc3d61ff8bab1a61edf",
+      "checksum": "08c72ac685077cc4dbc046dba45cb8effbc56250d63ed8a7adfb56e22fd943b8",
+      "scenario": "idle",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 66,
+        "Sent": 3498,
+        "Received": 15972
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 6,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "93840ef16fd2331912cc17a8559944b3",
+      "checksum": "e1b56aaca02b61abcf0d902b5d3ca8853832c0d7d105ab27f758e1989e4fa83a",
+      "scenario": "relay",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 11,
+        "Sent": 583,
+        "Received": 2662
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "93840ef16fd2331912cc17a8559944b3",
+      "checksum": "e1b56aaca02b61abcf0d902b5d3ca8853832c0d7d105ab27f758e1989e4fa83a",
+      "scenario": "relay",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 11,
+        "Sent": 583,
+        "Received": 2662
+      },
+      "diagnostic_run_id": "e7a592f5771f7ac8a0c57f6d37489129",
+      "diagnostic_checksum": "8a8457235286274428267b2e473a960f411dac6e2b9b412c401e9066cc973ad9",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "e4a5cf8e88c46b25d8b5225987489b25",
+      "checksum": "57211e4b9d9320182b8405e83033fdfa3ec83f3f785ab334f3b655e31cd57bb5",
+      "scenario": "workspace",
+      "arm": "A",
+      "node_index": 0,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 2,
+        "Sent": 106,
+        "Received": 484
+      },
+      "diagnostic_run_id": "d6b3c1137ff09ab5fd1cdbb108c577f5",
+      "diagnostic_checksum": "cb70ca7eb7414eb94810e09b10bec374c7cb533ac580debd836eb840a8954133",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    },
+    {
+      "run_id": "e4a5cf8e88c46b25d8b5225987489b25",
+      "checksum": "57211e4b9d9320182b8405e83033fdfa3ec83f3f785ab334f3b655e31cd57bb5",
+      "scenario": "workspace",
+      "arm": "A",
+      "node_index": 1,
+      "row": {
+        "Pool": "main",
+        "Business": "unattributed",
+        "Kind": "read",
+        "Stage": "unattributed",
+        "Detail": "",
+        "SQL": 2,
+        "Sent": 106,
+        "Received": 484
+      },
+      "diagnostic_run_id": "d6b3c1137ff09ab5fd1cdbb108c577f5",
+      "diagnostic_checksum": "cb70ca7eb7414eb94810e09b10bec374c7cb533ac580debd836eb840a8954133",
+      "diagnostic_multiplier": 1,
+      "equivalent_idle_claim": false
+    }
+  ]
+}

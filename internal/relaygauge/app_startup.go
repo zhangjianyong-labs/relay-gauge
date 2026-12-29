@@ -212,11 +212,8 @@ func runService(addr, dir string, secure, checkOnly, enroll, checkRanking bool) 
 	store.group.Add(1)
 	go store.schedulePrices()
 	handler := newHandler(store, secure)
-	handler.relays.localDrain = LocalDrainCapability != ""
 	handler.responses.SetTimeouts(relayIdle, relayTotal)
 	handler.responses.SetCapabilityProfile(os.Getenv("RELAYGAUGE_CODEX_CAPABILITY_PROFILE"))
-	store.group.Add(1)
-	go store.recoverCodexRequests()
 	base, interrupt := context.WithCancelCause(context.Background())
 	defer interrupt(nil)
 	server := &http.Server{
@@ -249,12 +246,6 @@ func warnLegacyFingerprintConfig() {
 
 func configureFingerprintRunner(s *store) func() {
 	warnLegacyFingerprintConfig()
-	// Register even when extraction or the isolated self-test fails. Other nodes
-	// must not mistake a failed upgrade for a smaller, healthy cluster.
-	if err := s.registerFingerprintNode(); err != nil {
-		slog.Warn("fingerprint.node_registration_failed", "event", "fingerprint.node_registration_failed")
-		return func() {}
-	}
 	dir, cleanup, err := dubiaspackage.ExtractBuiltin()
 	if err == nil {
 		err = s.verifyFingerprintBuiltin(fingerprintPackage{Directory: dir, Version: dubiaspackage.BuiltinVersion, Digest: dubiaspackage.BuiltinDigest})
@@ -267,17 +258,11 @@ func configureFingerprintRunner(s *store) func() {
 	return func() {}
 }
 
-// LocalDrainCapability is set by the linker only in deploy-local builds.
-var LocalDrainCapability string
-
 // Serialize admission with shutdown so no Add can race the final Wait.
 type relayDrain struct {
-	mu         sync.Mutex
-	stopping   bool
-	active     sync.WaitGroup
-	localDrain bool
-	inFlight   int
-	gate       *os.File
+	mu       sync.Mutex
+	stopping bool
+	active   sync.WaitGroup
 }
 
 func (d *relayDrain) enter() bool {
@@ -286,27 +271,8 @@ func (d *relayDrain) enter() bool {
 	if d.stopping {
 		return false
 	}
-	if d.localDrain && d.inFlight == 0 {
-		gate, err := acquireRelayGate()
-		if err != nil {
-			return false
-		}
-		d.gate = gate
-	}
-	d.inFlight++
 	d.active.Add(1)
 	return true
-}
-
-func (d *relayDrain) leave() {
-	d.mu.Lock()
-	d.inFlight--
-	if d.inFlight == 0 && d.gate != nil {
-		d.gate.Close()
-		d.gate = nil
-	}
-	d.mu.Unlock()
-	d.active.Done()
 }
 
 func (d *relayDrain) shutdown(server *http.Server, interrupt context.CancelCauseFunc, grace time.Duration) error {

@@ -50,7 +50,7 @@ func TestCacheEstimate(t *testing.T) {
 
 func TestCacheEstimateHistoryMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
-	s, db := openRelayTestStore(t)
+	s, _, db := testNodePair(t)
 	const model = "gpt-6.2-sol"
 	id := saveCodexFixtureGroup(t, s, "estimates", model)
 	saveCodexRoutePassingWork(t, s, db, id, model)
@@ -64,20 +64,22 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 	if _, err = db.Exec(`UPDATE official_model_prices SET data=JSON_SET(data,'$.active.cached','0.1') WHERE model=?`, model); err != nil {
 		t.Fatal(err)
 	}
+	configClient(t, s)(syncURL, "{}", 200)
 	up, err := s.responsesUpstream(key, model)
 	if err != nil || up.CostSnapshot.QuoteUpdatedAt == "" || up.CostSnapshot.CachedPrice != "0.1" {
 		t.Fatal(err, "missing snapshot")
 	}
 	in, out, k := int64(100000), int64(10000), int64(50000)
-	now := time.Now()
+	now := time.Now().UTC().Add(-48 * time.Hour)
 	r := responses.RequestRecord{ID: "est", StationID: up.StationID, GroupID: id, Model: model, StartedAt: now, FinishedAt: now.Add(time.Second), Status: "success", InputTokens: &in, OutputTokens: &out, CachedTokens: &k, CostSnapshot: up.CostSnapshot}
 	if err = s.recordCodexRequest(r); err != nil {
 		t.Fatal(err)
 	}
 	var got string
-	if err = db.QueryRow("SELECT estimate_amount FROM codex_relay_request_costs WHERE request_id='est'").Scan(&got); err != nil || got != "0.205" {
+	if err = db.QueryRow("SELECT estimate_amount FROM codex_relay_requests WHERE id='est' AND basis IS NOT NULL").Scan(&got); err != nil || got != "0.205" {
 		t.Fatal(err, got)
 	}
+	rollbackRequestSnapshots(t, db)
 	if _, err = db.Exec("DELETE FROM codex_cache_estimates WHERE request_id='est'"); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +89,23 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 	if _, err = db.Exec("UPDATE relay_group_quotes SET multiplier=0.035 WHERE group_id=?", id); err != nil {
 		t.Fatal(err)
 	}
+	checkDay := func(rebuild bool, want string) {
+		t.Helper()
+		if rebuild {
+			if err := s.rebuildDay(t.Context(), beijingDay(now), true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stats, err := s.codexPeriod(t.Context(), s.nodeID, "7d", "1d", "", "", time.Now())
+		if err != nil || len(stats.Estimates) != 1 || stats.Estimates[0].Amount != want || stats.Total.Missing != 1 {
+			t.Fatalf("period after rebuild=%t, want %s: %v", rebuild, want, err)
+		}
+		channels, err := s.listCodexChannelStats(t.Context(), codexChannelFilter{currentNode: true})
+		if err != nil || len(channels.Channels) != 1 || len(channels.Channels[0].Estimates) != 1 || channels.Channels[0].Estimates[0].Amount != want {
+			t.Fatalf("channel after rebuild=%t, want %s: %v", rebuild, want, err)
+		}
+	}
+	checkDay(true, "0.3")
 	for _, want := range []int{1, 0} {
 		if err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 			n, err := s.backfillCacheEstimates(ctx, tx)
@@ -98,6 +117,8 @@ func TestCacheEstimateHistoryMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	checkDay(false, "0.205")
+	checkDay(true, "0.205")
 	if err = s.withConnection(func(ctx context.Context, conn *sql.Conn) error {
 		items, err := queryCodexRequests(ctx, conn, " WHERE r.id=?", "est")
 		if err != nil {

@@ -50,7 +50,8 @@ func TestResponsesStreaming(t *testing.T) {
 		if r.URL.Path != "/v1/responses" || r.URL.Query().Get("api-version") != "2026-01-01" ||
 			r.Header.Get("Authorization") != "Bearer group-key" || r.Header.Get("Cookie") != "" ||
 			r.Header.Get("X-Api-Key") != "" || r.Header.Get("X-Hop-Test") != "" ||
-			r.Header.Get("Originator") != "codex_exec" || r.Header.Get("X-Codex-Test") != "preserved" {
+			r.Header.Get("Originator") != "codex_exec" || r.UserAgent() != "codex_exec/fixture (client)" ||
+			r.Header.Get("X-Codex-Test") != "preserved" {
 			t.Error("unexpected upstream destination or headers")
 		}
 		body, _ := io.ReadAll(r.Body)
@@ -88,6 +89,7 @@ func TestResponsesStreaming(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer cli-key")
 	req.Header.Set("Cookie", "secret=fixture")
 	req.Header.Set("Originator", "codex_exec")
+	req.Header.Set("User-Agent", "codex_exec/fixture (client)")
 	req.Header.Set("X-Codex-Test", "preserved")
 	req.Header.Set("X-Api-Key", "client-secret")
 	req.Header.Set("Connection", "X-Hop-Test")
@@ -163,8 +165,8 @@ func TestResponsesCapabilityProfileHTTPSelectionAndFallback(t *testing.T) {
 		wantReasoning          bool
 		wantToolMode           bool
 	}{
-		{name: "default stable", version: "0.180.0", wantReasoning: true},
-		{name: "unknown falls back to stable", profile: "unrecognized", version: "0.180.0", wantReasoning: true},
+		{name: "default stable", version: "0.180.0", wantReasoning: true, wantToolMode: true},
+		{name: "unknown falls back to stable", profile: "unrecognized", version: "0.180.0", wantReasoning: true, wantToolMode: true},
 		{name: "experimental audited version", profile: "experimental", version: "0.180.0", wantReasoning: true, wantToolMode: true},
 		{name: "experimental unaudited version", profile: "experimental", version: "0.181.0", wantReasoning: true},
 		{name: "compatible hides Astra request capabilities", profile: "compatible", version: "0.180.0"},
@@ -181,13 +183,13 @@ func TestResponsesCapabilityProfileHTTPSelectionAndFallback(t *testing.T) {
 			response := httptest.NewRecorder()
 			proxy.ServeHTTP(response, request)
 			if response.Code != http.StatusOK {
-				t.Fatalf("catalog status %d: %s", response.Code, response.Body.String())
+				t.Fatalf("catalog status %d", response.Code)
 			}
 			var catalog struct {
 				Models []map[string]any `json:"models"`
 			}
 			if err := json.Unmarshal(response.Body.Bytes(), &catalog); err != nil || len(catalog.Models) != 1 {
-				t.Fatalf("invalid model catalog: %v, %s", err, response.Body.String())
+				t.Fatalf("invalid model catalog: decoded=%t count=%d", err == nil, len(catalog.Models))
 			}
 			entry := catalog.Models[0]
 			_, hasReasoning := entry["default_reasoning_level"]
@@ -195,8 +197,15 @@ func TestResponsesCapabilityProfileHTTPSelectionAndFallback(t *testing.T) {
 			if hasReasoning != tc.wantReasoning || hasToolMode != tc.wantToolMode {
 				t.Fatalf("profile %q version %q metadata: reasoning=%v tool_mode=%v", tc.profile, tc.version, hasReasoning, hasToolMode)
 			}
-			if tc.wantReasoning && (entry["default_reasoning_level"] != "high" || entry["default_verbosity"] != "medium") {
-				t.Fatalf("stable request defaults = %#v", entry)
+			wantEffort, wantVerbosity := "high", "medium"
+			if tc.version == "0.180.0" {
+				wantEffort, wantVerbosity = "low", "low"
+			}
+			if tc.wantReasoning && entry["default_reasoning_level"] != wantEffort {
+				t.Fatalf("default reasoning = %v, want %s", entry["default_reasoning_level"], wantEffort)
+			}
+			if tc.wantReasoning && entry["default_verbosity"] != wantVerbosity {
+				t.Fatalf("default verbosity = %v, want %s", entry["default_verbosity"], wantVerbosity)
 			}
 		})
 	}
@@ -276,8 +285,9 @@ func TestProxyToolStreamReturnsAtCompletedWithoutWaitingForEOF(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer client-key")
 	response := httptest.NewRecorder()
 	proxy.ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "response.completed") {
-		t.Fatalf("status=%d response=%q", response.Code, response.Body.String())
+	completed := strings.Contains(response.Body.String(), "response.completed")
+	if response.Code != http.StatusOK || !completed {
+		t.Fatalf("status=%d completed=%t", response.Code, completed)
 	}
 }
 
@@ -411,18 +421,19 @@ func TestResponsesUsesStationTransportSnapshot(t *testing.T) {
 	response := httptest.NewRecorder()
 	h.ServeHTTP(response, request)
 	if response.Code != http.StatusOK || !stationTransportUsed {
-		t.Fatalf("response status = %d, station transport used = %v, body = %s", response.Code, stationTransportUsed, response.Body.String())
+		t.Fatalf("response status = %d, station transport used = %t", response.Code, stationTransportUsed)
 	}
 }
 
 func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
 	var records []responses.RequestRecord
-	var lookups, checks int
+	var lookups, checks, alerts int
 	upstream := responses.Upstream{
 		GroupID: 7, RoutePosition: 2, RouteSwitched: true, EgressMode: "direct",
-		RouteReason:      `{"version":1,"status":"fallback_single","selected_group_id":7,"fingerprint_basis_group_id":7}`,
-		BaseURL:          "https://alternate.example/v1",
-		EndpointSnapshot: responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
+		RouteReason:       `{"version":1,"status":"unreviewed","selected_group_id":7}`,
+		NotifyUnavailable: func() error { alerts++; return nil },
+		BaseURL:           "https://alternate.example/v1",
+		EndpointSnapshot:  responses.EndpointSnapshot{EndpointID: 4, EndpointName: "alternate", EndpointVersion: 3, RouteVersion: 5, SelectionVersion: 8},
 		BeforeSend: func(context.Context) error {
 			checks++
 			if len(records) != 2 || records[1].WriteStep() != responses.RouteAfterAcceptance {
@@ -444,7 +455,7 @@ func TestProxyRetainsQualityAndEndpointSnapshotsOnSendRejection(t *testing.T) {
 	})
 	w := httptest.NewRecorder()
 	proxy.ServeHTTP(w, responsesRequest(t.Context(), `{"model":"gpt-5"}`))
-	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || len(records) != 3 {
+	if w.Code != http.StatusServiceUnavailable || lookups != 1 || checks != 1 || alerts != 1 || len(records) != 3 {
 		t.Fatalf("HTTP %d, lookups=%d checks=%d records=%d", w.Code, lookups, checks, len(records))
 	}
 	for _, r := range records[1:] {
@@ -871,11 +882,15 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { r
 
 func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t *testing.T) {
 	for _, tc := range []struct {
-		name, path, body, wantCode string
+		name, path, body, param, wantCode string
 	}{
-		{name: "Responses capability fields rejected", path: "/v1/responses", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`, wantCode: "upstream_capability_rejected"},
+		{name: "Responses capability fields rejected", path: "/v1/responses", body: `{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"text":{"verbosity":"medium"}}`, param: "reasoning.effort", wantCode: "upstream_capability_rejected"},
+		{name: "input invalid despite defaults", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","reasoning":{"effort":"low"},"text":{"verbosity":"low"}}`, param: "input", wantCode: "upstream_error"},
+		{name: "no parameter despite defaults", path: "/v1/responses", body: `{"model":"gpt-5","reasoning":{"effort":"low"}}`, wantCode: "upstream_error"},
+		{name: "other capability absent", path: "/v1/responses", body: `{"model":"gpt-5","reasoning":{"effort":"low"}}`, param: "text.verbosity", wantCode: "upstream_error"},
+		{name: "verbosity", path: "/v1/responses", body: `{"model":"gpt-5","text":{"verbosity":"low"}}`, param: "text.verbosity", wantCode: "upstream_capability_rejected"},
 		{name: "Chat capability field rejected", path: "/v1/chat/completions", body: `{"model":"gpt-6.3-astra","reasoning_effort":"high"}`, wantCode: "upstream_capability_rejected"},
-		{name: "null verbosity is not a capability request", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"verbosity":null}}`, wantCode: "upstream_error"},
+		{name: "null verbosity is not a capability request", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"verbosity":null}}`, param: "text.verbosity", wantCode: "upstream_error"},
 		{name: "ordinary request rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic"}`, wantCode: "upstream_error"},
 		{name: "common tool request rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","tools":[{"type":"function","name":"lookup"}],"max_output_tokens":500}`, wantCode: "upstream_error"},
 		{name: "text format request without verbosity rejected", path: "/v1/responses", body: `{"model":"gpt-5","input":"synthetic","text":{"format":{"type":"text"}}}`, wantCode: "upstream_error"},
@@ -887,14 +902,52 @@ func TestProxyIdentifiesCapabilityRejectionWithoutMislabelingOtherBadRequests(t 
 				return responses.Upstream{BaseURL: "https://upstream.example/v1", APIKey: "group-key"}, nil
 			}, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: http.Header{"Content-Type": {"application/json"}},
-					Body: io.NopCloser(strings.NewReader(`{"error":{"code":"synthetic_rejection"}}`))}, nil
+					Body: io.NopCloser(strings.NewReader(`{"error":{"code":"synthetic_rejection","param":"` + tc.param + `","message":"private reasoning.effort"}}`))}, nil
 			}))
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 			req.Header.Set("Authorization", "Bearer client-key")
 			w := httptest.NewRecorder()
 			proxy.ServeHTTP(w, req)
-			if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), tc.wantCode) {
-				t.Fatalf("HTTP %d body %q, want code %q", w.Code, w.Body.String(), tc.wantCode)
+			var response struct{ Error struct{ Code string } }
+			if w.Code != http.StatusUnprocessableEntity || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Error.Code != tc.wantCode || strings.Contains(w.Body.String(), "private") {
+				t.Fatalf("HTTP %d, want sanitized code %q", w.Code, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestProxyDisconnectBeforeSendDoesNotNotify(t *testing.T) {
+	for _, phase := range []string{"prepare", "final"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reject := func(context.Context) error {
+				cancel()
+				return responses.ErrUnavailable
+			}
+			var alerts, backups int
+			up := responses.Upstream{
+				BaseURL:           "https://upstream.example/v1",
+				Backup:            func() (responses.Upstream, error) { backups++; return responses.Upstream{}, responses.ErrUnavailable },
+				NotifyUnavailable: func() error { alerts++; return nil },
+			}
+			if phase == "prepare" {
+				up.Prepare = reject
+			} else {
+				up.BeforeSend = reject
+			}
+			p := responses.NewProxy(func(string) error { return nil }, func(string, string) (responses.Upstream, error) {
+				return up, nil
+			}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("disconnected request reached upstream")
+				return nil, nil
+			}))
+			var last responses.RequestRecord
+			p.SetRecorder(func(r responses.RequestRecord) error { last = r; return nil })
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, responsesRequest(ctx, `{"model":"gpt-5"}`))
+			if alerts != 0 || backups != 0 || last.Status != "disconnected" || w.Body.Len() != 0 {
+				t.Fatalf("alerts=%d backups=%d status=%s response bytes=%d", alerts, backups, last.Status, w.Body.Len())
 			}
 		})
 	}

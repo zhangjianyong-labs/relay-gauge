@@ -61,12 +61,12 @@ func (result *groupRankings) paginate(ctx context.Context, tx *sql.Tx, filter ra
 		g := &result.Groups[i]
 		if !g.DirectoryOnly {
 			g.To = result.To
-			g.Snapshot = filter.stamp("", g.StationID, g.GroupID, g.Snapshot)
+			g.Snapshot = filter.stamp(filter.node, g.StationID, g.GroupID, g.Snapshot)
 		}
 	}
 	page := *filter.page
 	page.Total = int64(len(result.Groups))
-	page.Snapshot = historySnapshot(filter.to, "rankings", filter.from, filter.model, filter.passedOnly, filter.excludeFailed, filter.selection, result.Groups)
+	page.Snapshot = historySnapshot(filter.to, "rankings", filter.node, filter.from, filter.model, filter.passedOnly, filter.excludeFailed, filter.selection, result.Groups)
 	if filter.page.Snapshot != "" && filter.page.Snapshot != page.Snapshot {
 		return errHistoryChanged
 	}
@@ -88,6 +88,7 @@ func (result *groupRankings) paginate(ctx context.Context, tx *sql.Tx, filter ra
 // happens to be mounted in the browser. Group IDs are globally unique.
 type rankingFilter struct {
 	codexChannelFilter
+	node      string
 	selection map[int64]bool
 	locate    int64
 }
