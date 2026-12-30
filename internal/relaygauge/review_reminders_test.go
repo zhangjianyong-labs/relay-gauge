@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,6 +199,119 @@ func TestDetectionNotificationSourceAndReminderInheritanceMySQL(t *testing.T) {
 	}
 	if !reminderNode.Valid || reminderNode.String != first.nodeID {
 		t.Fatalf("reminder origin = %q (valid %v), want detection source node", reminderNode.String, reminderNode.Valid)
+	}
+}
+
+func TestReviewReminderOriginFailureRollsBackAndRetriesMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	runID := reminderWork(t, first, at, target, "first")
+	admin := rankingTestAdmin(t, db)
+	if _, err := admin.Exec(`CREATE TRIGGER reject_reminder_origin BEFORE INSERT ON workspace_notification_origins
+		FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic reminder origin failure'`); err != nil {
+		t.Fatal(err)
+	}
+	triggerInstalled := true
+	dropTrigger := func() {
+		t.Helper()
+		if !triggerInstalled {
+			return
+		}
+		if _, err := admin.Exec(`DROP TRIGGER reject_reminder_origin`); err != nil {
+			t.Fatal(err)
+		}
+		triggerInstalled = false
+	}
+	t.Cleanup(func() {
+		dropTrigger()
+		_ = admin.Close()
+	})
+	createReminder := func() error {
+		return second.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			return notifyReviewReminder(ctx, tx, runID)
+		})
+	}
+	if err := createReminder(); err == nil {
+		t.Fatal("expected reminder origin failure")
+	}
+	assertCounts := func(wantReminders, wantOrigins int) {
+		t.Helper()
+		var reminders, origins int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notifications WHERE kind='review_reminder' AND source_id=?`, runID).Scan(&reminders); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notification_origins o
+			JOIN workspace_notifications n ON n.id=o.notification_id
+			WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&origins); err != nil {
+			t.Fatal(err)
+		}
+		if reminders != wantReminders || origins != wantOrigins {
+			t.Fatalf("reminder transaction left %d reminders and %d origins, want %d and %d", reminders, origins, wantReminders, wantOrigins)
+		}
+	}
+	assertCounts(0, 0)
+	dropTrigger()
+	if err := createReminder(); err != nil {
+		t.Fatal(err)
+	}
+	if err := createReminder(); err != nil {
+		t.Fatal(err)
+	}
+	assertCounts(1, 1)
+	var sourceNode string
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&sourceNode); err != nil {
+		t.Fatal(err)
+	}
+	if sourceNode != first.nodeID {
+		t.Fatalf("retried reminder origin = %q, want detection node", sourceNode)
+	}
+}
+
+func TestConcurrentCrossNodeReviewReminderKeepsDetectionOriginMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	runID := reminderWork(t, first, at, detectionTarget{11, 22, "gpt-5"}, "first")
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var ready sync.WaitGroup
+	ready.Add(2)
+	for _, entry := range []*store{first, second} {
+		entry := entry
+		go func() {
+			ready.Done()
+			<-start
+			results <- entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+				return notifyReviewReminder(ctx, tx, runID)
+			})
+		}()
+	}
+	ready.Wait()
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reminders, origins int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notifications WHERE kind='review_reminder' AND source_id=?`, runID).Scan(&reminders); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&origins); err != nil {
+		t.Fatal(err)
+	}
+	var sourceNode string
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&sourceNode); err != nil {
+		t.Fatal(err)
+	}
+	if reminders != 1 || origins != 1 || sourceNode != first.nodeID {
+		t.Fatalf("concurrent reminder state: reminders=%d origins=%d source=%q; want one reminder and origin from detection node", reminders, origins, sourceNode)
 	}
 }
 
