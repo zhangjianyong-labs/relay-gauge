@@ -63,8 +63,8 @@ def verify_history(main, reg, head, candidate, tasks):
     require(all(commit(oid) for oid in (main, reg, head, candidate)), "提交格式无效")
     require(git("merge-base", main, reg) == main, "请先将 reg 更新至最新 main")
     require(parents(candidate) == [reg, head], "集成合并候选父提交不符")
-    require(git("rev-parse", candidate + "^{tree}") == git("rev-parse", head + "^{tree}"),
-            "reg 合入后含清单之外的差异")
+    # GitHub 的 PR 候选是当前 reg 与集成分支头提交的精确合并。
+    # reg 可以保留历史集成改动，因此候选树不要求等于集成分支本身。
     verify_tree(candidate, reg, head)
     cursor = head
     for index in reversed(range(len(tasks))):

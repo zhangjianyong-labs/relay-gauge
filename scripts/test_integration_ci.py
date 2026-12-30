@@ -85,6 +85,21 @@ class CombinationTests(GitFixture):
             with self.subTest(head=head, candidate=candidate), self.assertRaises(ValueError):
                 ci.verify_history(self.base, self.base, head, candidate, tasks)
 
+    def test_reg_can_keep_legacy_history_when_candidate_is_its_exact_merge(self):
+        reg = self.make("reg-only extra", [self.base])
+        tree = self.git("merge-tree", "--write-tree", reg, self.head)
+        candidate = self.git("commit-tree", tree, "-m", "merge", "-p", reg, "-p", self.head)
+
+        ci.verify_history(self.base, reg, self.head, candidate, self.tasks)
+
+    def test_candidate_cannot_drop_legacy_reg_history(self):
+        reg = self.make("reg-only extra", [self.base])
+        candidate = self.git("commit-tree", self.git("rev-parse", self.head + "^{tree}"),
+                            "-m", "merge", "-p", reg, "-p", self.head)
+
+        with self.assertRaises(ValueError):
+            ci.verify_history(self.base, reg, self.head, candidate, self.tasks)
+
     def prepare(self):
         repo = dict(full_name="example/project")
         self.api = {}
