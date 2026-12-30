@@ -39,12 +39,29 @@ jobs:
           ref: refs/heads/main
           path: policy
           persist-credentials: false
+      - name: Select the trusted integration verifier
+        id: policy
+        env:
+          PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/policy/scripts/integration_ci.py"
+          source=main
+          if [[ ! -f "$script" ]]; then
+            [[ "$PHASE" == shadow ]] || { echo "集成验收策略尚未发布到 main，不能在当前阶段回退到候选代码。" >&2; exit 1; }
+            script="$GITHUB_WORKSPACE/candidate/scripts/integration_ci.py"
+            source=candidate-bootstrap
+          fi
+          test -f "$script"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "使用集成验收策略来源：$source"
       - name: Verify current manifest, Git history and task attempts
         id: verify
         working-directory: candidate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I -B "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py" >> "$GITHUB_OUTPUT"
+        run: python3 -I -B "${{ steps.policy.outputs.script }}" >> "$GITHUB_OUTPUT"
 
   regression:
     name: Integration regression
@@ -129,19 +146,36 @@ jobs:
       - uses: actions/checkout@v6
         if: startsWith(github.head_ref, 'integration/')
         with:
-          ref: refs/heads/main
-          path: policy
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        if: startsWith(github.head_ref, 'integration/')
-        with:
           ref: ${{ github.sha }}
           path: candidate
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/checkout@v6
+        if: startsWith(github.head_ref, 'integration/')
+        with:
+          ref: refs/heads/main
+          path: policy
+          persist-credentials: false
+      - name: Select the trusted integration verifier
+        id: policy
+        if: startsWith(github.head_ref, 'integration/')
+        env:
+          PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/policy/scripts/integration_ci.py"
+          source=main
+          if [[ ! -f "$script" ]]; then
+            [[ "$PHASE" == shadow ]] || { echo "集成验收策略尚未发布到 main，不能在当前阶段回退到候选代码。" >&2; exit 1; }
+            script="$GITHUB_WORKSPACE/candidate/scripts/integration_ci.py"
+            source=candidate-bootstrap
+          fi
+          test -f "$script"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          echo "使用集成验收策略来源：$source"
       - name: Recheck current PRs and main after regression
         if: startsWith(github.head_ref, 'integration/')
         working-directory: candidate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I -B ../policy/scripts/integration_ci.py
+        run: python3 -I -B "${{ steps.policy.outputs.script }}"

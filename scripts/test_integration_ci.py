@@ -209,6 +209,7 @@ class WorkflowTests(unittest.TestCase):
                       "vars.RELAYGAUGE_RELEASE_PHASE", "actions: read", "pull-requests: read",
                       "if: startsWith(github.head_ref, 'integration/') && always()",
                       "./scripts/check-sensitive.sh range", "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
+                      "Select the trusted integration verifier", "candidate-bootstrap",
                       "./scripts/test.sh delivery",
                       './scripts/test.sh affected --base "$BASE"', "./scripts/test.sh db-traffic --smoke",
                       "./scripts/test.sh race", "Integration gate", "always()"):
