@@ -200,7 +200,7 @@ jobs:
         id: plan
         run: |
           python3 -I -B scripts/task_ci.py plan > "$RUNNER_TEMP/plan.json"
-          printf 'units=%s\n' "$(jq -c '.units' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          printf 'units=%s\n' "$(jq -c '[.units[] | {key, role, executor, job, mode, suite}]' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
 
   regression-shard:
     name: Task regression shard (${{ matrix.key }})

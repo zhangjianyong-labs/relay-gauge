@@ -1487,7 +1487,8 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(("GIT_", "RELAYGAUGE_", "PELICAN_", "MYSQL_"))}
+                    if key != "TASK_BINDING"
+                    and not key.startswith(("GIT_", "RELAYGAUGE_", "PELICAN_", "MYSQL_"))}
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q")
         self.tools = self.repo / ".git/bin"

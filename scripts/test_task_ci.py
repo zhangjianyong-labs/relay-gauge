@@ -370,6 +370,7 @@ class JobTests(unittest.TestCase):
         plan_job = workflow.split("  regression-plan:\n", 1)[1].split("  regression-shard:\n", 1)[0]
         self.assertIn("actions/setup-go@v6", plan_job)
         self.assertIn("go-version: '1.25.7'", plan_job)
+        self.assertIn("[.units[] | {key, role, executor, job, mode, suite}]", plan_job)
         self.assertIn("matrix.role == 'quick' || matrix.role == 'full' || matrix.role == 'accept'", workflow)
         self.assertIn("matrix.role == 'full' || matrix.role == 'traffic' || matrix.role == 'race' || matrix.role == 'accept'", workflow)
         self.assertIn("timeout-minutes: 10", workflow.split("  regression-shard:", 1)[1].split("  regression-summary:", 1)[0])
