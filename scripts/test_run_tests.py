@@ -1421,7 +1421,8 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
     transport = "scripts/test_delivery_transport.py"
     batch = "scripts/test_delivery_batch.py"
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+    task = "scripts/test_task_evidence.py"
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, task}
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -3601,7 +3602,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite, self.transport, self.batch])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch, self.task])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -4126,6 +4127,15 @@ class sync_playwright:
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
+
+    def test_task_evidence_has_explicit_source_and_shared_dependencies(self):
+        suite = "scripts/test_task_evidence.py"
+        for source in ("scripts/task_evidence.py", suite, "scripts/delivery_check.py",
+                       "scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py"):
+            with self.subTest(source=source):
+                plan = self.select(source)
+                self.assertEqual(plan["python_tests"].count(suite), 1)
+                self.assertFalse(plan["gaps"])
 
     def test_affected_race_covers_background_and_mysql_lock_behavior(self):
         package = "./internal/relaygauge"

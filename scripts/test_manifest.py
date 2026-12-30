@@ -239,6 +239,7 @@ FRAMEWORK_CASES = {
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
     "test_manifest": ("AffectedSelectionTests.test_optional_skips_have_a_report_category",
+                      "AffectedSelectionTests.test_task_evidence_has_explicit_source_and_shared_dependencies",
                       "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
                       "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
@@ -293,6 +294,7 @@ GITLEAKS_SUITES = {
         "scripts/preflight_check.py", "scripts/test_security_hooks.py"},
 }
 PYTHON_SUITES = {
+    "scripts/test_task_evidence.py": GITHUB_INPUTS | {"scripts/task_evidence.py", "scripts/delivery_check.py"},
     "scripts/test_issue_check.py": GITHUB_INPUTS,
     "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml"},
     "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
