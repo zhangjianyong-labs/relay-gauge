@@ -171,39 +171,24 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  mysql:
+  mysql_traffic:
     needs: [manifest, security]
-    name: MySQL / ${{ matrix.suite }}
+    name: MySQL traffic smoke
     if: needs.manifest.result == 'success' && needs.security.result == 'success'
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [full, traffic, race]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      CI_MATRIX_SUITE: ${{ matrix.suite }}
-      RUN_SUITE: >-
-        ${{ matrix.suite == 'full' ||
-            (matrix.suite == 'traffic' && needs.security.outputs.traffic != 'false') ||
-            (matrix.suite == 'race' && needs.security.outputs.race != 'exempt') }}
+    timeout-minutes: 10
     outputs:
-      full: ${{ matrix.suite == 'full' && steps.full.outcome || '' }}
-      faults: ${{ matrix.suite == 'full' && steps.faults.outcome || '' }}
-      full_stamp: ${{ matrix.suite == 'full' && steps.identity.outputs.stamp || '' }}
-      full_artifact: ${{ matrix.suite == 'full' && steps.upload.outputs.artifact-id || '' }}
-      traffic: ${{ matrix.suite == 'traffic' && steps.traffic.outcome || '' }}
-      explain: ${{ matrix.suite == 'traffic' && steps.explain.outcome || '' }}
-      traffic_stamp: ${{ matrix.suite == 'traffic' && steps.identity.outputs.stamp || '' }}
-      traffic_artifact: ${{ matrix.suite == 'traffic' && steps.upload.outputs.artifact-id || '' }}
-      race: ${{ matrix.suite == 'race' && steps.race.outcome || '' }}
-      verify: ${{ matrix.suite == 'race' && steps.verify.outcome || '' }}
-      race_stamp: ${{ matrix.suite == 'race' && steps.identity.outputs.stamp || '' }}
-      race_artifact: ${{ matrix.suite == 'race' && steps.upload.outputs.artifact-id || '' }}
+      tests: ${{ steps.traffic.outcome }}
+      explain: ${{ steps.explain.outcome }}
+      stamp: ${{ steps.identity.outputs.stamp }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      CI_MATRIX_SUITE: traffic
+      RUN_SUITE: ${{ needs.security.outputs.traffic != 'false' }}
     steps:
-      - name: Record matrix identity
+      - name: Record traffic identity
         id: identity
-        run: echo "stamp=${GITHUB_WORKFLOW_REF}:${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:${GITHUB_JOB}:${CI_MATRIX_SUITE}" >> "$GITHUB_OUTPUT"
+        run: echo "stamp=${GITHUB_WORKFLOW_REF}:${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:mysql:traffic" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v6
         if: env.RUN_SUITE == 'true'
         with:
@@ -215,51 +200,79 @@ jobs:
         with:
           go-version: '1.25.7'
           cache: true
-      - uses: actions/setup-node@v6
-        if: env.RUN_SUITE == 'true'
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Record available CPU capacity
-        if: env.RUN_SUITE == 'true'
-        run: |
-          echo "Available CPUs: $(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ -r /sys/fs/cgroup/cpu.max ]]; then
-            echo "CPU quota and period: $(cat /sys/fs/cgroup/cpu.max)" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
       - name: Install MySQL server and client
         if: env.RUN_SUITE == 'true'
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
-      - name: Run full suite
-        id: full
-        if: matrix.suite == 'full'
-        run: ./scripts/test.sh full --parallel 4 --ci-role full --report "$RUNNER_TEMP/relaygauge-full.json"
-      - name: Require real MySQL fault coverage
-        id: faults
-        if: matrix.suite == 'full'
-        run: python3 -I -B scripts/ci_evidence.py full "$RUNNER_TEMP/relaygauge-full.json"
       - name: Check paired database traffic smoke report
         id: traffic
-        if: matrix.suite == 'traffic' && env.RUN_SUITE == 'true'
+        if: env.RUN_SUITE == 'true'
         run: |
           ./scripts/test.sh db-traffic --smoke --baseline HEAD --ci-role traffic --report "$RUNNER_TEMP/relaygauge-traffic.json"
           python3 -I -B scripts/ci_evidence.py traffic "$RUNNER_TEMP/relaygauge-traffic.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Explain traffic exemption
         id: explain
-        if: matrix.suite == 'traffic' && needs.security.outputs.traffic == 'false'
+        if: env.RUN_SUITE != 'true'
         run: echo "相对 main 的累计改动未命中数据库流量检查范围。" >> "$GITHUB_STEP_SUMMARY"
-      - name: Run full race suite
+      - name: Upload test report
+        id: upload
+        if: always() && env.RUN_SUITE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-traffic.json
+          if-no-files-found: error
+          retention-days: 14
+
+  mysql_race:
+    needs: [manifest, security]
+    name: MySQL race / shard ${{ matrix.executor }}
+    if: needs.manifest.result == 'success' && needs.security.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        executor: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CI_MATRIX_SUITE: race
+      CI_EXECUTOR: ${{ matrix.executor }}
+      RUN_SUITE: ${{ needs.security.outputs.race != 'exempt' }}
+    steps:
+      - name: Record race identity
+        id: identity
+        run: echo "stamp=${GITHUB_WORKFLOW_REF}:${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:mysql:race:${CI_EXECUTOR}" >> "$GITHUB_OUTPUT"
+        env:
+          CI_EXECUTOR: ${{ matrix.executor }}
+      - uses: actions/checkout@v6
+        if: env.RUN_SUITE == 'true'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        if: env.RUN_SUITE == 'true'
+        with:
+          go-version: '1.25.7'
+          cache: true
+      - name: Install MySQL server and client
+        if: env.RUN_SUITE == 'true'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+      - name: Run race suite
         id: race
-        if: matrix.suite == 'race' && env.RUN_SUITE == 'true'
-        run: ./scripts/test.sh race --parallel 4 --ci-role race --report "$RUNNER_TEMP/relaygauge-race.json"
+        if: env.RUN_SUITE == 'true'
+        env:
+          CI_EXECUTOR: ${{ matrix.executor }}
+        run: ./scripts/test.sh race --parallel 4 --ci-role race --report "$RUNNER_TEMP/relaygauge-race-${CI_EXECUTOR}.json"
       - name: Verify race scope
         id: verify
-        if: matrix.suite == 'race'
         env:
           RACE_SCOPE: ${{ needs.security.outputs.race }}
           RACE_OUTCOME: ${{ steps.race.outcome }}
+          CI_EXECUTOR: ${{ matrix.executor }}
         run: |
           if [[ "$RACE_SCOPE" == exempt && "$RACE_OUTCOME" == skipped ]]; then
             echo "竞态免测。相对 main 的累计改动仅含已知普通文档或页面样式。" >> "$GITHUB_STEP_SUMMARY"
@@ -269,14 +282,59 @@ jobs:
             echo "缺少成功的竞态专项。" >&2
             exit 1
           fi
-          python3 -I -B scripts/ci_evidence.py race "$RUNNER_TEMP/relaygauge-race.json"
-      - name: Upload test report
+          python3 -I -B scripts/ci_evidence.py race "$RUNNER_TEMP/relaygauge-race-${CI_EXECUTOR}.json"
+      - name: Upload race report
         id: upload
         if: always() && env.RUN_SUITE == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: relaygauge-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/relaygauge-${{ matrix.suite }}.json
+          name: relaygauge-race-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.executor }}
+          path: ${{ runner.temp }}/relaygauge-race-${{ matrix.executor }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  mysql_full:
+    needs: [manifest, security]
+    name: MySQL full / shard ${{ matrix.executor }}
+    if: needs.manifest.result == 'success' && needs.security.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        executor: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CI_MATRIX_SUITE: full
+      CI_EXECUTOR: ${{ matrix.executor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: true
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install MySQL server and client
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+      - name: Run deterministic full shard and verify evidence
+        run: |
+          report="$RUNNER_TEMP/relaygauge-full-${CI_EXECUTOR}.json"
+          ./scripts/test.sh full --parallel 4 --ci-role full --report "$report"
+          python3 -I -B scripts/ci_evidence.py full "$report"
+      - name: Upload full shard evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-full-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.executor }}
+          path: ${{ runner.temp }}/relaygauge-full-${{ matrix.executor }}.json
           if-no-files-found: error
           retention-days: 14
 
@@ -327,7 +385,7 @@ jobs:
           retention-days: 14
 
   full:
-    needs: [manifest, security, delivery, quick, mysql, browser_accept]
+    needs: [manifest, security, delivery, quick, mysql_traffic, mysql_race, mysql_full, browser_accept]
     if: ${{ always() && startsWith(github.head_ref, 'integration/') }}
     name: Integration evidence
     permissions:
@@ -366,32 +424,35 @@ jobs:
           artifact-ids: ${{ needs.browser_accept.outputs.artifact }}
           merge-multiple: true
           path: ${{ runner.temp }}/evidence/${{ needs.browser_accept.outputs.artifact }}
-      - name: Download full report
+      - name: Download all full shard reports
         uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.mysql.outputs.full_artifact }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.full_artifact }}
+          pattern: relaygauge-full-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/evidence/full-shards
       - name: Download traffic report
-        if: needs.mysql.outputs.traffic_artifact != ''
+        if: needs.mysql_traffic.outputs.artifact != ''
         uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.mysql.outputs.traffic_artifact }}
+          artifact-ids: ${{ needs.mysql_traffic.outputs.artifact }}
           merge-multiple: true
-          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.traffic_artifact }}
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql_traffic.outputs.artifact }}
       - name: Download race report
-        if: needs.mysql.outputs.race_artifact != ''
+        if: needs.security.outputs.race != 'exempt'
         uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.mysql.outputs.race_artifact }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.race_artifact }}
+          pattern: relaygauge-race-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/evidence/race-shards
+      - name: Prepare empty exempt race evidence directory
+        if: needs.security.outputs.race == 'exempt'
+        run: mkdir -p "$RUNNER_TEMP/evidence/race-shards"
       - name: Verify same-round evidence
         run: python3 -I -B scripts/ci_evidence.py round "$RUNNER_TEMP/evidence" | tee -a "$GITHUB_STEP_SUMMARY"
 
   gate:
     name: Integration gate
-    needs: [manifest, security, delivery, quick, mysql, browser_accept, full]
+    needs: [manifest, security, delivery, quick, mysql_traffic, mysql_race, mysql_full, browser_accept, full]
     if: ${{ always() && startsWith(github.head_ref, 'integration/') }}
     permissions: *audit
     runs-on: ubuntu-24.04
@@ -405,14 +466,16 @@ jobs:
           SECURITY: ${{ needs.security.result }}
           DELIVERY: ${{ needs.delivery.result }}
           QUICK: ${{ needs.quick.result }}
-          MYSQL: ${{ needs.mysql.result }}
+          MYSQL_TRAFFIC: ${{ needs.mysql_traffic.result }}
+          MYSQL_RACE: ${{ needs.mysql_race.result }}
+          MYSQL_FULL: ${{ needs.mysql_full.result }}
           BROWSER: ${{ needs.browser_accept.result }}
           EVIDENCE: ${{ needs.full.result }}
           FIRST: ${{ needs.manifest.outputs.attempt }}
         run: |
           case "$PHASE" in shadow|dual|task|task-only) ;; *) exit 1 ;; esac
           [[ "$HEAD_REF" == integration/* ]]
-          for state in "$MANIFEST" "$SECURITY" "$DELIVERY" "$QUICK" "$MYSQL" "$BROWSER" "$EVIDENCE"; do
+          for state in "$MANIFEST" "$SECURITY" "$DELIVERY" "$QUICK" "$MYSQL_TRAFFIC" "$MYSQL_RACE" "$MYSQL_FULL" "$BROWSER" "$EVIDENCE"; do
             test "$state" = success || exit 1
           done
           test "$FIRST" = "$GITHUB_RUN_ATTEMPT"

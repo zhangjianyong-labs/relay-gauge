@@ -413,6 +413,9 @@ def self_test_cases():
 
 
 # job、统一入口模式、Go 并行度。mysql 另核对实际矩阵行。
+CI_SHARD_COUNT = 5
+
+
 CI_ROLES = {
     "delivery": ("delivery", "delivery", 8),
     "quick": ("quick", "quick", 8),
@@ -423,7 +426,12 @@ CI_ROLES = {
 }
 
 
-def ci_plan(role):
+def ci_plan(role, executor=None):
+    if role in ("full", "race"):
+        if executor is not None and (type(executor) is not int or executor not in range(CI_SHARD_COUNT)):
+            raise ValueError(f"{role} executor must be shard 0–{CI_SHARD_COUNT - 1}")
+    elif executor is not None:
+        raise ValueError("only full and race have deterministic task shards")
     job, mode, parallel = CI_ROLES[role]
     pending = {}
     if role != "delivery":
@@ -435,7 +443,7 @@ def ci_plan(role):
         source = Snapshot("HEAD")
         files = {file: runner_node.declarations(file, source) for file in runner_node.files(source)}
         pending["node_tests"] = dict(source="quick", files=files)
-    plan = dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
+    plan = dict(version=1, role=role, executor=executor, job=job, mode=mode, parallel=parallel,
                 suite=role if job == "mysql" else None, pending=pending)
     if role in ("quick", "full", "race"):
         import ci_go

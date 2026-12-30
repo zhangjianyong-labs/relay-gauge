@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import patch
 
 import integration_ci as ci
+import ci_evidence as evidence_ci
+from test_manifest import CI_SHARD_COUNT, ci_plan
 
 
 def body(manifest):
@@ -194,12 +196,13 @@ class WorkflowTests(unittest.TestCase):
                 ("dual", "task/1", "", False),
                 ("task", "legacy", "", False),
                 ("task-only", "integration/one", "", True),
-                ("dual", "integration/one", "MYSQL", False),
+                ("dual", "integration/one", "MYSQL_TRAFFIC", False),
                 ("shadow", "integration/one", "EVIDENCE", False),
                 ("other", "integration/one", "", False)):
             env = dict(PHASE=phase, HEAD_REF=ref, FIRST="1", GITHUB_RUN_ATTEMPT="1",
                        MANIFEST="success" if ref.startswith("integration/") else "skipped",
-                       SECURITY="success", DELIVERY="success", QUICK="success", MYSQL="success",
+                       SECURITY="success", DELIVERY="success", QUICK="success",
+                       MYSQL_TRAFFIC="success", MYSQL_RACE="success", MYSQL_FULL="success",
                        BROWSER="success", EVIDENCE="success")
             if failed:
                 env[failed] = "failure"
@@ -216,6 +219,7 @@ class WorkflowTests(unittest.TestCase):
                       "Select the trusted integration verifier", "candidate-bootstrap",
                       "./scripts/test.sh delivery --ci-role delivery",
                       "./scripts/test.sh quick --ci-role quick",
+                      "executor: [0, 1, 2, 3, 4]", "CI_EXECUTOR: ${{ matrix.executor }}", "timeout-minutes: 10",
                       "./scripts/test.sh full --parallel 4 --ci-role full",
                       "./scripts/test.sh db-traffic --smoke --baseline HEAD --ci-role traffic",
                       "./scripts/test.sh race --parallel 4 --ci-role race",
@@ -224,6 +228,167 @@ class WorkflowTests(unittest.TestCase):
         for value in ("pull_request_target", "secrets.", "persist-credentials: true", "permissions: write-all"):
             self.assertNotIn(value, workflow)
         self.assertEqual(workflow.count('${{ steps.policy.outputs.script }}'), 2)
+        full = workflow.split("  mysql_full:\n", 1)[1].split("\n  browser_accept:\n", 1)[0]
+        for value in ("uses: actions/setup-node@v6", "node-version: '24'",
+                      "pattern: relaygauge-full-${{ github.run_id }}-${{ github.run_attempt }}-*",
+                      "merge-multiple: false"):
+            self.assertIn(value, workflow if value.startswith("pattern:") or value.startswith("merge-") else full)
+        self.assertIn("path: ${{ runner.temp }}/evidence/full-shards", workflow)
+        self.assertIn("path: ${{ runner.temp }}/evidence/race-shards", workflow)
+        traffic = workflow.split("  mysql_traffic:\n", 1)[1].split("\n  mysql_race:\n", 1)[0]
+        for value in ("uses: actions/setup-go@v6", "apt-get install -y mysql-server mysql-client",
+                      "if: env.RUN_SUITE == 'true'"):
+            self.assertIn(value, traffic)
+
+
+class FullShardEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.ctx = dict(repository="example/project", workflow=".github/workflows/integration-ci.yml",
+                        ref="refs/pull/99/merge", sha="a" * 40, actions_run_id="101", attempt="2")
+
+    def reports(self):
+        reports = {}
+        for executor in range(CI_SHARD_COUNT):
+            report = {"ci": dict(self.ctx, **ci_plan("full", executor=executor)),
+                      "planned_stages": ["go_tests"],
+                      "go_started": [f"relaygauge/pkg/TestShard{executor}"]}
+            if executor == 0:
+                report["planned_stages"].append("mysql_fault_tests")
+                report.update(mysql_faults=["phase-a"], mysql_fault_cleanup="pass",
+                              mysql_fault_evidence=[{"phase": "phase-a"}])
+            reports[executor] = report
+        return reports
+
+    def verify(self, reports):
+        def check(report, _selection, *, ci):
+            if report.get("ci") != ci:
+                raise ci_module_error("CI shard identity mismatch")
+        names = {f"relaygauge/pkg/TestShard{executor}" for executor in reports}
+        with patch.object(evidence_ci.evidence, "verify", side_effect=check), \
+                patch.object(evidence_ci.evidence, "expected_go", return_value=names):
+            return evidence_ci.verify_full_shards(self.ctx, reports)
+
+    def test_complete_five_shards_and_single_fault_owner(self):
+        reports = self.reports()
+        self.assertEqual(set(self.verify(reports)), set(range(CI_SHARD_COUNT)))
+        self.assertEqual(["mysql_fault_tests" in reports[n]["planned_stages"] for n in range(CI_SHARD_COUNT)],
+                         [True, False, False, False, False])
+
+    def test_missing_or_extra_shards_are_rejected(self):
+        reports = self.reports()
+        for malformed in ({0: reports[0], 1: reports[1]},
+                          {**reports, CI_SHARD_COUNT: reports[0]}):
+            with self.subTest(keys=malformed), self.assertRaises(evidence_ci.evidence.Rejected):
+                self.verify(malformed)
+
+    def test_wrong_executor_and_source_are_rejected(self):
+        reports = self.reports()
+        reports[1]["ci"]["executor"] = 0
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+        reports = self.reports()
+        reports[2]["ci"]["sha"] = "b" * 40
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+
+    def test_fault_evidence_is_required_only_on_executor_zero(self):
+        reports = self.reports()
+        reports[0].pop("mysql_fault_evidence")
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+        reports = self.reports()
+        reports[2].update(mysql_faults=["phase-a"], mysql_fault_cleanup="pass")
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+
+    def test_artifact_loader_rejects_missing_or_extra_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prefix = "relaygauge-full-101-2-"
+            for executor in range(CI_SHARD_COUNT):
+                folder = root / f"{prefix}{executor}"
+                folder.mkdir()
+                (folder / f"relaygauge-full-{executor}.json").write_text("{}")
+            with patch.object(evidence_ci, "verify_full_shards", return_value=self.reports()):
+                self.assertEqual(set(evidence_ci.load_full_shards(self.ctx, root)), set(range(CI_SHARD_COUNT)))
+            (root / f"{prefix}1").rename(root / "missing")
+            with self.assertRaises(evidence_ci.evidence.Rejected):
+                evidence_ci.load_full_shards(self.ctx, root)
+
+
+class RaceShardEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.ctx = dict(repository="example/project", workflow=".github/workflows/integration-ci.yml",
+                        ref="refs/pull/99/merge", sha="a" * 40, actions_run_id="101", attempt="2")
+
+    def reports(self):
+        reports = {}
+        for executor in range(CI_SHARD_COUNT):
+            name = f"relaygauge/pkg/TestRace{executor}"
+            reports[executor] = {"ci": dict(self.ctx, **ci_plan("race", executor=executor)),
+                                 "race_started": [name]}
+        return reports
+
+    def verify(self, reports):
+        def check(report, _selection, *, ci):
+            if report.get("ci") != ci:
+                raise ci_module_error("CI shard identity mismatch")
+        expected = {f"relaygauge/pkg/TestRace{executor}" for executor in range(CI_SHARD_COUNT)}
+        with patch.object(evidence_ci.evidence, "verify", side_effect=check), \
+                patch.object(evidence_ci.evidence, "expected_go", return_value=expected):
+            return evidence_ci.verify_race_shards(self.ctx, reports)
+
+    def test_complete_five_shards_are_disjoint_and_complete(self):
+        self.assertEqual(set(self.verify(self.reports())), set(range(CI_SHARD_COUNT)))
+
+    def test_missing_extra_duplicate_and_wrong_executor_or_source_fail_closed(self):
+        reports = self.reports()
+        for malformed in ({0: reports[0], 1: reports[1]},
+                          {**reports, 3: reports[2]}):
+            with self.assertRaises(evidence_ci.evidence.Rejected):
+                self.verify(malformed)
+        reports = self.reports()
+        reports[1]["race_started"] = reports[0]["race_started"]
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+        reports = self.reports()
+        reports[2]["ci"]["executor"] = 1
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+        reports = self.reports()
+        reports[1]["ci"]["workflow"] = "wrong"
+        with self.assertRaises(evidence_ci.evidence.Rejected):
+            self.verify(reports)
+
+    def test_exemption_requires_no_race_artifacts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertEqual(evidence_ci.load_race_shards(self.ctx, root, exempt=True), {})
+            (root / "relaygauge-race-101-2-0").mkdir()
+            with self.assertRaises(evidence_ci.evidence.Rejected):
+                evidence_ci.load_race_shards(self.ctx, root, exempt=True)
+
+    def test_single_shard_cli_passes_executor_to_verifier(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report_path = Path(temporary) / "race.json"
+            report_path.write_text("{}")
+            observed = []
+            old_argv = sys.argv
+            try:
+                sys.argv = ["ci_evidence.py", "race", str(report_path)]
+                with (patch.dict(os.environ, {"CI_EXECUTOR": "2", "CI_MATRIX_SUITE": "race"}),
+                      patch.object(evidence_ci, "context", return_value=self.ctx),
+                      patch.object(evidence_ci, "ci_plan", return_value={"role": "race", "executor": 2}),
+                      patch.object(evidence_ci.evidence, "verify",
+                                   side_effect=lambda _report, _selection, *, ci: observed.append(ci))):
+                    evidence_ci.main()
+            finally:
+                sys.argv = old_argv
+        self.assertEqual(observed, [dict(**self.ctx, role="race", executor=2)])
+
+
+def ci_module_error(message):
+    return evidence_ci.evidence.Rejected(message)
 
 
 class PushTests(GitFixture):

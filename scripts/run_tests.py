@@ -1245,6 +1245,7 @@ def run_node(files, env, report):
 
 
 def execute(args, selection, env, report):
+    ci = report.get("ci")
     if args.mode == "mysql-repeat":
         deadline = time.monotonic() + args.batch_timeout
         with tempfile.TemporaryDirectory() as directory:
@@ -1338,7 +1339,9 @@ def execute(args, selection, env, report):
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
         if plan["accept"]:
             env["RELAYGAUGE_TEST_BROWSER_SCENARIOS"] = ",".join(browser_scenarios(selection))
-        fault_tests = db_mode in ("full", "disk") or bool(selection and selection.get("full"))
+        fault_tests = ((db_mode in ("full", "disk")
+                       and (not ci or ci.get("executor") in (None, 0)))
+                       or bool(selection and selection.get("full")))
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)

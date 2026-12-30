@@ -1561,12 +1561,16 @@ class Example(unittest.TestCase):
         needs = self.ci_needs(scope)
         self.assertEqual(self.ci_gate("require", needs=needs).returncode, 0)
         for job, field, value in (("security", "stamp", "old"), ("security", "base", commit),
-                                  ("mysql", "traffic_stamp", "old"), ("mysql", "race_stamp", "old"),
-                                  ("mysql", "explain", "failure"), ("mysql", "verify", ""),
-                                  ("mysql", "race", "success"), ("mysql", "traffic", "success"),
-                                  ("quick", "deploy", "skipped"), ("browser_accept", "tests", ""),
-                                  ("mysql", "full_artifact", "11")):
+                                  ("mysql_traffic", "stamp", "old"),
+                                  ("mysql_traffic", "explain", "failure"),
+                                  ("mysql_traffic", "tests", "success"),
+                                  ("mysql_traffic", "artifact", "11"),
+                                  ("quick", "deploy", "skipped"),
+                                  ("browser_accept", "tests", "")):
             with self.subTest(field=field), patch.dict(needs[job]["outputs"], {field: value}):
+                self.assertNotEqual(self.ci_gate("require", needs=needs).returncode, 0)
+        for job in ("mysql_full", "mysql_race"):
+            with self.subTest(job=job), patch.dict(needs[job], result="failure"):
                 self.assertNotEqual(self.ci_gate("require", needs=needs).returncode, 0)
         for state in ("cancelled", "failure", "skipped"):
             with patch.dict(needs["delivery"], result=state):
@@ -1611,10 +1615,10 @@ class Example(unittest.TestCase):
                     delivery=job(tests="success", artifact="11"),
                     quick=job(tests="success", deploy="success", artifact="12"),
                     browser_accept=job(tests="success", artifact="13"),
-                    mysql=job(full="success", faults="success", full_artifact="14",
-                              full_stamp=stamp + ":mysql:full", race_stamp=stamp + ":mysql:race",
-                              traffic_stamp=stamp + ":mysql:traffic", race="skipped", verify="success",
-                              traffic="skipped", explain="success"))
+                    mysql_full=job(),
+                    mysql_race=job(),
+                    mysql_traffic=job(stamp=stamp + ":mysql:traffic", tests="skipped",
+                                      artifact="", explain="success"))
 
     def ci_tests(self):
         self.gitleaks("8.30.1")
@@ -1659,7 +1663,13 @@ else:
     quick = os.getenv("RELAYGAUGE_TEST_TIMINGS") != "1"
     for package, names in (("internal/gptmodel", []),
                            ("internal/relaygauge", ["TestFirst", "TestFixtureMySQL", "TestNodeConfigConcurrentFieldsMySQL",
-                                                     "TestLocalWorkspaceMySQL", "TestIsText"]),
+                                                     "TestLocalWorkspaceMySQL", "TestIsText",
+                                                     "TestSyntheticFullShard3MySQL", "TestSyntheticFullShard5MySQL",
+                                                     "TestSyntheticFullShard0MySQL", "TestSyntheticFullShard1MySQL",
+                                                     "TestSyntheticFullShard2MySQL", "TestBackgroundDispatch",
+                                                     "TestBackgroundPriceDeadlineMySQL", "TestBackgroundIdleMySQL",
+                                                     "TestBackgroundBusinessDeadlineSurvivesFailures",
+                                                     "TestAutoPelicanSettingsSharedMySQL"]),
                            ("cmd/example", [])):
         if "./..." not in args and "relaygauge/" + package not in args:
             continue
@@ -1722,8 +1732,7 @@ elif __name__ == "__main__":"""))
         self.assertEqual((scope["traffic"], scope["race"]), ("false", "exempt") if exempt else ("true", "required"))
         needs = self.ci_needs(scope)
         if not exempt:
-            needs["mysql"]["outputs"].update(traffic="success", race="success", explain="skipped",
-                                             race_artifact="15", traffic_artifact="16")
+            needs["mysql_traffic"]["outputs"].update(tests="success", explain="skipped", artifact="16")
         reports = {}
         for role in ("quick", "delivery"):
             self.ci_environment(role, commit)
@@ -1819,10 +1828,60 @@ elif __name__ == "__main__":"""))
 
     def write_artifacts(self, reports, artifacts):
         root = self.tools / "evidence"
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
         for role, index in artifacts.items():
+            if role in ("full", "race"):
+                continue
             folder = root / str(index)
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        for role in ("full", "race"):
+            if role not in reports:
+                continue
+            base = reports[role]
+            for executor in range(5):
+                assignment = ("import json,sys; sys.path.insert(0,'scripts'); "
+                              f"import test_manifest; print(json.dumps(test_manifest.ci_plan('{role}', executor={executor}))) ")
+                shard_plan = json.loads(subprocess.check_output([sys.executable, "-I", "-B", "-c", assignment],
+                                                                  cwd=self.repo, env=self.env, text=True))
+                shard = deepcopy(base)
+                shard["ci"].update(executor=executor, go_packages=shard_plan["go_packages"],
+                                   test_filters=shard_plan["test_filters"])
+                roots = {"relaygauge/" + package.removeprefix("./") + "/" + name
+                         for package, names in shard_plan["test_filters"].items() for name in names}
+                def assigned(name):
+                    return any(name == root or name.startswith(root + "/") for root in roots)
+                shard["go_started"] = [name for name in base["go_started"] if assigned(name)]
+                if role == "race":
+                    shard["race_started"] = [name for name in base.get("race_started", []) if assigned(name)]
+                shard["tests"] = {name: value for name, value in base["tests"].items() if assigned(name)}
+                if role in ("full", "race") and shard["tests"]:
+                    for index, result in enumerate(shard["tests"].values()):
+                        result["phases"] = (dict(base["phases"]) if index == 0
+                                            else dict.fromkeys(base["phases"], 0))
+                shard["go_packages"] = shard_plan["go_packages"]
+                if role == "full":
+                    import ci_go
+                    shard["go_commands"] = ci_go.commands(shard["ci"])
+                shard["run_id"] = __import__("hashlib").sha256(
+                    f"{role}:{executor}:{self.env['GITHUB_RUN_ATTEMPT']}".encode()).hexdigest()[:32]
+                if role == "full" and executor != 0:
+                    for field in ("mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
+                        shard.pop(field, None)
+                    shard["planned_stages"] = [stage for stage in shard["planned_stages"]
+                                               if stage != "mysql_fault_tests"]
+                    shard["stages"] = [stage for stage in shard["stages"]
+                                       if stage["name"] != "mysql_fault_tests"]
+                    shard["checkpoints"] = [point for point in shard["checkpoints"]
+                                             if point["point"] != "mysql_fault_tests"]
+                folder = root / ("full-shards" if role == "full" else "race-shards") / (
+                    f"relaygauge-{role}-{base['ci']['actions_run_id']}-{base['ci']['attempt']}-{executor}")
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"relaygauge-{role}-{executor}.json").write_text(json.dumps(shard))
+        if "race" not in reports:
+            (root / "race-shards").mkdir()
         return root
 
     QUICK_ARTIFACTS = dict(delivery=11, quick=12, accept=13, full=14)
@@ -1834,7 +1893,7 @@ elif __name__ == "__main__":"""))
             if attempt == "3":
                 self.env["GITHUB_RUN_ATTEMPT"] = attempt
                 self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
-                for job in ("security", "mysql"):
+                for job in ("security", "mysql_traffic"):
                     for key, value in needs[job]["outputs"].items():
                         if key.endswith("stamp"):
                             needs[job]["outputs"][key] = value.replace(":81:2:", ":81:3:")
@@ -1892,7 +1951,7 @@ elif __name__ == "__main__":"""))
 
     def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
         needs, reports = self.ci_reports()
-        artifacts = dict(self.QUICK_ARTIFACTS, race=15, traffic=16)
+        artifacts = dict(self.QUICK_ARTIFACTS, traffic=16)
 
         def verify(ok, reason=""):
             root = self.write_artifacts(reports, artifacts)
@@ -1905,8 +1964,8 @@ elif __name__ == "__main__":"""))
         for role in ("quick", "accept", "full", "traffic", "race"):
             self.assertIn(role + " → delivery", summary)
         self.assertIn("test_run_tests.Second.test_inherited", summary)
-        with patch.dict(needs["mysql"]["outputs"], full_artifact="15", race_artifact="14"):
-            verify(False, "full")
+        with patch.dict(needs["mysql_traffic"]["outputs"], artifact="15"):
+            verify(False, "traffic")
         for role, field, value in (("quick", "attempt", "1"), ("full", "repository", "example/other"),
                                    ("race", "actions_run_id", "80"), ("accept", "pending", {}),
                                    ("delivery", "workflow", "other"), ("traffic", "suite", "full")):
@@ -2147,7 +2206,7 @@ test('parent', async t => {
         self.assertEqual(set(full["ci"]["pending"]), {"orchestrator_tests", "node_tests"})
         self.assertIn("full → delivery", result.stdout)
         self.assertIn('web/fixture.test.cjs ["first"]', result.stdout)
-        self.assertIn("full → quick：已核验 Node", result.stdout)
+        self.assertIn("full 分片：已核验", result.stdout)
 
     def test_ci_go_rejects_incomplete_or_conflicting_evidence(self):
         needs, reports = self.ci_reports(exempt=True, go=True)
@@ -2159,13 +2218,32 @@ test('parent', async t => {
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(reason, result.stdout)
 
+        def reject_shard(change, reason):
+            root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            shard_path = next((root / "full-shards").glob("relaygauge-full-*/relaygauge-full-0.json"))
+            shard = json.loads(shard_path.read_text())
+            change(shard)
+            shard_path.write_text(json.dumps(shard))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(reason, result.stdout)
+
         with patch.dict(quick, node_results=[]):
             reject("web/fixture.test.cjs")
         with patch.dict(quick["tests"]):
             del quick["tests"][parent]
             reject(parent)
-        with patch.dict(full["tests"], {parent: quick["tests"][parent]}):
-            reject("用例与选测不符")
+        with patch.dict(full["tests"], {parent: quick["tests"][parent]}), \
+                patch.dict(full, go_started=full["go_started"] + [parent]):
+            root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            shard_path = next((root / "full-shards").glob("relaygauge-full-*/relaygauge-full-0.json"))
+            shard = json.loads(shard_path.read_text())
+            shard["go_started"].append(parent)
+            shard["tests"][parent] = quick["tests"][parent]
+            shard_path.write_text(json.dumps(shard))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Go 顶层用例", result.stdout)
         with patch.dict(quick["tests"][parent], status="skip"):
             reject("quick:")
         with patch.dict(quick, go_started=quick["go_started"] + [parent]):
@@ -2174,11 +2252,10 @@ test('parent', async t => {
             reject("缓存")
         with patch.dict(quick, go_commands=[["go", "test", "./..."]]):
             reject("参数")
-        with patch.dict(full["go_packages"]):
-            del full["go_packages"]["relaygauge/internal/relaygauge"]
-            reject("relaygauge/internal/relaygauge")
-        with patch.dict(full["go_packages"], {"relaygauge/cmd/example": "fail"}):
-            reject("cmd/example")
+        reject_shard(lambda shard: shard["go_packages"].pop("relaygauge/internal/relaygauge"),
+                     "relaygauge/internal/relaygauge")
+        reject_shard(lambda shard: shard["go_packages"].update({"relaygauge/cmd/example": "fail"}),
+                     "cmd/example")
 
     def test_ci_go_round_rejects_missing_owned_case_and_wrong_command(self):
         needs, reports = self.ci_reports(exempt=True, go=True)
@@ -2188,7 +2265,7 @@ test('parent', async t => {
             self.assertEqual(result.returncode == 0, ok, result.stdout)
             self.assertIn(reason, result.stdout)
 
-        verify(True, "full 实跑")
+        verify(True, "full 分片：已核验")
         full = reports["full"]
         self.assertNotIn("go_cases", full["ci"]["pending"])
         parent = "relaygauge/internal/relaygauge/TestFixtureMySQL"
@@ -2196,7 +2273,14 @@ test('parent', async t => {
             del full["tests"][parent]
             verify(False, "full:")
         with patch.dict(full, go_commands=[["go", "test"]]):
-            verify(False, "参数")
+            root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            shard_path = next((root / "full-shards").glob("relaygauge-full-*/relaygauge-full-0.json"))
+            shard = json.loads(shard_path.read_text())
+            shard["go_commands"] = [["go", "test"]]
+            shard_path.write_text(json.dumps(shard))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("参数", result.stdout)
         with patch.dict(full["tests"][parent], status="skip"):
             verify(False, "full:")
         with patch.dict(full, go_cached=["relaygauge/internal/relaygauge"]):
@@ -3289,6 +3373,14 @@ printf'''))
                        Output="run ./scripts/test.sh full for a disposable MySQL instance"), dict(Action="skip", Test=name)]
         if go:
             for test in ("TestFixtureMySQL", "TestNodeConfigConcurrentFieldsMySQL"):
+                events.extend([dict(Action="run", Test=test), dict(Action="output", Test=test,
+                               Output="run ./scripts/test.sh full for a disposable MySQL instance"),
+                               dict(Action="skip", Test=test)])
+            for test in ("TestSyntheticFullShard3MySQL", "TestSyntheticFullShard5MySQL",
+                         "TestSyntheticFullShard0MySQL", "TestSyntheticFullShard1MySQL",
+                         "TestSyntheticFullShard2MySQL", "TestBackgroundDispatch",
+                         "TestBackgroundPriceDeadlineMySQL", "TestBackgroundIdleMySQL",
+                         "TestBackgroundBusinessDeadlineSurvivesFailures", "TestAutoPelicanSettingsSharedMySQL"):
                 events.extend([dict(Action="run", Test=test), dict(Action="output", Test=test,
                                Output="run ./scripts/test.sh full for a disposable MySQL instance"),
                                dict(Action="skip", Test=test)])
