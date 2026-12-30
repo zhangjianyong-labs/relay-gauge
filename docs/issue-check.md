@@ -121,17 +121,19 @@ RELAYGAUGE_REG_EMERGENCY_COMMENT=<审批评论编号> \
 
 ## 独立验收合并后 CI
 
-只需当前仓库、PR、分支、提交和 Actions 的读取权限。仅提供 PR 编号，不传父单、`--phase` 或 `--closing`，也不查询工单或评论。目标分支默认为 `reg`，可用 `--branch` 指定。Codex 默认按以下命令跟踪，编号仅为示例。
+只需当前仓库、PR、分支、提交和 Actions 的读取权限。仅提供 PR 编号，不传父单、`--phase` 或 `--closing`，也不查询工单或评论。目标分支默认为 `reg`，可用 `--branch` 指定。对已合入 `main` 的 `task/<issue>` PR，使用 `--branch main` 时会按实际 `merge_commit_sha` 查找 `task-ci.yml` 的 `push` 运行，并重新核对任务身份、合并 SHA、run/attempt 和四个任务 required jobs；不会使用 PR 合成提交或旧 `reg` CI 代替。Codex 默认按以下命令跟踪，编号仅为示例。
 
 ```bash
 python3 -I scripts/delivery_check.py --ci-only --pr 335 --wait
+# task/<issue> → main 合并后的任务 CI：
+python3 -I scripts/delivery_check.py --ci-only --branch main --pr 335 --wait
 ```
 
 先从当前仓库取得预期仓库名，核对 PR 目标和已合并状态。分支顶端须等于合并提交，或经比较证实包含它。按[合并与证据](#合并与证据)的共同标准核对唯一运行和全部必需任务；通知任务不计入。独立模式只查原 SHA，不枚举后续提交，即使后续 CI 成功也不能替代原提交的取消或失败。
 
 - 按[工单交付约定](agents/issue-tracker.md#从规格到交付)，Codex 在当前会话跟踪进度。
 - 单次等待超时时先复核原提交和最新轮次。确认仍在排队或运行就续用上述命令。持续无记录、查询异常或证据不符时排查原因，不能据此关单。
-- `decision=ci_accepted` 后继续逐项验收和[联合检查](#prci-与交付联合检查)，按[工单层级](agents/issue-tracker.md#从规格到交付)关单并复核：子单可在 `reg` 验收后关闭，父单仍须等全部变更合入 `main` 且本地部署成功。仅需查看快照可省略 `--wait`，此时尚未出现、排队或运行中会返回 `decision=merged_pending` 和退出码 `1`，工单保持开放。
+- `decision=ci_accepted` 后继续逐项验收和[联合检查](#prci-与交付联合检查)，按[工单层级](agents/issue-tracker.md#从规格到交付)关单并复核：子单可在 `reg` 验收后关闭，父单仍须等全部变更合入 `main` 且本地部署成功。任务 PR 合入 `main` 后必须使用实际合并 SHA 的 `task-ci.yml` push 证据，不能以合并前 PR CI 直接代替。仅需查看快照可省略 `--wait`，此时尚未出现、排队或运行中会返回 `decision=merged_pending` 和退出码 `1`，工单保持开放。
 - 已结束的运行按运行 ID 和轮次分页读取任务，每行须有非空名称和唯一的正整数任务 ID，逐项核对分支、SHA、运行 ID、轮次。先记录任务状态，再查询同一 SHA 复核运行 ID、轮次、状态和结论。仅同一运行进入新轮次时丢弃旧任务并重新核对；同轮不能用后续成功覆盖失败、取消、跳过或异常证据，已完成的运行不能回退或改判。
 - `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次，不计入[网络重试](#请求统计与恢复)。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，等待总时限在请求中耗尽也保留最后状态并退出 `1`；仅单次网络请求超时且总时限未到时退出 `2`。
 - 等待进展仅在状态变化时写入标准错误。`--json` 的标准输出是一个对象：`pr`、`branch`、`merge_sha`、`contains_merge`，运行的 `run_id`、`run_attempt`、`status`、`conclusion`、`url`，必需任务 `jobs`，验收 `result`、原因 `reasons`、`decision` 和 `next_step`，以及 `elapsed_seconds`、`query_count`（含首次的检查轮数，不是 HTTP 请求数）、`retries`。未核实的字段为 `null`，任务 `unknown` 表示无法判断，`missing` 表示该轮未列出。不能只看运行的 `conclusion`。
