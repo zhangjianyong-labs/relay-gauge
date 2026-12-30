@@ -1,9 +1,12 @@
 package relaygauge
 
 import (
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -12,6 +15,15 @@ import (
 
 	"relaygauge/internal/responses"
 )
+
+func mustRankingBoundary(t *testing.T, snapshot string) time.Time {
+	t.Helper()
+	to, err := historyBoundary(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
 
 // Opt in to large fixtures only on the disposable instance used by scripts/test.sh.
 func TestGroupRankingsScaleMySQL(t *testing.T) {
@@ -64,14 +76,24 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	start := time.Now().UTC().Truncate(time.Microsecond).Add(-7*24*time.Hour + time.Minute)
+	// Keep the large population on completed days. A small, explicit batch
+	// below represents today's requests and exercises the open-day boundary.
+	start := beijingDay(time.Now()).AddDate(0, 0, -6)
+	historySeconds := int64(6*24*60*60 - 60)
 	for i := 0; i < size; i += 1000 {
 		exec(`INSERT INTO codex_relay_requests(id,model,group_id,group_name,started_at,finished_at,status)
  WITH RECURSIVE nums AS (SELECT ? AS n UNION ALL SELECT n+1 FROM nums WHERE n<?)
  SELECT CONCAT('bench-',LPAD(n,8,'0')),'gpt-5',?+FLOOR(n*11/?),'test',
- TIMESTAMPADD(SECOND,FLOOR(n*604000/?),?),TIMESTAMPADD(SECOND,1+FLOOR(n*604000/?),?),'success' FROM nums`,
-			i, min(size, i+1000)-1, first, size, size, start, size, start)
+			TIMESTAMPADD(SECOND,FLOOR(n*?/?),?),TIMESTAMPADD(SECOND,1+FLOOR(n*?/?),?),'success' FROM nums`,
+			i, min(size, i+1000)-1, first, size, historySeconds, size, start, historySeconds, size, start)
 	}
+	// Keep half of the historical population unowned and another quarter
+	// owned by a node whose daily summaries are deliberately not published.
+	// The remaining quarter belongs to the active node and can be summarized.
+	exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id)
+ SELECT id,? FROM codex_relay_requests WHERE CAST(RIGHT(id,8) AS UNSIGNED)%4=0`, s.nodeID)
+	exec(`INSERT INTO codex_relay_request_nodes(request_id,node_id)
+ SELECT id,? FROM codex_relay_requests WHERE CAST(RIGHT(id,8) AS UNSIGNED)%4=1`, "node-b")
 	exec(`INSERT INTO codex_relay_request_details(request_id,protocol,node,first_byte_at,input_tokens,output_tokens,cached_tokens)
  SELECT id,'responses','legacy',started_at,100000,10000,50000 FROM codex_relay_requests`)
 	exec(`INSERT INTO codex_relay_request_costs(request_id,currency,input_price_per_million,output_price_per_million,standard_amount)
@@ -88,9 +110,10 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	if err := pool.QueryRow("SHOW SESSION STATUS LIKE 'Compression'").Scan(&variable, &compressed); err != nil || compressed != "ON" {
 		t.Fatalf("compression %v %v", compressed, err)
 	}
+	const dailyWrites = 320
 	write := func(label string) {
 		var d []time.Duration
-		for i := 0; i < 320; i++ {
+		for i := 0; i < dailyWrites; i++ {
 			now := time.Now()
 			if err := s.recordCodexRequest(responses.RequestRecord{ID: fmt.Sprintf("write-%s-%d", label, i), Protocol: "responses", StartedAt: now.UTC(), FinishedAt: now.UTC(), Status: "success", Model: "gpt-5"}); err != nil {
 				t.Fatal(err)
@@ -104,43 +127,279 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		t.Logf("%s write p50=%v p95=%v", label, d[149], d[284])
 	}
 	write("daily")
-	exec("INSERT INTO codex_relay_request_nodes(request_id,node_id) SELECT id,? FROM codex_relay_requests WHERE node_id IS NULL", s.nodeID)
-	now := time.Now()
-	s.rankingDB = pool
-	if err := s.catchUpDays(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("rows=%d backfill=%v", size, time.Since(now))
 	s.rankingDB = pool
 	s.rankingSummary = true
 	h := newHandler(s, false)
 	token := h.createSession()
-	for _, query := range []string{"period=7d", "period=30d", "period=all", "period=all&model=gpt-5&passed_only=true"} {
-		var d []time.Duration
-		for i := 0; i <= 30; i++ {
-			req := httptest.NewRequest("GET", "/api/group-rankings?"+query, nil)
-			req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
-			w := httptest.NewRecorder()
-			t0 := time.Now()
-			h.ServeHTTP(w, req)
-			d = append(d, time.Since(t0))
-			if w.Code != 200 {
-				t.Fatal(w.Code)
+	const query = "period=7d&exclude_failed=true&page_size=10"
+	request := func(snapshot string, page int) (groupRankings, time.Duration) {
+		t.Helper()
+		q := query + "&page=" + strconv.Itoa(page)
+		if snapshot != "" {
+			q += "&snapshot=" + snapshot
+		}
+		req := httptest.NewRequest("GET", "/api/group-rankings?"+q, nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
+		w := httptest.NewRecorder()
+		t0 := time.Now()
+		h.ServeHTTP(w, req)
+		elapsed := time.Since(t0)
+		if w.Code != http.StatusOK {
+			t.Fatalf("ranking status=%d", w.Code)
+		}
+		var got groupRankings
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.HistoryPage == nil || got.HistoryPage.Snapshot == "" {
+			t.Fatalf("ranking response has no usable page snapshot: %v", err)
+		}
+		return got, elapsed
+	}
+	liveRows := func(to time.Time) int64 {
+		t.Helper()
+		from := beijingDay(to).AddDate(0, 0, -6)
+		where, args := (dailyRange{today: beijingDay(time.Now()), from: from, to: to}).details(true)
+		var count int64
+		if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM codex_relay_requests r"+dailyOwnerJoin+where, args...).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	liveUnownedRows := func(to time.Time) int64 {
+		t.Helper()
+		from := beijingDay(to).AddDate(0, 0, -6)
+		where, args := (dailyRange{today: beijingDay(time.Now()), from: from, to: to, unowned: true}).details(true)
+		var count int64
+		if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM codex_relay_requests r"+dailyOwnerJoin+where, args...).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	measure := func(label, firstSnapshot string) (groupRankings, []time.Duration) {
+		t.Helper()
+		first, elapsed := request(firstSnapshot, 1)
+		durations := []time.Duration{elapsed}
+		for range 5 {
+			_, elapsed = request(first.HistoryPage.Snapshot, 1)
+			durations = append(durations, elapsed)
+		}
+		refreshes := slices.Clone(durations[1:])
+		slices.Sort(refreshes)
+		t.Logf("ranking_perf stage=%s live_details=%d first=%v refresh_p50=%v refresh_p95=%v refresh_max=%v", label,
+			liveRows(mustRankingBoundary(t, first.HistoryPage.Snapshot)), durations[0], refreshes[2], refreshes[4], refreshes[4])
+		return first, durations
+	}
+	baseline, _ := measure("before daily catch-up", "")
+	baselineSnapshot := baseline.HistoryPage.Snapshot
+	baselineBoundary := mustRankingBoundary(t, baselineSnapshot)
+	baselineLive := liveRows(baselineBoundary)
+	baselineUnowned := liveUnownedRows(baselineBoundary)
+	backfillStart := time.Now()
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("daily catch-up rows=%d elapsed=%v", size, time.Since(backfillStart))
+	result, durations := measure("after daily catch-up", baselineSnapshot)
+	resultBoundary := mustRankingBoundary(t, result.HistoryPage.Snapshot)
+	if !resultBoundary.Equal(baselineBoundary) {
+		t.Fatalf("before/after measurements used different ranking snapshots: before=%s after=%s", baselineBoundary, resultBoundary)
+	}
+	currentLive := liveRows(resultBoundary)
+	currentUnowned := liveUnownedRows(resultBoundary)
+	profileRankingRead := func() {
+		t.Helper()
+		tx, err := pool.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		models := map[string]struct{}{}
+		started := time.Now()
+		catalog, err := loadGroupRankingCatalog(t.Context(), tx, models)
+		catalogTime := time.Since(started)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started = time.Now()
+		if _, err := loadFailedDetectionTargets(t.Context(), tx, detectionTarget{}); err != nil {
+			t.Fatal(err)
+		}
+		judgmentTime := time.Since(started)
+		started = time.Now()
+		if err := rankingModels(t.Context(), tx, models, ""); err != nil {
+			t.Fatal(err)
+		}
+		modelsTime := time.Since(started)
+		to := mustRankingBoundary(t, result.HistoryPage.Snapshot)
+		started = time.Now()
+		q := dailyRange{
+			today: beijingDay(time.Now()), from: beijingDay(to).AddDate(0, 0, -6), to: to, pricing: true,
+		}
+		floor, ready, err := dailyDetailFloor(t.Context(), tx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			q.liveFrom = floor
+		}
+		started = time.Now()
+		hasDetails, err := hasDailyDetails(t.Context(), tx, q)
+		probeTime := time.Since(started)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedDays := q
+		closedDays.to = closedDays.today
+		closedDays.liveFrom = time.Time{}
+		floor, ready, err = dailyDetailFloor(t.Context(), tx, closedDays)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			closedDays.liveFrom = floor
+		}
+		uncoveredClosedDays, err := hasDailyDetails(t.Context(), tx, closedDays)
+		if err != nil || uncoveredClosedDays {
+			t.Fatalf("published coverage left historical detail rows: found=%t err=%v", uncoveredClosedDays, err)
+		}
+		where, whereArgs := q.details(true)
+		planRows, err := tx.QueryContext(t.Context(), "EXPLAIN SELECT 1 FROM codex_relay_requests r"+dailyOwnerJoin+where+" LIMIT 1", whereArgs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for planRows.Next() {
+			var id, selectType, table, partition, access, possible, key, keyLen, ref, estimate, filtered, extra sql.NullString
+			if err := planRows.Scan(&id, &selectType, &table, &partition, &access, &possible, &key, &keyLen, &ref, &estimate, &filtered, &extra); err != nil {
+				planRows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, fmt.Sprintf("%s:%s:%s:%s:%s:%s", table.String, access.String, possible.String, key.String, estimate.String, extra.String))
+		}
+		if err := planRows.Err(); err != nil {
+			planRows.Close()
+			t.Fatal(err)
+		}
+		planRows.Close()
+		started = time.Now()
+		if _, err := readDailyStats(t.Context(), tx, q); err != nil {
+			t.Fatal(err)
+		}
+		dailyTime := time.Since(started)
+		started = time.Now()
+		if _, err := readPublished(t.Context(), tx, q); err != nil {
+			t.Fatal(err)
+		}
+		summaryTime := time.Since(started)
+		q.pricing = false
+		started = time.Now()
+		parts, err := aggregateDaily(t.Context(), tx, q, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		factsTime := time.Since(started)
+		costs := map[dailyKey]*rankingPricing{}
+		for i := range parts {
+			p := &parts[i]
+			if p.Group != 0 && p.Currency == "USD" && p.Stats.Success > 0 {
+				costs[p.dailyKey] = &p.Stats.Pricing
 			}
 		}
-		slices.Sort(d[1:])
-		t.Logf("%s first=%v p50=%v p95=%v max=%v", query, d[0], d[15], d[29], d[30])
+		where, args := q.details(true)
+		joins := historyJoins + dailyOwnerJoin + " LEFT JOIN codex_cache_estimates cache ON cache.request_id=r.id LEFT JOIN codex_relay_request_costs fees ON fees.request_id=r.id" + codexCacheUsageJoin
+		started = time.Now()
+		if err := readPricing(t.Context(), tx, joins, where, args, true, func(k dailyKey) *rankingPricing { return costs[k] }); err != nil {
+			t.Fatal(err)
+		}
+		pricingTime := time.Since(started)
+		t.Logf("ranking_perf profile groups=%d models=%d catalog=%v judgments=%v model_lookup=%v daily_total=%v daily_detail_probe=%v daily_snapshot_has_live_details=%t daily_historical_details_uncovered=%t daily_live_from=%s daily_to=%s daily_probe_plan=%q daily_summary=%v daily_live_facts=%v daily_live_pricing=%v",
+			len(catalog), len(models), catalogTime, judgmentTime, modelsTime, dailyTime, probeTime, hasDetails, uncoveredClosedDays, q.liveFrom, q.to, plan, summaryTime, factsTime, pricingTime)
 	}
-	result, err := queryGroupRankings(t.Context(), pool, start, "", false, true)
+	profileRankingRead()
+	if baseline.HistoryPage.Total != result.HistoryPage.Total {
+		t.Fatalf("published day summaries changed group count: before=%d after=%d", baseline.HistoryPage.Total, result.HistoryPage.Total)
+	}
+	t.Logf("ranking_perf fixed_snapshot_live_details_before=%d_after=%d unowned_before=%d_after=%d",
+		baselineLive, currentLive, baselineUnowned, currentUnowned)
+	if baselineLive < int64(size) || baselineUnowned < int64(size/3) || currentUnowned != 0 || currentLive > int64(dailyWrites) {
+		t.Fatalf("historical owner/day coverage or today's detail fallback is wrong: live_before=%d live_after=%d unowned_before=%d unowned_after=%d today_rows=%d total_rows=%d",
+			baselineLive, currentLive, baselineUnowned, currentUnowned, dailyWrites, size)
+	}
+	if durations[0] >= 350*time.Millisecond || slices.Max(durations[1:]) >= 350*time.Millisecond {
+		t.Fatalf("the fixed-snapshot first load and repeated refreshes must each stay below 350ms: first=%v refresh_max=%v", durations[0], slices.Max(durations[1:]))
+	}
+	second, _ := request(result.HistoryPage.Snapshot, 2)
+	if second.HistoryPage.Total != result.HistoryPage.Total || len(second.Groups) != 10 {
+		t.Fatalf("fixed-snapshot second page missing: total=%d groups=%d", second.HistoryPage.Total, len(second.Groups))
+	}
+	seen := make(map[int64]struct{}, len(result.Groups)+len(second.Groups))
+	for _, row := range append(slices.Clone(result.Groups), second.Groups...) {
+		if _, ok := seen[row.GroupID]; ok {
+			t.Fatalf("duplicate group across ranking pages: %d", row.GroupID)
+		}
+		seen[row.GroupID] = struct{}{}
+	}
+	to := mustRankingBoundary(t, result.HistoryPage.Snapshot)
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{
+		from: beijingDay(to).AddDate(0, 0, -6), to: to, excludeFailed: true, inferStationFromGroup: true,
+	}}
+	direct, err := queryRankings(t.Context(), pool, filter, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summarized, err := queryRankings(t.Context(), pool, filter, true)
+	if err != nil || len(direct.Groups) != 61 || !sameRankings(direct, summarized) {
+		t.Fatalf("full fixed-snapshot ranking differs from detail calculation: direct_groups=%d summary_groups=%d err=%v",
+			len(direct.Groups), len(summarized.Groups), err)
+	}
+	verifyDrilldown := func(row groupRanking) {
+		t.Helper()
+		q := url.Values{
+			"summary": {"1"}, "page_size": {"200"}, "node": {"all"}, "exclude_failed": {"true"},
+			"snapshot": {row.Snapshot}, "from": {result.From}, "to": {row.To},
+			"station_id": {strconv.FormatInt(row.StationID, 10)}, "group_id": {strconv.FormatInt(row.GroupID, 10)},
+		}
+		ids := make(map[string]struct{}, row.Total)
+		maxPages := int((row.Total+199)/200) + 1
+		for page := 0; page < maxPages; page++ {
+			var details channelSummaryPage
+			req := httptest.NewRequest(http.MethodGet, "/api/group-rankings/requests?"+q.Encode(), nil)
+			req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &details) != nil || details.Snapshot == "" {
+				t.Fatalf("group %d drilldown page %d failed (status=%d)", row.GroupID, page+1, w.Code)
+			}
+			for _, item := range details.Requests {
+				if _, ok := ids[item.ID]; ok {
+					t.Fatalf("duplicate request across drilldown pages: %s", item.ID)
+				}
+				ids[item.ID] = struct{}{}
+			}
+			if !details.HasMore {
+				if int64(len(ids)) != row.Total {
+					t.Fatalf("group %d drilldown=%d ranked=%d", row.GroupID, len(ids), row.Total)
+				}
+				return
+			}
+			if len(details.Requests) == 0 {
+				t.Fatal("empty drilldown page claims more requests")
+			}
+			last := details.Requests[len(details.Requests)-1]
+			q.Set("before_time", last.StartedAt)
+			q.Set("before_id", last.ID)
+		}
+		t.Fatalf("group %d drilldown exceeded %d pages", row.GroupID, maxPages)
+	}
+	verifyDrilldown(result.Groups[0])
+	allResult, err := queryGroupRankings(t.Context(), pool, start, "", false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var n int64
-	for _, g := range result.Groups {
+	for _, g := range allResult.Groups {
 		n += g.EstimatedCount
 	}
-	if n != int64(size) || len(result.Groups) != 61 {
-		t.Fatalf("count=%d groups=%d", n, len(result.Groups))
+	if n != int64(size) || len(allResult.Groups) != 61 {
+		t.Fatalf("count=%d groups=%d", n, len(allResult.Groups))
 	}
 	if size <= 20000 {
 		for _, period := range []struct {

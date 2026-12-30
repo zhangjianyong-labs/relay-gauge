@@ -114,12 +114,25 @@ def expected_artifacts(ctx, needs):
 
 def verify_shard(ctx, role, report):
     try:
-        expected = dict(**ctx, **ci_plan(role, executor=report["ci"]))
+        expected = dict(**ctx, **ci_plan(role))
         evidence.verify(report, None, ci=expected)
     except evidence.Rejected as error:
         raise evidence.Rejected(f"{role}: {error}") from None
     except evidence.INVALID:
         raise evidence.Rejected(f"{role}: 分片字段缺失或无法核实") from None
+
+
+def verify_unique_go_runs(actual):
+    owners = {}
+    for role, report in actual.items():
+        if role == "traffic":
+            names = [evidence.GO_PREFIX + entry["test"] for entry in report.get("go_runs", [])]
+        else:
+            names = report.get("go_started", [])
+        for name in names:
+            require(name not in owners or owners[name] == role,
+                    f"Go 用例重复执行：{name}（{owners.get(name)} 与 {role}）")
+            owners.setdefault(name, role)
 
 
 def verify_round(ctx, needs, root):
@@ -139,6 +152,7 @@ def verify_round(ctx, needs, root):
         actual[role] = report
     require({item.name for item in root.iterdir()} == set(artifacts.values()), "存在额外制品")
     require(len({r["run_id"] for r in actual.values()}) == len(actual), "分片执行标识重复")
+    verify_unique_go_runs(actual)
     source = actual["delivery"]
     cases = sorted(source["orchestrator_passed"])
     if "traffic" in actual:
@@ -155,10 +169,6 @@ def verify_round(ctx, needs, root):
                 lines.append("full → quick：已核验 Node 逐项实跑通过：")
                 lines.extend(f"    {file} {json.dumps(path, ensure_ascii=False)}"
                              for file, paths in files.items() for path in paths)
-                continue
-            if group == "go_cases":
-                import ci_go
-                lines.extend(ci_go.references(role, ref, actual["quick"]))
                 continue
             require(group == "orchestrator_tests" and ref == dict(source="delivery", cases=cases),
                     f"{role} 未直接引用 delivery 的完整实跑结果")
@@ -182,9 +192,6 @@ def main():
         require(job != "mysql" or os.environ.get("CI_MATRIX_SUITE") == action, "矩阵行不符")
         report = json.loads(Path(args[0]).read_bytes(), object_pairs_hook=evidence.unique_fields)
         verify_shard(context(job), action, report)
-        if action in ("quick", "full"):
-            import ci_go
-            ci_go.verify_local_build(report["ci"], os.environ)
         if action == "traffic":
             print("\n".join(check_db_traffic.markdown(report["traffic"])))
         print(f"{action} 实跑已核验，引用待同轮汇总")

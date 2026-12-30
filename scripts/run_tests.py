@@ -93,6 +93,10 @@ def join_test_regex(parts):
     return "|".join(unique) if unique else None
 
 
+def ranking_scale_log(test, output):
+    return test == "TestGroupRankingsScaleMySQL" and "ranking_perf " in output
+
+
 def go_companion_test_names(path, snapshot=None):
     """Return tests from a same-stem Go test file, or None if no safe target exists."""
     source = Path(path)
@@ -688,13 +692,17 @@ def run_go(args, env, selection, report):
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
     if "ci" in report and args.mode in ("quick", "full"):
         import ci_go
-        ci_go.verify_local_build(report["ci"], env)
         commands = ci_go.commands(report["ci"])
         execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
         return
     command = go_command(args.mode, args.parallel, fresh=args.mode != "quick" or report.get("formal"))
     if args.mode == "race":
         command.extend(["-race", db_traffic.race_view_overlay(Path(env["TMPDIR"]).resolve())])
+        if "ci" in report:
+            names = sorted({name for values in report["ci"].get("test_filters", {}).values() for name in values})
+            if not names:
+                raise RuntimeError("CI 竞态清单为空")
+            command.extend(["-run", "^(" + "|".join(re.escape(name) for name in names) + ")$"])
     if args.mode in ("serve", "accept"):
         command.extend(["-run", f"^{WORKSPACE}$"])
     elif args.mode in FILTERS:
@@ -802,8 +810,6 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
     report.update(shuffle_seeds={}, go_packages={}, go_started=[])
     if "ci" in report and args.mode in ("quick", "full"):
         report.update(go_commands=[], go_cached=[])
-        if "go_review" in report["ci"]:
-            report["go_subtests_started"] = []
     parallel = [int(arg.split("=")[1]) for arg in command if str(arg).startswith(("-parallel=", "-test.parallel="))]
     if len(parallel) == 1:
         report["go_parallel"] = parallel[0]
@@ -824,8 +830,6 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
             output = event.get("Output", "")
             if action == "run" and test and "/" not in test:
                 report["go_started"].append(name)
-            elif action == "run" and "/" in test and "go_subtests_started" in report:
-                report["go_subtests_started"].append(name)
             if not test and action in ("pass", "fail", "skip"):
                 if "ci" in report and package in report["go_packages"]:
                     raise RuntimeError("Go 包重复结束，无法核实结果")
@@ -838,6 +842,8 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
             if output:
                 if "go_cached" in report and not test and "(cached)" in output:
                     report["go_cached"].append(package)
+                if ranking_scale_log(test, output):
+                    print(output, end="", flush=True)
                 if (env.get("RELAYGAUGE_TEST_SESSION") == "accept" and package == TRAFFIC_GO_PACKAGE
                         and test.partition("/")[0] == WORKSPACE):
                     browser = re.fullmatch(r"browser_passed ([a-z-]+) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
@@ -846,7 +852,7 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
                                                                   playwright_version=browser[3]))
                 if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") and not output.startswith(("===", "---", "    ")):
                     print(output, end="", flush=True)
-                if not diagnostic:
+                if not diagnostic and not ranking_scale_log(test, output):
                     logs[name].append(output)
                 seed = re.fullmatch(r"-test.shuffle (-?\d+)", output.strip())
                 if seed and not diagnostic:

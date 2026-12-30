@@ -3294,6 +3294,48 @@ test("旁证历史分别显示不同首位，回看旧包不替换最新运行�
   assert.equal(page.fingerprintSubmissions.length, 0);
 });
 
+test("旁证终态补读失败保持未核实，后续刷新可恢复", async () => {
+  const pending = { id: 52, work_id: 8, status: "running", model: primary.model };
+  const terminal = { ...pending, status: "success", result: savedFingerprint().result };
+  const page = await fingerprintPreview([pending]);
+  const original = page.context.fetch;
+  let failNextHistory = false;
+  let historyReads = 0;
+  let history = [pending];
+  page.context.fetch = async (path, options) => {
+    if (path === "/api/model-fingerprint/runs?work_id=8") {
+      historyReads++;
+      if (failNextHistory) {
+        failNextHistory = false;
+        throw new Error("读取终态历史失败");
+      }
+      return Response.json(history);
+    }
+    return original(path, options);
+  };
+  failNextHistory = true;
+  vm.runInContext("detectionView.progress([], true)", page.context);
+  await settle();
+  assert.equal(historyReads, 1);
+  assert.match(page.node("preview-fingerprint-status").textContent, /尚未核实/);
+  assert.equal(page.node("preview-fingerprint-start").disabled, true);
+  assert.equal(page.fingerprintSubmissions.length, 0);
+
+  history = [terminal];
+  await page.refresh();
+  assert.equal(historyReads, 2);
+  assert.match(page.node("preview-fingerprint-status").textContent, /已完成/);
+  assert.equal(page.node("preview-fingerprint-start").disabled, false);
+  assert.equal(page.fingerprintSubmissions.length, 0);
+
+  history = [{ ...terminal, status: "error", error: "模拟失败" }];
+  vm.runInContext("detectionView.progress([], true)", page.context);
+  await settle();
+  assert.equal(historyReads, 3);
+  assert.match(page.node("preview-fingerprint-status").textContent, /检测失败/);
+  assert.equal(page.node("preview-fingerprint-start").disabled, false);
+});
+
 test("旁证迟到提交不覆盖另一作品或触发另一作品重读", async () => {
   const page = await fingerprintPreview([]);
   const original = page.context.fetch;

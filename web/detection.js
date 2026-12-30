@@ -314,7 +314,7 @@
     const history = currentReview.history || [];
     const latest = history.at(-1);
     const active = latest?.status === "queued" || latest?.status === "running";
-    fingerprintStatus.textContent = fingerprintStatusLabel(latest);
+    fingerprintStatus.textContent = currentReview.history === undefined ? "结果尚未核实" : fingerprintStatusLabel(latest);
     fingerprintStart.textContent = latest ? "再次发起旁证" : "发起旁证";
     fingerprintStart.disabled = active || currentReview.busy || !currentReview.history || !currentReview.enabled;
     fingerprintCancel.hidden = !active;
@@ -378,7 +378,11 @@
       renderFingerprint(selected);
       progress(workbenchSnapshot?.fingerprints ?? [], false);
     } catch (error) {
-      if (currentReview === review && !signal.aborted) setFingerprintMessage(error.message, true);
+      if (currentReview === review && !signal.aborted) {
+        review.history = undefined;
+        renderFingerprint();
+        setFingerprintMessage(error.message, true);
+      }
     } finally {
       if (fingerprintRequest?.signal === signal && !signal.aborted) fingerprintRequest = undefined;
     }
