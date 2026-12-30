@@ -507,8 +507,8 @@ function createModelFingerprint() {
     const failures = new Map(records.filter(failed).map(run => [key(run), run]));
     const batch = filter.batch_id;
     const ended = records.length - running.length;
-    fp("progress").textContent = !records.length ? "暂无检测记录" :
-      `${batch ? "本批" : "本页"}已结束 ${ended} / ${records.length} 轮 · 失败 ${records.filter(failed).length} 轮 · 已取消 ${records.filter(run => run.status === "cancelled").length} 轮`;
+    fp("progress").textContent = !records.length ? "历史已核实 · 暂无检测记录" :
+      `历史已核实 · ${batch ? "本批" : "本页"}已结束 ${ended} / ${records.length} 轮 · 失败 ${records.filter(failed).length} 轮 · 已取消 ${records.filter(run => run.status === "cancelled").length} 轮`;
     const actions = fp("batch-actions");
     actions.replaceChildren();
     if (batch && running.some(run => !run.cancel_requested)) actions.append(button("取消整批", () => cancel(batch), "outline"));
@@ -588,16 +588,26 @@ function createModelFingerprint() {
     }
     resumeHistory = false;
     const { signal } = historyRead = new AbortController();
-    try {
-      const page = await historyPage(filter, cursors.at(-1), signal, historySnapshot);
-      if (signal.aborted) return;
-      historySnapshot = page;
-      // A response already in flight can finish after the tab is hidden.
-      progress(workbenchSnapshot?.fingerprints ?? [], false);
-    } catch (error) {
-      if (signal.aborted) return;
-      fp("progress").textContent = `历史读取失败，进度可能过期：${error.message} 请刷新。`;
-    }
+    const origin = filter;
+    await detectionView.readFingerprintHistory(
+      () => historyPage(origin, cursors.at(-1), signal, historySnapshot),
+      {
+        signal,
+        isCurrent: () => visit && filter === origin && historyRead?.signal === signal,
+        onRead: page => {
+          historySnapshot = page;
+          // A response already in flight can finish after the tab is hidden.
+          progress(workbenchSnapshot?.fingerprints ?? [], false);
+        },
+        onError: error => {
+          historySnapshot = undefined;
+          fp("runs").replaceChildren();
+          fp("pages").replaceChildren();
+          fp("batch-actions").replaceChildren();
+          fp("progress").textContent = `结果尚未核实：${error.message} 请刷新。`;
+        },
+      },
+    );
   }
 
   function leave() {
