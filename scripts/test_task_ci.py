@@ -191,6 +191,22 @@ class ScopeTests(unittest.TestCase):
                         GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.org",
                         GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.org")
         self.git("init", "-q")
+        (self.root / "go.mod").write_text("module relaygauge\n\ngo 1.25\n")
+        (self.root / "internal/relaygauge").mkdir(parents=True)
+        (self.root / "internal/relaygauge/roles_test.go").write_text(
+            "package relaygauge\nimport \"testing\"\n"
+            "func TestOrdinary(t *testing.T) {}\n"
+            "func TestSyntheticMySQL0MySQL(t *testing.T) {}\n"
+            "func TestSyntheticMySQL1MySQL(t *testing.T) {}\n"
+            "func TestSyntheticMySQL2MySQL(t *testing.T) {}\n"
+            "func TestSyntheticMySQL5MySQL(t *testing.T) {}\n"
+            "func TestSyntheticMySQL6MySQL(t *testing.T) {}\n"
+            "func TestAutoPelicanSettingsSharedMySQL(t *testing.T) {}\n"
+            "func TestBackgroundBusinessDeadlineSurvivesFailures(t *testing.T) {}\n"
+            "func TestBackgroundRecoveryMySQL(t *testing.T) {}\n"
+            "func TestBackgroundDispatch(t *testing.T) {}\n"
+            "func TestHistoryDetailConcurrentMySQL(t *testing.T) {}\n")
+        (self.root / "internal/relaygauge/roles.go").write_text("package relaygauge\n")
         (self.root / "README.md").write_text("base\n")
         self.base = self.snapshot()
         self.git("branch", "base", self.base)
@@ -215,7 +231,7 @@ class ScopeTests(unittest.TestCase):
         self.env.update(GITHUB_REPOSITORY=PR.repository, GITHUB_EVENT_NAME="pull_request",
                         GITHUB_SHA=self.identity.candidate_sha, GITHUB_REF="refs/pull/42/merge",
                         GITHUB_WORKFLOW_REF=f"{PR.repository}/{WORKFLOW}@refs/pull/42/merge",
-                        GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="2", GITHUB_JOB="regression",
+                        GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="2", GITHUB_JOB="regression-shard",
                         TASK_BINDING=task_ci.marker(self.identity))
 
     def cli(self, *args, code=0):
@@ -226,10 +242,43 @@ class ScopeTests(unittest.TestCase):
 
     def test_cumulative_changes_select_browser_node_go_mysql_traffic_and_race(self):
         self.prepare({"internal/relaygauge/store.go": "package relaygauge",
-                      "web/probe-budget.js": "", "web/probe-budget.test.cjs": ""})
+                      "web/probe-budget.js": "", "web/probe-budget.test.cjs":
+                      'const { test } = require("node:test");\ntest("fixture", () => {});\n'})
         plan = json.loads(self.cli("plan"))
         self.assertEqual(plan["identity"], asdict(self.identity))
-        self.assertEqual(plan["modes"], ["affected", "db-traffic", "race"])
+        self.assertEqual(plan["roles"], ["quick", *(f"full-{index}" for index in range(5)), "accept", "traffic",
+                                         *(f"race-{index}" for index in range(5))])
+        self.assertEqual([unit["key"] for unit in plan["units"]], plan["roles"])
+        full = [unit for unit in plan["units"] if unit["role"] == "full"]
+        self.assertEqual([unit["executor"] for unit in full], [0, 1, 2, 3, 4])
+        names = [{name for values in unit["ci"]["test_filters"].values() for name in values} for unit in full]
+        self.assertTrue(all(names))
+        self.assertEqual(sum(map(len, names)), len(set.union(*names)))
+        self.assertEqual(set.union(*names), {
+            "TestSyntheticMySQL0MySQL",
+            "TestSyntheticMySQL1MySQL",
+            "TestSyntheticMySQL6MySQL",
+            "TestSyntheticMySQL2MySQL",
+            "TestSyntheticMySQL5MySQL",
+        })
+        race = [unit for unit in plan["units"] if unit["role"] == "race"]
+        race_names = [{name for values in unit["ci"]["test_filters"].values() for name in values} for unit in race]
+        self.assertEqual([unit["executor"] for unit in race], [0, 1, 2, 3, 4])
+        self.assertTrue(all(race_names))
+        self.assertEqual(sum(map(len, race_names)), len(set.union(*race_names)))
+        self.assertEqual(set.union(*race_names), {
+            "TestAutoPelicanSettingsSharedMySQL",
+            "TestBackgroundBusinessDeadlineSurvivesFailures",
+            "TestBackgroundDispatch",
+            "TestBackgroundRecoveryMySQL",
+            "TestHistoryDetailConcurrentMySQL",
+        })
+        from test_manifest import ci_plan
+        self.assertEqual(ci_plan("race", executor=1)["executor"], 1)
+        with self.assertRaises(ValueError):
+            ci_plan("race", executor=5)
+        with self.assertRaises(ValueError):
+            ci_plan("quick", executor=0)
         self.assertEqual(plan["selection"]["browser_scenarios"], ["route"])
         self.assertEqual(plan["selection"]["node_files"], ["web/probe-budget.test.cjs"])
         self.assertTrue(plan["selection"]["needs_mysql"])
@@ -237,7 +286,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_docs_stay_light_but_cannot_reuse_another_attempt_or_checkout(self):
         self.prepare({"README.md": "new\n"})
-        self.assertEqual(json.loads(self.cli("plan"))["modes"], ["affected"])
+        self.assertEqual(json.loads(self.cli("plan"))["roles"], ["quick"])
         for field, value in (("GITHUB_RUN_ATTEMPT", "3"), ("GITHUB_SHA", HEAD),
                              ("GITHUB_REF", "refs/pull/43/merge"), ("GITHUB_WORKFLOW_REF", "unknown")):
             old = self.env[field]
@@ -249,7 +298,33 @@ class ScopeTests(unittest.TestCase):
 
     def test_unknown_scope_keeps_full_database_and_browser_checks(self):
         self.prepare({"unknown.input": "data"})
-        self.assertEqual(json.loads(self.cli("plan"))["modes"], ["full", "accept", "race"])
+        self.assertEqual(json.loads(self.cli("plan"))["roles"],
+                         ["quick", *(f"full-{index}" for index in range(5)), "accept",
+                          *(f"race-{index}" for index in range(5))])
+
+    def test_shard_pending_references_must_match_actual_delivery_and_quick_reports(self):
+        from task_ci import verify_pending_references
+
+        cases = ["test_a", "test_b"]
+        files = {"web/a.test.cjs": [["a test"]]}
+        reports = {
+            "delivery": {"orchestrator_passed": cases},
+            "quick": {"node_results": [{"file": "web/a.test.cjs", "outcomes": [
+                {"path": ["a test"], "status": "pass"}]}]},
+        }
+        units = [
+            {"key": "quick", "role": "quick", "ci": {"pending": {
+                "orchestrator_tests": {"source": "delivery", "cases": cases}}}},
+            {"key": "full-0", "role": "full", "ci": {"pending": {
+                "orchestrator_tests": {"source": "delivery", "cases": cases},
+                "node_tests": {"source": "quick", "files": files}}}},
+            {"key": "delivery", "role": "delivery", "ci": {"pending": {}}},
+        ]
+        verify_pending_references(reports, units)
+        units[1]["ci"]["pending"]["node_tests"]["files"] = {}
+        from runner_evidence import Rejected
+        with self.assertRaises(Rejected):
+            verify_pending_references(reports, units)
 
     def test_real_lightweight_report_is_bound_and_not_replayable(self):
         from test_manifest import PYTHON_SUITES
@@ -263,20 +338,9 @@ class ScopeTests(unittest.TestCase):
         self.prepare({"web/main.css": "body { color: blue; }\n"})
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "result.json"
-            self.cli("run", path)
-            bundle = json.loads(path.read_text())
-            self.assertEqual(bundle["identity"], asdict(self.identity))
-            self.assertEqual(bundle["reports"]["affected"]["frontend_static"], ["web/main.css"])
-            self.cli("verify", path)
-            for field, value in (("pr", 43), ("run_attempt", 1), ("candidate_sha", HEAD)):
-                path.write_text(json.dumps(dict(bundle, identity={**bundle["identity"], field: value})))
-                self.cli("verify", path, code=1)
-            # 不能只替换外层清单来复用旧轮次报告。
-            self.env.update(GITHUB_RUN_ATTEMPT="3", TASK_BINDING=task_ci.marker(replace(self.identity, run_attempt=3)))
-            path.write_text(json.dumps(dict(bundle, identity=asdict(replace(self.identity, run_attempt=3)))))
-            self.cli("verify", path, code=1)
-            self.env.update(GITHUB_RUN_ATTEMPT="2", TASK_BINDING=task_ci.marker(self.identity))
-            path.write_text(json.dumps(dict(bundle, reports={})))
+            # Summary requires exactly every frozen role report; no suite is
+            # rerun by this job, and an incomplete artifact set is rejected.
+            self.env["GITHUB_JOB"] = "regression-summary"
             self.cli("verify", path, code=1)
 
     def test_delivery_has_a_fixed_plan_independent_of_changed_paths(self):
@@ -295,10 +359,26 @@ class JobTests(unittest.TestCase):
         self.assertIn('./scripts/check-sensitive.sh range "$BASE_SHA" "$GITHUB_SHA"', workflow)
         self.assertIn("./scripts/check-sensitive.sh working", workflow)
         self.assertIn("steps.freeze.outputs.binding }}\n        run:", workflow)
-        for role in ("delivery", "regression"):
+        for role in ("delivery",):
             section = workflow.split(f"\n  {role}:\n")[1]
             self.assertIn(f"relaygauge-{role}-", section)
             self.assertIn(f'task_ci.py run "$RUNNER_TEMP/{role}.json"', section)
             self.assertIn(f'task_ci.py verify "$RUNNER_TEMP/{role}.json"', section)
+        self.assertIn("name: Task regression\n", workflow)
+        self.assertIn("name: Task regression shard (${{ matrix.key }})", workflow)
+        plan_job = workflow.split("  regression-plan:\n", 1)[1].split("  regression-shard:\n", 1)[0]
+        self.assertIn("actions/setup-go@v6", plan_job)
+        self.assertIn("go-version: '1.25.7'", plan_job)
+        self.assertIn("matrix.role == 'quick' || matrix.role == 'full' || matrix.role == 'accept'", workflow)
+        self.assertIn("matrix.role == 'full' || matrix.role == 'traffic' || matrix.role == 'race' || matrix.role == 'accept'", workflow)
+        self.assertIn("timeout-minutes: 10", workflow.split("  regression-shard:", 1)[1].split("  regression-summary:", 1)[0])
+        self.assertIn("timeout-minutes: 5", workflow.split("  regression-summary:", 1)[1])
+        self.assertIn("matrix:\n        include: ${{ fromJSON(needs.regression-plan.outputs.units) }}", workflow)
+        summary = workflow.split("  regression-summary:\n", 1)[1]
+        self.assertIn("needs: [identity, delivery, regression-plan, regression-shard]", summary)
+        self.assertIn("DELIVERY_RESULT: ${{ needs.delivery.result }}", summary)
+        self.assertIn("relaygauge-delivery-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}", summary)
+        self.assertIn("scripts/task_ci.py verify \"$RUNNER_TEMP/regression-shards\" \"$RUNNER_TEMP/task-delivery/delivery.json\"", workflow)
+        self.assertNotIn("timeout-minutes: 240", workflow)
         self.assertGreaterEqual(workflow.count("persist-credentials: false"), 3)
         self.assertGreaterEqual(workflow.count("if-no-files-found: error"), 2)

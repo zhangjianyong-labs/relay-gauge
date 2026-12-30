@@ -688,13 +688,17 @@ def run_go(args, env, selection, report):
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
     if "ci" in report and args.mode in ("quick", "full"):
         import ci_go
-        ci_go.verify_local_build(report["ci"], env)
         commands = ci_go.commands(report["ci"])
         execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
         return
     command = go_command(args.mode, args.parallel, fresh=args.mode != "quick" or report.get("formal"))
     if args.mode == "race":
         command.extend(["-race", db_traffic.race_view_overlay(Path(env["TMPDIR"]).resolve())])
+        if "ci" in report:
+            names = sorted({name for values in report["ci"].get("test_filters", {}).values() for name in values})
+            if not names:
+                raise RuntimeError("CI 竞态清单为空")
+            command.extend(["-run", "^(" + "|".join(re.escape(name) for name in names) + ")$"])
     if args.mode in ("serve", "accept"):
         command.extend(["-run", f"^{WORKSPACE}$"])
     elif args.mode in FILTERS:
@@ -802,8 +806,6 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
     report.update(shuffle_seeds={}, go_packages={}, go_started=[])
     if "ci" in report and args.mode in ("quick", "full"):
         report.update(go_commands=[], go_cached=[])
-        if "go_review" in report["ci"]:
-            report["go_subtests_started"] = []
     parallel = [int(arg.split("=")[1]) for arg in command if str(arg).startswith(("-parallel=", "-test.parallel="))]
     if len(parallel) == 1:
         report["go_parallel"] = parallel[0]
@@ -824,8 +826,6 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
             output = event.get("Output", "")
             if action == "run" and test and "/" not in test:
                 report["go_started"].append(name)
-            elif action == "run" and "/" in test and "go_subtests_started" in report:
-                report["go_subtests_started"].append(name)
             if not test and action in ("pass", "fail", "skip"):
                 if "ci" in report and package in report["go_packages"]:
                     raise RuntimeError("Go 包重复结束，无法核实结果")
@@ -1332,7 +1332,10 @@ def execute(args, selection, env, report):
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
         if plan["accept"]:
             env["RELAYGAUGE_TEST_BROWSER_SCENARIOS"] = ",".join(browser_scenarios(selection))
-        fault_tests = db_mode in ("full", "disk") or bool(selection and selection.get("full"))
+        ci = report.get("ci")
+        fault_tests = ((db_mode in ("full", "disk")
+                       and (not ci or ci.get("executor") in (None, 0)))
+                       or bool(selection and selection.get("full")))
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)

@@ -119,6 +119,47 @@ DATABASE_TESTS_WITHOUT_SUFFIX = frozenset({
     "TestSharedRelayStationWritesRejectLostMySQLLock", "TestProxyManagementReadsRefreshTimeWithRuntimeMySQLConfig",
 })
 
+# CI 中每个顶层 Go 测试只允许一个执行归属。此清单是竞态检查的唯一用例范围。
+RACE_TESTS = frozenset({
+    "TestAutoPelicanSettingsSharedMySQL",
+    "TestBackgroundIdleMySQL", "TestBackgroundProbeCacheMySQL", "TestBackgroundRankingMySQL",
+    "TestBackgroundRecoveryMySQL", "TestBackgroundPriceDeadlineMySQL", "TestBackgroundSubscriptionMySQL",
+    "TestBackgroundUnroutedRecoveryMySQL", "TestBackgroundDispatch", "TestBackgroundRetryAndRecovery",
+    "TestBackgroundBusinessDeadlineSurvivesFailures",
+    "TestBillingUpgradeControlVerifiesDatabaseAndReportsSharedStateMySQL",
+    "TestBrowserNotificationsSharedClaimMySQL", "TestCodexActiveRequestsSharedMySQL",
+    "TestCodexRequestAttemptAuditConcurrentMySQL", "TestCodexRequestProcessingLockMySQL",
+    "TestCodexRouteQualitySharedPauseMySQL", "TestConnectionLockReserveMySQL",
+    "TestFeishuSharedDeliveryMySQL", "TestGroupGenerationConcurrencyMySQL", "TestHistoryDetailConcurrentMySQL",
+    "TestGenerationModelFingerprintSchedulingSharedMySQL", "TestGenerationModelFingerprintCancellationSharedMySQL",
+    "TestNodeConfigConcurrentFieldsMySQL", "TestProxySpeedConcurrencyLimit",
+    "TestGroupRankingsBackfillLockOrderMySQL",
+    "TestGroupRankingsConcurrentBackfillMySQL", "TestRelayConnectionLockIsPerConnection",
+    "TestRelayStationChecksDuringTransactionMySQL", "TestSharedRelayManagementStationWaitsAndReusesKeyMySQL",
+    "TestSharedRelayBrowserLeaseHandoffMySQL", "TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL",
+    "TestSharedRelayResumeOneAfterRestartMySQL", "TestRelaySyncManagementConcurrencyMySQL",
+    "TestSharedWorkspaceLoginProcessesMySQL", "TestSharedCodexRelayMySQL",
+    "TestSharedDatabaseProcessesMySQL", "TestThreeSharedWorkbenchesMySQL",
+    "TestSiteEgressJointLockMySQL", "TestSiteEgressSharedDefaultMySQL", "TestSharedDatabaseStartupMySQL",
+    "TestWorkspaceReadSharedDespiteFirstCancellation",
+})
+BROWSER_TESTS = frozenset({"TestLocalWorkspaceMySQL"})
+
+
+def test_owner(name):
+    if name in BROWSER_TESTS:
+        return "accept"
+    if name.startswith("TestTrafficPage"):
+        return "race"
+    if name.startswith("TestDBTraffic"):
+        return "traffic"
+    if name in RACE_TESTS:
+        return "race"
+    if name.endswith("MySQL") or name in DATABASE_TESTS_WITHOUT_SUFFIX or OPTIONAL_TESTS.get(name) in (
+            "external_cli", "external_service", "historical_binary"):
+        return "full"
+    return "quick"
+
 OPTIONAL_TESTS = {
     TRAFFIC_WINDOW: "benchmark",
     TRAFFIC_POOLS: "benchmark",
@@ -187,12 +228,12 @@ SELECTOR_SMOKE = {
 }
 FRAMEWORK_CASES = {
     "ci_go": ("DeliverySelectionTests.test_ci_go_requires_every_compiled_package",
-              "DeliverySelectionTests.test_ci_go_transfers_only_complete_reviewed_roots",
+              "DeliverySelectionTests.test_ci_go_assigns_each_case_to_one_ci_role",
               "DeliverySelectionTests.test_ci_go_rejects_incomplete_or_conflicting_evidence",
-              "DeliverySelectionTests.test_ci_go_round_uses_executor_build_and_requires_complete_fallback",
-              "DeliverySelectionTests.test_ci_go_review_drift_restores_full_subtree",
+              "DeliverySelectionTests.test_ci_go_round_rejects_missing_owned_case_and_wrong_command",
               "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools"),
     "ci_evidence": ("DeliverySelectionTests.test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt",
+                    "TestOwnershipTests.test_ci_evidence_rejects_a_case_repeated_across_roles",
                     "DeliverySelectionTests.test_ci_exempt_round_needs_fresh_evidence_after_rerun",
                     "DeliverySelectionTests.test_ci_scope_is_frozen_and_exemption_requires_same_round_steps",
                     "DeliverySelectionTests.test_ci_quick_is_pending_not_formal_and_still_checks_tools",
@@ -372,6 +413,9 @@ def self_test_cases():
 
 
 # job、统一入口模式、Go 并行度。mysql 另核对实际矩阵行。
+CI_SHARD_COUNT = 5
+
+
 CI_ROLES = {
     "delivery": ("delivery", "delivery", 8),
     "quick": ("quick", "quick", 8),
@@ -382,7 +426,12 @@ CI_ROLES = {
 }
 
 
-def ci_plan(role, *, executor=None):
+def ci_plan(role, executor=None):
+    if role in ("full", "race"):
+        if executor is not None and (type(executor) is not int or executor not in range(CI_SHARD_COUNT)):
+            raise ValueError(f"full/race executor must be shard 0–{CI_SHARD_COUNT - 1}")
+    elif executor is not None:
+        raise ValueError("only full and race have deterministic task shards")
     job, mode, parallel = CI_ROLES[role]
     pending = {}
     if role != "delivery":
@@ -394,11 +443,11 @@ def ci_plan(role, *, executor=None):
         source = Snapshot("HEAD")
         files = {file: runner_node.declarations(file, source) for file in runner_node.files(source)}
         pending["node_tests"] = dict(source="quick", files=files)
-    plan = dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
+    plan = dict(version=1, role=role, executor=executor, job=job, mode=mode, parallel=parallel,
                 suite=role if job == "mysql" else None, pending=pending)
-    if role in ("quick", "full"):
+    if role in ("quick", "full", "race"):
         import ci_go
-        ci_go.assign(plan, executor)
+        ci_go.assign(plan)
     return plan
 
 

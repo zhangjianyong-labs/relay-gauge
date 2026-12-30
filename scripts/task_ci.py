@@ -115,61 +115,180 @@ def plan(identity):
     source = Snapshot(identity.candidate_sha)
     paths = source.changes(identity.base_sha)
     selection = selected_files(paths, source, identity.base_sha)
-    targeted = any(selection.get(key) for key in (
-        "go", "node", "tooling", "python_tests", "deploy_local", "framework_tests", "frontend_static", "documentation_only"))
-    modes = ["affected"] if targeted else []
-    if selection["gaps"] or selection["full"] or FULL_RUNNER_PATHS.intersection(paths) or WORKFLOW in paths:
-        modes.extend(("full", "accept"))
+    # Always retain the quick regression lane, but only expand to the full
+    # database suite when the cumulative changed scope or framework paths need
+    # it. This preserves task-level risk selection instead of making every
+    # documentation-only candidate pay for three isolated MySQL jobs.
+    roles = ["quick"]
+    if (selection["gaps"] or selection["full"] or selection["accept"]
+            or FULL_RUNNER_PATHS.intersection(paths) or WORKFLOW in paths):
+        roles.extend(("full", "accept"))
     if traffic_scope(identity.base_sha) != "false" or WORKFLOW in paths:
-        modes.append("db-traffic")
+        roles.append("traffic")
     if race_scope(identity.base_sha) != "exempt":
-        modes.append("race")
-    return dict(identity=asdict(identity), selection=selection, modes=modes)
+        roles.append("race")
+    from test_manifest import CI_ROLES, ci_plan
+    from test_manifest import CI_SHARD_COUNT
+    ctx = dict(repository=identity.repository, workflow=identity.workflow,
+               ref=os.environ["GITHUB_REF"], sha=identity.candidate_sha,
+               actions_run_id=str(identity.run_id), attempt=str(identity.run_attempt))
+    units = []
+    for role in roles:
+        executors = range(CI_SHARD_COUNT) if role in ("full", "race") else (None,)
+        for executor in executors:
+            job, mode, _ = CI_ROLES[role]
+            key = f"{role}-{executor}" if executor is not None else role
+            units.append(dict(key=key, role=role, executor=executor, job=job, mode=mode,
+                              suite=job == "mysql", ci=dict(**ctx, **ci_plan(role, executor=executor))))
+    return dict(identity=asdict(identity), selection=selection,
+                roles=[unit["key"] for unit in units], units=units)
 
 
-def verify_bundle(bundle, expected):
+def verify_bundle(bundle, expected, delivery_report):
     import check_db_traffic
     import runner_evidence as evidence
-    from run_tests import selected_files
 
     reports = bundle["reports"]
-    if not evidence.same(bundle, dict(expected, reports=reports)) or set(reports) != set(expected["modes"]):
+    if not evidence.same(bundle, dict(expected, reports=reports)) or set(reports) != set(expected["roles"]):
         raise ValueError("任务报告来源或执行范围不符")
-    for mode, entry in reports.items():
+    for key, entry in reports.items():
         report = entry.copy()
         if not evidence.same(report.pop("task_identity"), expected["identity"]):
             raise ValueError("分项报告与本轮任务身份不符")
-        if (report["parallel"] != 4 or report["mode"] != mode or report["commit"] != expected["identity"]["candidate_sha"]
+        unit = next(item for item in expected["units"] if item["key"] == key)
+        if (report["mode"] != unit["mode"] or report["commit"] != expected["identity"]["candidate_sha"]
                 or report["status"] != "pass" or report["worktree"] != "clean" or report["optional_inputs"]
-                or (mode == "affected" and report["base"] != expected["identity"]["base_sha"])
-                or (mode == "accept" and report["selection"] is not None)):
+                or not evidence.same(report.get("ci"), unit["ci"])):
             raise ValueError("报告与任务计划不符")
-        if mode == "db-traffic":
+        evidence.verify(report, None, ci=unit["ci"])
+        if unit["role"] == "traffic":
             evidence.verify_mysql(report)
             check_db_traffic.verify_source_tests(report)
             evidence.verify_traffic(report, smoke=True)
-        else:
-            evidence.verify(report, selected_files)
+    # Preserve the manifest's one-owner invariant at the aggregate boundary.
+    go_owners = {}
+    node_owners = {}
+    for key, entry in reports.items():
+        unit = next(item for item in expected["units"] if item["key"] == key)
+        mode = unit["role"]
+        report = entry
+        names = (["relaygauge/internal/relaygauge/" + item["test"] for item in report.get("go_runs", [])]
+                 if mode == "traffic" else report.get("go_started", []))
+        for name in names:
+            if name in go_owners:
+                raise ValueError(f"Go 用例跨分片重复执行：{name}")
+            go_owners[name] = mode
+        if report.get("node_results"):
+            from runner_node import passed_files
+            for file, cases in passed_files(report["node_results"]).items():
+                for case in cases:
+                    name = f"{file}:{case}"
+                    if name in node_owners:
+                        raise ValueError(f"Node 用例跨分片重复执行：{name}")
+                    node_owners[name] = mode
+    verify_pending_references(dict(reports, delivery=delivery_report), expected["units"])
 
 
-def execute(expected, path):
+def verify_pending_references(reports, units):
+    """Bind delegated Python and Node coverage to the actual owner reports."""
+    from runner_node import passed_files
+    from runner_evidence import require
+
+    delivery = reports.get("delivery")
+    require(isinstance(delivery, dict), "缺少 delivery 的编排器自测来源")
+    cases = sorted(delivery.get("orchestrator_passed", []))
+    require(cases and len(cases) == len(set(cases)), "delivery 编排器自测清单为空或重复")
+    quick = reports.get("quick")
+    require(isinstance(quick, dict), "缺少 quick Node 测试来源")
+    files = passed_files(quick.get("node_results", []))
+    for unit in units:
+        if unit["role"] == "delivery":
+            continue
+        pending = unit["ci"].get("pending", {})
+        require(pending.get("orchestrator_tests") == dict(source="delivery", cases=cases),
+                f"{unit['key']} 未准确引用本轮 delivery 编排器自测")
+        if unit["role"] == "full":
+            require(pending.get("node_tests") == dict(source="quick", files=files),
+                    f"{unit['key']} 未准确引用本轮 quick Node 实跑")
+
+
+def verify_shards(expected, root, delivery_path):
+    """Load exactly the current matrix units, then verify one same-round bundle."""
+    require = __import__("runner_evidence").require
+    units = expected["units"]
+    require(isinstance(units, list) and units and
+            all(isinstance(unit, dict) and set(unit) == {"key", "role", "executor", "job", "mode", "suite", "ci"}
+                for unit in units),
+            "任务回归分片计划无效")
+    keys = [unit["key"] for unit in units]
+    require(len(keys) == len(set(keys)) and set(keys) == set(expected["roles"]), "任务回归分片计划重复或缺项")
+    actual = {}
+    expected_files = set()
+    for key in keys:
+        filename = f"{key}.json"
+        expected_files.add(filename)
+        path = root / filename
+        require(path.is_file() and not path.is_symlink(), f"缺少当前轮次的 {key} 分片")
+        try:
+            raw = json.loads(path.read_bytes(), object_pairs_hook=__import__("runner_evidence").unique_fields)
+        except (OSError, ValueError):
+            raise ValueError(f"{key} 分片无法读取或字段重复") from None
+        actual[key] = raw
+    require({p.name for p in root.iterdir()} == expected_files, "任务回归分片存在额外或重复报告")
+    try:
+        delivery = json.loads(delivery_path.read_bytes(), object_pairs_hook=__import__("runner_evidence").unique_fields)
+    except (OSError, ValueError):
+        raise ValueError("本轮 Task delivery 报告无法读取或字段重复") from None
+    delivery_report = verify_delivery(delivery, Identity(**expected["identity"]))
+    bundle = dict(expected, reports=actual)
+    verify_bundle(bundle, expected, delivery_report)
+    return bundle
+
+
+def execute(expected, path, key=None):
     from runner_evidence import unique_fields
 
-    reports = {}
-    with tempfile.TemporaryDirectory() as folder:
-        for mode in expected["modes"]:
-            report = Path(folder) / f"{mode}.json"
-            args = ["--smoke", "--baseline", "HEAD"] if mode == "db-traffic" else ["--formal"]
-            if mode == "affected":
-                args.extend(["--base", expected["identity"]["base_sha"]])
-            subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("run_tests.py")), mode,
-                            "--parallel", "4", "--report", str(report), *args], check=True)
-            raw = json.loads(report.read_bytes(), object_pairs_hook=unique_fields)
-            reports[mode] = dict(task_identity=expected["identity"], **raw)
-    bundle = dict(expected, reports=reports)
-    verify_bundle(bundle, expected)
-    with path.open("x") as out:
-        json.dump(bundle, out)
+    if key not in expected["roles"]:
+        raise ValueError("任务回归分片不在冻结计划中")
+    unit = next(item for item in expected["units"] if item["key"] == key)
+    role, mode, parallel, job = unit["role"], unit["mode"], unit["ci"]["parallel"], unit["job"]
+    args = ["--smoke", "--baseline", "HEAD"] if role == "traffic" else []
+    command = [sys.executable, "-B", str(Path(__file__).with_name("run_tests.py")), mode,
+               "--parallel", str(parallel), "--ci-role", role, "--report", str(path), *args]
+    env = dict(os.environ, TASK_BINDING=marker(Identity(**expected["identity"])))
+    if job == "mysql":
+        env["CI_MATRIX_SUITE"] = role
+    if unit["executor"] is not None:
+        env["CI_EXECUTOR"] = str(unit["executor"])
+    subprocess.run(command, env=env, check=True)
+    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(raw, dict) or "task_identity" in raw:
+        raise ValueError("任务分片报告结构不符")
+    path.write_text(json.dumps(dict(task_identity=expected["identity"], **raw), sort_keys=True))
+
+
+def execute_delivery(identity, path):
+    from runner_evidence import unique_fields
+    subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("run_tests.py")), "delivery",
+                    "--report", str(path), "--formal"], check=True)
+    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    if not isinstance(raw, dict) or "task_identity" in raw:
+        raise ValueError("任务交付报告结构不符")
+    path.write_text(json.dumps(dict(task_identity=asdict(identity), **raw), sort_keys=True))
+
+
+def verify_delivery(bundle, identity):
+    import runner_evidence as evidence
+    from run_tests import selected_files
+    report = bundle.copy()
+    if not evidence.same(report.pop("task_identity"), asdict(identity)):
+        raise ValueError("任务交付报告身份不符")
+    if (report.get("mode") != "delivery" or report.get("commit") != identity.candidate_sha
+            or report.get("status") != "pass" or report.get("worktree") != "clean"
+            or report.get("optional_inputs")):
+        raise ValueError("任务交付报告范围不符")
+    evidence.verify(report, selected_files)
+    return report
 
 
 def main():
@@ -178,7 +297,7 @@ def main():
     identity = current_identity()
     if os.environ["GITHUB_JOB"] == "delivery":
         expected = dict(identity=asdict(identity), modes=["delivery"])
-    elif os.environ["GITHUB_JOB"] == "regression":
+    elif os.environ["GITHUB_JOB"] in ("regression-shard", "regression-summary"):
         expected = plan(identity)
     else:
         raise ValueError
@@ -186,11 +305,20 @@ def main():
     if action == "plan":
         print(json.dumps(expected))
         return
-    path, = map(Path, args)
     if action == "run":
-        execute(expected, path)
+        path = Path(args[0])
+        if os.environ["GITHUB_JOB"] == "delivery":
+            execute_delivery(identity, path)
+        else:
+            role, = args[1:]
+            execute(expected, path, role)
     elif action == "verify":
-        verify_bundle(json.loads(path.read_bytes(), object_pairs_hook=unique_fields), expected)
+        if os.environ["GITHUB_JOB"] == "regression-summary":
+            verify_shards(expected, Path(args[0]), Path(args[1]))
+        elif os.environ["GITHUB_JOB"] == "delivery":
+            verify_delivery(json.loads(Path(args[0]).read_bytes(), object_pairs_hook=unique_fields), identity)
+        else:
+            verify_bundle(json.loads(Path(args[0]).read_bytes(), object_pairs_hook=unique_fields), expected)
     else:
         raise ValueError
 

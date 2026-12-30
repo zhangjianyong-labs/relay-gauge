@@ -133,7 +133,7 @@ jobs:
     needs: identity
     if: needs.identity.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     env:
       BASE_SHA: ${{ needs.identity.outputs.base_sha }}
     steps:
@@ -154,7 +154,7 @@ jobs:
     needs: [identity, security]
     if: needs.identity.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
       TASK_BINDING: ${{ needs.identity.outputs.binding }}
     steps:
@@ -176,12 +176,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  regression:
-    name: Task regression
+  regression-plan:
+    name: Task regression plan
     needs: [identity, security]
     if: needs.identity.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 5
+    outputs:
+      units: ${{ steps.plan.outputs.units }}
     env:
       TASK_BINDING: ${{ needs.identity.outputs.binding }}
     steps:
@@ -190,41 +192,97 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Select against the frozen base
-        id: scope
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: false
+      - name: Freeze role plan
+        id: plan
+        run: |
+          python3 -I -B scripts/task_ci.py plan > "$RUNNER_TEMP/plan.json"
+          printf 'units=%s\n' "$(jq -c '.units' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+
+  regression-shard:
+    name: Task regression shard (${{ matrix.key }})
+    needs: [identity, security, regression-plan]
+    if: needs.identity.outputs.eligible == 'true' && needs.regression-plan.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.regression-plan.outputs.units) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TASK_BINDING: ${{ needs.identity.outputs.binding }}
+      CI_MATRIX_SUITE: ${{ matrix.role }}
+      CI_EXECUTOR: ${{ matrix.executor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned security tools
         run: |
           ./scripts/install-security-hooks.sh --tool-only
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -I -B scripts/task_ci.py plan > "$RUNNER_TEMP/scope.json"
-          jq -r '"mysql=\(.selection.needs_mysql or (.modes | any(. != "affected")))",
-                 "browser=\(.selection.accept or (.modes | index("accept") != null))"' "$RUNNER_TEMP/scope.json" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v6
         with:
           go-version: '1.25.7'
           cache: false
       - uses: actions/setup-node@v6
+        if: matrix.role == 'quick' || matrix.role == 'full' || matrix.role == 'accept'
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Prepare isolated database tools
-        if: steps.scope.outputs.mysql == 'true'
+        if: matrix.role == 'full' || matrix.role == 'traffic' || matrix.role == 'race' || matrix.role == 'accept'
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
       - name: Install Playwright and Chromium
-        if: steps.scope.outputs.browser == 'true'
+        if: matrix.role == 'accept'
         run: |
           python3 -m venv "$RUNNER_TEMP/relaygauge-venv"
           "$RUNNER_TEMP/relaygauge-venv/bin/python" -m pip install -r requirements.txt
           "$RUNNER_TEMP/relaygauge-venv/bin/python" -m playwright install --with-deps chromium
           echo "$RUNNER_TEMP/relaygauge-venv/bin" >> "$GITHUB_PATH"
-      - name: Run selected suites and verify candidate evidence
+      - name: Run this role's uniquely assigned suite
         run: |
-          python3 -I -B scripts/task_ci.py run "$RUNNER_TEMP/regression.json"
-          python3 -I -B scripts/task_ci.py verify "$RUNNER_TEMP/regression.json"
+          python3 -I -B scripts/task_ci.py run "$RUNNER_TEMP/${{ matrix.key }}.json" "${{ matrix.key }}"
       - uses: actions/upload-artifact@v7
         with:
-          name: relaygauge-regression-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/regression.json
+          name: relaygauge-task-regression-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.key }}
+          path: ${{ runner.temp }}/${{ matrix.key }}.json
           if-no-files-found: error
           retention-days: 14
+
+  regression-summary:
+    name: Task regression
+    needs: [identity, delivery, regression-plan, regression-shard]
+    if: always() && needs.identity.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TASK_BINDING: ${{ needs.identity.outputs.binding }}
+      SHARD_RESULT: ${{ needs.regression-shard.result }}
+      DELIVERY_RESULT: ${{ needs.delivery.result }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require successful shard jobs
+        run: test "$SHARD_RESULT" = success && test "$DELIVERY_RESULT" = success
+      - uses: actions/download-artifact@v8
+        with:
+          name: relaygauge-delivery-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/task-delivery
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: relaygauge-task-regression-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/regression-shards
+      - name: Verify complete same-run role evidence
+        run: python3 -I -B scripts/task_ci.py verify "$RUNNER_TEMP/regression-shards" "$RUNNER_TEMP/task-delivery/delivery.json"

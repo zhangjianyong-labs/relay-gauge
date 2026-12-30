@@ -23,7 +23,7 @@ import runner_preflight
 from check_mysql_faults import verify_ci_self_tests, verify_faults, verify_injections, verify_self_tests
 from test_manifest import (BROWSER_SCENARIOS, DATABASE_TESTS_WITHOUT_SUFFIX, OPTIONAL_TESTS, PYTHON_SUITES, TEST_DOMAINS,
                            TRAFFIC_PACKAGE, TRAFFIC_POOLS, TRAFFIC_READS, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
-                           browser_scenarios, go_packages, heavy_run, self_test_cases, single_browser)
+                           browser_scenarios, go_packages, heavy_run, self_test_cases, single_browser, test_owner)
 
 
 MODES = ("quick", "affected", "delivery", "full", "disk", "race", "accept", "db-traffic",
@@ -184,7 +184,8 @@ def stages(mode, selection, preflight_only=False, *, ci=None):
         names.append("node_tests")
     if plan["needs_mysql"]:
         names.extend(["mysql_lifecycle", "mysql_startup"])
-        if mode in ("full", "disk") or (selection and selection.get("full")):
+        if (mode in ("full", "disk") and (not ci or ci.get("executor") in (None, 0))) or (
+                selection and selection.get("full")):
             names.append("mysql_fault_tests")
     if plan["go"]:
         names.append("db_traffic" if mode == "db-traffic" else "go_tests")
@@ -314,7 +315,7 @@ def go_declarations(packages, source, historical):
         yield file.split(":", 1)[1], declaration[5:].split("(", 1)[0].strip()
 
 
-def expected_go(mode, selection, source, *, historical=False):
+def expected_go(mode, selection, source, *, historical=False, ci=False, executor=None):
     if mode == "accept":
         return {GO_PREFIX + WORKSPACE}
     packages = go_packages(mode, selection)
@@ -325,6 +326,8 @@ def expected_go(mode, selection, source, *, historical=False):
     names = set()
     for path, test in go_declarations(packages, source, historical):
         directory = Path(path).parent
+        if ci and mode in ("quick", "full", "race") and test_owner(test) != mode:
+            continue
         # Only race mounts the page fixture in the regular package suite.
         if mode == "race" and path == db_traffic.VIEW_SOURCE:
             directory = Path(TRAFFIC_PACKAGE)
@@ -334,7 +337,12 @@ def expected_go(mode, selection, source, *, historical=False):
             continue
         pattern = filters.get("./" + str(directory), patterns[0] if patterns else "")
         if not pattern or re.search(pattern, test):
-            names.add(f"relaygauge/{directory}/{test}")
+            name = f"relaygauge/{directory}/{test}"
+            if mode in ("full", "race") and executor is not None:
+                import ci_go
+                if ci_go.full_shard(name) != executor:
+                    continue
+            names.add(name)
     return names
 
 
@@ -383,8 +391,15 @@ def verify_go(entry, expected, report):
     require(type(entry["go_parallel"]) is int and entry["go_parallel"] == report["parallel"], "Go 并行度不符")
     tests = entry["tests"]
     require(type(entry["go_exit"]) is int and entry["go_exit"] == 0 and duration(entry["go_seconds"]), "Go 进程未成功")
-    require(expected and sorted(entry["go_started"]) == sorted(expected) and expected <= tests.keys(),
-            "Go 顶层用例未执行、重复或缺项")
+    started = entry["go_started"]
+    if not expected or len(started) != len(set(started)) or set(started) != expected or not expected <= tests.keys():
+        missing = sorted(expected - set(started))
+        extra = sorted(set(started) - expected)
+        terminal = sorted(expected - tests.keys())
+        raise Rejected("Go 顶层用例未执行、重复或缺项" +
+                       (f"，缺开始 {missing[0]}" if missing else "") +
+                       (f"，多开始 {extra[0]}" if extra else "") +
+                       (f"，缺终态 {terminal[0]}" if terminal else ""))
     packages = {name.rsplit("/", 1)[0] for name in expected}
     require(all(entry["go_packages"].get(package) == "pass" for package in packages)
             and set(entry["go_packages"].values()) <= {"pass", "skip"}, "Go 包未通过")
@@ -557,7 +572,8 @@ def verify_execution(report, selection, source, *, historical=False, ci=None):
         require(not {"node", "node_files", "node_results", "node_counts"}.intersection(report),
                 "未选择 Node 测试却声称已执行")
     if scope["go"] and mode != "db-traffic":
-        expected = expected_go(mode, selection, source, historical=historical)
+        expected = expected_go(mode, selection, source, historical=historical, ci=ci is not None,
+                               executor=ci.get("executor") if ci else None)
         if ci and mode in ("quick", "full"):
             import ci_go
             expected = ci_go.verify_execution(report, ci, expected)
@@ -668,11 +684,17 @@ def verify(report, select, *, historical=False, ci=None):
                 if missing:
                     raise Rejected("引用 delivery 编排器自测缺项：" + min(missing))
                 raise Rejected("引用 delivery 编排器自测清单重复或不符")
-        require(not historical and same(report.get("ci"), ci) and report["mode"] == ci["mode"]
-                and report["parallel"] == ci["parallel"] and report["commit"] == ci["sha"]
-                and report["shuffle"] is False and not report["optional_inputs"]
-                and (report["mode"] == "delivery" or report["selection"] is None),
-                "CI 来源、实跑计划或待核验引用不符")
+        require(not historical, "CI 不能核验历史报告")
+        if not same(report.get("ci"), ci):
+            actual_ci = report.get("ci") if isinstance(report.get("ci"), dict) else {}
+            expected_ci = ci if isinstance(ci, dict) else {}
+            changed = sorted(key for key in set(actual_ci) | set(expected_ci)
+                             if not same(actual_ci.get(key), expected_ci.get(key)))
+            raise Rejected("CI 计划不符" + (f"，字段 {changed[0]}" if changed else ""))
+        require(report["mode"] == ci["mode"] and report["parallel"] == ci["parallel"], "CI 模式或并行度不符")
+        require(report["commit"] == ci["sha"], "CI 提交不符")
+        require(report["shuffle"] is False and not report["optional_inputs"], "CI 执行选项不符")
+        require(report["mode"] == "delivery" or report["selection"] is None, "CI 非预期选测存在")
     if type(report["format_version"]) is not int:
         raise ValueError
     if historical:
