@@ -72,23 +72,19 @@ python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" -
 
 ### 直接推送 reg
 
-在已启用[项目钩子](deployment.md#安装安全钩子)的工作树中，确认当前分支为 `reg`、上游为预期仓库的 `origin/reg`。同步后核对全部待推提交、授权和[敏感信息](deployment.md#扫描范围)。
+普通任务不得直接推送或直接合入 `reg`。跨任务联调应创建 `integration/<批次>` 分支并向 `reg` 提 PR，正文附唯一的 `integration` JSON 清单；清单格式及核验要求见 `scripts/integration_ci.py`。组合 CI 只证明该组合，不替代任何任务 PR 的独立验收。
+
+直接推送只用于获得仓库 Owner 明确批准的紧急单次例外。审批评论须是同仓库 Owner 发布、位于工单评论中，首行精确写为 `reg-emergency <owner>/<repo> <base-sha> <head-sha>`，下一行说明原因；它只授权列出的快进范围。项目钩子仍会核对目标仓库、祖先关系并扫描实际推送范围。
+
+执行获批的紧急推送前，必须将阶段设为仓库当前发布阶段，并提供审批评论编号；阶段只能是 `shadow`、`dual`、`task` 或 `task-only`。未设置阶段、审批不匹配或无法读取 GitHub 审批时，钩子拒绝推送。
 
 ```bash
-git fetch origin reg &&
-  git merge-base --is-ancestor origin/reg HEAD &&
-  git log --oneline origin/reg..HEAD
+RELAYGAUGE_RELEASE_PHASE=<当前阶段> \
+RELAYGAUGE_REG_EMERGENCY_COMMENT=<审批评论编号> \
+  git push origin reg
 ```
 
-核对通过后执行以下命令。
-
-```bash
-./scripts/check-sensitive.sh range origin/reg HEAD && git push origin reg
-```
-
-已配置上游时也可以直接使用 `git push`。钩子根据 Git 实际提供的远端旧提交和待推送新提交扫描范围，接受分支名、`HEAD` 和提交 SHA。目标必须与 `origin` 的 GitHub 推送仓库一致，只允许快进更新，拒绝创建或删除 `reg`。
-
-直接推送无需冻结报告，也不等待上一轮 CI。上轮运行中、已取消或失败均不阻止推送。`delivery_check.py --pre-push` 可按需独立查询基线。推送后核对实际提交的 CI，功能 PR、关单和发布到 `main` 的检查要求保持不变。
+普通功能提交使用集成 PR；不得将阶段设为 `shadow` 当作绕过授权的方式。紧急直推不代替组合 PR 验收、任务独立证据或 `main` 发布门禁。
 
 ### 发布前的基线预查
 
