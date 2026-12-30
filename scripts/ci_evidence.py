@@ -18,20 +18,35 @@ from runner_evidence import require
 def context(job):
     env = os.environ
     repository = env.get("GITHUB_REPOSITORY", "")
-    ref = "refs/heads/reg"
-    workflow = ".github/workflows/ci.yml"
+    event = env.get("GITHUB_EVENT_NAME")
+    if event == "push":
+        ref = "refs/heads/reg"
+        workflow = ".github/workflows/ci.yml"
+        workflow_ref = f"{repository}/{workflow}@{ref}"
+        valid_source = True
+    elif event == "pull_request":
+        ref = env.get("GITHUB_REF", "")
+        workflow = ".github/workflows/integration-ci.yml"
+        workflow_ref = f"{repository}/{workflow}@{ref}"
+        number = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", ref)
+        valid_source = (bool(number) and env.get("GITHUB_BASE_REF") == "reg"
+                        and re.fullmatch(r"integration/[A-Za-z0-9_-][A-Za-z0-9_.-]*",
+                                         env.get("GITHUB_HEAD_REF", "")) is not None)
+    else:
+        raise RuntimeError("CI 事件来源不符")
     sha = env.get("GITHUB_SHA", "")
     run = env.get("GITHUB_RUN_ID", "")
     attempt = env.get("GITHUB_RUN_ATTEMPT", "")
     if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_JOB") != job
-            or env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != ref
+            or not valid_source or env.get("GITHUB_REF") != ref
             or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
-            or env.get("GITHUB_WORKFLOW_REF") != f"{repository}/{workflow}@{ref}"
+            or env.get("GITHUB_WORKFLOW_REF") != workflow_ref
             or not all(re.fullmatch("[1-9][0-9]*", value) for value in (run, attempt))
             or not re.fullmatch("[a-f0-9]{40}", sha) or evidence.resolve("HEAD") != sha
             or evidence.revision()["worktree"] != "clean"):
         raise RuntimeError("无法核实 CI 任务、版本或轮次")
-    return dict(repository=repository, workflow=workflow, sha=sha, actions_run_id=run, attempt=attempt)
+    return dict(repository=repository, workflow=workflow, ref=ref, sha=sha,
+                actions_run_id=run, attempt=attempt)
 
 
 def begin(args):
@@ -47,7 +62,7 @@ def begin(args):
 
 
 def stamp(ctx, task):
-    return (f"{ctx['repository']}/{ctx['workflow']}@refs/heads/reg:{ctx['sha']}:"
+    return (f"{ctx['repository']}/{ctx['workflow']}@{ctx['ref']}:{ctx['sha']}:"
             f"{ctx['actions_run_id']}:{ctx['attempt']}:{task}")
 
 
@@ -158,7 +173,8 @@ def verify_round(ctx, needs, root):
 def main():
     action, *args = sys.argv[1:]
     if action == "scope":
-        for name, value in scope(context("security"), evidence.resolve("refs/remotes/origin/main")).items():
+        base = evidence.resolve(args[0] if args else "refs/remotes/origin/main")
+        for name, value in scope(context("security"), base).items():
             print(f"{name}={value}")
         return
     if action in CI_ROLES:

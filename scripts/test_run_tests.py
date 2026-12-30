@@ -1525,6 +1525,33 @@ class Example(unittest.TestCase):
                 self.assertIn("delivery", result.stdout)
                 self.assertIn(state, result.stdout)
 
+    def test_ci_scope_accepts_integration_pull_request_round(self):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        (self.repo / "README.md").write_text("integration fixture")
+        commit = self.commit()
+        self.env.update(
+            GITHUB_ACTIONS="true", GITHUB_JOB="security", GITHUB_EVENT_NAME="pull_request",
+            GITHUB_REF="refs/pull/99/merge", GITHUB_BASE_REF="reg",
+            GITHUB_HEAD_REF="integration/590-ci-under-10", GITHUB_REPOSITORY="example/project",
+            GITHUB_WORKFLOW_REF="example/project/.github/workflows/integration-ci.yml@refs/pull/99/merge",
+            GITHUB_SHA=commit, GITHUB_RUN_ID="82", GITHUB_RUN_ATTEMPT="1")
+        result = self.ci_gate("scope", base)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(scope["base"], base)
+        self.assertTrue(scope["stamp"].startswith(
+            "example/project/.github/workflows/integration-ci.yml@refs/pull/99/merge:"))
+        for changes in ({"GITHUB_BASE_REF": "main"}, {"GITHUB_HEAD_REF": "task/590"},
+                        {"GITHUB_WORKFLOW_REF": "example/project/.github/workflows/ci.yml@refs/pull/99/merge"},
+                        {"GITHUB_JOB": "quick"}):
+            with self.subTest(changes=changes):
+                original = {key: self.env[key] for key in changes}
+                self.env.update(changes)
+                result = self.ci_gate("scope", base)
+                self.assertNotEqual(result.returncode, 0)
+                self.env.update(original)
+
     def ci_needs(self, scope):
         def job(**outputs):
             return dict(result="success", outputs=outputs)

@@ -189,32 +189,37 @@ class WorkflowTests(unittest.TestCase):
     def test_phase_and_round_rules_for_reg_pr(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/integration-ci.yml").read_text()
         gate = workflow.split("  gate:\n", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0]
-        for phase, ref, tests, last, allowed in (
-                ("shadow", "feature/a", "skipped", "1", False),
-                ("dual", "task/1", "skipped", "1", False),
-                ("dual", "legacy", "skipped", "1", False),
-                ("task", "legacy", "skipped", "1", False),
-                ("task-only", "integration/one", "success", "1", True),
-                ("dual", "integration/one", "cancelled", "1", False),
-                ("shadow", "integration/one", "failure", "1", False),
-                ("task", "integration/one", "success", "2", False),
-                ("other", "integration/one", "success", "1", False)):
-            env = dict(PHASE=phase, HEAD_REF=ref, FIRST="1", LAST=last, GITHUB_RUN_ATTEMPT="1",
-                       MANIFEST="success" if ref.startswith("integration/") else "skipped", TESTS=tests)
-            with self.subTest(phase=phase, ref=ref, tests=tests):
+        for phase, ref, failed, allowed in (
+                ("shadow", "feature/a", "", False),
+                ("dual", "task/1", "", False),
+                ("task", "legacy", "", False),
+                ("task-only", "integration/one", "", True),
+                ("dual", "integration/one", "MYSQL", False),
+                ("shadow", "integration/one", "EVIDENCE", False),
+                ("other", "integration/one", "", False)):
+            env = dict(PHASE=phase, HEAD_REF=ref, FIRST="1", GITHUB_RUN_ATTEMPT="1",
+                       MANIFEST="success" if ref.startswith("integration/") else "skipped",
+                       SECURITY="success", DELIVERY="success", QUICK="success", MYSQL="success",
+                       BROWSER="success", EVIDENCE="success")
+            if failed:
+                env[failed] = "failure"
+            with self.subTest(phase=phase, ref=ref, failed=failed):
                 self.assertEqual(subprocess.run(["bash", "-e", "-c", gate], env=env).returncode == 0, allowed)
 
-    def test_reg_pr_uses_an_isolated_group_and_runs_combination_regression(self):
+    def test_reg_pr_uses_unique_parallel_ci_ownership_for_combination_regression(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/integration-ci.yml").read_text()
         for value in ("pull_request:", "branches: [reg]", "edited", "integration-ci/${{ github.event.number }}",
                       "vars.RELAYGAUGE_RELEASE_PHASE", "actions: read", "pull-requests: read",
                       "RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy",
-                      "if: startsWith(github.head_ref, 'integration/') && always()",
+                      "if: ${{ always() && startsWith(github.head_ref, 'integration/') }}",
                       "./scripts/check-sensitive.sh range", "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
                       "Select the trusted integration verifier", "candidate-bootstrap",
-                      "./scripts/test.sh delivery",
-                      './scripts/test.sh affected --base "$BASE"', "./scripts/test.sh db-traffic --smoke",
-                      "./scripts/test.sh race", "Integration gate", "always()"):
+                      "./scripts/test.sh delivery --ci-role delivery",
+                      "./scripts/test.sh quick --ci-role quick",
+                      "./scripts/test.sh full --parallel 4 --ci-role full",
+                      "./scripts/test.sh db-traffic --smoke --baseline HEAD --ci-role traffic",
+                      "./scripts/test.sh race --parallel 4 --ci-role race",
+                      "./scripts/test.sh accept --ci-role accept", "Integration gate", "always()"):
             self.assertIn(value, workflow)
         for value in ("pull_request_target", "secrets.", "persist-credentials: true", "permissions: write-all"):
             self.assertNotIn(value, workflow)
