@@ -30,14 +30,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: refs/heads/main
-          path: policy
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
           ref: ${{ github.sha }}
           path: candidate
           fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          path: policy
           persist-credentials: false
       - name: Verify current manifest, Git history and task attempts
         id: verify
