@@ -303,7 +303,7 @@ INTEGRATION_CI_INPUTS = TASK_CI_INPUTS | {
 MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
     "scripts/main_release_gate.py", ".github/workflows/main-source-branch.yml",
 }
-RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh"}
+RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
 PYTHON_SUITES = {
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
     "scripts/test_task_ci.py": TASK_CI_INPUTS,

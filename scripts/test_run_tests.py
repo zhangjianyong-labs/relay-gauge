@@ -1428,6 +1428,12 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         "scripts/test_main_release_gate.py",
         "scripts/test_release_source.py",
     }
+    # 发布来源校验只依赖 release_source.py 和部署入口；它不是 GitHub
+    # 交付证据链的共享依赖。保留在 task_suites 中用于 delivery 全量
+    # 覆盖，但不把它错误地归入 issue_check.py 等共享输入的选测结果。
+    release_source = {"scripts/test_release_source.py"}
+    shared_github = ({"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+                     | task_suites - release_source)
     github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight} | task_suites
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
@@ -2624,10 +2630,10 @@ if __name__ == "__main__": raise SystemExit(1)
         source.write_text("pass\n")
         self.git("add", "scripts")
         source.write_text("")  # 工作区与基线相同，但暂存区有代码改动。
-        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
         doc.unlink()
         source.rename(doc)
-        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
 
     def test_documentation_only_never_overrides_registered_inputs_or_hidden_head_changes(self):
         with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
@@ -2763,7 +2769,8 @@ echo 本机升级回归通过
         commit = self.commit()
         plan = self.preview()
         self.assertEqual(plan["deploy_local"], script)
-        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept", "python_tests")))
+        self.assertEqual(plan["python_tests"], ["scripts/test_release_source.py"])
+        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept")))
         command = ("affected", "--base", self.base)
         result, report = self.reported(*command, "--preflight")
         self.assertNotEqual(result.returncode, 0)
@@ -3555,15 +3562,15 @@ printf'''))
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, self.github)
+        self.assert_sample_selection(plan, self.shared_github)
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
-            for suite in self.github:
+            for suite in self.shared_github:
                 self.assertTrue(any(source in reason and suite in reason for reason in plan["reasons"]))
 
     def test_rename_keeps_old_dependency_and_test_shared_by_repair(self):
         self.git("mv", "scripts/issue_check.py", "moved.py")
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
-        self.assert_sample_selection(self.preview(), self.github | {
+        self.assert_sample_selection(self.preview(), self.shared_github | {
             "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
 
     def test_mixed_selector_keeps_required_go_and_node_checks(self):
@@ -3608,7 +3615,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite, self.transport, self.batch, *self.task_suites])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch, *(self.task_suites - self.release_source)])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -3689,7 +3696,7 @@ class Extra(unittest.TestCase):
         self.base = self.git("write-tree")
         (self.repo / "scripts/gh_fixture.py").write_text("pass\n")
         plan = self.preview()
-        self.assertTrue(self.github | {extra} <= set(plan["python_tests"]))
+        self.assertTrue(self.shared_github | {extra} <= set(plan["python_tests"]))
         for args in (("affected", "--base", self.base), ("delivery",)):
             self.gitleaks("8.30.1")
             result = self.command(*args)
