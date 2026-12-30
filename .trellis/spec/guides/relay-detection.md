@@ -124,6 +124,8 @@
 
 每次鹈鹕测试成功、失败或超时后在任务结束事务中按任务编号去重，只通知最终结果。手动重试是新任务。铃铛区分待评审、异常和全部历史；标为已读不等于已评审。正常评审入口沿用同组历史顺序，从通知打开时则跨组合连续评审，同节点其他页面收到事件后移除已评审作品，其他节点重新进入或打开铃铛时更新。历史通知、已读异常和被新作品替代的旧作品仍可查。[站内通知操作说明](../../../docs/relay-stations.md#站内通知)
 
+新检测通知在终态事务中一并保存稳定服务节点 ID；后续评审提醒沿用对应检测通知的来源。来源存于可随旧库新增的通知来源表，无法可靠判断来源的旧通知保持 NULL/未知，不从主机名或临时运行编号推测。来源信息不改变共享历史分页、已读或评审行为。
+
 [评审通知](batch-generation.md#评审通知)共用 `workspace_notifications` 事件。工作台通过 `GET /api/notifications?view=pending|exceptions|all` 分页，`after` 升序、`before` 倒序；`/#notification=<通知编号>` 登录后用 `GET /api/notifications?id=<通知编号>` 定位历史。链接不携带判定操作或登录信息。
 
 - 自动鹈鹕只在本机等待建单时合并普通原因（`first`、`expired`、`count`），受理后不追加，`recovery` 只兼容旧记录。`savePelicanTriggers` 在终态事务中与站内通知一并保存原因。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮飞书最多一次，桌面按授权订阅者各最多一次。任务内重试不逐次通知。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。

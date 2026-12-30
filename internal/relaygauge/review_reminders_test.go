@@ -171,6 +171,144 @@ func TestReviewReminderAfterReadMySQL(t *testing.T) {
 	}
 }
 
+func TestDetectionNotificationSourceAndReminderInheritanceMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	runID := reminderWork(t, first, at, target, "first")
+	var detectionNode sql.NullString
+	if err := db.QueryRow(`SELECT source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='detection' AND n.source_id=?`, runID).Scan(&detectionNode); err != nil {
+		t.Fatal(err)
+	}
+	if !detectionNode.Valid || detectionNode.String != first.nodeID {
+		t.Fatalf("detection origin = %q (valid %v), want source node", detectionNode.String, detectionNode.Valid)
+	}
+	if err := second.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return notifyReviewReminder(ctx, tx, runID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reminderNode sql.NullString
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&reminderNode); err != nil {
+		t.Fatal(err)
+	}
+	if !reminderNode.Valid || reminderNode.String != first.nodeID {
+		t.Fatalf("reminder origin = %q (valid %v), want detection source node", reminderNode.String, reminderNode.Valid)
+	}
+}
+
+func TestLegacyDetectionNotificationOriginRemainsUnknownMySQL(t *testing.T) {
+	entry, db := openRelayTestStore(t)
+	work := reminderWork(t, entry, time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC), detectionTarget{11, 22, "gpt-5"}, "first")
+	// A pre-upgrade event has no origin row. Its reminder must remain unknown
+	// instead of inheriting the node that happens to write it later.
+	var detectionID int64
+	if err := db.QueryRow(`SELECT id FROM workspace_notifications WHERE kind='detection' AND source_id=?`, work).Scan(&detectionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM workspace_notification_origins WHERE notification_id=?`, detectionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return notifyReviewReminder(ctx, tx, work)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reminderNode sql.NullString
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, work).Scan(&reminderNode); err != nil {
+		t.Fatal(err)
+	}
+	if reminderNode.Valid {
+		t.Fatalf("legacy reminder origin = %q, want explicitly unknown", reminderNode.String)
+	}
+}
+
+func TestDetectionOriginFailureRollsBackTerminalTransactionMySQL(t *testing.T) {
+	entry, db := openRelayTestStore(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	var runID int64
+	if err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT INTO runs(station_id,station_name,base_url,model,created_at,status)
+			VALUES (?,'站点','https://example.test',?,?,'running')`, target.StationID, target.Model, at.Format(time.RFC3339))
+		if err != nil {
+			return err
+		}
+		runID, err = result.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO run_groups(run_id,group_id,group_name) VALUES (?,?,'分组')`, runID, target.GroupID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO run_owners(run_id,instance_id) VALUES (?,?)`, runID, entry.instanceID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec(`CREATE TRIGGER reject_notification_origin BEFORE INSERT ON workspace_notification_origins
+		FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic origin failure'`); err != nil {
+		t.Fatal(err)
+	}
+	err := entry.writeTaskRun(runTask{id: runID, stationID: target.StationID, groupID: target.GroupID, model: target.Model},
+		"success", stubPreview, nil, openai.Metrics{})
+	if err == nil {
+		t.Fatal("expected notification origin failure")
+	}
+	var status string
+	var notices int
+	if err := db.QueryRow(`SELECT status FROM runs WHERE id=?`, runID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notifications WHERE kind='detection' AND source_id=?`, runID).Scan(&notices); err != nil {
+		t.Fatal(err)
+	}
+	if status != "running" || notices != 0 {
+		t.Fatalf("terminal transaction partially committed: status=%q notifications=%d", status, notices)
+	}
+}
+
+func TestRecoveredDetectionNotificationKeepsStableNodeOriginMySQL(t *testing.T) {
+	entry, _, db := testNodePair(t)
+	var runID int64
+	err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT INTO runs(station_id,station_name,base_url,model,created_at,status)
+			VALUES (11,'站点','https://example.test','gpt-5','2030-01-02T09:01:00Z','running')`)
+		if err != nil {
+			return err
+		}
+		runID, err = result.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO run_owners(run_id,instance_id) VALUES (?,?)`, runID, entry.instanceID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.recoverDetections(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	var nodeID string
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='detection' AND n.source_id=? AND n.outcome='error'`, runID).Scan(&nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if nodeID != entry.nodeID {
+		t.Fatalf("recovered detection origin = %q, want source node", nodeID)
+	}
+}
+
 func TestReviewReminderRescheduleAndDisableMySQL(t *testing.T) {
 	database := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)

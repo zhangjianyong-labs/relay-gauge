@@ -59,6 +59,11 @@ func (s *store) recoverDetections(ctx context.Context, startup bool) error {
 				if _, err = tx.ExecContext(ctx, "INSERT INTO workspace_notifications(kind,source_id,outcome) SELECT 'detection',id,'error' FROM runs WHERE id IN "+in, ids...); err != nil {
 					return err
 				}
+				if _, err = tx.ExecContext(ctx, `INSERT INTO workspace_notification_origins(notification_id,source_node_id)
+					SELECT n.id,NULLIF(?,'') FROM workspace_notifications n WHERE n.kind='detection' AND n.source_id IN `+in,
+					append([]any{s.nodeID}, ids...)...); err != nil {
+					return err
+				}
 				_, err = tx.ExecContext(ctx, worksChanged)
 				return err
 			})

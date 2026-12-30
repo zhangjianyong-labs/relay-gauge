@@ -938,6 +938,10 @@ func (s *store) initialize(ctx context.Context) error {
 			UNIQUE KEY notification_source (kind, source_id),
 			KEY notification_unread (read_at, id)
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS workspace_notification_origins (
+			notification_id BIGINT NOT NULL PRIMARY KEY,
+			source_node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS generation_jobs (
 			group_id BIGINT NOT NULL PRIMARY KEY,
 			run_id BIGINT NOT NULL UNIQUE,
@@ -1515,6 +1519,9 @@ func (s *store) persistTaskRun(task runTask, status string, html, message any, m
 		}
 		noticeID, err := notice.LastInsertId()
 		if err != nil {
+			return err
+		}
+		if err := saveNotificationOrigin(ctx, tx, noticeID, s.nodeID); err != nil {
 			return err
 		}
 		*pendingNotice = noticeID

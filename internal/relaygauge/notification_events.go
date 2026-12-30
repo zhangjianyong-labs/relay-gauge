@@ -41,6 +41,15 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 	return err
 }
 
+// The notification table is shared history and predates stable node identity.
+// Keep provenance in a companion table so existing service accounts need only
+// CREATE privileges for additive schema, while old events remain unknown.
+func saveNotificationOrigin(ctx context.Context, tx *sql.Tx, notificationID int64, nodeID string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notification_origins(notification_id,source_node_id)
+		VALUES (?,NULLIF(?,'') )`, notificationID, nodeID)
+	return err
+}
+
 // Each outage transaction creates at most one event. Its allocated ID
 // identifies the exact insert even when another node reports the same work.
 // Do not issue a second insert until a locking read proves rollback.
@@ -151,7 +160,27 @@ func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
 		LEFT JOIN run_detection d ON d.run_id=r.id
 		WHERE r.id=? AND `+latestPendingRun+`
 		ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
-	return recordNotification(ctx, result, err)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return err
+	}
+	reminderID, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	// Do not substitute the reminder writer's node. A missing detection origin
+	// is legacy/unknown and remains NULL through the reminder chain.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notification_origins(notification_id,source_node_id)
+		VALUES (?,(SELECT origin.source_node_id FROM workspace_notifications detection
+		LEFT JOIN workspace_notification_origins origin ON origin.notification_id=detection.id
+		WHERE detection.kind='detection' AND detection.source_id=? LIMIT 1))`, reminderID, runID); err != nil {
+		return err
+	}
+	rememberNotificationID(ctx, reminderID)
+	return nil
 }
 
 func (item *notification) classify(automatic bool, trigger string) {
