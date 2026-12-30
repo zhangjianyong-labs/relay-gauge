@@ -216,7 +216,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(value, workflow)
         for value in ("pull_request_target", "secrets.", "persist-credentials: true", "permissions: write-all"):
             self.assertNotIn(value, workflow)
-        self.assertEqual(workflow.count("scripts/integration_ci.py"), 2)
+        self.assertEqual(workflow.count('${{ steps.policy.outputs.script }}'), 2)
 
 
 class PushTests(GitFixture):
