@@ -72,7 +72,7 @@ python3 -I scripts/delivery_check.py --pre-merge --pr "$PR" --base-sha "$BASE" -
 
 ### 直接推送 reg
 
-普通任务不得直接推送或直接合入 `reg`。跨任务联调应创建 `integration/<批次>` 分支并向 `reg` 提 PR，正文附唯一的 `integration` JSON 清单；清单格式及核验要求见 `scripts/integration_ci.py`。`reg` 可以保留不在当前 `main` 中的历史集成差异，但候选必须等于冻结的 `reg` 与集成分支头提交的 Git 精确合并树，不能丢弃 `reg` 历史或把它当成任务独立证据。组合 CI 只证明该组合，不替代任何任务 PR 的独立验收。
+普通任务不得直接推送或直接合入 `reg`。跨任务联调应创建 `integration/<批次>` 分支并向 `reg` 提 PR，正文附唯一的 `integration` JSON 清单；清单格式及核验要求见 `scripts/integration_ci.py`。组合 CI 只证明该组合，不替代任何任务 PR 的独立验收。
 
 直接推送只用于获得仓库 Owner 明确批准的紧急单次例外。审批评论须是同仓库 Owner 发布、位于工单评论中，首行精确写为 `reg-emergency <owner>/<repo> <base-sha> <head-sha>`，下一行说明原因；它只授权列出的快进范围。项目钩子仍会核对目标仓库、祖先关系并扫描实际推送范围。
 
