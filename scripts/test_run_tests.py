@@ -1471,7 +1471,20 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
     transport = "scripts/test_delivery_transport.py"
     batch = "scripts/test_delivery_batch.py"
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+    task_suites = {
+        "scripts/test_task_evidence.py",
+        "scripts/test_task_ci.py",
+        "scripts/test_integration_ci.py",
+        "scripts/test_main_release_gate.py",
+        "scripts/test_release_source.py",
+    }
+    # 发布来源校验只依赖 release_source.py 和部署入口；它不是 GitHub
+    # 交付证据链的共享依赖。保留在 task_suites 中用于 delivery 全量
+    # 覆盖，但不把它错误地归入 issue_check.py 等共享输入的选测结果。
+    release_source = {"scripts/test_release_source.py"}
+    shared_github = ({"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+                     | task_suites - release_source)
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight} | task_suites
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -1548,12 +1561,16 @@ class Example(unittest.TestCase):
         needs = self.ci_needs(scope)
         self.assertEqual(self.ci_gate("require", needs=needs).returncode, 0)
         for job, field, value in (("security", "stamp", "old"), ("security", "base", commit),
-                                  ("mysql", "traffic_stamp", "old"), ("mysql", "race_stamp", "old"),
-                                  ("mysql", "explain", "failure"), ("mysql", "verify", ""),
-                                  ("mysql", "race", "success"), ("mysql", "traffic", "success"),
-                                  ("quick", "deploy", "skipped"), ("browser_accept", "tests", ""),
-                                  ("mysql", "full_artifact", "11")):
+                                  ("mysql_traffic", "stamp", "old"),
+                                  ("mysql_traffic", "explain", "failure"),
+                                  ("mysql_traffic", "tests", "success"),
+                                  ("mysql_traffic", "artifact", "11"),
+                                  ("quick", "deploy", "skipped"),
+                                  ("browser_accept", "tests", "")):
             with self.subTest(field=field), patch.dict(needs[job]["outputs"], {field: value}):
+                self.assertNotEqual(self.ci_gate("require", needs=needs).returncode, 0)
+        for job in ("mysql_full", "mysql_race"):
+            with self.subTest(job=job), patch.dict(needs[job], result="failure"):
                 self.assertNotEqual(self.ci_gate("require", needs=needs).returncode, 0)
         for state in ("cancelled", "failure", "skipped"):
             with patch.dict(needs["delivery"], result=state):
@@ -1561,6 +1578,33 @@ class Example(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("delivery", result.stdout)
                 self.assertIn(state, result.stdout)
+
+    def test_ci_scope_accepts_integration_pull_request_round(self):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        (self.repo / "README.md").write_text("integration fixture")
+        commit = self.commit()
+        self.env.update(
+            GITHUB_ACTIONS="true", GITHUB_JOB="security", GITHUB_EVENT_NAME="pull_request",
+            GITHUB_REF="refs/pull/99/merge", GITHUB_BASE_REF="reg",
+            GITHUB_HEAD_REF="integration/590-ci-under-10", GITHUB_REPOSITORY="example/project",
+            GITHUB_WORKFLOW_REF="example/project/.github/workflows/integration-ci.yml@refs/pull/99/merge",
+            GITHUB_SHA=commit, GITHUB_RUN_ID="82", GITHUB_RUN_ATTEMPT="1")
+        result = self.ci_gate("scope", base)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(scope["base"], base)
+        self.assertTrue(scope["stamp"].startswith(
+            "example/project/.github/workflows/integration-ci.yml@refs/pull/99/merge:"))
+        for changes in ({"GITHUB_BASE_REF": "main"}, {"GITHUB_HEAD_REF": "task/590"},
+                        {"GITHUB_WORKFLOW_REF": "example/project/.github/workflows/ci.yml@refs/pull/99/merge"},
+                        {"GITHUB_JOB": "quick"}):
+            with self.subTest(changes=changes):
+                original = {key: self.env[key] for key in changes}
+                self.env.update(changes)
+                result = self.ci_gate("scope", base)
+                self.assertNotEqual(result.returncode, 0)
+                self.env.update(original)
 
     def ci_needs(self, scope):
         def job(**outputs):
@@ -1571,10 +1615,10 @@ class Example(unittest.TestCase):
                     delivery=job(tests="success", artifact="11"),
                     quick=job(tests="success", deploy="success", artifact="12"),
                     browser_accept=job(tests="success", artifact="13"),
-                    mysql=job(full="success", faults="success", full_artifact="14",
-                              full_stamp=stamp + ":mysql:full", race_stamp=stamp + ":mysql:race",
-                              traffic_stamp=stamp + ":mysql:traffic", race="skipped", verify="success",
-                              traffic="skipped", explain="success"))
+                    mysql_full=job(),
+                    mysql_race=job(),
+                    mysql_traffic=job(stamp=stamp + ":mysql:traffic", tests="skipped",
+                                      artifact="", explain="success"))
 
     def ci_tests(self):
         self.gitleaks("8.30.1")
@@ -1619,7 +1663,13 @@ else:
     quick = os.getenv("RELAYGAUGE_TEST_TIMINGS") != "1"
     for package, names in (("internal/gptmodel", []),
                            ("internal/relaygauge", ["TestFirst", "TestFixtureMySQL", "TestNodeConfigConcurrentFieldsMySQL",
-                                                     "TestLocalWorkspaceMySQL", "TestIsText"]),
+                                                     "TestLocalWorkspaceMySQL", "TestIsText",
+                                                     "TestSyntheticFullShard3MySQL", "TestSyntheticFullShard5MySQL",
+                                                     "TestSyntheticFullShard0MySQL", "TestSyntheticFullShard1MySQL",
+                                                     "TestSyntheticFullShard2MySQL", "TestBackgroundDispatch",
+                                                     "TestBackgroundPriceDeadlineMySQL", "TestBackgroundIdleMySQL",
+                                                     "TestBackgroundBusinessDeadlineSurvivesFailures",
+                                                     "TestAutoPelicanSettingsSharedMySQL"]),
                            ("cmd/example", [])):
         if "./..." not in args and "relaygauge/" + package not in args:
             continue
@@ -1682,8 +1732,7 @@ elif __name__ == "__main__":"""))
         self.assertEqual((scope["traffic"], scope["race"]), ("false", "exempt") if exempt else ("true", "required"))
         needs = self.ci_needs(scope)
         if not exempt:
-            needs["mysql"]["outputs"].update(traffic="success", race="success", explain="skipped",
-                                             race_artifact="15", traffic_artifact="16")
+            needs["mysql_traffic"]["outputs"].update(tests="success", explain="skipped", artifact="16")
         reports = {}
         for role in ("quick", "delivery"):
             self.ci_environment(role, commit)
@@ -1779,10 +1828,60 @@ elif __name__ == "__main__":"""))
 
     def write_artifacts(self, reports, artifacts):
         root = self.tools / "evidence"
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
         for role, index in artifacts.items():
+            if role in ("full", "race"):
+                continue
             folder = root / str(index)
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        for role in ("full", "race"):
+            if role not in reports:
+                continue
+            base = reports[role]
+            for executor in range(5):
+                assignment = ("import json,sys; sys.path.insert(0,'scripts'); "
+                              f"import test_manifest; print(json.dumps(test_manifest.ci_plan('{role}', executor={executor}))) ")
+                shard_plan = json.loads(subprocess.check_output([sys.executable, "-I", "-B", "-c", assignment],
+                                                                  cwd=self.repo, env=self.env, text=True))
+                shard = deepcopy(base)
+                shard["ci"].update(executor=executor, go_packages=shard_plan["go_packages"],
+                                   test_filters=shard_plan["test_filters"])
+                roots = {"relaygauge/" + package.removeprefix("./") + "/" + name
+                         for package, names in shard_plan["test_filters"].items() for name in names}
+                def assigned(name):
+                    return any(name == root or name.startswith(root + "/") for root in roots)
+                shard["go_started"] = [name for name in base["go_started"] if assigned(name)]
+                if role == "race":
+                    shard["race_started"] = [name for name in base.get("race_started", []) if assigned(name)]
+                shard["tests"] = {name: value for name, value in base["tests"].items() if assigned(name)}
+                if role in ("full", "race") and shard["tests"]:
+                    for index, result in enumerate(shard["tests"].values()):
+                        result["phases"] = (dict(base["phases"]) if index == 0
+                                            else dict.fromkeys(base["phases"], 0))
+                shard["go_packages"] = shard_plan["go_packages"]
+                if role == "full":
+                    import ci_go
+                    shard["go_commands"] = ci_go.commands(shard["ci"])
+                shard["run_id"] = __import__("hashlib").sha256(
+                    f"{role}:{executor}:{self.env['GITHUB_RUN_ATTEMPT']}".encode()).hexdigest()[:32]
+                if role == "full" and executor != 0:
+                    for field in ("mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"):
+                        shard.pop(field, None)
+                    shard["planned_stages"] = [stage for stage in shard["planned_stages"]
+                                               if stage != "mysql_fault_tests"]
+                    shard["stages"] = [stage for stage in shard["stages"]
+                                       if stage["name"] != "mysql_fault_tests"]
+                    shard["checkpoints"] = [point for point in shard["checkpoints"]
+                                             if point["point"] != "mysql_fault_tests"]
+                folder = root / ("full-shards" if role == "full" else "race-shards") / (
+                    f"relaygauge-{role}-{base['ci']['actions_run_id']}-{base['ci']['attempt']}-{executor}")
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"relaygauge-{role}-{executor}.json").write_text(json.dumps(shard))
+        if "race" not in reports:
+            (root / "race-shards").mkdir()
         return root
 
     QUICK_ARTIFACTS = dict(delivery=11, quick=12, accept=13, full=14)
@@ -1794,7 +1893,7 @@ elif __name__ == "__main__":"""))
             if attempt == "3":
                 self.env["GITHUB_RUN_ATTEMPT"] = attempt
                 self.assertNotEqual(self.ci_gate("round", root, needs=needs).returncode, 0)
-                for job in ("security", "mysql"):
+                for job in ("security", "mysql_traffic"):
                     for key, value in needs[job]["outputs"].items():
                         if key.endswith("stamp"):
                             needs[job]["outputs"][key] = value.replace(":81:2:", ":81:3:")
@@ -1852,7 +1951,7 @@ elif __name__ == "__main__":"""))
 
     def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
         needs, reports = self.ci_reports()
-        artifacts = dict(self.QUICK_ARTIFACTS, race=15, traffic=16)
+        artifacts = dict(self.QUICK_ARTIFACTS, traffic=16)
 
         def verify(ok, reason=""):
             root = self.write_artifacts(reports, artifacts)
@@ -1865,8 +1964,8 @@ elif __name__ == "__main__":"""))
         for role in ("quick", "accept", "full", "traffic", "race"):
             self.assertIn(role + " → delivery", summary)
         self.assertIn("test_run_tests.Second.test_inherited", summary)
-        with patch.dict(needs["mysql"]["outputs"], full_artifact="15", race_artifact="14"):
-            verify(False, "full")
+        with patch.dict(needs["mysql_traffic"]["outputs"], artifact="15"):
+            verify(False, "traffic")
         for role, field, value in (("quick", "attempt", "1"), ("full", "repository", "example/other"),
                                    ("race", "actions_run_id", "80"), ("accept", "pending", {}),
                                    ("delivery", "workflow", "other"), ("traffic", "suite", "full")):
@@ -2107,7 +2206,7 @@ test('parent', async t => {
         self.assertEqual(set(full["ci"]["pending"]), {"orchestrator_tests", "node_tests"})
         self.assertIn("full → delivery", result.stdout)
         self.assertIn('web/fixture.test.cjs ["first"]', result.stdout)
-        self.assertIn("full → quick：已核验 Node", result.stdout)
+        self.assertIn("full 分片：已核验", result.stdout)
 
     def test_ci_go_rejects_incomplete_or_conflicting_evidence(self):
         needs, reports = self.ci_reports(exempt=True, go=True)
@@ -2119,13 +2218,32 @@ test('parent', async t => {
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(reason, result.stdout)
 
+        def reject_shard(change, reason):
+            root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            shard_path = next((root / "full-shards").glob("relaygauge-full-*/relaygauge-full-0.json"))
+            shard = json.loads(shard_path.read_text())
+            change(shard)
+            shard_path.write_text(json.dumps(shard))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(reason, result.stdout)
+
         with patch.dict(quick, node_results=[]):
             reject("web/fixture.test.cjs")
         with patch.dict(quick["tests"]):
             del quick["tests"][parent]
             reject(parent)
-        with patch.dict(full["tests"], {parent: quick["tests"][parent]}):
-            reject("用例与选测不符")
+        with patch.dict(full["tests"], {parent: quick["tests"][parent]}), \
+                patch.dict(full, go_started=full["go_started"] + [parent]):
+            root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            shard_path = next((root / "full-shards").glob("relaygauge-full-*/relaygauge-full-0.json"))
+            shard = json.loads(shard_path.read_text())
+            shard["go_started"].append(parent)
+            shard["tests"][parent] = quick["tests"][parent]
+            shard_path.write_text(json.dumps(shard))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Go 顶层用例", result.stdout)
         with patch.dict(quick["tests"][parent], status="skip"):
             reject("quick:")
         with patch.dict(quick, go_started=quick["go_started"] + [parent]):
@@ -2134,11 +2252,10 @@ test('parent', async t => {
             reject("缓存")
         with patch.dict(quick, go_commands=[["go", "test", "./..."]]):
             reject("参数")
-        with patch.dict(full["go_packages"]):
-            del full["go_packages"]["relaygauge/internal/relaygauge"]
-            reject("relaygauge/internal/relaygauge")
-        with patch.dict(full["go_packages"], {"relaygauge/cmd/example": "fail"}):
-            reject("cmd/example")
+        reject_shard(lambda shard: shard["go_packages"].pop("relaygauge/internal/relaygauge"),
+                     "relaygauge/internal/relaygauge")
+        reject_shard(lambda shard: shard["go_packages"].update({"relaygauge/cmd/example": "fail"}),
+                     "cmd/example")
 
     def test_ci_go_round_rejects_missing_owned_case_and_wrong_command(self):
         needs, reports = self.ci_reports(exempt=True, go=True)
@@ -2148,7 +2265,7 @@ test('parent', async t => {
             self.assertEqual(result.returncode == 0, ok, result.stdout)
             self.assertIn(reason, result.stdout)
 
-        verify(True, "full 实跑")
+        verify(True, "full 分片：已核验")
         full = reports["full"]
         self.assertNotIn("go_cases", full["ci"]["pending"])
         parent = "relaygauge/internal/relaygauge/TestFixtureMySQL"
@@ -2156,7 +2273,14 @@ test('parent', async t => {
             del full["tests"][parent]
             verify(False, "full:")
         with patch.dict(full, go_commands=[["go", "test"]]):
-            verify(False, "参数")
+            root = self.write_artifacts(reports, self.QUICK_ARTIFACTS)
+            shard_path = next((root / "full-shards").glob("relaygauge-full-*/relaygauge-full-0.json"))
+            shard = json.loads(shard_path.read_text())
+            shard["go_commands"] = [["go", "test"]]
+            shard_path.write_text(json.dumps(shard))
+            result = self.ci_gate("round", root, needs=needs)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("参数", result.stdout)
         with patch.dict(full["tests"][parent], status="skip"):
             verify(False, "full:")
         with patch.dict(full, go_cached=["relaygauge/internal/relaygauge"]):
@@ -2581,10 +2705,10 @@ if __name__ == "__main__": raise SystemExit(1)
         source.write_text("pass\n")
         self.git("add", "scripts")
         source.write_text("")  # 工作区与基线相同，但暂存区有代码改动。
-        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
         doc.unlink()
         source.rename(doc)
-        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
 
     def test_documentation_only_never_overrides_registered_inputs_or_hidden_head_changes(self):
         with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
@@ -2720,7 +2844,8 @@ echo 本机升级回归通过
         commit = self.commit()
         plan = self.preview()
         self.assertEqual(plan["deploy_local"], script)
-        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept", "python_tests")))
+        self.assertEqual(plan["python_tests"], ["scripts/test_release_source.py"])
+        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept")))
         command = ("affected", "--base", self.base)
         result, report = self.reported(*command, "--preflight")
         self.assertNotEqual(result.returncode, 0)
@@ -3251,6 +3376,14 @@ printf'''))
                 events.extend([dict(Action="run", Test=test), dict(Action="output", Test=test,
                                Output="run ./scripts/test.sh full for a disposable MySQL instance"),
                                dict(Action="skip", Test=test)])
+            for test in ("TestSyntheticFullShard3MySQL", "TestSyntheticFullShard5MySQL",
+                         "TestSyntheticFullShard0MySQL", "TestSyntheticFullShard1MySQL",
+                         "TestSyntheticFullShard2MySQL", "TestBackgroundDispatch",
+                         "TestBackgroundPriceDeadlineMySQL", "TestBackgroundIdleMySQL",
+                         "TestBackgroundBusinessDeadlineSurvivesFailures", "TestAutoPelicanSettingsSharedMySQL"):
+                events.extend([dict(Action="run", Test=test), dict(Action="output", Test=test,
+                               Output="run ./scripts/test.sh full for a disposable MySQL instance"),
+                               dict(Action="skip", Test=test)])
             events.extend([dict(Action="run", Test="TestIsText"), dict(Action="pass", Test="TestIsText")])
         for test in extra:
             events.extend([dict(Action="run", Test=test), dict(Action="skip", Test=test)])
@@ -3517,15 +3650,15 @@ printf'''))
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, self.github)
+        self.assert_sample_selection(plan, self.shared_github)
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
-            for suite in self.github:
+            for suite in self.shared_github:
                 self.assertTrue(any(source in reason and suite in reason for reason in plan["reasons"]))
 
     def test_rename_keeps_old_dependency_and_test_shared_by_repair(self):
         self.git("mv", "scripts/issue_check.py", "moved.py")
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
-        self.assert_sample_selection(self.preview(), self.github | {
+        self.assert_sample_selection(self.preview(), self.shared_github | {
             "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
 
     def test_mixed_selector_keeps_required_go_and_node_checks(self):
@@ -3570,7 +3703,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite, self.transport, self.batch])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch, *(self.task_suites - self.release_source)])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -3651,7 +3784,7 @@ class Extra(unittest.TestCase):
         self.base = self.git("write-tree")
         (self.repo / "scripts/gh_fixture.py").write_text("pass\n")
         plan = self.preview()
-        self.assertTrue(self.github | {extra} <= set(plan["python_tests"]))
+        self.assertTrue(self.shared_github | {extra} <= set(plan["python_tests"]))
         for args in (("affected", "--base", self.base), ("delivery",)):
             self.gitleaks("8.30.1")
             result = self.command(*args)
@@ -4095,6 +4228,33 @@ class sync_playwright:
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
+
+    def test_ci_evidence_suites_have_explicit_source_and_shared_dependencies(self):
+        inputs = {
+            "task_evidence": (
+                "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
+                "scripts/gh_fixture.py", "scripts/delivery_stats.py",
+            ),
+            "task_ci": (
+                "scripts/task_ci.py", "scripts/task_evidence.py", "scripts/delivery_check.py",
+                "scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py",
+                ".github/workflows/task-ci.yml",
+            ),
+            "integration_ci": (
+                "scripts/integration_ci.py", "scripts/task_ci.py", "scripts/task_evidence.py",
+                "scripts/reg_push.py",
+                "scripts/delivery_check.py", "scripts/issue_check.py", "scripts/gh_fixture.py",
+                "scripts/delivery_stats.py",
+                ".github/workflows/task-ci.yml", ".github/workflows/integration-ci.yml",
+            ),
+        }
+        for name, extra in inputs.items():
+            suite = f"scripts/test_{name}.py"
+            for source in (suite, *extra):
+                with self.subTest(source=source, suite=suite):
+                    plan = self.select(source)
+                    self.assertEqual(plan["python_tests"].count(suite), 1)
+                    self.assertFalse(plan["gaps"])
 
     def test_affected_race_covers_background_and_mysql_lock_behavior(self):
         package = "./internal/relaygauge"

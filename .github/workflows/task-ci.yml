@@ -1,0 +1,279 @@
+name: Task CI
+run-name: Task CI ${{ github.event_name }} ${{ github.sha }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: task-ci/${{ github.event.pull_request.number || github.event.merge_group.head_ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 || github.event_name == 'merge_group' || github.event_name == 'push' }}
+
+jobs:
+  identity:
+    name: Task identity
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'merge_group' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'task/'))
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      pr: ${{ steps.freeze.outputs.pr }}
+      head_ref: ${{ steps.freeze.outputs.head_ref }}
+      head_sha: ${{ steps.freeze.outputs.head_sha }}
+      base_sha: ${{ steps.freeze.outputs.base_sha }}
+      candidate_sha: ${{ steps.freeze.outputs.candidate_sha }}
+      run_id: ${{ steps.freeze.outputs.run_id }}
+      run_attempt: ${{ steps.freeze.outputs.run_attempt }}
+      binding: ${{ steps.freeze.outputs.binding }}
+      eligible: ${{ steps.freeze.outputs.eligible }}
+    steps:
+      # No checkout: only this job may read PR metadata with the platform token.
+      - name: Freeze candidate
+        id: freeze
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re, subprocess, sys
+          env = os.environ
+          repo, sha = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"]
+
+          def require(ok):
+              if not ok:
+                  sys.exit("Unable to bind a single task to this candidate")
+
+          def read(path):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}"]))
+
+          with open(env["GITHUB_EVENT_PATH"]) as stream:
+              event = json.load(stream)
+          if env["GITHUB_EVENT_NAME"] == "push":
+              # A main push is eligible only when GitHub can associate the
+              # exact SHA with one merged task PR. Other main pushes are a
+              # successful no-op, not a failed task candidate.
+              pulls = read(f"commits/{sha}/pulls")
+              matches = [pull for pull in pulls if pull.get("merged_at")
+                         and pull.get("merge_commit_sha") == sha
+                         and pull.get("base", {}).get("ref") == "main"
+                         and pull.get("head", {}).get("repo", {}).get("full_name") == repo
+                         and re.fullmatch(r"task/[1-9][0-9]*", pull.get("head", {}).get("ref", ""))]
+              if len(matches) != 1:
+                  with open(env["GITHUB_OUTPUT"], "a") as out:
+                      print("eligible=false", file=out)
+                  raise SystemExit(0)
+              pull = matches[0]
+              pr = pull["number"]
+              base_sha = read(f"git/commits/{sha}").get("parents", [{}])[0].get("sha")
+              require(re.fullmatch("[0-9a-f]{40}", base_sha or ""))
+              candidate_sha = sha
+          elif env["GITHUB_EVENT_NAME"] == "pull_request":
+              pr = event["number"]
+              require(env["GITHUB_REF"] == f"refs/pull/{pr}/merge")
+              pull = event["pull_request"]
+              base_sha = pull["base"]["sha"]
+              candidate_sha = sha
+          else:
+              group = event["merge_group"]
+              match = re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)(?:-[\w-]+)?", group["head_ref"])
+              require(match and group["head_ref"] == env["GITHUB_REF"] and group["head_sha"] == sha
+                      and group["base_ref"] == "refs/heads/main")
+              pr = int(match[1])
+              pull = read(f"pulls/{pr}")
+              require(group["base_sha"] == pull["base"]["sha"])
+              base_sha = pull["base"]["sha"]
+              candidate_sha = sha
+
+          base, head = pull["base"], pull["head"]
+          require(pull["number"] == pr and (env["GITHUB_EVENT_NAME"] == "push" or pull["state"] == "open") and base["ref"] == "main"
+                  and head["repo"]["full_name"] == repo == base["repo"]["full_name"]
+                  and re.fullmatch(r"task/[1-9][0-9]*", head["ref"]))
+          # Reject stale queue refs, mixed groups and unverifiable merge strategies.
+          require(all(re.fullmatch("[0-9a-f]{40}", value) for value in (candidate_sha, base_sha, head["sha"])))
+          commit = read(f"git/commits/{candidate_sha}")
+          parents = [parent.get("sha", "") for parent in commit.get("parents", [])]
+          require(commit["sha"] == candidate_sha and len(parents) >= (1 if env["GITHUB_EVENT_NAME"] == "push" else 2)
+                  and all(re.fullmatch("[0-9a-f]{40}", parent) for parent in parents))
+          if env["GITHUB_EVENT_NAME"] == "pull_request":
+              require(parents == [base_sha, head["sha"]])
+          elif env["GITHUB_EVENT_NAME"] == "merge_group":
+              # A merge-group candidate can include earlier queued PRs. GitHub
+              # keeps the target branch as first parent; the accumulated queue
+              # head is intentionally not forced to equal this PR's head.
+              require(parents[0] == group["base_sha"] == base_sha)
+          else:
+              require(parents[0] == base_sha)
+          fields = dict(pr=pr, head_ref=head["ref"], head_sha=head["sha"], base_sha=base_sha,
+                        candidate_sha=candidate_sha, run_id=env["GITHUB_RUN_ID"], run_attempt=env["GITHUB_RUN_ATTEMPT"])
+          with open(env["GITHUB_OUTPUT"], "a") as out:
+              print("eligible=true", file=out)
+              for key, value in fields.items():
+                  print(f"{key}={value}", file=out)
+              print("binding=task-v1", *fields.values(), file=out)
+          PY
+      - name: ${{ steps.freeze.outputs.binding }}
+        run: echo "Task candidate verified"
+
+  security:
+    name: Task security
+    needs: identity
+    if: needs.identity.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ needs.identity.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan candidate and all pending commits
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          ./scripts/install-security-hooks.sh --tool-only
+          ./scripts/check-sensitive.sh range "$BASE_SHA" "$GITHUB_SHA"
+          ./scripts/check-sensitive.sh working
+
+  delivery:
+    name: Task delivery
+    needs: [identity, security]
+    if: needs.identity.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TASK_BINDING: ${{ needs.identity.outputs.binding }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run Python delivery and check the bound report
+        run: |
+          ./scripts/install-security-hooks.sh --tool-only
+          export PATH="$HOME/.local/bin:$PATH"
+          python3 -I -B scripts/task_ci.py run "$RUNNER_TEMP/delivery.json"
+          python3 -I -B scripts/task_ci.py verify "$RUNNER_TEMP/delivery.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-delivery-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/delivery.json
+          if-no-files-found: error
+          retention-days: 14
+
+  regression-plan:
+    name: Task regression plan
+    needs: [identity, security]
+    if: needs.identity.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      units: ${{ steps.plan.outputs.units }}
+    env:
+      TASK_BINDING: ${{ needs.identity.outputs.binding }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Freeze role plan
+        id: plan
+        run: |
+          python3 -I -B scripts/task_ci.py plan > "$RUNNER_TEMP/plan.json"
+          printf 'units=%s\n' "$(jq -c '.units' "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+
+  regression-shard:
+    name: Task regression shard (${{ matrix.role }})
+    needs: [identity, security, regression-plan]
+    if: needs.identity.outputs.eligible == 'true' && needs.regression-plan.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.regression-plan.outputs.units) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TASK_BINDING: ${{ needs.identity.outputs.binding }}
+      CI_MATRIX_SUITE: ${{ matrix.role }}
+      CI_EXECUTOR: ${{ matrix.executor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned security tools
+        run: |
+          ./scripts/install-security-hooks.sh --tool-only
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: false
+      - uses: actions/setup-node@v6
+        if: matrix.role == 'quick' || matrix.role == 'accept'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare isolated database tools
+        if: matrix.suite || matrix.role == 'accept'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+      - name: Install Playwright and Chromium
+        if: matrix.role == 'accept'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/relaygauge-venv"
+          "$RUNNER_TEMP/relaygauge-venv/bin/python" -m pip install -r requirements.txt
+          "$RUNNER_TEMP/relaygauge-venv/bin/python" -m playwright install --with-deps chromium
+          echo "$RUNNER_TEMP/relaygauge-venv/bin" >> "$GITHUB_PATH"
+      - name: Run this role's uniquely assigned suite
+        run: |
+          python3 -I -B scripts/task_ci.py run "$RUNNER_TEMP/${{ matrix.key }}.json" "${{ matrix.key }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-task-regression-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.key }}
+          path: ${{ runner.temp }}/${{ matrix.key }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  regression-summary:
+    name: Task regression
+    needs: [identity, regression-plan, regression-shard]
+    if: always() && needs.identity.outputs.eligible == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TASK_BINDING: ${{ needs.identity.outputs.binding }}
+      SHARD_RESULT: ${{ needs.regression-shard.result }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require successful shard jobs
+        run: test "$SHARD_RESULT" = success
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: relaygauge-task-regression-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/regression-shards
+      - name: Verify complete same-run role evidence
+        run: python3 -I -B scripts/task_ci.py verify "$RUNNER_TEMP/regression-shards"

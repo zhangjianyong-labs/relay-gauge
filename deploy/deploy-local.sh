@@ -8,6 +8,8 @@ usage() {
   --check      部署前构建候选程序，核验数据库身份、服务健康和回滚来源。
                不替换程序，不重启服务。
   --deploy     发布当前工作区版本，无安全回滚版本时须确认接受无法自动回滚的风险。
+  --deploy-main SHA
+               仅从干净的 main 分支指定合并 SHA 发布；拒绝 reg、任务分支和未提交工作区。
   --upgrade    停止旧服务、执行数据库升级 DDL、安装并检查新版；失败时保持服务停止。
   --rollback   手动切回已校验的安全版本并重启。不重新构建，不还原数据库。
   -h, --help   显示本说明，无需部署配置。
@@ -18,8 +20,15 @@ usage() {
 EOF
 }
 
-[[ $# == 1 ]] || { usage >&2; exit 2; }
+[[ $# == 1 || ( $# == 2 && $1 == --deploy-main ) ]] || { usage >&2; exit 2; }
 mode=$1
+release_sha=${2:-}
+release_main=false
+if [[ $mode == --deploy-main ]]; then
+  [[ $# == 2 ]] || { usage >&2; exit 2; }
+  mode=--deploy
+  release_main=true
+fi
 case $mode in
   -h|--help) usage; exit 0 ;;
   --check|--deploy|--upgrade|--rollback) ;;
@@ -27,6 +36,9 @@ case $mode in
 esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+if [[ $release_main == true ]]; then
+  python3 -I scripts/release_source.py "$PWD" "$release_sha" || exit 1
+fi
 source deploy/load-config.sh
 require_deploy_vars RELAYGAUGE_LOCAL_TUNNEL_SERVICE RELAYGAUGE_LOCAL_PORT
 source deploy/timing.sh

@@ -300,14 +300,18 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 ### 持续集成
 
-`reg` 先集成、后验证，`main` 合并前必须通过验证。区分 GitHub 实际触发条件与本机交付检查：
+发布流程按仓库变量 `RELAYGAUGE_RELEASE_PHASE` 分阶段迁移，默认 `shadow`。该变量缺省时仍按影子阶段执行；只有仓库维护者显式更新变量后才启用下一阶段。当前 `main-source-branch.yml` 保留既有必需检查名 `PR source branch is reg`，但其逻辑由可信 `main` 版本的 `main_release_gate.py` 执行，不检出或运行 PR 中的门禁脚本。区分 GitHub 实际触发条件与本机交付检查：
 
 - **功能 PR → `reg`**：完整 CI 在更新 `reg` 后触发，连续推送可能取消旧运行。正式验收前和合并前按[集成基线检查](issue-check.md#集成基线检查)核对冻结版本。已有授权、目标及版本相符、PR 可合并且本机验收满足时，旧基线 CI 成功、排队、运行中或成功查询无记录均可合入；明确失败或无法核实则暂停。合并资格不等于 CI 成功，红基线修复须单次人工确认。
 - **直接推送 `reg`**：按[直接推送保护](issue-check.md#直接推送-reg)核对快进关系和敏感信息，无需上一轮 CI 通过。
 - **合并后验收**：Codex 默认[跟踪实际合并提交的 CI](issue-check.md#独立验收合并后-ci)，通过后按[分阶段关单约定](agents/issue-tracker.md#从规格到交付)验收。原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。子单可在集成验收后关闭，父单还须核实发布和本地部署。
-- **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
+- **`reg` → `main` 兼容路径**：`shadow`、`dual`、`task` 阶段均允许同仓库 `reg` 发布 PR，但来源门禁必须确认其包含 PR 的当前 `main` 基线，并核验该 `reg` SHA 的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。四项由可信 base 版本的 `main_release_gate.py` 读取，和保留名称 `PR source branch is reg` 的来源门禁共同构成兼容路径。`task-only` 阶段拒绝新的 `reg` 发布 PR。
+- **任务 → `main` 独立路径**：`shadow` 阶段只影子运行任务 CI，不放行任务来源。`dual` 和 `task` 阶段允许同仓库 `task/<issue>` PR；来源门禁重新读取当前 PR 和最新匹配的任务 CI 运行，等待当前 head/base 的运行完成，并只接受 `Task identity`、`Task security`、`Task delivery`、`Task regression` 在同一 run/attempt 中全部成功的证据。缺失、更新中、失败、取消或身份改变均不放行；PR 更新会取消同 PR 的旧门禁运行。任务证据从不替代 `reg` 组合证据，后者也不参与任务 PR 放行。`task-only` 仅允许任务路径，须在影子验收和分支保护检查完成后另行切换。
+- **分阶段迁移约束**：影子阶段不替换当前必需门禁；启用 `dual` 前核对任务 CI 与来源门禁都已进入 `main`、Actions 允许 `pull_request_target` 并能读取 Actions/PR 元数据。启用双轨门禁时，须原子地把 `main` 的 required checks 从四项旧 `reg` CI 加来源门禁改为只保留来源门禁；该门禁会自行核验旧 `reg` 的四项 CI 或任务级四项 CI，避免新任务被旧必需检查永久挡住。还须给 `reg` 安装服务端规则，要求集成 PR 和 `Integration gate`，阻止普通直推、删除及强推；本机钩子不能替代 GitHub 规则。切换 `task` 前需核实新路径和旧 PR 收尾；进入 `task-only` 前还须完成 #599 端到端影子验收，并确认无待收尾旧发布 PR。工作流不会自动修改 GitHub 分支保护或仓库变量，也不自动合并、部署或移除旧规则。任何配置失败时维持旧阶段和旧门禁。
 
-`Security checks` 通过 `python3 -I -B scripts/ci_evidence.py scope` 固定本轮 `origin/main` 提交并判定累计变更范围。扫描通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行启动。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例，每项限时 75 分钟。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。
+`Security checks` 通过 `python3 -I -B scripts/ci_evidence.py scope` 固定本轮 `origin/main` 提交并判定累计变更范围。扫描通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行启动。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例；每个实际 runner job 的 timeout 为 10 分钟，10 分钟也是优化目标而非可接受的常态上限。须按各角色独立实跑及 GitHub job 实际用时核验；超时或实测超过 10 分钟时继续拆分该角色的工作，不得仅降低 timeout、删覆盖或引用历史结果。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。
+
+`integration/<batch>` PR 复用相同的 `delivery`、`quick`、`full`、`traffic`、`race`、`accept` 唯一归属与分片核验，不串行重跑 `affected`、流量和竞态三套大入口。任务级 CI 始终运行 `quick` 基线，按累计改动选择 `full`/`accept`/`traffic`/`race`，并按 #612 的 `CI_ROLES`/`ci_plan` 并行运行：普通 Go 与 Node 归 `quick`，数据库集成归 `full`，浏览器工作台归 `accept`，流量归 `traffic`，仅 `RACE_TESTS` 归 `race`。任务级 `full` 与 `race` 均按 `sha256(包路径 + 用例名) % 5` 稳定分成五片；每片独立启动隔离 MySQL，只有 `full-0` 运行完整 MySQL fault 注入并持有故障证据，五片报告各自逐项核验并集和无重叠，汇总计划要求每组分片齐全。每个 shard 记录真实 job 时长；候选分支必须包含唯一归属实现本身，不能在缺少它的旧 task candidate 上模拟通过。保留 `Task regression` required-check 名的聚合 job 只下载并核验同一 workflow run/attempt、候选 SHA 和冻结计划中的完整分片、报告身份及唯一归属，不串行重跑测试。历史 Task CI run `52792545720` 的 full 和 race 单模式报告分别耗时约 1,108 秒和 1,375 秒；按报告中各 Go 用例耗时回放到五片，最大分片约为 228 秒和 312 秒。该回放用于选择分片数，不代表新工作流的真实 job 时长，仍须以新 CI 实测验收。Task delivery job 在该历史 run 中为 8 分 35 秒，低于 10 分钟但余量有限；后续新工作流若实测超过 10 分钟，继续优化对应 job。不能删覆盖、拼接历史证据或把提高 timeout 当作优化。
 
 只有 `Python delivery` 实跑完整编排器自测。各任务通过固定 `--ci-role` 生成分片，用 `stages` 记录实跑，`ci.pending` 记录待核验来源与用例。各自独立检查工具、版本检查点、执行结果和清理。每个实跑任务上传 `relaygauge-<角色>-<运行编号>-<轮次>`，保存 14 天。`run_id` 仍标识局部执行，`ci.actions_run_id` 和 `ci.attempt` 标识工作流运行和轮次。分片不能用于本机正式验收、复用或历史追溯。
 
@@ -345,7 +349,7 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 `browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
-`PR source branch is reg` 独立使用 `pull_request_target`，校验来源为同仓库 `reg` 后，按 PR 的基线和源提交查询共同祖先，确认源提交包含基线。不检出或执行 PR 代码。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若来源检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径并修复策略，再编辑 PR 描述触发来源复查，无需重新推送或重跑完整回归。
+`PR source branch is reg` 独立使用 `pull_request_target`，权限仅含读取内容、Actions 和 PR。它只签出 PR 的 base SHA，并从该可信版本运行来源/证据校验；不执行 PR head 中的脚本。兼容 `reg` 来源时检查同仓库和基线祖先关系；任务来源时从 Actions API 核对当前 PR 对应的最新任务 CI 及同轮完整 required jobs。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径和所需只读权限，不得通过放宽权限或跳过证据检查规避。
 
 ### 测试成本与信号
 
@@ -354,7 +358,7 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 - [确定同一轮 CI 中哪些验证结果可以跨任务使用](https://github.com/zhangjianyong66/relay-gauge/issues/505#issuecomment-8144991873)规定，Security 扫描并判定范围后，各入口继续并行。仅 Python delivery 完整执行一次编排器自测，按全名记录 `orchestrator_started` 和 `orchestrator_passed`。其他任务独立验证自身环境和执行结果，未核实的引用标为待核验。
 - [确定 Quick 与 Full 必须分别提供哪些测试反馈](https://github.com/zhangjianyong66/relay-gauge/issues/504#issuecomment-8144509720)规定，Quick 执行全部 Node、原范围普通 Go 和模拟部署。当前唯一归属规则下，MySQL / full 只引用 Quick 的 Node 通过结果，Go 用例由唯一检查模式执行。
 - 放行前，`Full suite with isolated MySQL` 汇总检查纳入 Quick 结果，按当前提交的应测清单逐项核验 Python delivery、Quick 的实际结果和各入口的引用。仅认可同仓库、同工作流、同提交、同一运行、同一轮次的有效证据。缺项、失败、冲突或无法核实均不得放行。四项必需检查和本机独立入口的覆盖不变。
-- 2026-12-28 设计审查确认，待实施。Node 用例采用明确命名、可独立枚举的声明，支持嵌套和可枚举的数据驱动测试，不引入通用 JavaScript 解析器或另存完整清单。普通 Go 仅按包和完整顶层用例维护小范围复用白名单，优先选择纯计算用例。执行前无法证明仍等价就保留 Full 实跑，既定复用项本轮证据不足仍阻断放行。
+- 2026-12-31 随 PR #612 实施唯一归属：Node 用例按明确命名、可独立枚举的声明核验，Go 用例由集中清单分配到唯一 CI 角色；同轮汇总同时阻断漏项和重复执行。Quick 与 Full 不再依赖等价 Go 用例白名单。
 
 本轮只移除[跳过项契约](#跳过项契约)中无法发现错分的同源比较及无其他使用方的派生常量，保留整条自测。操作前后核对同一卡片可发现误替换，不同状态和故障路径的相似断言各自覆盖不同前置条件，竞态检测还能发现普通回归无法报告的数据竞争。这些检查均保留，未合并或删除整条用例。
 

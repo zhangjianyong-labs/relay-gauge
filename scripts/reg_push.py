@@ -1,5 +1,7 @@
 """直接推送 reg 时检查目标、快进关系和实际推送范围，不依赖远端 CI。"""
 
+import json
+import os
 import re
 import subprocess
 import sys
@@ -10,6 +12,20 @@ def repository(url):
     if not match:
         raise ValueError
     return match[1].lower()
+
+
+def emergency(repo, base, head):
+    """仅采信同仓所有者公开记录的精确单次授权；仍须通过快进与范围扫描。"""
+    comment = os.environ.get("RELAYGAUGE_REG_EMERGENCY_COMMENT", "")
+    if not re.fullmatch(r"[1-9][0-9]*", comment):
+        return False
+    record = json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{repo}/issues/comments/{comment}"], stderr=subprocess.DEVNULL, timeout=15))
+    if (not isinstance(record, dict) or type(record.get("id")) is not int or record["id"] != int(comment)
+            or record.get("author_association") != "OWNER" or not isinstance(record.get("body"), str)):
+        return False
+    command, _, reason = record["body"].replace("\r\n", "\n").partition("\n")
+    return command == f"reg-emergency {repo} {base} {head}" and bool(reason.strip())
 
 
 def main(remote, updates):
@@ -37,6 +53,15 @@ def main(remote, updates):
         return 1
     if subprocess.run(["git", "merge-base", "--is-ancestor", base, head], stderr=subprocess.DEVNULL).returncode:
         print("无法确认 reg 快进更新，请先同步远端提交。", file=sys.stderr)
+        return 1
+    phase = os.environ.get("RELAYGAUGE_RELEASE_PHASE")
+    if phase is None:
+        print("无法确认发布阶段；请配置 RELAYGAUGE_RELEASE_PHASE，拒绝直接推送 reg。", file=sys.stderr)
+        return 1
+    if phase not in ("shadow", "dual", "task", "task-only"):
+        raise ValueError
+    if not emergency(repository(remote), base, head):
+        print("请使用集成 PR；紧急直推须有仓库所有者对本次范围的明确授权记录。", file=sys.stderr)
         return 1
     return subprocess.run(["./scripts/check-sensitive.sh", "range", base, head]).returncode
 

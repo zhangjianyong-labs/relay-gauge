@@ -79,12 +79,23 @@ run() {
   ./deploy/deploy-local.sh "$2" </dev/null >"$fixture/log" 2>&1 || status=$?
   if [[ $status != "$1" ]]; then cat "$fixture/log"; exit 1; fi
 }
+run_args() {
+  local expected=$1 status=0
+  shift
+  ./deploy/deploy-local.sh "$@" </dev/null >"$fixture/log" 2>&1 || status=$?
+  if [[ $status != "$expected" ]]; then cat "$fixture/log"; exit 1; fi
+}
 interactive_deploy() {
   local status=0
   printf '%s' "$2" | SHELL=/bin/bash script -qec './deploy/deploy-local.sh --deploy' /dev/null >"$fixture/log" 2>&1 || status=$?
   if [[ $status != "$1" ]]; then cat "$fixture/log"; exit 1; fi
 }
 run 0 --help
+# A task worktree is never an acceptable main release source, even with a
+# syntactically valid commit SHA.
+release_sha=$(git rev-parse HEAD)
+run_args 1 --deploy-main "$release_sha"
+grep -Fq 'main 发布来源' "$fixture/log"
 # Upgrade refuses to start before migration credentials are configured.
 run 1 --upgrade
 grep -Fq RELAYGAUGE_DB_MIGRATION_CNF "$fixture/log"

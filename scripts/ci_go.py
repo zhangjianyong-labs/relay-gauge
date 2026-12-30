@@ -4,9 +4,14 @@ import os
 import re
 import subprocess
 from pathlib import Path
+import hashlib
 
 from runner_evidence import Snapshot, go_declarations, require
-from test_manifest import go_command, go_packages, test_owner
+from test_manifest import CI_SHARD_COUNT, go_command, go_packages, test_owner
+
+
+def full_shard(name):
+    return int.from_bytes(hashlib.sha256(name.encode()).digest(), "big") % CI_SHARD_COUNT
 
 
 def inspect_go(*args, env=None):
@@ -43,6 +48,9 @@ def assign(plan):
                     plan["role"] == "race" and path == "testdata/db_traffic_views_test.go"):
                 continue
             if test_owner(name) == plan["role"]:
+                if plan["role"] in ("full", "race") and plan.get("executor") is not None:
+                    if full_shard(f"relaygauge/{Path(path).parent}/{name}") != plan["executor"]:
+                        continue
                 owned.setdefault(package, []).append(name)
         plan["test_filters"] = {package: sorted(names) for package, names in sorted(owned.items())}
 
