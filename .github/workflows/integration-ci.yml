@@ -61,6 +61,8 @@ jobs:
         working-directory: candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy
+          RELAYGAUGE_POLICY_SOURCE: ${{ steps.policy.outputs.source }}
         run: python3 -I -B "${{ steps.policy.outputs.script }}" >> "$GITHUB_OUTPUT"
 
   regression:
@@ -178,4 +180,6 @@ jobs:
         working-directory: candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy
+          RELAYGAUGE_POLICY_SOURCE: ${{ steps.policy.outputs.source }}
         run: python3 -I -B "${{ steps.policy.outputs.script }}"

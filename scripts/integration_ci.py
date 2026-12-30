@@ -31,9 +31,11 @@ def parse_manifest(body):
     blocks = re.findall(r"(?ms)^```integration[ \t]*\n(.*?)^```[ \t]*$", body)
     require(len(blocks) == 1 and body.count("```integration") == 1, reason)
     batch = json.loads(blocks[0], object_pairs_hook=unique_fields)
-    require(isinstance(batch, dict) and set(batch) == {"main", "purpose", "tasks"}
+    require(isinstance(batch, dict) and set(batch) in (
+                {"main", "purpose", "tasks"}, {"main", "purpose", "tasks", "bootstrap"})
             and commit(batch["main"]) and isinstance(batch["purpose"], str) and batch["purpose"].strip()
-            and isinstance(batch["tasks"], list) and batch["tasks"], reason)
+            and isinstance(batch["tasks"], list) and batch["tasks"]
+            and ("bootstrap" not in batch or isinstance(batch["bootstrap"], bool)), reason)
     for task in batch["tasks"]:
         require(isinstance(task, dict) and set(task) == {"pr", "head", "run_id", "run_attempt"}
                 and all(positive(task[k]) for k in ("pr", "run_id", "run_attempt"))
@@ -88,7 +90,7 @@ def check_pr(pr, repository, number, target, base, head):
             and commit(pr["merge_commit_sha"]), "PR 来源、状态、基线或版本不符")
 
 
-def check_task(repository, main, task, policy, get):
+def check_task(repository, main, task, policy, get, *, bootstrap=False):
     root = f"repos/{repository}"
     number, head = task["pr"], task["head"]
     pr = get(f"{root}/pulls/{number}")
@@ -106,8 +108,11 @@ def check_task(repository, main, task, policy, get):
     require(result.state == "passed", f"任务 PR #{number} 的独立证据未通过")
     for path in (policy.WORKFLOW, "scripts/task_ci.py"):
         trusted = git("ls-tree", main, "--", path)
-        require(trusted and trusted == git("ls-tree", head, "--", path),
-                "任务工作流或身份来源与可信版本不同")
+        candidate = git("ls-tree", head, "--", path)
+        if bootstrap:
+            require(not trusted and candidate, "引导集成任务必须新增任务验收策略")
+        else:
+            require(trusted and trusted == candidate, "任务工作流或身份来源与可信版本不同")
 
 
 def verify(event, candidate, *, repository, policy, get=read_api):
@@ -129,8 +134,13 @@ def verify(event, candidate, *, repository, policy, get=read_api):
     batch = parse_manifest(pr["body"])
     main = batch["main"]
     verify_history(main, reg, head, candidate, batch["tasks"])
+    bootstrap = batch.get("bootstrap", False)
+    if bootstrap:
+        require(os.environ.get("RELAYGAUGE_POLICY_SOURCE") == "candidate-bootstrap"
+                and len(batch["tasks"]) == 1 and batch["tasks"][0]["head"] == head,
+                "引导集成清单必须由候选策略单任务启动")
     for task in batch["tasks"]:
-        check_task(repository, main, task, policy, get)
+        check_task(repository, main, task, policy, get, bootstrap=bootstrap)
     for name, oid in (("reg", reg), ("main", main)):
         tip = get(f"{root}/branches/{name}")
         require(tip["name"] == name and tip["commit"]["sha"] == oid, "分支已变化，请重建组合")
@@ -145,7 +155,9 @@ def main():
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes(), object_pairs_hook=unique_fields)
     require(env["GITHUB_EVENT_NAME"] == "pull_request" and env["GITHUB_REF"] == f"refs/pull/{event['number']}/merge",
             "非集成 PR 合并事件")
-    trusted = git("-C", str(Path(__file__).resolve().parents[1]), "rev-parse", "HEAD")
+    policy_root = env.get("RELAYGAUGE_POLICY_ROOT")
+    require(isinstance(policy_root, str) and policy_root, "可信集成验收策略目录未指定")
+    trusted = git("-C", policy_root, "rev-parse", "HEAD")
     require(parse_manifest(event["pull_request"]["body"])["main"] == trusted, "可信策略基线不符")
     base = verify(event, env["GITHUB_SHA"], repository=env["GITHUB_REPOSITORY"], policy=task_ci)
     print(f"main={base}")

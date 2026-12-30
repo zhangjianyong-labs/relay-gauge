@@ -27,6 +27,7 @@ class ManifestTests(unittest.TestCase):
         for value in (body(batch) * 2, "无清单", body(dict(batch, purpose=" ")),
                       body(dict(batch, main="abc")), body(dict(batch, tasks=[])),
                       body(dict(batch, tasks=[task, task])),
+                      body(dict(batch, bootstrap="yes")),
                       body(batch).replace('"pr":', '"pr": 12, "pr":'),
                       body(dict(batch, tasks=[dict(task, run_attempt=True)]))):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -207,6 +208,7 @@ class WorkflowTests(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/integration-ci.yml").read_text()
         for value in ("pull_request:", "branches: [reg]", "edited", "integration-ci/${{ github.event.number }}",
                       "vars.RELAYGAUGE_RELEASE_PHASE", "actions: read", "pull-requests: read",
+                      "RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy",
                       "if: startsWith(github.head_ref, 'integration/') && always()",
                       "./scripts/check-sensitive.sh range", "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
                       "Select the trusted integration verifier", "candidate-bootstrap",
