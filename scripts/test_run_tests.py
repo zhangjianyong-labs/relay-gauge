@@ -1214,6 +1214,12 @@ class StageTimingTests(unittest.TestCase):
 
 
 class ExecutionPolicyTests(unittest.TestCase):
+    def test_scale_benchmark_metrics_are_emitted_only_by_the_opt_in_case(self):
+        line = "    ranking_bench_test.go:199: ranking_perf fixed_snapshot_live_details_before=100_after=10\n"
+        self.assertTrue(run_tests.ranking_scale_log("TestGroupRankingsScaleMySQL", line))
+        self.assertFalse(run_tests.ranking_scale_log("TestGroupRankingsMySQL", line))
+        self.assertFalse(run_tests.ranking_scale_log("TestGroupRankingsScaleMySQL", "other output\n"))
+
     def test_trimmed_builds_keep_execution_policy(self):
         for mode, formal in (("quick", False), ("quick", True), ("full", True), ("affected", False), ("accept", True)):
             with self.subTest(mode=mode, formal=formal), redirect_stdout(None), patch.object(run_tests, "execute_go") as go:

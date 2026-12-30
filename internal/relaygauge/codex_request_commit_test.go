@@ -154,7 +154,7 @@ func TestGroupRankingsDailyPendingCommitMySQL(t *testing.T) {
 	defer admin.Close()
 	done := make(chan error, 1)
 	go func() {
-		done <- s.daily.build(t.Context(), day, func() error { return s.computeDay(t.Context(), day, true) })
+		done <- s.daily.build(t.Context(), s.nodeID, day, true, func() error { return s.computeDay(t.Context(), day, true) })
 	}()
 	defer func() {
 		if faults.pending != nil {

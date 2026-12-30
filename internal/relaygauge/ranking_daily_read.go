@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"time"
 )
@@ -11,8 +12,9 @@ import (
 type dailyRange struct {
 	today                   time.Time
 	node, model, protocol   string
-	from, to                time.Time
+	from, to, liveFrom      time.Time
 	pricing, includeRunning bool
+	unowned                 bool
 	view                    dailyView
 }
 
@@ -66,14 +68,21 @@ func (q dailyRange) details(mixed bool) (string, []any) {
 	}
 	var args []any
 	add := func(test string, value any) { where += " AND " + test; args = append(args, value) }
-	if !q.from.IsZero() {
-		add("r.started_at>=?", q.from)
+	from := q.from
+	if q.liveFrom.After(from) {
+		from = q.liveFrom
+	}
+	if !from.IsZero() {
+		add("r.started_at>=?", from)
 	}
 	if !q.to.IsZero() {
 		add("r.started_at<?", q.to)
 	}
 	if q.node != "" {
 		add(dailyOwner+"=?", q.node)
+	}
+	if q.unowned {
+		where += " AND " + dailyOwner + "=''"
 	}
 	if q.model != "" {
 		add("BINARY r.model=?", q.model)
@@ -87,7 +96,7 @@ func (q dailyRange) details(mixed bool) (string, []any) {
 		if q.includeRunning {
 			where += "r.status IN ('running','active') OR "
 		}
-		where += "NOT EXISTS (SELECT 1 FROM (" + valid + ") covered WHERE covered.node_id=" + dailyOwner + " AND covered.start_day=" + dailyDate + "))"
+		where += "NOT EXISTS (SELECT 1 FROM (" + valid + ") covered WHERE covered.node_id=" + dailyOwner + " AND covered.start_day=" + dailyDate + " AND r.started_at<covered.covered_before))"
 		args = append(args, params...)
 	}
 	return where, args
@@ -201,22 +210,37 @@ func (q dailyRange) wholeDays() (first, end time.Time) {
 
 func (q dailyRange) hasWholeDays() bool {
 	first, end := q.wholeDays()
-	return first.Before(end)
+	return first.Before(end) || q.canUseOpenDay()
+}
+
+func (q dailyRange) canUseOpenDay() bool {
+	if q.to.IsZero() || q.today.IsZero() || dayName(q.to) != dayName(q.today) {
+		return false
+	}
+	return q.from.IsZero() || !q.from.After(q.today)
 }
 
 func (q dailyRange) validDays() (string, []any) {
 	first, end := q.wholeDays()
-	valid := "v.complete AND v.published_revision=v.revision AND v.node_id<>'' AND v.start_day<?"
+	full := "v.start_day<?"
 	args := []any{dayName(end)}
 	if !first.IsZero() {
-		valid += " AND v.start_day>=?"
+		full += " AND v.start_day>=?"
 		args = append(args, dayName(first))
 	}
-	if q.node != "" {
+	valid := "v.complete AND v.published_revision=v.revision AND (" + full
+	if q.canUseOpenDay() {
+		valid += " OR (v.start_day=? AND c.revision=v.published_revision AND c.covered_before<=?)"
+		args = append(args, dayName(q.today), q.to)
+	}
+	valid += ")"
+	if q.unowned {
+		valid += " AND v.node_id=''"
+	} else if q.node != "" {
 		valid += " AND v.node_id=?"
 		args = append(args, q.node)
 	}
-	return "SELECT v.node_id,v.start_day FROM codex_daily_state v JOIN codex_daily_stats p USING(node_id,start_day) WHERE " + valid + " GROUP BY v.node_id,v.start_day HAVING " + intactDay, args
+	return "SELECT v.node_id,v.start_day,MAX(COALESCE(c.covered_before,TIMESTAMPADD(HOUR,16,CAST(v.start_day AS DATETIME)))) covered_before FROM codex_daily_state v JOIN codex_daily_stats p USING(node_id,start_day) LEFT JOIN codex_daily_coverage c USING(node_id,start_day) WHERE " + valid + " GROUP BY v.node_id,v.start_day HAVING " + intactDay, args
 }
 
 // Published rows contain independent ranking, channel and period inputs.
@@ -330,6 +354,13 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	if !q.hasWholeDays() {
 		return aggregateDaily(ctx, tx, q, false)
 	}
+	floor, ready, err := dailyDetailFloor(ctx, tx, q)
+	if err != nil {
+		return nil, err
+	}
+	if ready {
+		q.liveFrom = floor
+	}
 	saved, err := readPublished(ctx, tx, q)
 	if err == errRankingPending {
 		return aggregateDaily(ctx, tx, q, false)
@@ -337,8 +368,103 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	if err != nil {
 		return nil, err
 	}
+	hasDetails, err := hasDailyDetails(ctx, tx, q)
+	if err != nil {
+		return nil, err
+	}
+	if !hasDetails {
+		return saved, nil
+	}
 	live, err := aggregateDaily(ctx, tx, q, true)
 	return append(saved, live...), err
+}
+
+// Once the startup discovery pass is committed, missing owner/day rows cannot
+// be silently skipped: writes create or invalidate the corresponding state.
+// Use that durable coverage to bound the detail range to invalid days and the
+// uncovered suffix of today instead of rescanning all historical requests.
+func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time, bool, error) {
+	if q.includeRunning {
+		return time.Time{}, false, nil
+	}
+	var ready bool
+	err := tx.QueryRowContext(ctx, "SELECT complete FROM codex_daily_scan_state WHERE id=1").Scan(&ready)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !ready {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	first, end := q.wholeDays()
+	var floor sql.NullTime
+	query := `SELECT MIN(TIMESTAMPADD(HOUR,-8,CAST(v.start_day AS DATETIME)))
+ FROM codex_daily_state v WHERE v.start_day>=? AND v.start_day<?
+ AND (NOT v.complete OR v.published_revision<>v.revision OR NOT EXISTS(
+  SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
+  GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))`
+	args := []any{dayName(first), dayName(end)}
+	if q.node != "" {
+		query += " AND v.node_id=?"
+		args = append(args, q.node)
+	} else if q.unowned {
+		query += " AND v.node_id=''"
+	}
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&floor); err != nil {
+		return time.Time{}, false, err
+	}
+	if floor.Valid && floor.Time.Before(q.from) {
+		floor.Time = q.from
+	}
+	if !q.from.IsZero() && !q.from.Equal(beijingDay(q.from)) && (!floor.Valid || q.from.Before(floor.Time)) {
+		floor = sql.NullTime{Time: q.from, Valid: true}
+	}
+	if !q.to.IsZero() && !q.to.Equal(beijingDay(q.to)) && !q.canUseOpenDay() {
+		edge := beijingDay(q.to)
+		if !floor.Valid || edge.Before(floor.Time) {
+			floor = sql.NullTime{Time: edge, Valid: true}
+		}
+	}
+	if q.canUseOpenDay() {
+		var current sql.NullTime
+		ownersWhere, ownersArgs := q.details(false)
+		ownersWhere += " AND r.started_at>=?"
+		ownersArgs = append(ownersArgs, q.today)
+		owners := "SELECT DISTINCT " + dailyOwner + " node_id FROM codex_relay_requests r" + dailyOwnerJoin + ownersWhere
+		// The DATE key uses Beijing time while request timestamps are UTC.
+		// Cast explicitly so MySQL keeps the CASE result typed as DATETIME
+		// for database/sql, then convert local midnight to its UTC boundary.
+		dayStart := "TIMESTAMPADD(HOUR,-8,CAST(? AS DATETIME))"
+		query := `SELECT MIN(CASE WHEN v.node_id IS NULL OR c.node_id IS NULL OR NOT v.complete
+			OR v.published_revision<>v.revision OR c.revision<>v.published_revision OR c.covered_before>?
+			OR NOT EXISTS(SELECT 1 FROM codex_daily_stats p WHERE p.node_id=owners.node_id AND p.start_day=v.start_day
+				GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `)
+			THEN ` + dayStart + ` ELSE c.covered_before END)
+		 FROM (` + owners + `) owners
+		 LEFT JOIN codex_daily_state v ON v.node_id=owners.node_id AND v.start_day=?
+		 LEFT JOIN codex_daily_coverage c ON c.node_id=owners.node_id AND c.start_day=v.start_day`
+		args := []any{q.to, dayName(q.today)}
+		args = append(args, ownersArgs...)
+		args = append(args, dayName(q.today))
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&current); err != nil {
+			return time.Time{}, false, err
+		}
+		if current.Valid && (!floor.Valid || current.Time.Before(floor.Time)) {
+			floor = current
+		}
+	}
+	if floor.Valid {
+		return floor.Time, true, nil
+	}
+	return q.to, true, nil
+}
+
+// Do not rebuild the expensive facts/pricing CTE when the indexed terminal
+// range has no uncovered rows (the common fully-caught-up case).
+func hasDailyDetails(ctx context.Context, tx *sql.Tx, q dailyRange) (bool, error) {
+	where, args := q.details(true)
+	var found bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM codex_relay_requests r"+dailyOwnerJoin+where+" LIMIT 1)", args...).Scan(&found)
+	return found, err
 }
 
 func readPublished(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, error) {

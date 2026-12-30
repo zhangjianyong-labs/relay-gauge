@@ -93,6 +93,10 @@ def join_test_regex(parts):
     return "|".join(unique) if unique else None
 
 
+def ranking_scale_log(test, output):
+    return test == "TestGroupRankingsScaleMySQL" and "ranking_perf " in output
+
+
 def go_companion_test_names(path, snapshot=None):
     """Return tests from a same-stem Go test file, or None if no safe target exists."""
     source = Path(path)
@@ -838,6 +842,8 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
             if output:
                 if "go_cached" in report and not test and "(cached)" in output:
                     report["go_cached"].append(package)
+                if ranking_scale_log(test, output):
+                    print(output, end="", flush=True)
                 if (env.get("RELAYGAUGE_TEST_SESSION") == "accept" and package == TRAFFIC_GO_PACKAGE
                         and test.partition("/")[0] == WORKSPACE):
                     browser = re.fullmatch(r"browser_passed ([a-z-]+) (\d+(?:\.\d+){3}) (\d+\.\d+\.\d+)", output.strip())
@@ -846,7 +852,7 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
                                                                   playwright_version=browser[3]))
                 if test == WORKSPACE and env.get("RELAYGAUGE_TEST_SESSION") and not output.startswith(("===", "---", "    ")):
                     print(output, end="", flush=True)
-                if not diagnostic:
+                if not diagnostic and not ranking_scale_log(test, output):
                     logs[name].append(output)
                 seed = re.fullmatch(r"-test.shuffle (-?\d+)", output.strip())
                 if seed and not diagnostic:
