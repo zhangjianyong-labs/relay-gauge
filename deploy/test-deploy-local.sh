@@ -63,6 +63,7 @@ printf '#!/bin/bash\necho 200\n' >"$fixture/curl"
 printf '#!/bin/bash\ncat "$fixture/port"\n' >"$fixture/ss"
 printf '#!/bin/bash\nexit 1\n' >"$fixture/pgrep"
 chmod +x "$fixture"/{systemctl,go,curl,ss,pgrep}
+[[ $(command -v systemctl) == "$fixture/systemctl" ]] || { echo 'systemctl fixture is not first on PATH' >&2; exit 1; }
 cp /bin/bash "$fixture/candidate"
 printf 'relaygauge:estimate-only:v1' >>"$fixture/candidate"
 cp "$fixture/candidate" "$fixture/safe"
