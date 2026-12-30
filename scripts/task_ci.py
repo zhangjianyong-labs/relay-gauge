@@ -297,7 +297,7 @@ def main():
     identity = current_identity()
     if os.environ["GITHUB_JOB"] == "delivery":
         expected = dict(identity=asdict(identity), modes=["delivery"])
-    elif os.environ["GITHUB_JOB"] in ("regression-shard", "regression-summary"):
+    elif os.environ["GITHUB_JOB"] in ("regression-plan", "regression-shard", "regression-summary"):
         expected = plan(identity)
     else:
         raise ValueError

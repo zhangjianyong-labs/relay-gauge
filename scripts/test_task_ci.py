@@ -244,6 +244,7 @@ class ScopeTests(unittest.TestCase):
         self.prepare({"internal/relaygauge/store.go": "package relaygauge",
                       "web/probe-budget.js": "", "web/probe-budget.test.cjs":
                       'const { test } = require("node:test");\ntest("fixture", () => {});\n'})
+        self.env["GITHUB_JOB"] = "regression-plan"
         plan = json.loads(self.cli("plan"))
         self.assertEqual(plan["identity"], asdict(self.identity))
         self.assertEqual(plan["roles"], ["quick", *(f"full-{index}" for index in range(5)), "accept", "traffic",
