@@ -86,9 +86,11 @@ git fetch origin reg &&
 ./scripts/check-sensitive.sh range origin/reg HEAD && git push origin reg
 ```
 
-已配置上游时也可以直接使用 `git push`。钩子根据 Git 实际提供的远端旧提交和待推送新提交扫描范围，接受分支名、`HEAD` 和提交 SHA。目标必须与 `origin` 的 GitHub 推送仓库一致，只允许快进更新，拒绝创建或删除 `reg`。
+已配置上游时也可以直接使用 `git push`，但 `reg` 直推只保留紧急例外，不作为常规路径。必须先取得仓库所有者对精确 `base`、`head` SHA 的单次授权评论，第一行严格为 `reg-emergency <owner/repo> <base-sha> <head-sha>`，第二行起说明原因；再以私有环境变量 `RELAYGAUGE_REG_EMERGENCY_COMMENT=<评论编号>` 执行。钩子核对评论作者、完整推送范围、快进关系和敏感信息；授权不允许创建、删除或强推分支，也不替代 CI 验收。
 
-直接推送无需冻结报告，也不等待上一轮 CI。上轮运行中、已取消或失败均不阻止推送。`delivery_check.py --pre-push` 可按需独立查询基线。推送后核对实际提交的 CI，功能 PR、关单和发布到 `main` 的检查要求保持不变。
+钩子只保护已安装它的本机工作树，不能阻止其他客户端或绕过钩子的推送。必须另行在 GitHub `reg` 分支规则中要求面向 `reg` 的集成 PR 和 `Integration gate`，并禁用普通直推、删除与强推；在服务端规则核实生效之前，不得宣称普通直推已被仓库级阻止。当前分支保护切换属于 #598，不能靠本地测试或 GitHub Actions 失败通知代替。
+
+紧急直推不等待上一轮 CI，但必须使用上述授权且不能绕过扫描。正常组合发布使用集成 PR；推送后按实际提交核对 `reg` CI。任务验收、关单和发布到 `main` 的门禁仍分别核验，不可用紧急授权替代。
 
 ### 发布前的基线预查
 
@@ -125,17 +127,19 @@ git fetch origin reg &&
 
 ## 独立验收合并后 CI
 
-只需当前仓库、PR、分支、提交和 Actions 的读取权限。仅提供 PR 编号，不传父单、`--phase` 或 `--closing`，也不查询工单或评论。目标分支默认为 `reg`，可用 `--branch` 指定。Codex 默认按以下命令跟踪，编号仅为示例。
+只需当前仓库、PR、分支、提交和 Actions 的读取权限。仅提供 PR 编号，不传父单、`--phase` 或 `--closing`，也不查询工单或评论。目标分支默认为 `reg`，可用 `--branch` 指定。对已合入 `main` 的 `task/<issue>` PR，使用 `--branch main` 时会按实际 `merge_commit_sha` 查找 `task-ci.yml` 的 `push` 运行，并重新核对任务身份、合并 SHA、run/attempt 和四个任务 required jobs；不会使用 PR 合成提交或旧 `reg` CI 代替。Codex 默认按以下命令跟踪，编号仅为示例。
 
 ```bash
 python3 -I scripts/delivery_check.py --ci-only --pr 335 --wait
+# task/<issue> → main 合并后的任务 CI：
+python3 -I scripts/delivery_check.py --ci-only --branch main --pr 335 --wait
 ```
 
 先从当前仓库取得预期仓库名，核对 PR 目标和已合并状态。分支顶端须等于合并提交，或经比较证实包含它。按[合并与证据](#合并与证据)的共同标准核对唯一运行和全部必需任务；通知任务不计入。独立模式只查原 SHA，不枚举后续提交，即使后续 CI 成功也不能替代原提交的取消或失败。
 
 - 按[工单交付约定](agents/issue-tracker.md#从规格到交付)，Codex 在当前会话跟踪进度。
 - 单次等待超时时先复核原提交和最新轮次。确认仍在排队或运行就续用上述命令。持续无记录、查询异常或证据不符时排查原因，不能据此关单。
-- `decision=ci_accepted` 后继续逐项验收和[联合检查](#prci-与交付联合检查)，按[工单层级](agents/issue-tracker.md#从规格到交付)关单并复核：子单可在 `reg` 验收后关闭，父单仍须等全部变更合入 `main` 且本地部署成功。仅需查看快照可省略 `--wait`，此时尚未出现、排队或运行中会返回 `decision=merged_pending` 和退出码 `1`，工单保持开放。
+- `decision=ci_accepted` 后继续逐项验收和[联合检查](#prci-与交付联合检查)，按[工单层级](agents/issue-tracker.md#从规格到交付)关单并复核：子单可在 `reg` 验收后关闭，父单仍须等全部变更合入 `main` 且本地部署成功。任务 PR 合入 `main` 后必须使用实际合并 SHA 的 `task-ci.yml` push 证据，不能以合并前 PR CI 直接代替。仅需查看快照可省略 `--wait`，此时尚未出现、排队或运行中会返回 `decision=merged_pending` 和退出码 `1`，工单保持开放。
 - 已结束的运行按运行 ID 和轮次分页读取任务，每行须有非空名称和唯一的正整数任务 ID，逐项核对分支、SHA、运行 ID、轮次。先记录任务状态，再查询同一 SHA 复核运行 ID、轮次、状态和结论。仅同一运行进入新轮次时丢弃旧任务并重新核对；同轮不能用后续成功覆盖失败、取消、跳过或异常证据，已完成的运行不能回退或改判。
 - `--wait` 仅等待已合并但运行尚未出现、排队或执行中的情况。每 30 秒轮询一次，不计入[网络重试](#请求统计与恢复)。总时限默认 60 分钟，`--timeout-minutes` 接受正整数，仅与 `--wait` 合用。查询、等待、重试和换轮次共用同一时限。明确失败、取消或跳过后不再轮询，补查任务和复核运行不做网络重试。证据异常立即停止，等待总时限在请求中耗尽也保留最后状态并退出 `1`；仅单次网络请求超时且总时限未到时退出 `2`。
 - 等待进展仅在状态变化时写入标准错误。`--json` 的标准输出是一个对象：`pr`、`branch`、`merge_sha`、`contains_merge`，运行的 `run_id`、`run_attempt`、`status`、`conclusion`、`url`，必需任务 `jobs`，验收 `result`、原因 `reasons`、`decision` 和 `next_step`，以及 `elapsed_seconds`、`query_count`（含首次的检查轮数，不是 HTTP 请求数）、`retries`。未核实的字段为 `null`，任务 `unknown` 表示无法判断，`missing` 表示该轮未列出。不能只看运行的 `conclusion`。

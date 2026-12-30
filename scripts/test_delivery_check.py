@@ -215,7 +215,7 @@ class DeliveryTests(DeliveryBase):
         scanner.write_text('#!/bin/bash\necho "$@" > scanned\n[[ ! -e reject ]]\n')
         scanner.chmod(0o755)
         self.push_env = dict(HOME=str(self.root), PATH=str(self.root), GIT_CONFIG_NOSYSTEM="1",
-                             GIT_CONFIG_GLOBAL=os.devnull)
+                             GIT_CONFIG_GLOBAL=os.devnull, RELAYGAUGE_RELEASE_PHASE="shadow")
 
         def git(*args):
             return subprocess.check_output(["git", *args], cwd=self.root, env=self.push_env, text=True).strip()
@@ -263,8 +263,12 @@ class DeliveryTests(DeliveryBase):
                 batch.audit.check_push_candidate(report, api)
             self.assertEqual(run.call_args.kwargs["timeout"], 0.5)
 
-    def push_hook(self, expected, updates, url="git@github.com:example/project.git"):
+    def push_hook(self, expected, updates, url="git@github.com:example/project.git", authorization=""):
+        gh = self.root / "gh"
+        gh.write_text('#!/bin/bash\ntest "$*" = "api repos/example/project/issues/comments/123" || exit 1\nexec /bin/cat approval\n')
+        gh.chmod(0o755)
         env = self.push_env.copy()
+        env["RELAYGAUGE_REG_EMERGENCY_COMMENT"] = authorization
         result = subprocess.run([SCRIPT.parents[1] / ".githooks/pre-push", "origin", url],
                                 input=updates, cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
         output = result.stdout + result.stderr
@@ -283,11 +287,14 @@ class DeliveryTests(DeliveryBase):
         self.assertFalse(scanned.exists())
         for source in ("refs/heads/reg", "HEAD", self.head, self.head[:12]):
             update = f"{source} {self.head} refs/heads/reg {self.base}\n"
-            self.push_hook(0, other + update, "https://github.com/example/project")
+            approval = {"id": 123, "author_association": "OWNER",
+                        "body": f"reg-emergency example/project {self.base} {self.head}\n故障恢复"}
+            (self.root / "approval").write_text(json.dumps(approval))
+            self.push_hook(0, other + update, "https://github.com/example/project", "123")
             self.assertEqual(scanned.read_text().strip(), f"range {self.base} {self.head}")
             scanned.unlink()
         (self.root / "reject").touch()
-        self.push_hook(1, update)
+        self.push_hook(1, update, authorization="123")
 
     def test_push_hook_rejects_wrong_remote_and_unsafe_updates(self):
         self.push_repo()

@@ -284,12 +284,14 @@ Go 测试域、包和专项过滤器集中在[测试清单](../scripts/test_mani
 
 ### 持续集成
 
-`reg` 先集成、后验证，`main` 合并前必须通过验证。区分 GitHub 实际触发条件与本机交付检查：
+发布流程按仓库变量 `RELAYGAUGE_RELEASE_PHASE` 分阶段迁移，默认 `shadow`。该变量缺省时仍按影子阶段执行；只有仓库维护者显式更新变量后才启用下一阶段。当前 `main-source-branch.yml` 保留既有必需检查名 `PR source branch is reg`，但其逻辑由可信 `main` 版本的 `main_release_gate.py` 执行，不检出或运行 PR 中的门禁脚本。区分 GitHub 实际触发条件与本机交付检查：
 
 - **功能 PR → `reg`**：完整 CI 在更新 `reg` 后触发，连续推送可能取消旧运行。正式验收前和合并前按[集成基线检查](issue-check.md#集成基线检查)核对冻结版本。已有授权、目标及版本相符、PR 可合并且本机验收满足时，旧基线 CI 成功、排队、运行中或成功查询无记录均可合入；明确失败或无法核实则暂停。合并资格不等于 CI 成功，红基线修复须单次人工确认。
 - **直接推送 `reg`**：按[直接推送保护](issue-check.md#直接推送-reg)核对快进关系和敏感信息，无需上一轮 CI 通过。
 - **合并后验收**：Codex 默认[跟踪实际合并提交的 CI](issue-check.md#独立验收合并后-ci)，通过后按[分阶段关单约定](agents/issue-tracker.md#从规格到交付)验收。原 CI 被新合并取消时，只有[补充验收](issue-check.md#取消后的补充验收)条件全部满足才能采纳后继证据。子单可在集成验收后关闭，父单还须核实发布和本地部署。
-- **`reg` → `main`**：发布已排定时，在最后一次功能集成前[预查发布基线](issue-check.md#发布前的基线预查)。PR 不重复运行完整测试，沿用当前 `reg` 提交上的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。这四项与 `PR source branch is reg` 均为 `main` 的必需检查。严格分支保护要求包含最新 `main`；基线落后时先同步到 `reg` 并推送，等待新提交的检查通过。不能用旧提交的结果替代，合入 `main` 后也不重复跑。
+- **`reg` → `main` 兼容路径**：`shadow`、`dual`、`task` 阶段均允许同仓库 `reg` 发布 PR，但来源门禁必须确认其包含 PR 的当前 `main` 基线，并核验该 `reg` SHA 的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL` 和 `Browser acceptance with isolated MySQL`。四项由可信 base 版本的 `main_release_gate.py` 读取，和保留名称 `PR source branch is reg` 的来源门禁共同构成兼容路径。`task-only` 阶段拒绝新的 `reg` 发布 PR。
+- **任务 → `main` 独立路径**：`shadow` 阶段只影子运行任务 CI，不放行任务来源。`dual` 和 `task` 阶段允许同仓库 `task/<issue>` PR；来源门禁重新读取当前 PR 和最新匹配的任务 CI 运行，等待当前 head/base 的运行完成，并只接受 `Task identity`、`Task security`、`Task delivery`、`Task regression` 在同一 run/attempt 中全部成功的证据。缺失、更新中、失败、取消或身份改变均不放行；PR 更新会取消同 PR 的旧门禁运行。任务证据从不替代 `reg` 组合证据，后者也不参与任务 PR 放行。`task-only` 仅允许任务路径，须在影子验收和分支保护检查完成后另行切换。
+- **分阶段迁移约束**：影子阶段不替换当前必需门禁；启用 `dual` 前核对任务 CI 与来源门禁都已进入 `main`、Actions 允许 `pull_request_target` 并能读取 Actions/PR 元数据。启用双轨门禁时，须原子地把 `main` 的 required checks 从四项旧 `reg` CI 加来源门禁改为只保留来源门禁；该门禁会自行核验旧 `reg` 的四项 CI 或任务级四项 CI，避免新任务被旧必需检查永久挡住。还须给 `reg` 安装服务端规则，要求集成 PR 和 `Integration gate`，阻止普通直推、删除及强推；本机钩子不能替代 GitHub 规则。切换 `task` 前需核实新路径和旧 PR 收尾；进入 `task-only` 前还须完成 #599 端到端影子验收，并确认无待收尾旧发布 PR。工作流不会自动修改 GitHub 分支保护或仓库变量，也不自动合并、部署或移除旧规则。任何配置失败时维持旧阶段和旧门禁。
 
 `Security checks` 通过 `python3 -I -B scripts/ci_evidence.py scope` 固定本轮 `origin/main` 提交并判定累计变更范围。扫描通过后，交付自测、快速检查、浏览器验收和 MySQL 矩阵并行启动。矩阵的 `full`、`traffic`、`race` 使用各自的执行机和隔离实例，每项限时 75 分钟。需运行时在任务摘要记录可用 CPU 数和可读取的配额，明确免测时不安装依赖。单项出错时保留其他项的诊断结果。
 
@@ -333,7 +335,7 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 `browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright 和 Chromium，然后运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
-`PR source branch is reg` 独立使用 `pull_request_target`，校验来源为同仓库 `reg` 后，按 PR 的基线和源提交查询共同祖先，确认源提交包含基线。不检出或执行 PR 代码。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若来源检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径并修复策略，再编辑 PR 描述触发来源复查，无需重新推送或重跑完整回归。
+`PR source branch is reg` 独立使用 `pull_request_target`，权限仅含读取内容、Actions 和 PR。它只签出 PR 的 base SHA，并从该可信版本运行来源/证据校验；不执行 PR head 中的脚本。兼容 `reg` 来源时检查同仓库和基线祖先关系；任务来源时从 Actions API 核对当前 PR 对应的最新任务 CI 及同轮完整 required jobs。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径和所需只读权限，不得通过放宽权限或跳过证据检查规避。
 
 ### 测试成本与信号
 

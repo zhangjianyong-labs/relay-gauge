@@ -1,0 +1,304 @@
+"""任务 CI 的平台入口、候选证据和选测，使用合成事件及隔离 Git 对象。"""
+
+import base64
+from dataclasses import asdict, replace
+from pathlib import Path
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import task_ci
+import delivery_check
+from task_evidence import Identity, verify_attempt
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ".github/workflows/task-ci.yml"
+HEAD, BASE, CANDIDATE = "a" * 40, "b" * 40, "c" * 40
+PR = Identity("example/project", 42, "task/9", "main", HEAD, BASE, CANDIDATE,
+              "task", "pull_request", WORKFLOW, 101, 2)
+QUEUE = "gh-readonly-queue/main/pr-42"
+MARKER = f"task-v1 42 task/9 {HEAD} {BASE} {CANDIDATE} 101 2"
+SUCCESS = dict(status="completed", conclusion="success")
+
+
+def jobs(branch=PR.head_ref):
+    result = []
+    for number, name in enumerate(("Task identity", "Task security", "Task delivery", "Task regression"), 1):
+        result.append(dict(id=number, run_id=101, run_attempt=2, head_branch=branch, name=name,
+                           url=f"https://api.github.com/repos/example/project/actions/jobs/{number}",
+                           head_sha=HEAD if branch == PR.head_ref else CANDIDATE, **SUCCESS))
+    result[0]["steps"] = [dict(name=MARKER, number=2, **SUCCESS)]
+    return result
+
+
+class BindingTests(unittest.TestCase):
+    def test_pr_merge_and_queue_use_recorded_candidate_not_run_head(self):
+        repo = dict(full_name=PR.repository, id=100)
+        pull = dict(number=42, head=dict(ref="task/9", sha=HEAD, repo=dict(id=100)),
+                    base=dict(ref="main", sha=BASE, repo=dict(id=100)))
+        for event, branch in (("pull_request", PR.head_ref), ("merge_group", QUEUE)):
+            expected = replace(PR, event=event)
+            rows = jobs(branch)
+            run = dict(repository=repo, head_repository=repo, event=event, id=101, run_attempt=2,
+                       head_sha=rows[0]["head_sha"], head_branch=branch, path=WORKFLOW,
+                       pull_requests=[pull] if event == "pull_request" else [], **SUCCESS)
+            binding = task_ci.binding_from_jobs(rows)
+            self.assertEqual(binding, asdict(expected))
+            evidence = verify_attempt(expected, task_ci.REQUIRED_JOBS, binding=binding, run=run, jobs=rows)
+            self.assertEqual(evidence.state, "passed")
+            self.assertEqual(len(evidence.job_states), 4)
+
+    def test_binding_requires_unique_successful_platform_step_for_this_attempt(self):
+        row, *rest = jobs()
+        step, = row["steps"]
+        for bad in (dict(row, steps=[]), dict(row, steps=[step, step]), dict(row, url=""),
+                    dict(row, id=5), dict(row, head_branch="task/8"), dict(row, run_id=1),
+                    dict(row, run_attempt=1), dict(row, conclusion="skipped"),
+                    dict(row, steps=[dict(step, conclusion="skipped")]),
+                    dict(row, steps=[dict(step, name=MARKER.replace("task/9", "task/0"))])):
+            with self.subTest(bad=bad):
+                self.assertIsNone(task_ci.binding_from_jobs([bad, *rest]))
+        self.assertIsNone(task_ci.binding_from_jobs([row, row]))
+
+    def test_queue_binding_accepts_documented_ref_and_optional_suffix(self):
+        for branch in (QUEUE, QUEUE + "-group-xyz"):
+            with self.subTest(branch=branch):
+                self.assertEqual(task_ci.binding_from_jobs(jobs(branch)), asdict(replace(PR, event="merge_group")))
+
+    def test_main_push_reader_does_not_reclassify_a_task_candidate(self):
+        binding = task_ci.binding_from_jobs(jobs("main"))
+        self.assertEqual(binding, asdict(replace(PR, kind="main", event="push")))
+        self.assertIsNone(task_ci.binding_from_jobs(jobs("reg")))
+
+    def test_loader_checks_candidate_workflow_against_trusted_copy(self):
+        data = (ROOT / WORKFLOW).read_bytes()
+        rows = jobs()
+        workflow = dict(type="file", path=WORKFLOW, encoding="base64", content=base64.encodebytes(data).decode())
+
+        def get(endpoint, *options):
+            if endpoint == "repos/example/project/actions/runs/101/attempts/2/jobs?per_page=100":
+                self.assertEqual(options, ("--paginate", "--slurp"))
+                return [dict(total_count=4, jobs=rows[:2]), dict(total_count=4, jobs=rows[2:])]
+            self.assertEqual(endpoint, f"repos/example/project/contents/{WORKFLOW}?ref={CANDIDATE}")
+            return workflow
+
+        self.assertEqual(task_ci.load_binding(PR.repository, 101, 2, get=get), asdict(PR))
+        workflow["content"] = base64.b64encode(b"changed").decode()
+        self.assertIsNone(task_ci.load_binding(PR.repository, 101, 2, get=get))
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_task_workflow_is_read_only_and_isolates_pr_updates(self):
+        text = (ROOT / WORKFLOW).read_text()
+        self.assertIn("  pull_request:\n    branches: [main]", text)
+        self.assertIn("  merge_group:\n    types: [checks_requested]", text)
+        self.assertIn("  push:\n    branches: [main]", text)
+        self.assertIn("group: task-ci/${{ github.event.pull_request.number || github.event.merge_group.head_ref || github.sha }}", text)
+        self.assertIn("github.event_name == 'merge_group'", text)
+        self.assertIn("github.event.action == 'synchronize'", text)
+        for forbidden in ("pull_request_target", "secrets", ": write", "persist-credentials: true"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("permissions:\n  contents: read", text)
+        self.assertNotIn("github.token", text.split("  security:")[1].split("  release_gate:")[0])
+        self.assertNotIn("actions/checkout", text.split("  security:")[0])
+
+    def test_main_push_identity_is_a_task_candidate_and_allows_squash_parent_shape(self):
+        identity = replace(PR, kind="main", event="push", base_ref="main")
+        self.assertTrue(identity.valid())
+        self.assertIn("len(parents) >= 1 and parents[0] == base", (ROOT / "scripts/task_ci.py").read_text())
+
+    def test_delivery_check_tracks_the_actual_main_merge_sha_with_task_push_evidence(self):
+        merge = "d" * 40
+        run = dict(id=301, run_attempt=1, status="completed", conclusion="success", path=WORKFLOW,
+                   event="push", head_branch="main", head_sha=merge)
+        pr = dict(number=42, head=dict(ref="task/42", sha=HEAD), base=dict(ref="main"), merged=True)
+        report = delivery_check.CIReport(42, "main", merge_sha=merge)
+        binding = dict(repository="example/project", pr=42, head_ref="task/42", base_ref="main",
+                       head_sha=HEAD, base_sha=BASE, candidate_sha=merge, kind="main", event="push",
+                       workflow=WORKFLOW, run_id=301, run_attempt=1)
+        rows = [dict(id=i, run_id=301, run_attempt=1, head_branch="main", head_sha=merge,
+                     name=name, status="completed", conclusion="success")
+                for i, name in enumerate(task_ci.REQUIRED_JOBS, 1)]
+
+        def get(endpoint, *args):
+            if "/actions/workflows/" in endpoint:
+                return [dict(total_count=1, workflow_runs=[run])]
+            if endpoint.endswith("/jobs?per_page=100"):
+                return [dict(total_count=4, jobs=rows)]
+            self.fail(endpoint)
+
+        with patch.object(task_ci, "load_binding", return_value=binding), \
+                patch("task_evidence.verify_attempt", return_value=SimpleNamespace(state="passed", job_states=tuple((name, "success") for name in task_ci.REQUIRED_JOBS))):
+            delivery_check.inspect_task_merge("example/project", pr, report, get)
+        self.assertEqual(report.result, "passed")
+        self.assertEqual(report.decision, "ci_accepted")
+        self.assertEqual(report.run.run_id, 301)
+
+    def freeze(self, queue=False, *, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD)):
+        # 在只有合成事件和只读 gh 替身的空目录中执行 Actions 入口。
+        text = (ROOT / WORKFLOW).read_text()
+        script = textwrap.dedent(text.split("id: freeze", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0])
+        pull = dict(number=42, state="open", head=dict(ref=head_ref, sha=HEAD, repo=dict(full_name=repository)),
+                    base=dict(ref="main", sha=BASE, repo=dict(full_name=PR.repository)))
+        group = dict(head_ref="refs/heads/" + QUEUE, base_ref="refs/heads/main",
+                     head_sha=CANDIDATE, base_sha=BASE)
+        event = dict(merge_group=group) if queue else dict(number=42, pull_request=pull)
+        commit = dict(sha=CANDIDATE, parents=[dict(sha=sha) for sha in parents])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "event").write_text(json.dumps(event))
+            gh = root / "gh"
+            gh.write_text(f"#!{sys.executable} -I\nimport sys,json\n"
+                          f"data = {{'repos/example/project/pulls/42': {pull!r}, "
+                          f"'repos/example/project/git/commits/{CANDIDATE}': {commit!r}}}\n"
+                          "assert sys.argv[1] == 'api'\nprint(json.dumps(data[sys.argv[2]]))\n")
+            gh.chmod(0o700)
+            env = dict(PATH=folder, GITHUB_REPOSITORY=PR.repository, GITHUB_SHA=CANDIDATE,
+                       GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT="outputs",
+                       GITHUB_EVENT_PATH="event", GITHUB_EVENT_NAME="merge_group" if queue else "pull_request",
+                       GITHUB_REF=group["head_ref"] if queue else "refs/pull/42/merge")
+            (root / "python3").symlink_to(sys.executable)
+            result = subprocess.run(["/bin/bash", "-e", "-c", script], cwd=root, env=env, capture_output=True, timeout=5)
+            if result.returncode:
+                return None
+            return dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+
+    def test_pr_and_queue_candidates_are_bound_without_rejecting_grouped_queue_commits(self):
+        for queue in (False, True):
+            self.assertEqual(self.freeze(queue)["binding"], MARKER)
+            self.assertIsNone(self.freeze(queue, repository="fork/project"))
+            self.assertIsNone(self.freeze(queue, head_ref="task/01"))
+        # The documented queue ref has no suffix, and grouped candidates may
+        # use an accumulated queue head as their second parent.
+        self.assertEqual(self.freeze(True, parents=[BASE, "d" * 40])["binding"], MARKER)
+        self.assertIsNone(self.freeze(False, parents=[BASE, "d" * 40]))
+        self.assertIsNone(self.freeze(True, parents=["d" * 40, HEAD]))
+
+
+class ScopeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.env = dict(PATH=os.environ["PATH"], HOME=directory.name, GIT_CONFIG_NOSYSTEM="1",
+                        GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.org",
+                        GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.org")
+        self.git("init", "-q")
+        (self.root / "README.md").write_text("base\n")
+        self.base = self.snapshot()
+        self.git("branch", "base", self.base)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, env=self.env, text=True).strip()
+
+    def snapshot(self):
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def prepare(self, files):
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(text)
+        head = self.snapshot()
+        self.git("checkout", "-q", "base")
+        self.git("merge", "--no-ff", "-qm", "fixture merge", head)
+        self.identity = replace(PR, head_sha=head, base_sha=self.base, candidate_sha=self.git("rev-parse", "HEAD"))
+        self.env.update(GITHUB_REPOSITORY=PR.repository, GITHUB_EVENT_NAME="pull_request",
+                        GITHUB_SHA=self.identity.candidate_sha, GITHUB_REF="refs/pull/42/merge",
+                        GITHUB_WORKFLOW_REF=f"{PR.repository}/{WORKFLOW}@refs/pull/42/merge",
+                        GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="2", GITHUB_JOB="regression",
+                        TASK_BINDING=task_ci.marker(self.identity))
+
+    def cli(self, *args, code=0):
+        result = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/task_ci.py", *args],
+                                cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result.stdout
+
+    def test_cumulative_changes_select_browser_node_go_mysql_traffic_and_race(self):
+        self.prepare({"internal/relaygauge/store.go": "package relaygauge",
+                      "web/probe-budget.js": "", "web/probe-budget.test.cjs": ""})
+        plan = json.loads(self.cli("plan"))
+        self.assertEqual(plan["identity"], asdict(self.identity))
+        self.assertEqual(plan["modes"], ["affected", "db-traffic", "race"])
+        self.assertEqual(plan["selection"]["browser_scenarios"], ["route"])
+        self.assertEqual(plan["selection"]["node_files"], ["web/probe-budget.test.cjs"])
+        self.assertTrue(plan["selection"]["needs_mysql"])
+        self.assertIn("./internal/relaygauge", plan["selection"]["go_packages"])
+
+    def test_docs_stay_light_but_cannot_reuse_another_attempt_or_checkout(self):
+        self.prepare({"README.md": "new\n"})
+        self.assertEqual(json.loads(self.cli("plan"))["modes"], ["affected"])
+        for field, value in (("GITHUB_RUN_ATTEMPT", "3"), ("GITHUB_SHA", HEAD),
+                             ("GITHUB_REF", "refs/pull/43/merge"), ("GITHUB_WORKFLOW_REF", "unknown")):
+            old = self.env[field]
+            self.env[field] = value
+            self.cli("plan", code=1)
+            self.env[field] = old
+        (self.root / "README.md").write_text("dirty")
+        self.cli("plan", code=1)
+
+    def test_unknown_scope_keeps_full_database_and_browser_checks(self):
+        self.prepare({"unknown.input": "data"})
+        self.assertEqual(json.loads(self.cli("plan"))["modes"], ["full", "accept", "race"])
+
+    def test_real_lightweight_report_is_bound_and_not_replayable(self):
+        from test_manifest import PYTHON_SUITES
+
+        # 只跑静态 CSS。清单核对需要专项文件存在，但本例不选择任何 Python 专项。
+        (self.root / "scripts").mkdir()
+        for name in PYTHON_SUITES:
+            (self.root / name).touch()
+        self.base = self.snapshot()
+        self.git("branch", "-f", "base", self.base)
+        self.prepare({"web/main.css": "body { color: blue; }\n"})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.json"
+            self.cli("run", path)
+            bundle = json.loads(path.read_text())
+            self.assertEqual(bundle["identity"], asdict(self.identity))
+            self.assertEqual(bundle["reports"]["affected"]["frontend_static"], ["web/main.css"])
+            self.cli("verify", path)
+            for field, value in (("pr", 43), ("run_attempt", 1), ("candidate_sha", HEAD)):
+                path.write_text(json.dumps(dict(bundle, identity={**bundle["identity"], field: value})))
+                self.cli("verify", path, code=1)
+            # 不能只替换外层清单来复用旧轮次报告。
+            self.env.update(GITHUB_RUN_ATTEMPT="3", TASK_BINDING=task_ci.marker(replace(self.identity, run_attempt=3)))
+            path.write_text(json.dumps(dict(bundle, identity=asdict(replace(self.identity, run_attempt=3)))))
+            self.cli("verify", path, code=1)
+            self.env.update(GITHUB_RUN_ATTEMPT="2", TASK_BINDING=task_ci.marker(self.identity))
+            path.write_text(json.dumps(dict(bundle, reports={})))
+            self.cli("verify", path, code=1)
+
+    def test_delivery_has_a_fixed_plan_independent_of_changed_paths(self):
+        self.prepare({"README.md": "docs\n"})
+        self.env["GITHUB_JOB"] = "delivery"
+        self.assertEqual(json.loads(self.cli("plan"))["modes"], ["delivery"])
+        self.env["GITHUB_JOB"] = "other"
+        self.cli("plan", code=1)
+
+
+class JobTests(unittest.TestCase):
+    def test_required_jobs_scan_and_publish_separate_reports_from_the_merge_checkout(self):
+        workflow = (ROOT / WORKFLOW).read_text()
+        for name in task_ci.REQUIRED_JOBS:
+            self.assertEqual(workflow.count("    name: " + name + "\n"), 1)
+        self.assertIn('./scripts/check-sensitive.sh range "$BASE_SHA" "$GITHUB_SHA"', workflow)
+        self.assertIn("./scripts/check-sensitive.sh working", workflow)
+        self.assertIn("steps.freeze.outputs.binding }}\n        run:", workflow)
+        for role in ("delivery", "regression"):
+            section = workflow.split(f"\n  {role}:\n")[1]
+            self.assertIn(f"relaygauge-{role}-", section)
+            self.assertIn(f'task_ci.py run "$RUNNER_TEMP/{role}.json"', section)
+            self.assertIn(f'task_ci.py verify "$RUNNER_TEMP/{role}.json"', section)
+        self.assertGreaterEqual(workflow.count("persist-credentials: false"), 3)
+        self.assertGreaterEqual(workflow.count("if-no-files-found: error"), 2)

@@ -1421,8 +1421,14 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
     transport = "scripts/test_delivery_transport.py"
     batch = "scripts/test_delivery_batch.py"
-    task = "scripts/test_task_evidence.py"
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, task}
+    task_suites = {
+        "scripts/test_task_evidence.py",
+        "scripts/test_task_ci.py",
+        "scripts/test_integration_ci.py",
+        "scripts/test_main_release_gate.py",
+        "scripts/test_release_source.py",
+    }
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight} | task_suites
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -3602,7 +3608,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite, self.transport, self.batch, self.task])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch, *self.task_suites])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -4128,14 +4134,32 @@ class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
 
-    def test_task_evidence_has_explicit_source_and_shared_dependencies(self):
-        suite = "scripts/test_task_evidence.py"
-        for source in ("scripts/task_evidence.py", suite, "scripts/delivery_check.py",
-                       "scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py"):
-            with self.subTest(source=source):
-                plan = self.select(source)
-                self.assertEqual(plan["python_tests"].count(suite), 1)
-                self.assertFalse(plan["gaps"])
+    def test_ci_evidence_suites_have_explicit_source_and_shared_dependencies(self):
+        inputs = {
+            "task_evidence": (
+                "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
+                "scripts/gh_fixture.py", "scripts/delivery_stats.py",
+            ),
+            "task_ci": (
+                "scripts/task_ci.py", "scripts/task_evidence.py", "scripts/delivery_check.py",
+                "scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py",
+                ".github/workflows/task-ci.yml",
+            ),
+            "integration_ci": (
+                "scripts/integration_ci.py", "scripts/task_ci.py", "scripts/task_evidence.py",
+                "scripts/reg_push.py",
+                "scripts/delivery_check.py", "scripts/issue_check.py", "scripts/gh_fixture.py",
+                "scripts/delivery_stats.py",
+                ".github/workflows/task-ci.yml", ".github/workflows/integration-ci.yml",
+            ),
+        }
+        for name, extra in inputs.items():
+            suite = f"scripts/test_{name}.py"
+            for source in (suite, *extra):
+                with self.subTest(source=source, suite=suite):
+                    plan = self.select(source)
+                    self.assertEqual(plan["python_tests"].count(suite), 1)
+                    self.assertFalse(plan["gaps"])
 
     def test_affected_race_covers_background_and_mysql_lock_behavior(self):
         package = "./internal/relaygauge"

@@ -86,7 +86,7 @@ def _matches_run(identity, run):
         return branch == identity.base_ref and run.get("head_sha") == identity.candidate_sha
     if identity.event == "merge_group":
         return (isinstance(branch, str)
-                and re.fullmatch(rf"gh-readonly-queue/main/pr-{identity.pr}-[\w-]+", branch) is not None
+                and re.fullmatch(rf"gh-readonly-queue/main/pr-{identity.pr}(?:-[\w-]+)?", branch) is not None
                 and run.get("head_sha") == identity.candidate_sha)
     pulls = run.get("pull_requests")
     if not isinstance(pulls, list) or len(pulls) != 1:

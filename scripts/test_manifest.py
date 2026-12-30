@@ -239,7 +239,7 @@ FRAMEWORK_CASES = {
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
     "test_manifest": ("AffectedSelectionTests.test_optional_skips_have_a_report_category",
-                      "AffectedSelectionTests.test_task_evidence_has_explicit_source_and_shared_dependencies",
+                      "AffectedSelectionTests.test_ci_evidence_suites_have_explicit_source_and_shared_dependencies",
                       "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
                       "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
@@ -293,8 +293,23 @@ GITLEAKS_SUITES = {
     "scripts/test_preflight_check.py": GITHUB_INPUTS | HOOK_INPUTS | {
         "scripts/preflight_check.py", "scripts/test_security_hooks.py"},
 }
+EVIDENCE_INPUTS = GITHUB_INPUTS | {"scripts/task_evidence.py", "scripts/delivery_check.py"}
+TASK_CI_INPUTS = EVIDENCE_INPUTS | {
+    "scripts/task_ci.py", ".github/workflows/task-ci.yml",
+}
+INTEGRATION_CI_INPUTS = TASK_CI_INPUTS | {
+    "scripts/integration_ci.py", "scripts/reg_push.py", ".github/workflows/integration-ci.yml",
+}
+MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
+    "scripts/main_release_gate.py", ".github/workflows/main-source-branch.yml",
+}
+RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh"}
 PYTHON_SUITES = {
-    "scripts/test_task_evidence.py": GITHUB_INPUTS | {"scripts/task_evidence.py", "scripts/delivery_check.py"},
+    "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
+    "scripts/test_task_ci.py": TASK_CI_INPUTS,
+    "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS,
+    "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
+    "scripts/test_release_source.py": RELEASE_SOURCE_INPUTS,
     "scripts/test_issue_check.py": GITHUB_INPUTS,
     "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml"},
     "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
