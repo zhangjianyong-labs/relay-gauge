@@ -208,7 +208,8 @@ class WorkflowTests(unittest.TestCase):
         for value in ("pull_request:", "branches: [reg]", "edited", "integration-ci/${{ github.event.number }}",
                       "vars.RELAYGAUGE_RELEASE_PHASE", "actions: read", "pull-requests: read",
                       "if: startsWith(github.head_ref, 'integration/') && always()",
-                      "./scripts/check-sensitive.sh range", "./scripts/test.sh delivery",
+                      "./scripts/check-sensitive.sh range", "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
+                      "./scripts/test.sh delivery",
                       './scripts/test.sh affected --base "$BASE"', "./scripts/test.sh db-traffic --smoke",
                       "./scripts/test.sh race", "Integration gate", "always()"):
             self.assertIn(value, workflow)
