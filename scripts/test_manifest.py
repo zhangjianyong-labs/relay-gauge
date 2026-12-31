@@ -133,7 +133,8 @@ RACE_TESTS = frozenset({
     "TestFeishuSharedDeliveryMySQL", "TestGroupGenerationConcurrencyMySQL", "TestHistoryDetailConcurrentMySQL",
     "TestGenerationModelFingerprintSchedulingSharedMySQL", "TestGenerationModelFingerprintCancellationSharedMySQL",
     "TestNodeConfigConcurrentFieldsMySQL", "TestProxySpeedConcurrencyLimit",
-    "TestGroupRankingsDailyUnownedCatchupConcurrentMySQL", "TestGroupRankingsBackfillLockOrderMySQL",
+    "TestGroupRankingsDailyUnownedCatchupConcurrentMySQL",
+    "TestGroupRankingsBackfillLockOrderMySQL",
     "TestGroupRankingsConcurrentBackfillMySQL", "TestRelayConnectionLockIsPerConnection",
     "TestRelayStationChecksDuringTransactionMySQL", "TestSharedRelayManagementStationWaitsAndReusesKeyMySQL",
     "TestSharedRelayBrowserLeaseHandoffMySQL", "TestSharedRelayBrowserLeaseResumeAndKeyRecoveryMySQL",
@@ -151,7 +152,8 @@ def test_owner(name):
         return "accept"
     if name.startswith("TestTrafficPage"):
         return "race"
-    if name.startswith("TestDBTraffic"):
+    # 只转交流量入口实际调度的校准和采样用例；其余 MySQL 回归仍由 full 实跑。
+    if name in TRAFFIC_CALIBRATIONS or name in (TRAFFIC_WINDOW, TRAFFIC_VIEWS, TRAFFIC_POOLS, TRAFFIC_READS):
         return "traffic"
     if name in RACE_TESTS:
         return "race"
@@ -280,6 +282,7 @@ FRAMEWORK_CASES = {
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
     "test_manifest": ("AffectedSelectionTests.test_optional_skips_have_a_report_category",
+                      "AffectedSelectionTests.test_ci_evidence_suites_have_explicit_source_and_shared_dependencies",
                       "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
                       "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
@@ -333,7 +336,23 @@ GITLEAKS_SUITES = {
     "scripts/test_preflight_check.py": GITHUB_INPUTS | HOOK_INPUTS | {
         "scripts/preflight_check.py", "scripts/test_security_hooks.py"},
 }
+EVIDENCE_INPUTS = GITHUB_INPUTS | {"scripts/task_evidence.py", "scripts/delivery_check.py"}
+TASK_CI_INPUTS = EVIDENCE_INPUTS | {
+    "scripts/task_ci.py", ".github/workflows/task-ci.yml",
+}
+INTEGRATION_CI_INPUTS = TASK_CI_INPUTS | {
+    "scripts/integration_ci.py", "scripts/reg_push.py", ".github/workflows/integration-ci.yml",
+}
+MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
+    "scripts/main_release_gate.py", ".github/workflows/main-source-branch.yml",
+}
+RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
 PYTHON_SUITES = {
+    "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
+    "scripts/test_task_ci.py": TASK_CI_INPUTS,
+    "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md"},
+    "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
+    "scripts/test_release_source.py": RELEASE_SOURCE_INPUTS,
     "scripts/test_issue_check.py": GITHUB_INPUTS,
     "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml"},
     "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
@@ -396,6 +415,9 @@ def self_test_cases():
 
 
 # job、统一入口模式、Go 并行度。mysql 另核对实际矩阵行。
+CI_SHARD_COUNT = 5
+
+
 CI_ROLES = {
     "delivery": ("delivery", "delivery", 8),
     "quick": ("quick", "quick", 8),
@@ -406,7 +428,12 @@ CI_ROLES = {
 }
 
 
-def ci_plan(role):
+def ci_plan(role, executor=None):
+    if role in ("full", "race"):
+        if executor is not None and (type(executor) is not int or executor not in range(CI_SHARD_COUNT)):
+            raise ValueError(f"full/race executor must be shard 0–{CI_SHARD_COUNT - 1}")
+    elif executor is not None:
+        raise ValueError("only full and race have deterministic task shards")
     job, mode, parallel = CI_ROLES[role]
     pending = {}
     if role != "delivery":
@@ -418,7 +445,7 @@ def ci_plan(role):
         source = Snapshot("HEAD")
         files = {file: runner_node.declarations(file, source) for file in runner_node.files(source)}
         pending["node_tests"] = dict(source="quick", files=files)
-    plan = dict(version=1, role=role, job=job, mode=mode, parallel=parallel,
+    plan = dict(version=1, role=role, executor=executor, job=job, mode=mode, parallel=parallel,
                 suite=role if job == "mysql" else None, pending=pending)
     if role in ("quick", "full", "race"):
         import ci_go

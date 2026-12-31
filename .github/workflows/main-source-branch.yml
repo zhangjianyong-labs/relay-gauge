@@ -12,36 +12,27 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: main-release-gate/${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
-  require-reg-source:
+  require-release-source:
     name: PR source branch is reg
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Require same-repository reg source
-        env:
-          BASE_REPOSITORY: ${{ github.repository }}
-          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
-        run: |
-          set -euo pipefail
-          if [[ "$HEAD_REPOSITORY" != "$BASE_REPOSITORY" || "$HEAD_BRANCH" != "reg" ]]; then
-            echo "Rejected: main can only receive pull requests from ${BASE_REPOSITORY}:reg."
-            echo "Received source: ${HEAD_REPOSITORY}:${HEAD_BRANCH}"
-            exit 1
-          fi
-          echo "Accepted source: ${HEAD_REPOSITORY}:${HEAD_BRANCH}"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
 
-      - name: Require reg to include the main baseline
+      - name: Verify release phase and source-specific evidence
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RELAYGAUGE_RELEASE_PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
         run: |
-          set -euo pipefail
-          merge_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq '.merge_base_commit.sha')
-          if [[ "$merge_base" != "$BASE_SHA" ]]; then
-            echo "Update reg with the latest main before merging."
-            exit 1
-          fi
+          python3 -I -B scripts/main_release_gate.py

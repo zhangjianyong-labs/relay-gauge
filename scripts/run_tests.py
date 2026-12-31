@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager, suppress
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import db_traffic
@@ -1277,16 +1279,19 @@ def execute(args, selection, env, report):
         if args.mode == "affected" and selection["tooling"]:
             with measured_stage(report, "script_checks"):
                 report["checked_scripts"] = check_changed_scripts(selection["paths"], env)
-        for suite in selection["python_tests"]:
-            with measured_stage(report, suite), child_scope(report):
-                print(f"运行 Python 专项 {suite}", flush=True)
-                result = captured([sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite], env)
-                print(result.stdout, end="")
-                result.check_returncode()
-                count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", result.stdout, re.MULTILINE)
-                if not count:
-                    raise RuntimeError("缺少 Python 专项完成凭证")
-                report.setdefault("python_counts", {})[suite] = int(count[1])
+        if args.mode == "delivery":
+            run_delivery_python_suites(selection["python_tests"], env, report)
+        else:
+            for suite in selection["python_tests"]:
+                with measured_stage(report, suite), child_scope(report):
+                    print(f"运行 Python 专项 {suite}", flush=True)
+                    result = captured([sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite], env)
+                    print(result.stdout, end="")
+                    result.check_returncode()
+                    count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", result.stdout, re.MULTILINE)
+                    if not count:
+                        raise RuntimeError("缺少 Python 专项完成凭证")
+                    report.setdefault("python_counts", {})[suite] = int(count[1])
         if args.mode == "delivery":
             return
     if args.mode == "db-traffic":
@@ -1338,7 +1343,10 @@ def execute(args, selection, env, report):
         mode = "accept" if plan["accept"] else ("serve" if args.mode == "serve" else None)
         if plan["accept"]:
             env["RELAYGAUGE_TEST_BROWSER_SCENARIOS"] = ",".join(browser_scenarios(selection))
-        fault_tests = db_mode in ("full", "disk") or bool(selection and selection.get("full"))
+        ci = report.get("ci")
+        fault_tests = ((db_mode in ("full", "disk")
+                       and (not ci or ci.get("executor") in (None, 0)))
+                       or bool(selection and selection.get("full")))
         with database(db_mode, env, report, fault_tests=fault_tests), local_upstream(env, mode):
             with measured_stage(report, "go_tests"), child_scope(report):
                 run_go(args, env, selection, report)
@@ -1368,6 +1376,87 @@ def run_framework_tests(cases=None, *, ci_report=None):
         return
     verify_self_tests(passed, cases)
     return passed
+
+
+DELIVERY_PYTHON_WORKERS = 6
+
+
+def run_delivery_python_suites(suites, env, report):
+    """Run independent Python delivery suites concurrently and retain their evidence."""
+    processes = set()
+    process_lock = threading.Lock()
+    cancelled = threading.Event()
+
+    def run(suite):
+        started_at = timestamp()
+        started = time.monotonic()
+        try:
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
+                with process_lock:
+                    if cancelled.is_set():
+                        return dict(suite=suite, started_at=started_at, started=started,
+                                    finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
+                                    status="interrupted")
+                    process = subprocess.Popen(
+                        [sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite],
+                        env=env, stdout=output, start_new_session=True)
+                    processes.add(process)
+                try:
+                    returncode = process.wait()
+                    output.seek(0)
+                    stdout = output.read()
+                finally:
+                    with process_lock:
+                        processes.discard(process)
+            count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", stdout, re.MULTILINE)
+            status = "pass" if returncode == 0 and count else "fail"
+            return dict(suite=suite, started_at=started_at, started=started,
+                        finished_at=timestamp(), finished=time.monotonic(), output=stdout,
+                        count=int(count[1]) if status == "pass" else None, status=status)
+        except Exception:
+            return dict(suite=suite, started_at=started_at, started=started,
+                        finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
+                        status="fail")
+
+    with child_scope(report):
+        pool = ThreadPoolExecutor(max_workers=min(DELIVERY_PYTHON_WORKERS, max(1, len(suites))))
+        try:
+            futures = []
+            for suite in suites:
+                evidence.checkpoint(report, suite)
+                futures.append(pool.submit(run, suite))
+            results = [future.result() for future in futures]
+        except BaseException:
+            cancelled.set()
+            with process_lock:
+                active = tuple(processes)
+            for process in active:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and any(process.poll() is None for process in active):
+                time.sleep(0.02)
+            for process in active:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+
+    failures = []
+    for item in results:
+        print(f"运行 Python 专项 {item['suite']}", flush=True)
+        print(item["output"], end="")
+        report.setdefault("stages", []).append(dict(
+            name=item["suite"], started_at=item["started_at"], finished_at=item["finished_at"],
+            status=item["status"], duration_seconds=round(item["finished"] - item["started"], 3)))
+        if item["status"] == "pass":
+            report.setdefault("python_counts", {})[item["suite"]] = item["count"]
+        else:
+            failures.append(item["suite"])
+    if failures:
+        raise RuntimeError("Python 专项失败或缺少完成凭证：" + ", ".join(failures))
 
 
 def check_changed_scripts(paths, env):

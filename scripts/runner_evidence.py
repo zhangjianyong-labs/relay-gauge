@@ -184,7 +184,8 @@ def stages(mode, selection, preflight_only=False, *, ci=None):
         names.append("node_tests")
     if plan["needs_mysql"]:
         names.extend(["mysql_lifecycle", "mysql_startup"])
-        if mode in ("full", "disk") or (selection and selection.get("full")):
+        if (mode in ("full", "disk") and (not ci or ci.get("executor") in (None, 0))) or (
+                selection and selection.get("full")):
             names.append("mysql_fault_tests")
     if plan["go"]:
         names.append("db_traffic" if mode == "db-traffic" else "go_tests")
@@ -198,11 +199,30 @@ def verify_stages(report, selection, source, ci=None):
     names = stages(mode, selection, ci=ci)
     require(report["planned_stages"] == names == [stage["name"] for stage in report["stages"]]
             and report["not_run"] == [], "阶段缺失、重复或顺序错误")
-    start, end = span(report, "seconds")
+    report_start, end = span(report, "seconds")
+    start = report_start
+    delivery_previous_end = report_start
+    parallel_delivery_group = False
+    parallel_delivery_end = None
+    parallel_delivery_python = set(selection.get("python_tests", [])) if mode == "delivery" and selection else set()
     for stage in report["stages"]:
         first, last = span(stage, "duration_seconds")
-        require(stage["status"] == "pass" and start <= first <= last <= end, "阶段未通过或时间异常")
-        start = first
+        parallel_python = stage["name"] in parallel_delivery_python
+        if parallel_python:
+            ordered_start = start <= first and (parallel_delivery_group or delivery_previous_end <= first)
+            parallel_delivery_end = max(parallel_delivery_end or last, last)
+        elif parallel_delivery_group:
+            ordered_start = start <= first and parallel_delivery_end <= first
+            parallel_delivery_end = None
+        else:
+            ordered_start = start <= first
+        require(stage["status"] == "pass" and report_start <= first <= last <= end and ordered_start,
+                "阶段未通过或时间异常")
+        if not parallel_python:
+            start = first
+            if mode == "delivery" and stage["name"] != "orchestrator":
+                delivery_previous_end = last
+        parallel_delivery_group = parallel_python
     points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
     if mode == "db-traffic":
         index = points.index("mysql_cleanup")
@@ -314,7 +334,7 @@ def go_declarations(packages, source, historical):
         yield file.split(":", 1)[1], declaration[5:].split("(", 1)[0].strip()
 
 
-def expected_go(mode, selection, source, *, historical=False, ci=False):
+def expected_go(mode, selection, source, *, historical=False, ci=False, executor=None):
     if mode == "accept":
         return {GO_PREFIX + WORKSPACE}
     packages = go_packages(mode, selection)
@@ -336,7 +356,12 @@ def expected_go(mode, selection, source, *, historical=False, ci=False):
             continue
         pattern = filters.get("./" + str(directory), patterns[0] if patterns else "")
         if not pattern or re.search(pattern, test):
-            names.add(f"relaygauge/{directory}/{test}")
+            name = f"relaygauge/{directory}/{test}"
+            if mode in ("full", "race") and executor is not None:
+                import ci_go
+                if ci_go.full_shard(name) != executor:
+                    continue
+            names.add(name)
     return names
 
 
@@ -566,7 +591,8 @@ def verify_execution(report, selection, source, *, historical=False, ci=None):
         require(not {"node", "node_files", "node_results", "node_counts"}.intersection(report),
                 "未选择 Node 测试却声称已执行")
     if scope["go"] and mode != "db-traffic":
-        expected = expected_go(mode, selection, source, historical=historical, ci=ci is not None)
+        expected = expected_go(mode, selection, source, historical=historical, ci=ci is not None,
+                               executor=ci.get("executor") if ci else None)
         if ci and mode in ("quick", "full"):
             import ci_go
             expected = ci_go.verify_execution(report, ci, expected)

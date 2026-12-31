@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -659,6 +660,16 @@ class TrafficTests(unittest.TestCase):
             target = Path(test_manifest.TRAFFIC_PACKAGE).resolve() / 'db_traffic_views_test.go'
             self.assertEqual(Path(files[str(target)]).read_bytes(), Path(db_traffic.VIEW_SOURCE).read_bytes())
 
+    def test_race_shard_hash_uses_overlay_execution_package(self):
+        fixture = 'TestTrafficPageEvidence'
+        plan = dict(mode='race', role='race', executor=ci_go.full_shard(
+            f'{test_manifest.TRAFFIC_GO_PACKAGE}/{fixture}'))
+        with (patch.object(ci_go, 'compile_scope', return_value={test_manifest.TRAFFIC_GO_PACKAGE: 'pass'}),
+              patch.object(ci_go, 'Snapshot'),
+              patch.object(ci_go, 'go_declarations', return_value=[(db_traffic.VIEW_SOURCE, fixture)])):
+            ci_go.assign(plan)
+        self.assertEqual(plan['test_filters'], {test_manifest.TRAFFIC_PACKAGE: [fixture]})
+
     def test_pool_experiments_are_not_ordinary_or_formal_runs(self):
         self.assertTrue(run_tests.parse_args(['db-traffic', '--pools', '--preflight']).pools)
         with tempfile.TemporaryDirectory() as directory:
@@ -1256,6 +1267,38 @@ class StageTimingTests(unittest.TestCase):
         self.assertEqual(report["stages"][0]["status"], "fail")
         self.assertIn("finished_at", report["stages"][0])
 
+    def test_delivery_accepts_only_overlapping_python_suite_stages(self):
+        names = ["orchestrator", "preflight", "orchestrator_tests", "suite_a", "suite_b", "suite_c"]
+        selection = {"python_tests": names[3:], "paths": []}
+        points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
+        checkpoints = [dict(point=point, policy="enforce", commit="a" * 40, tree="b" * 40, worktree="clean")
+                       for point in points]
+        def stage(name, start, finish):
+            return dict(name=name, started_at=f"2026-01-01T00:00:{start:02d}.000Z",
+                        finished_at=f"2026-01-01T00:00:{finish:02d}.000Z", duration_seconds=finish - start,
+                        status="pass")
+        report = dict(mode="delivery", planned_stages=names, not_run=[], seconds=30,
+                      started_at="2026-01-01T00:00:00.000Z", finished_at="2026-01-01T00:00:30.000Z",
+                      orchestrator_passed=sorted(REQUIRED_SELF_TESTS),
+                      python_counts=dict.fromkeys(names[3:], 1),
+                      checked_scripts=[],
+                      commit="a" * 40, tree="b" * 40, checkpoints=checkpoints,
+                      stages=[stage("orchestrator", 0, 30), stage("preflight", 1, 2),
+                              stage("orchestrator_tests", 2, 10), stage("suite_a", 10, 20),
+                              stage("suite_b", 12, 21), stage("suite_c", 11, 22)])
+        run_tests.evidence.verify_stages(report, selection, None)
+        report["stages"][3] = stage("suite_a", 1, 20)
+        with self.assertRaises(run_tests.evidence.Rejected):
+            run_tests.evidence.verify_stages(report, selection, None)
+        report["stages"][3] = stage("suite_a", 10, 20)
+        report["stages"][2] = stage("orchestrator_tests", 2, 15)
+        with self.assertRaises(run_tests.evidence.Rejected):
+            run_tests.evidence.verify_stages(report, selection, None)
+        report["stages"][2] = stage("orchestrator_tests", 2, 10)
+        report["stages"][-1]["name"] = "preflight"
+        with self.assertRaises(run_tests.evidence.Rejected):
+            run_tests.evidence.verify_stages(report, selection, None)
+
 
 class ExecutionPolicyTests(unittest.TestCase):
     def test_scale_benchmark_metrics_are_emitted_only_by_the_opt_in_case(self):
@@ -1263,6 +1306,68 @@ class ExecutionPolicyTests(unittest.TestCase):
         self.assertTrue(run_tests.ranking_scale_log("TestGroupRankingsScaleMySQL", line))
         self.assertFalse(run_tests.ranking_scale_log("TestGroupRankingsMySQL", line))
         self.assertFalse(run_tests.ranking_scale_log("TestGroupRankingsScaleMySQL", "other output\n"))
+
+    def test_delivery_python_suites_run_in_parallel_and_keep_ordered_evidence(self):
+        lock = threading.Lock()
+        active = 0
+        maximum = 0
+
+        class FakeProcess:
+            pid = 123
+
+            def __init__(self, output):
+                self.output = output
+
+            def wait(self):
+                nonlocal active, maximum
+                with lock:
+                    active += 1
+                    maximum = max(maximum, active)
+                time.sleep(0.03)
+                self.output.write("suite_passed=1\n")
+                with lock:
+                    active -= 1
+                return 0
+
+        def fake_popen(command, env, stdout, start_new_session):
+            self.assertTrue(start_new_session)
+            return FakeProcess(stdout)
+
+        suites = [f"scripts/test_fixture_{index}.py" for index in range(8)]
+        report = {"checkpoints": []}
+        with patch.object(run_tests.evidence, "checkpoint"), patch.object(
+                run_tests.subprocess, "Popen", side_effect=fake_popen):
+            run_tests.run_delivery_python_suites(suites, {}, report)
+        self.assertGreater(maximum, 1)
+        self.assertLessEqual(maximum, run_tests.DELIVERY_PYTHON_WORKERS)
+        self.assertEqual([stage["name"] for stage in report["stages"]], suites)
+        self.assertEqual(report["python_counts"], dict.fromkeys(suites, 1))
+        self.assertEqual(report["process_cleanup"], "pass")
+
+    def test_delivery_interrupt_terminates_active_process_groups(self):
+        real_popen = subprocess.Popen
+        children = []
+
+        def sleeping_popen(command, *, env, stdout, start_new_session):
+            self.assertTrue(start_new_session)
+            process = real_popen([sys.executable, "-c", "import time; time.sleep(15)"],
+                                 env=env, stdout=stdout, start_new_session=True)
+            children.append(process)
+            return process
+
+        previous = signal.signal(signal.SIGTERM, run_tests.interrupt)
+        timer = threading.Timer(0.2, os.kill, args=(os.getpid(), signal.SIGTERM))
+        timer.start()
+        try:
+            with patch.object(run_tests.evidence, "checkpoint"), patch.object(
+                    run_tests.subprocess, "Popen", side_effect=sleeping_popen):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_tests.run_delivery_python_suites(["slow-a", "slow-b"], {}, {"checkpoints": []})
+        finally:
+            timer.cancel()
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(len(children), 2)
+        self.assertTrue(all(process.poll() is not None for process in children))
 
     def test_trimmed_builds_keep_execution_policy(self):
         for mode, formal in (("quick", False), ("quick", True), ("full", True), ("affected", False), ("accept", True)):
@@ -1471,7 +1576,20 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
     transport = "scripts/test_delivery_transport.py"
     batch = "scripts/test_delivery_batch.py"
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+    task_suites = {
+        "scripts/test_task_evidence.py",
+        "scripts/test_task_ci.py",
+        "scripts/test_integration_ci.py",
+        "scripts/test_main_release_gate.py",
+        "scripts/test_release_source.py",
+    }
+    # 发布来源校验只依赖 release_source.py 和部署入口；它不是 GitHub
+    # 交付证据链的共享依赖。保留在 task_suites 中用于 delivery 全量
+    # 覆盖，但不把它错误地归入 issue_check.py 等共享输入的选测结果。
+    release_source = {"scripts/test_release_source.py"}
+    shared_github = ({"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+                     | task_suites - release_source)
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight} | task_suites
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -1480,7 +1598,8 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(("GIT_", "RELAYGAUGE_", "PELICAN_", "MYSQL_"))}
+                    if key != "TASK_BINDING"
+                    and not key.startswith(("GIT_", "RELAYGAUGE_", "PELICAN_", "MYSQL_"))}
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q")
         self.tools = self.repo / ".git/bin"
@@ -1561,6 +1680,33 @@ class Example(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("delivery", result.stdout)
                 self.assertIn(state, result.stdout)
+
+    def test_ci_scope_accepts_integration_pull_request_round(self):
+        base = self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        (self.repo / "README.md").write_text("integration fixture")
+        commit = self.commit()
+        self.env.update(
+            GITHUB_ACTIONS="true", GITHUB_JOB="security", GITHUB_EVENT_NAME="pull_request",
+            GITHUB_REF="refs/pull/99/merge", GITHUB_BASE_REF="reg",
+            GITHUB_HEAD_REF="integration/590-ci-under-10", GITHUB_REPOSITORY="example/project",
+            GITHUB_WORKFLOW_REF="example/project/.github/workflows/integration-ci.yml@refs/pull/99/merge",
+            GITHUB_SHA=commit, GITHUB_RUN_ID="82", GITHUB_RUN_ATTEMPT="1")
+        result = self.ci_gate("scope", base)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scope = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(scope["base"], base)
+        self.assertTrue(scope["stamp"].startswith(
+            "example/project/.github/workflows/integration-ci.yml@refs/pull/99/merge:"))
+        for changes in ({"GITHUB_BASE_REF": "main"}, {"GITHUB_HEAD_REF": "task/590"},
+                        {"GITHUB_WORKFLOW_REF": "example/project/.github/workflows/ci.yml@refs/pull/99/merge"},
+                        {"GITHUB_JOB": "quick"}):
+            with self.subTest(changes=changes):
+                original = {key: self.env[key] for key in changes}
+                self.env.update(changes)
+                result = self.ci_gate("scope", base)
+                self.assertNotEqual(result.returncode, 0)
+                self.env.update(original)
 
     def ci_needs(self, scope):
         def job(**outputs):
@@ -1851,6 +1997,16 @@ elif __name__ == "__main__":"""))
             verify(False, "full")
 
     def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        timeouts = [int(line.split("timeout-minutes:", 1)[1].strip())
+                    for line in workflow.splitlines() if "timeout-minutes:" in line]
+        self.assertTrue(timeouts and all(1 <= value <= 10 for value in timeouts), timeouts)
+        mysql_job = workflow.split("  mysql:\n", 1)[1].split("\n  full:\n", 1)[0]
+        self.assertNotIn("apt-get", mysql_job)
+        for role in ("full", "race"):
+            for executor in range(test_manifest.CI_SHARD_COUNT):
+                self.assertIn(f"slot: {role}-{executor}", mysql_job)
+
         needs, reports = self.ci_reports()
         artifacts = dict(self.QUICK_ARTIFACTS, race=15, traffic=16)
 
@@ -1862,6 +2018,7 @@ elif __name__ == "__main__":"""))
             return result.stdout
 
         summary = verify(True, "已核验")
+        self.exercise_matrix_evidence(needs, reports)
         for role in ("quick", "accept", "full", "traffic", "race"):
             self.assertIn(role + " → delivery", summary)
         self.assertIn("test_run_tests.Second.test_inherited", summary)
@@ -1888,6 +2045,93 @@ elif __name__ == "__main__":"""))
                              ("full", dict(process_cleanup="unverified")), ("accept", dict(mysql_identity="fail"))):
             with self.subTest(role=role), patch.dict(reports[role], change):
                 verify(False, role)
+
+    def exercise_matrix_evidence(self, needs, reports):
+        """Exercise the legacy matrix aggregator without adding another slow suite case."""
+        ctx = dict(repository="example/project", workflow=".github/workflows/ci.yml", ref="refs/heads/reg",
+                   sha=reports["full"]["commit"], actions_run_id="81", attempt="2")
+        root = self.tools / "legacy-evidence"
+        root.mkdir(exist_ok=True)
+        artifacts = {"delivery": "31", "quick": "32", "accept": "33"}
+        for role, artifact in artifacts.items():
+            folder = root / str(artifact)
+            folder.mkdir()
+            (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        matrix = root / "mysql"
+        matrix.mkdir()
+        keys = {f"full-{i}" for i in range(test_manifest.CI_SHARD_COUNT)}
+        keys |= {f"race-{i}" for i in range(test_manifest.CI_SHARD_COUNT)}
+        keys.add("traffic")
+        base_plan = ci_evidence.ci_plan
+
+        def plan(role, executor=None):
+            if role not in ("full", "race"):
+                return base_plan(role, executor=executor)
+            names = [f"Test{role.title()}{index}" for index in range(10)]
+            selected = names if executor is None else [name for index, name in enumerate(names)
+                                                       if index % test_manifest.CI_SHARD_COUNT == executor]
+            return {"test_filters": {"relaygauge/internal/relaygauge": selected}}
+
+        for offset, key in enumerate(sorted(keys), 40):
+            if key == "traffic":
+                role, executor, suffix = "traffic", None, ""
+            else:
+                role, raw = key.rsplit("-", 1)
+                executor, suffix = int(raw), f"-{raw}"
+            report = deepcopy(reports[role])
+            report["run_id"] = f"{offset:032x}"
+            report["ci"]["executor"] = executor
+            if role in ("full", "race"):
+                names = plan(role, executor)["test_filters"]["relaygauge/internal/relaygauge"]
+                report["ci"]["test_filters"] = {"relaygauge/internal/relaygauge": names}
+                started = [run_tests.evidence.GO_PREFIX + name for name in names]
+                report["go_started"] = started
+                report["tests"] = {name: dict(status="pass", seconds=1, phases=report["phases"])
+                                   for name in started}
+                if role == "race":
+                    report["race_started"] = started
+            artifact = matrix / f"relaygauge-mysql-{key}-81-2"
+            artifact.mkdir()
+            (artifact / f"relaygauge-{role}{suffix}.json").write_text(json.dumps(report))
+
+        with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, needs["security"]["outputs"])), \
+                patch.object(ci_evidence, "ci_plan", side_effect=plan), \
+                patch.object(ci_evidence, "verify_shard") as checked:
+            summary = ci_evidence.verify_matrix_round(ctx, needs, root)
+        self.assertIn("full-0 实跑", summary)
+        self.assertIn("race-4 实跑", summary)
+        executors = {call.args[3] for call in checked.call_args_list
+                     if len(call.args) > 3 and call.args[1] in ("full", "race")}
+        self.assertEqual(executors, set(range(test_manifest.CI_SHARD_COUNT)))
+
+        # Matrix job outputs are intentionally absent from the trust path.
+        with patch.dict(needs["mysql"]["outputs"], full_artifact="random", race_artifact="random"):
+            with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, needs["security"]["outputs"])), \
+                    patch.object(ci_evidence, "ci_plan", side_effect=plan), \
+                    patch.object(ci_evidence, "verify_shard"):
+                ci_evidence.verify_matrix_round(ctx, needs, root)
+        with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, dict(
+                needs["security"]["outputs"], traffic="false", race="exempt"))), \
+                patch.object(ci_evidence, "ci_plan", side_effect=plan), patch.object(ci_evidence, "verify_shard"):
+            for key in sorted(keys):
+                if key.startswith("full-"):
+                    continue
+                path = matrix / f"relaygauge-mysql-{key}-81-2" / f"relaygauge-{key}.json"
+                role, _, raw = key.partition("-")
+                receipt = ci_evidence.stamp(ctx, f"mysql:{role}:{raw}") + ":skipped:success"
+                path.write_text(json.dumps(receipt))
+            ci_evidence.verify_matrix_round(ctx, needs, root)
+            for invalid in (receipt.replace(":81:2:", ":81:1:"), receipt.replace("skipped", "success"),
+                            receipt.replace("success", "failure")):
+                path.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(run_tests.evidence.Rejected, "免测步骤"):
+                    ci_evidence.verify_matrix_round(ctx, needs, root)
+        shutil.rmtree(matrix / "relaygauge-mysql-full-4-81-2")
+        with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, needs["security"]["outputs"])), \
+                patch.object(ci_evidence, "ci_plan", side_effect=plan), \
+                patch.object(ci_evidence, "verify_shard"):
+            with self.assertRaisesRegex(run_tests.evidence.Rejected, "缺失|不符"):
+                ci_evidence.verify_matrix_round(ctx, needs, root)
 
     def test_ci_delivery_checks_each_start_and_pass_not_just_required_subset(self):
         self.ci_tests()
@@ -2581,10 +2825,10 @@ if __name__ == "__main__": raise SystemExit(1)
         source.write_text("pass\n")
         self.git("add", "scripts")
         source.write_text("")  # 工作区与基线相同，但暂存区有代码改动。
-        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
         doc.unlink()
         source.rename(doc)
-        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
 
     def test_documentation_only_never_overrides_registered_inputs_or_hidden_head_changes(self):
         with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
@@ -2720,7 +2964,8 @@ echo 本机升级回归通过
         commit = self.commit()
         plan = self.preview()
         self.assertEqual(plan["deploy_local"], script)
-        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept", "python_tests")))
+        self.assertEqual(plan["python_tests"], ["scripts/test_release_source.py"])
+        self.assertFalse(any(plan[key] for key in ("node", "go", "needs_mysql", "accept")))
         command = ("affected", "--base", self.base)
         result, report = self.reported(*command, "--preflight")
         self.assertNotEqual(result.returncode, 0)
@@ -3517,15 +3762,15 @@ printf'''))
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, self.github)
+        self.assert_sample_selection(plan, self.shared_github)
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
-            for suite in self.github:
+            for suite in self.shared_github:
                 self.assertTrue(any(source in reason and suite in reason for reason in plan["reasons"]))
 
     def test_rename_keeps_old_dependency_and_test_shared_by_repair(self):
         self.git("mv", "scripts/issue_check.py", "moved.py")
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
-        self.assert_sample_selection(self.preview(), self.github | {
+        self.assert_sample_selection(self.preview(), self.shared_github | {
             "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
 
     def test_mixed_selector_keeps_required_go_and_node_checks(self):
@@ -3570,7 +3815,7 @@ printf'''))
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite, self.transport, self.batch])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch, *(self.task_suites - self.release_source)])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -3651,7 +3896,7 @@ class Extra(unittest.TestCase):
         self.base = self.git("write-tree")
         (self.repo / "scripts/gh_fixture.py").write_text("pass\n")
         plan = self.preview()
-        self.assertTrue(self.github | {extra} <= set(plan["python_tests"]))
+        self.assertTrue(self.shared_github | {extra} <= set(plan["python_tests"]))
         for args in (("affected", "--base", self.base), ("delivery",)):
             self.gitleaks("8.30.1")
             result = self.command(*args)
@@ -4095,6 +4340,33 @@ class sync_playwright:
 class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
+
+    def test_ci_evidence_suites_have_explicit_source_and_shared_dependencies(self):
+        inputs = {
+            "task_evidence": (
+                "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
+                "scripts/gh_fixture.py", "scripts/delivery_stats.py",
+            ),
+            "task_ci": (
+                "scripts/task_ci.py", "scripts/task_evidence.py", "scripts/delivery_check.py",
+                "scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py",
+                ".github/workflows/task-ci.yml",
+            ),
+            "integration_ci": (
+                "scripts/integration_ci.py", "scripts/task_ci.py", "scripts/task_evidence.py",
+                "scripts/reg_push.py",
+                "scripts/delivery_check.py", "scripts/issue_check.py", "scripts/gh_fixture.py",
+                "scripts/delivery_stats.py",
+                ".github/workflows/task-ci.yml", ".github/workflows/integration-ci.yml",
+            ),
+        }
+        for name, extra in inputs.items():
+            suite = f"scripts/test_{name}.py"
+            for source in (suite, *extra):
+                with self.subTest(source=source, suite=suite):
+                    plan = self.select(source)
+                    self.assertEqual(plan["python_tests"].count(suite), 1)
+                    self.assertFalse(plan["gaps"])
 
     def test_affected_race_covers_background_and_mysql_lock_behavior(self):
         package = "./internal/relaygauge"
