@@ -1,0 +1,321 @@
+"""本机测试资源的只读盘点与独占租约。只管理本模块新建的可再生临时目录。"""
+
+import argparse
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import uuid
+
+
+ROOT = "relay-gauge-runs"
+OWNER_FILE = ".run-owner"
+KINDS = {"scratch", "test-instance", "browser-profile", "script", "log"}
+SHARED = {"build-cache", "module-cache", "dependency", "browser"}
+REFERENCES = SHARED | {"worktree", "process", "report", "evidence", "user-data", "backup"}
+IDENTIFIER = re.compile("[0-9a-f]{32}")
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@dataclass(frozen=True)
+class Lease:
+    path: Path
+    fd: int
+    parent_fd: int
+    resource_id: str
+    run_id: str
+    task_id: str
+
+
+def _opaque(value):
+    return hashlib.sha256(os.fsencode(value)).hexdigest()[:32]
+
+
+def _resource_id(record):
+    # 目录名绑定不可变的登记字段，避免原位改写任务、类型或引用后仍被接纳。
+    fields = {k: record[k] for k in ("task_id", "run_id", "kind", "references", "nonce")}
+    return _opaque(json.dumps(fields, sort_keys=True))
+
+
+def _identity(fd):
+    info = os.fstat(fd)
+    return [info.st_dev, info.st_ino]
+
+
+def _open(stack, name, flags, parent=None, mode=0o600):
+    fd = os.open(name, flags, mode, dir_fd=parent)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def _private(fd):
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError
+
+
+def _mount(fd):
+    # st_dev 不能区分同一文件系统上的绑定挂载。
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+        for line in info:
+            if line.startswith(b"mnt_id:"):
+                return int(line.split(b":", 1)[1])
+    raise ValueError
+
+
+def _root(stack, repo, create=False):
+    # 不继承指向其他项目的 GIT_DIR、GIT_COMMON_DIR 等覆盖项。
+    result = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+        cwd=repo, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        capture_output=True, check=True, timeout=5)
+    top, common = map(Path, os.fsdecode(result.stdout).splitlines())
+    if top != Path(repo).resolve() or not common.is_absolute() or common.resolve() != common:
+        raise ValueError
+    base = _open(stack, common, DIRECTORY)
+    if create:
+        try:
+            os.mkdir(ROOT, 0o700, dir_fd=base)
+        except FileExistsError:
+            pass
+    try:
+        root = _open(stack, ROOT, DIRECTORY, base)
+    except FileNotFoundError:
+        return None
+    _private(root)
+    if _mount(root) != _mount(base):
+        raise ValueError
+    return common / ROOT, root, _identity(base)
+
+
+@contextmanager
+def managed_run(repo=Path("."), task_id=None, run_id=None, kind="scratch", *, references=None):
+    """登记且锁住全新目录；调用方须让使用目录的子进程持有 fd 或在释放前等待其退出。"""
+    with ExitStack() as stack:
+        try:
+            run = uuid.uuid4().hex if run_id is None else run_id
+            if kind not in KINDS or not IDENTIFIER.fullmatch(run):
+                raise ValueError
+            task = _opaque(Path(repo).resolve() if task_id is None else task_id)
+            if references is None:
+                references = {}
+            if not isinstance(references, dict) or not references.keys() <= REFERENCES:
+                raise ValueError
+            refs = {key: _opaque(key.encode() + b"\0" + os.fsencode(value))
+                    for key, value in references.items()}
+            path, parent, project = _root(stack, repo, create=True)
+            record = dict(task_id=task, run_id=run, kind=kind, references=refs, nonce=uuid.uuid4().hex)
+            name = _resource_id(record)
+            os.mkdir(name, 0o700, dir_fd=parent)
+            fd = _open(stack, name, DIRECTORY, parent)
+            _private(fd)
+            if _mount(fd) != _mount(parent):
+                raise ValueError
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with ExitStack() as files:
+                marker = _open(files, OWNER_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, fd)
+                record["binding"] = [project, _identity(parent), _identity(fd), _identity(marker)]
+                data = json.dumps(record).encode()
+                if os.write(marker, data) != len(data):
+                    raise OSError
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            raise RuntimeError("无法登记私有运行目录，请检查仓库、权限和运行参数") from None
+        yield Lease(path / name, fd, parent, name, run, task)
+
+
+def _owner(fd, parent, project, name):
+    _private(fd)
+    with ExitStack() as stack:
+        marker = _open(stack, OWNER_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, fd)
+        _private(marker)
+        info = os.fstat(marker)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2048:
+            raise ValueError
+        record = json.loads(os.read(marker, 2049))
+        if (record["binding"] != [project, _identity(parent), _identity(fd), _identity(marker)]
+                or _resource_id(record) != name or record["kind"] not in KINDS
+                or not all(IDENTIFIER.fullmatch(record[key]) for key in ("task_id", "run_id"))):
+            raise ValueError
+        refs = record["references"]
+        if (not isinstance(refs, dict) or not refs.keys() <= REFERENCES
+                or not all(IDENTIFIER.fullmatch(value) for value in refs.values())):
+            raise ValueError
+        return dict(resource_id=name, task_id=record["task_id"], run_id=record["run_id"],
+                    kind=record["kind"], references=refs)
+
+
+def _unknown(name):
+    return dict(resource_id=_opaque(name), task_id=None, run_id=None, kind="unverified",
+                ownership="unknown", status="unknown", reason="无法核实私有目录或登记身份", estimated_bytes=None)
+
+
+class _Protected(Exception):
+    pass
+
+
+# 仅用于否决，名称不是可再生性或项目归属的证明。
+RETAIN = re.compile(r"(^|[._-])(keep|retain|protected|evidence|formal|reports?|backup|user[._-]?data|git)([._-]|$)", re.I)
+
+
+def _snapshot(fd):
+    mount = _mount(fd)
+    digest = hashlib.sha256()
+
+    def visit(directory, info):
+        total = info.st_blocks * 512
+        for name in sorted(os.listdir(directory)):
+            if RETAIN.search(name):
+                raise _Protected
+            child = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if child.st_dev != info.st_dev or child.st_uid != os.getuid():
+                raise ValueError
+            digest.update(os.fsencode(name) + b"\0")
+            digest.update(_stamp(child))
+            if stat.S_ISDIR(child.st_mode):
+                with ExitStack() as stack:
+                    nested = _open(stack, name, DIRECTORY, directory)
+                    if _mount(nested) != mount:
+                        raise ValueError
+                    total += visit(nested, child)
+            elif stat.S_ISREG(child.st_mode) and child.st_nlink == 1:
+                with ExitStack() as stack:
+                    file_fd = _open(stack, name, os.O_PATH | os.O_NOFOLLOW, directory)
+                    if _mount(file_fd) != mount or _stamp(os.fstat(file_fd)) != _stamp(child):
+                        raise ValueError
+                total += child.st_blocks * 512
+            else:
+                raise ValueError
+        if _stamp(os.fstat(directory)) != _stamp(info):
+            raise ValueError
+        return total
+
+    info = os.fstat(fd)
+    digest.update(_stamp(info))
+    return visit(fd, info), digest.hexdigest()
+
+
+def _stamp(info):
+    return repr((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+                 info.st_mode, info.st_size, info.st_nlink)).encode()
+
+
+def _occupied(path, fd):
+    """租约是受管使用者的强制协议；可见进程引用提供额外否决，不以进程列表判闲。
+
+    同用户的其他沙箱进程也可能不允许读链接；不可见的引用不能替代传递租约。
+    """
+    prefix = str(path) + "/"
+    own = str(os.getpid())
+    for pid in os.listdir("/proc"):
+        if not pid.isdecimal():
+            continue
+        try:
+            process = "/proc/" + pid
+            if os.stat(process).st_uid != os.getuid():
+                continue
+            links = ["cwd", "exe"] + ["fd/" + number for number in os.listdir(process + "/fd")]
+        except (FileNotFoundError, PermissionError):
+            continue
+        for link in links:
+            if pid == own and link == f"fd/{fd}":
+                continue
+            try:
+                value = os.readlink(process + "/" + link)
+            except (FileNotFoundError, PermissionError):
+                continue
+            if value == str(path) or value.startswith(prefix):
+                return True
+    return False
+
+
+def _inspect(stack, root, name):
+    path, parent, project = root
+    if not IDENTIFIER.fullmatch(name):
+        raise ValueError
+    fd = _open(stack, name, DIRECTORY, parent)
+    if _mount(fd) != _mount(parent):
+        raise ValueError
+    row = _owner(fd, parent, project, name)
+    row.update(ownership="exclusive", estimated_bytes=None)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        row.update(status="busy", reason="独占租约仍在使用")
+    else:
+        try:
+            if _occupied(path / name, fd):
+                row.update(status="busy", reason="仍有进程占用运行目录或文件")
+            else:
+                size, fingerprint = _snapshot(fd)
+                try:
+                    os.stat(".keep", dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    row.update(status="eligible", estimated_bytes=size, fingerprint=fingerprint,
+                               reason="受管可再生目录，已取得独占租约且未发现占用")
+                else:
+                    raise _Protected
+        except _Protected:
+            row.update(status="protected", reason="包含保留标记、证据或受保护内容")
+        except (OSError, ValueError, RecursionError):
+            row.update(status="unknown", reason="目录变化、链接或内容无法安全核实")
+    return row, Lease(path / name, fd, parent, name, row["run_id"], row["task_id"])
+
+
+@contextmanager
+def claim(repo, item):
+    """仅在原预览仍完全匹配时交出持锁目录；绝不使用输入中的路径。"""
+    with ExitStack() as stack:
+        target = None
+        if isinstance(item, dict) and item.get("status") == "eligible":
+            try:
+                root = _root(stack, repo)
+                if root:
+                    row, lease = _inspect(stack, root, item["resource_id"])
+                    if row == item:
+                        target = lease
+            except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+                pass
+        yield target
+
+
+def inventory(repo=Path(".")):
+    rows = []
+    references = {}
+    with ExitStack() as stack:
+        try:
+            root = _root(stack, repo)
+            if not root:
+                return []
+            names = sorted(set(os.listdir(root[1])) - {".keep"})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return [_unknown(ROOT)]
+        for name in names:
+            with ExitStack() as entry:
+                try:
+                    row, _ = _inspect(entry, root, name)
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    row = _unknown(name)
+                rows.append(row)
+                for kind, key in row.get("references", {}).items():
+                    shared = kind in SHARED
+                    ref = references.setdefault((kind, key), dict(
+                        resource_id=key, kind=kind, task_id=None, run_id=None, run_ids=[],
+                        ownership="shared" if shared else "unknown", status="protected",
+                        reason="跨轮共享依赖，不清理" if shared else "仅登记关联，不授权回收",
+                        estimated_bytes=None))
+                    if row["run_id"] not in ref["run_ids"]:
+                        ref["run_ids"].append(row["run_id"])
+    return rows + list(references.values())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("list", "preview"), nargs="?", default="list")
+    parser.parse_args()
+    print(json.dumps(inventory(), ensure_ascii=False))
