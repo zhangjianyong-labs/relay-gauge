@@ -347,13 +347,18 @@ MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
     "scripts/main_release_gate.py", ".github/workflows/main-source-branch.yml",
 }
 RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
+RESOURCE_ENTRY = {
+    "scripts/test.sh", "scripts/run_tests.py", "scripts/resource_manager.py", "scripts/resource_inventory.py",
+    "scripts/resource_cleanup.py", "scripts/resource_capacity.py", "scripts/resource_admission.py",
+    "scripts/resource_legacy.py", "scripts/resource_worktrees.py", "scripts/resource_dependencies.py",
+}
 RESOURCE_SUITES = {
-    "scripts/test_resource_manager.py": {
-        "scripts/resource_manager.py", "scripts/resource_inventory.py", "scripts/resource_cleanup.py", "scripts/resource_capacity.py", "scripts/resource_admission.py", "scripts/resource_legacy.py", "scripts/resource_worktrees.py", "scripts/test.sh", "scripts/run_tests.py"},
-    "scripts/test_resource_admission.py": {
-        "scripts/resource_admission.py", "scripts/resource_capacity.py"},
-    "scripts/test_resource_cleanup.py": {
-        "scripts/resource_cleanup.py", "scripts/resource_inventory.py"},
+    "scripts/test_resource_lifecycle.py": RESOURCE_ENTRY,
+    "scripts/test_resource_manager.py": RESOURCE_ENTRY,
+    "scripts/test_resource_worktrees.py": {"scripts/resource_worktrees.py"},
+    "scripts/test_resource_legacy.py": {"scripts/resource_legacy.py"},
+    "scripts/test_resource_admission.py": {"scripts/resource_admission.py", "scripts/resource_capacity.py"},
+    "scripts/test_resource_cleanup.py": {"scripts/resource_cleanup.py", "scripts/resource_inventory.py"},
     "scripts/test_resource_capacity.py": {"scripts/resource_capacity.py"},
     "scripts/test_resource_inventory.py": {"scripts/resource_inventory.py"},
     "scripts/test_resource_dependencies.py": {"scripts/resource_dependencies.py"},
