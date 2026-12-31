@@ -24,6 +24,21 @@ def verify(root, expected):
         raise ValueError("部署来源工作树不干净")
     if git(root, "rev-parse", "HEAD") != expected:
         raise ValueError("部署来源不是指定的 main 合并 SHA")
+    # 跟踪分支可能过期；以本次从 origin 直接获取的 main 为准，不打印远端配置。
+    try:
+        subprocess.run(
+            ["git", "-C", str(root), "--no-pager", "fetch", "--quiet",
+             "--no-tags", "origin", "refs/heads/main"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30)
+        remote_main = git(root, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        subprocess.run(
+            ["git", "-C", str(root), "--no-pager", "merge-base", "--is-ancestor",
+             expected, remote_main],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("无法确认指定 SHA 属于远端 main 发布历史") from None
     return expected
 
 
