@@ -5,6 +5,8 @@ description: Set up Husky pre-commit hooks with lint-staged (Prettier), type che
 
 # Setup Pre-Commit Hooks
 
+Before editing, inspect existing hooks and dependencies. RelayGauge requires its [security hooks](../../../docs/deployment.md#敏感信息检查). Stop before any competing hooksPath change, replacement or bypass. The recipe below applies only in compatible projects with authorized setup.
+
 ## What This Sets Up
 
 - **Husky** pre-commit hook
@@ -78,11 +80,7 @@ Only create if no Prettier config exists. Use these defaults:
 - [ ] `prettier` config exists
 - [ ] Run `npx lint-staged` to verify it works
 
-### 8. Commit
-
-Stage all changed/created files and commit with message: `Add pre-commit hooks (husky + lint-staged + prettier)`
-
-This will run through the new pre-commit hooks: a good smoke test that everything works.
+Report the verification result. Commit only when authorized, following project checks and limiting staged changes to the task.
 
 ## Notes
 
