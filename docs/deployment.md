@@ -460,17 +460,22 @@ VLESS 使用进程内 Xray-core v1.260206.0（MPL-2.0），无需部署额外服
 
 日统计表随服务初始化创建，不再安装小时汇总、逐请求队列、触发器或自动标记列。可选的是排名是否使用汇总读取，以及各节点是否自动调度。连接池、插值、压缩及独立开关见[服务连接策略](db-connections.md)。旧小时排名须离线退役，旧日统计须离线升级。
 
+#609 启动时自动创建 `codex_daily_scan_boundary`，用一行 UTC 时间记录已完成扫描的北京时间日界。旧表 `codex_daily_scan_state` 只有完成标记，无法区分扫描日期。新版保留旧表，首次启动后台任务时重新发现一次历史节点日，复用未变化的完整汇总。无需改写请求或手工迁移标记。回退时保留新表，旧版会忽略它。回退期间应关闭汇总读取，避免旧版把跨日的部分汇总当作完整日。
+
 ### 备份与升级
 
 1. 先在独立临时 MySQL 演练。核对授权、实例和数据库身份、空间及对象归属。排空请求、后台和长事务，停止并隔离**所有**旧节点，禁止混跑或并发 DDL。做可恢复的一致备份（含请求及归属、历史费用、价格版本、旧排名表、表定义及触发器），核对行数、校验值并试恢复，留存明细排名对照。升级已有日统计时也一起备份状态、数据和时间配置。
 2. 管理员核对旧版 `group_ranking_meta`、`ranking_` 前缀触发器、六张来源表的 `ranking_changed` 列及索引。若做过独立索引实验，先用原版本脚本撤销实验索引。确认完整旧安装和 INSTANT 删列支持后执行 [ranking-retire.sql](../deploy/ranking-retire.sql)。该脚本停用旧汇总、删除旧排名删除及价格触发器、移除六个标记列，保留旧辅助表供核查，不再读取。旧账单列不参与排名。部分安装按实际对象逐项核实，不要盲跑。DDL 隐式提交且需要元数据锁；会话锁等待超时设为 3 秒，遇错即停并核查已生效步骤。
 3. 用有权限的管理员确认旧排名触发器和六个来源标记列均已清除。应用不需 TRIGGER 权限，启动会拒绝仍带旧来源标记的库，但不能代替管理员检查残留触发器。新库无需退役，可提前执行 [ranking-install.sql](../deploy/ranking-install.sql) 创建三张日统计表。
 4. 若已有旧日表（`codex_daily_stats.model` 为 `VARBINARY(1024)`，无 `data_crc`），由管理员在停写、排空和备份后执行一次 [ranking-daily-upgrade.sql](../deploy/ranking-daily-upgrade.sql)。脚本先全量失效，再扩列为 BLOB 并增加校验列；旧片没有待补价分档，不能直接复用。普通建表脚本不升级已有表，结构不符时启动会拒绝。部分升级先核实实际结构，不要重复加列。
-5. 核对结构后，保持业务入口隔离，用 `RELAYGAUGE_DB_SUMMARY_READ=0`、`RELAYGAUGE_DB_SUMMARY_WORKER=1` 启动新版各节点。每个节点补齐自己的已归属历史日和昨日，跳过未变化的完整日；已处理的空日有一片零笔记录。检查任务错误和下列积压。无归属的历史终态只在全部节点口径读明细，空归属的失效标记不是待分配任务。
+5. 核对结构后，保持业务入口隔离，用 `RELAYGAUGE_DB_SUMMARY_READ=0`、`RELAYGAUGE_DB_SUMMARY_WORKER=1` 启动新版各节点。任一节点的后台任务均可按原归属补齐历史日，包括其他节点和无归属终态。完整且未变化的日期会跳过，已处理的空日有一片零笔记录。无归属记录仅计入全部节点。检查任务错误和下列历史日积压。
 
 ```sql
-SELECT start_day, COUNT(*) AS pending FROM codex_daily_state
- WHERE node_id<>'' AND (NOT complete OR revision<>published_revision) GROUP BY start_day;
+SELECT v.start_day, COUNT(*) AS pending FROM codex_daily_state v
+ LEFT JOIN codex_daily_coverage c USING(node_id,start_day)
+ WHERE v.start_day < DATE(UTC_TIMESTAMP() + INTERVAL 8 HOUR)
+ AND (NOT v.complete OR v.revision<>v.published_revision OR c.node_id IS NOT NULL)
+ GROUP BY v.start_day;
 ```
 
 积压为零不能证明有汇总。执行管理命令参数 `-check-rankings`：在同一只读快照，按已归属历史终态反查完整日，核对版本、连续分片、内容校验和解码后的请求数。检查 `ranking.coverage`：至少命中一个有样本的节点日，差异为零，无归属请求单列。如无已归属历史样本，命令不判通过，应在隔离库另做有样本演练。再核对 7 天、30 天、全部历史、热门模型过关路由四项 `ranking.compare` 均相等；空路由不代表覆盖有样本场景。确认后再开启排名汇总读取并重启，核对历史下钻、正常写入和性能。

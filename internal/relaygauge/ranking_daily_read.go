@@ -235,7 +235,7 @@ func (q dailyRange) canUseOpenDay() bool {
 
 func (q dailyRange) validDays() (string, []any) {
 	first, end := q.wholeDays()
-	full := "v.start_day<?"
+	full := "v.start_day<? AND c.node_id IS NULL"
 	args := []any{dayName(end)}
 	if !first.IsZero() {
 		full += " AND v.start_day>=?"
@@ -376,6 +376,7 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	}
 	saved, err := readPublished(ctx, tx, q)
 	if err == errRankingPending {
+		q.liveFrom = time.Time{}
 		return aggregateDaily(ctx, tx, q, false)
 	}
 	if err != nil {
@@ -392,17 +393,24 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	return append(saved, live...), err
 }
 
-// Once the startup discovery pass is committed, missing owner/day rows cannot
-// be silently skipped: writes create or invalidate the corresponding state.
-// Use that durable coverage to bound the detail range to invalid days and the
-// uncovered suffix of today instead of rescanning all historical requests.
+// A cursor always denotes a partial day, even after Beijing midnight.
+const invalidClosedDay = `(NOT v.complete OR v.published_revision<>v.revision
+ OR EXISTS(SELECT 1 FROM codex_daily_coverage c WHERE c.node_id=v.node_id AND c.start_day=v.start_day)
+ OR NOT EXISTS(
+  SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
+  GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))`
+
+const readScanBoundary = "SELECT scanned_before FROM codex_daily_scan_boundary WHERE id=1"
+
+// Short same-day writes may not create state. Bound the detail scan only
+// for days already discovered, retaining any invalid or partial dates.
 func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time, bool, error) {
 	if q.includeRunning {
 		return time.Time{}, false, nil
 	}
-	var ready bool
-	err := tx.QueryRowContext(ctx, "SELECT complete FROM codex_daily_scan_state WHERE id=1").Scan(&ready)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !ready {
+	var scannedBefore time.Time
+	err := tx.QueryRowContext(ctx, readScanBoundary).Scan(&scannedBefore)
+	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
 	if err != nil {
@@ -412,9 +420,7 @@ func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time,
 	var floor sql.NullTime
 	query := `SELECT MIN(TIMESTAMPADD(HOUR,-8,CAST(v.start_day AS DATETIME)))
  FROM codex_daily_state v WHERE v.start_day>=? AND v.start_day<?
- AND (NOT v.complete OR v.published_revision<>v.revision OR NOT EXISTS(
-  SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
-  GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))`
+ AND ` + invalidClosedDay
 	args := []any{dayName(first), dayName(end)}
 	if q.node != "" {
 		query += " AND v.node_id=?"
@@ -424,6 +430,9 @@ func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time,
 	}
 	if err := tx.QueryRowContext(ctx, query, args...).Scan(&floor); err != nil {
 		return time.Time{}, false, err
+	}
+	if scannedBefore.Before(end) && (!floor.Valid || scannedBefore.Before(floor.Time)) {
+		floor = sql.NullTime{Time: scannedBefore, Valid: true}
 	}
 	if floor.Valid && floor.Time.Before(q.from) {
 		floor.Time = q.from

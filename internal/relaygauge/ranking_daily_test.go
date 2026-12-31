@@ -69,7 +69,7 @@ func TestGroupRankingsDailyCatchupAfterDiscoveryMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var scanned bool
-	if err := db.QueryRow("SELECT complete FROM codex_daily_scan_state WHERE id=1").Scan(&scanned); err != nil || !scanned {
+	if err := db.QueryRow("SELECT scanned_before=? FROM codex_daily_scan_boundary WHERE id=1", beijingDay(time.Now())).Scan(&scanned); err != nil || !scanned {
 		t.Fatalf("historical discovery did not complete: scanned=%t err=%v", scanned, err)
 	}
 	day := beijingDay(time.Now()).Add(-48 * time.Hour)
@@ -86,6 +86,72 @@ func TestGroupRankingsDailyCatchupAfterDiscoveryMySQL(t *testing.T) {
  FROM codex_daily_state JOIN codex_daily_stats USING(node_id,start_day)
  WHERE node_id=? AND start_day=?`, s.nodeID, dayName(day)).Scan(&valid); err != nil || !valid {
 		t.Fatalf("post-discovery historical invalidation was not rebuilt: valid=%t err=%v", valid, err)
+	}
+}
+
+func TestGroupRankingsDailyClosedPrefixMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "closed-prefix", "gpt-5")
+	day := beijingDay(time.Now()).Add(-24 * time.Hour)
+	insert := func(id, owner string, at time.Time) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,protocol,started_at,finished_at,status)
+ VALUES(?,?,?,'fixture','gpt-5','responses',?,?,'success')`, id, owner, group, at, at.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("prefix", s.nodeID, day)
+	if err := s.computeDailyNodeDay(t.Context(), s.nodeID, day, true, day.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a completed discovery followed by short requests before
+	// midnight. Neither a tail write nor a new owner wakes the worker yet.
+	if _, err := db.Exec("INSERT INTO codex_daily_scan_boundary(id,scanned_before) VALUES(1,?)", day); err != nil {
+		t.Fatal(err)
+	}
+	insert("tail", s.nodeID, day.Add(2*time.Hour))
+	insert("other", peer.nodeID, day.Add(3*time.Hour))
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{
+		from: day, to: time.Now().UTC(), inferStationFromGroup: true, page: &HistoryPage{Page: 1, PageSize: 10},
+	}}
+	want, err := queryRankings(t.Context(), db, filter, false)
+	if err != nil || len(want.Groups) != 1 || want.Groups[0].Total != 3 {
+		t.Fatal("unexpected detail fixture", err)
+	}
+	check := func(stage string) {
+		t.Helper()
+		got, err := queryRankings(t.Context(), db, filter, true)
+		if err != nil || !sameRankings(want, got) {
+			t.Errorf("%s: incomplete ranking after midnight, err=%v", stage, err)
+		}
+	}
+	check("before catch-up")
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check("after catch-up")
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Errorf("closed day was not rebuilt: %v", err)
+	}
+}
+
+func TestGroupRankingsDailyUnreadableSummaryMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "bad-summary", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	if err := s.recordCodexRequest(responses.RequestRecord{ID: "bad-summary", GroupID: group, Model: "gpt-5", Protocol: "responses", StartedAt: day, FinishedAt: day.Add(time.Second), Status: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE codex_daily_stats SET data='{}',data_crc=CRC32('{}') WHERE requests>0"); err != nil {
+		t.Fatal(err)
+	}
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), page: &HistoryPage{Page: 1, PageSize: 10}}}
+	got, err := queryRankings(t.Context(), db, filter, true)
+	if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 1 {
+		t.Fatal("unreadable summary lost the historical detail", err)
 	}
 }
 

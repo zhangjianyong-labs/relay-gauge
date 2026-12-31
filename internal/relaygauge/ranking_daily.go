@@ -249,8 +249,8 @@ const dailyCoverageDDL = `CREATE TABLE IF NOT EXISTS codex_daily_coverage(
  PRIMARY KEY(node_id,start_day)
 ) ENGINE=InnoDB`
 
-const dailyScanDDL = `CREATE TABLE IF NOT EXISTS codex_daily_scan_state(
- id TINYINT NOT NULL PRIMARY KEY, complete BOOLEAN NOT NULL DEFAULT FALSE
+const dailyScanDDL = `CREATE TABLE IF NOT EXISTS codex_daily_scan_boundary(
+ id TINYINT NOT NULL PRIMARY KEY, scanned_before DATETIME NOT NULL
 ) ENGINE=InnoDB`
 
 func (s *store) computeDay(parent context.Context, day time.Time, force bool) error {
@@ -293,8 +293,9 @@ func (s *store) computeDailyNodeDay(parent context.Context, nodeID string, day t
 	// Commit the incomplete marker separately. Crashes or failed publications
 	// leave a recoverable day, never a mixture of new and old parts.
 	_, err = conn.ExecContext(ctx, `INSERT INTO codex_daily_state(node_id,start_day) VALUES(?,?)
- ON DUPLICATE KEY UPDATE complete=IF(? OR published_revision<>revision OR NOT EXISTS
- (SELECT 1 FROM codex_daily_stats p WHERE p.node_id=? AND p.start_day=? GROUP BY p.node_id,p.start_day HAVING `+intactDay+`),FALSE,complete)`, id, date, force, id, date)
+ ON DUPLICATE KEY UPDATE complete=IF(? OR published_revision<>revision
+ OR EXISTS(SELECT 1 FROM codex_daily_coverage WHERE node_id=? AND start_day=?) OR NOT EXISTS
+ (SELECT 1 FROM codex_daily_stats p WHERE p.node_id=? AND p.start_day=? GROUP BY p.node_id,p.start_day HAVING `+intactDay+`),FALSE,complete)`, id, date, force, id, date, id, date)
 	if err != nil {
 		return err
 	}

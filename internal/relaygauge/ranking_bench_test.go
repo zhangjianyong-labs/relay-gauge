@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
 )
 
@@ -105,6 +106,7 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	exec(`INSERT INTO codex_cache_estimates(request_id,basis,calculated_at)
  SELECT id,'{"version":2,"cached_price":"0.4"}',UTC_TIMESTAMP(6) FROM codex_relay_requests`)
 	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
 	pool, err := config.openPool(true, true)
 	if err != nil {
 		t.Fatal(err)
@@ -135,12 +137,15 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		t.Logf("%s write p50=%v p95=%v", label, d[149], d[284])
 	}
 	write("daily")
+	if !beijingDay(time.Now()).Equal(start.AddDate(0, 0, 6)) {
+		t.Fatal("fixture crossed Beijing midnight, rerun with a stable seven-day window")
+	}
 	s.rankingDB = pool
 	s.rankingSummary = true
 	h := newHandler(s, false)
 	token := h.createSession()
 	const query = "period=7d&exclude_failed=true&page_size=10"
-	request := func(snapshot string, page int) (groupRankings, time.Duration) {
+	request := func(snapshot string, page int) (groupRankings, time.Duration, int64) {
 		t.Helper()
 		q := query + "&page=" + strconv.Itoa(page)
 		if snapshot != "" {
@@ -150,6 +155,7 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		req.Header.Set("Cache-Control", "no-cache")
 		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
 		w := httptest.NewRecorder()
+		config.meter.Drain()
 		t0 := time.Now()
 		h.ServeHTTP(w, req)
 		elapsed := time.Since(t0)
@@ -160,7 +166,16 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.HistoryPage == nil || got.HistoryPage.Snapshot == "" {
 			t.Fatalf("ranking response has no usable page snapshot: %v", err)
 		}
-		return got, elapsed
+		sample := config.meter.Drain()
+		if sample.Total.SQL == 0 || sample.Total.Failed != 0 {
+			t.Fatalf("ranking SQL calls=%d failures=%d", sample.Total.SQL, sample.Total.Failed)
+		}
+		for _, row := range sample.Rows {
+			if row.Business == string(dbtraffic.SummaryFallback) || row.Business == string(dbtraffic.PoolSummaryFallback) {
+				t.Fatal("unexpected full detail fallback")
+			}
+		}
+		return got, elapsed, sample.Total.SQL
 	}
 	liveRows := func(to time.Time) int64 {
 		t.Helper()
@@ -201,19 +216,28 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	}
 	measure := func(label string) (groupRankings, []time.Duration) {
 		t.Helper()
-		first, elapsed := request("", 1)
+		first, elapsed, calls := request("", 1)
+		previous := mustRankingBoundary(t, first.HistoryPage.Snapshot)
 		durations := []time.Duration{elapsed}
 		for i := range 5 {
-			refreshed, elapsed := request("", 1)
-			if !samePage(first, refreshed) || refreshed.HistoryPage.Snapshot == first.HistoryPage.Snapshot {
+			refreshed, elapsed, count := request("", 1)
+			if count != calls {
+				t.Fatalf("%s refresh %d SQL calls=%d, first=%d", label, i+1, count, calls)
+			}
+			next := mustRankingBoundary(t, refreshed.HistoryPage.Snapshot)
+			if !samePage(first, refreshed) || !next.After(previous) {
 				t.Fatalf("%s refresh %d returned stale snapshot or changed ranking", label, i+1)
 			}
+			previous = next
 			durations = append(durations, elapsed)
+		}
+		if !beijingDay(previous).Equal(start.AddDate(0, 0, 6)) {
+			t.Fatal("measurement crossed Beijing midnight, rerun with a stable seven-day window")
 		}
 		refreshes := slices.Clone(durations[1:])
 		slices.Sort(refreshes)
-		t.Logf("ranking_perf stage=%s live_details=%d first=%v refresh_p50=%v refresh_p95=%v refresh_max=%v", label,
-			liveRows(mustRankingBoundary(t, first.HistoryPage.Snapshot)), durations[0], refreshes[2], refreshes[4], refreshes[4])
+		t.Logf("ranking_perf stage=%s live_details=%d first=%v refresh_p50=%v refresh_p95=%v refresh_max=%v sql_per_request=%d", label,
+			liveRows(mustRankingBoundary(t, first.HistoryPage.Snapshot)), durations[0], refreshes[2], refreshes[4], refreshes[4], calls)
 		return first, durations
 	}
 	baseline, cold := measure("before daily catch-up")
@@ -248,11 +272,11 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	fresh, durations := measure("after daily catch-up")
 	// Manual refreshes above request a new snapshot. Replay the original
 	// boundary separately for exact comparisons and pagination.
-	result, replay := request(baselineSnapshot, 1)
+	result, replay, replaySQL := request(baselineSnapshot, 1)
 	if !samePage(fresh, result) || !sameRankings(baseline, result) {
 		t.Fatal("fixed snapshot changed after catch-up or fresh ranking differs")
 	}
-	t.Logf("ranking_perf fixed_snapshot_replay=%v", replay)
+	t.Logf("ranking_perf fixed_snapshot_replay=%v sql_per_request=%d", replay, replaySQL)
 	resultBoundary := mustRankingBoundary(t, result.HistoryPage.Snapshot)
 	if !resultBoundary.Equal(baselineBoundary) {
 		t.Fatalf("before/after measurements used different ranking snapshots: before=%s after=%s", baselineBoundary, resultBoundary)
@@ -407,7 +431,7 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		}
 		ranked += want.Total
 		if i%10 == 0 {
-			page, _ := request(result.HistoryPage.Snapshot, i/10+1)
+			page, _, _ := request(result.HistoryPage.Snapshot, i/10+1)
 			if page.HistoryPage.Total != int64(len(direct.Groups)) || len(page.Groups) != min(10, len(direct.Groups)-i) {
 				t.Fatalf("incomplete ranking page at offset %d", i)
 			}
