@@ -55,14 +55,16 @@ class WorktreeTests(unittest.TestCase):
 
     def managed_task(self):
         import resource_tasks
-        env = patch.dict(os.environ, HOME=str(self.root), GIT_ALLOW_PROTOCOL="file")
+        env = patch.dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / ".config"),
+                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
         env.start()
         self.addCleanup(env.stop)
         url = "https://github.com/example/project.git"
         self.git("remote", "add", "origin", url)
         self.git("config", "url." + self.repo.as_uri() + ".insteadOf", url)
-        with patch("resource_capacity.probe", return_value={"ok": True}):
+        with patch("resource_capacity.probe", return_value={"ok": True}), patch("sys.stderr") as warning:
             root = resource_tasks.start(self.repo, "321")
+        self.assertIn("仅创建开发工作树", str(warning.write.call_args_list))
         (root / "source").write_text("delivered")
         self.git("commit", "-qam", "task", cwd=root)
         self.git("merge", "--squash", "task/321")
@@ -79,6 +81,212 @@ class WorktreeTests(unittest.TestCase):
         report = dict(decision="accepted_closed", phase="after", result="passed", task=self.receipt)
         (scripts / "delivery_check.py").write_text("print(" + repr(json.dumps(report)) + ")")
         return resource_tasks.finish(self.repo, "321", "456", "321")
+
+    def install_settings(self, root, private=False):
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root))
+        settings = admin / "relaygauge-security.config"
+        self.git("config", "--file", settings, "core.hooksPath", ".githooks")
+        if private:
+            self.git("config", "--file", settings, "relaygauge.sensitivePatterns",
+                     self.root / ".config/relaygauge/sensitive-patterns.json")
+        settings.chmod(0o600)
+        key = f"includeIf.gitdir:{admin}.path"
+        self.git("config", "--local", "--add", key, settings)
+        return key, settings
+
+    def test_task_finish_releases_standard_settings_and_only_their_reference(self):
+        root = self.managed_task()
+        key, settings = self.install_settings(root)
+        other, file = self.install_settings(self.tree)
+        self.assertEqual(self.finish()["status"], "removed")
+        self.assertFalse(settings.exists())
+        self.assertNotIn(key.lower(), self.git("config", "--local", "--list").lower())
+        self.assertEqual(self.git("config", "--local", "--get", other), str(file))
+        self.assertEqual(self.finish()["status"], "absent")
+
+    def test_task_finish_preserves_changed_shared_or_locked_settings(self):
+        root = self.managed_task()
+        key, settings = self.install_settings(root)
+        original = settings.read_bytes()
+        settings.write_bytes(original + b"# user note\n")
+        self.assertEqual(self.finish()["reason"], "hook_config_unverified")
+        self.assertTrue(settings.read_bytes().endswith(b"# user note\n"))
+        settings.write_bytes(original)
+        shared = f"includeIf.gitdir:{self.repo / '.git'}.path"
+        self.git("config", "--local", "--add", shared, settings)
+        self.assertEqual(self.finish()["reason"], "hook_config_unverified")
+        self.git("config", "--local", "--unset", shared)
+        lock = self.repo / ".git/config.lock"
+        lock.touch()
+        self.assertEqual(self.finish()["status"], "retained")
+        self.assertEqual(self.git("config", "--get", key), str(settings))
+        self.assertTrue(root.exists())
+        lock.unlink()
+        self.assertEqual(self.finish()["status"], "removed")
+
+    def test_task_finish_preserves_extended_include_section(self):
+        root = self.managed_task()
+        key, settings = self.install_settings(root)
+        self.git("config", "--local", key.removesuffix("path") + "note", "keep")
+        config = self.repo / ".git/config"
+        original = config.read_bytes()
+        self.assertEqual(self.finish()["reason"], "hook_config_unverified")
+        self.assertEqual(config.read_bytes(), original)
+        self.assertTrue(settings.exists())
+
+    def test_task_finish_keeps_hooks_on_removal_error_and_reports_leftover_on_retry(self):
+        import resource_worktrees as trees
+        root = self.managed_task()
+        key, settings = self.install_settings(root)
+        git = trees._git
+        def interrupt(repo, *args):
+            if args[:2] == ("worktree", "remove"):
+                raise OSError
+            return git(repo, *args)
+        with patch("resource_worktrees._git", interrupt):
+            self.assertEqual(self.finish()["reason"], "removal_unconfirmed")
+        self.assertTrue(settings.exists())
+        self.assertEqual(self.git("config", "--get", key), str(settings))
+        with patch("repair_security_hooks.publish", side_effect=OSError):
+            self.assertEqual(self.finish()["reason"], "hook_reference_remaining")
+        self.assertFalse(root.exists())
+        self.assertEqual(self.finish()["reason"], "hook_reference_remaining")
+        self.assertEqual(self.git("config", "--get", key), str(settings))
+
+    def test_task_hooks_refuse_dangling_reference_before_install(self):
+        import resource_tasks
+        root = self.managed_task()
+        settings = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root)) / "relaygauge-security.config"
+        shared = f"includeIf.gitdir:{self.repo / '.git'}.path"
+        self.git("config", "--local", "--add", shared, settings)
+        with self.assertRaises(ValueError):
+            resource_tasks._attach_hooks(self.repo, root, "public")
+        self.assertFalse(settings.exists())
+        self.git("config", "--local", "--unset", shared)
+        resource_tasks._attach_hooks(self.repo, root, "public")
+        self.assertEqual(self.git("config", "--get", "core.hooksPath", cwd=root), ".githooks")
+        self.assertEqual(self.finish()["status"], "removed")
+
+    def test_task_finish_preserves_readonly_and_extended_permissions(self):
+        root = self.managed_task()
+        _, settings = self.install_settings(root)
+        config = self.repo / ".git/config"
+        mode = config.stat().st_mode
+        config.chmod(0o444)
+        self.assertEqual(self.finish()["reason"], "hook_config_unverified")
+        config.chmod(mode)
+        with patch("os.listxattr", return_value=["system.posix_acl_access"]):
+            self.assertEqual(self.finish()["reason"], "hook_config_unverified")
+        root.chmod(0o500)
+        try:
+            self.assertEqual(self.finish()["status"], "retained")
+            self.assertTrue(settings.exists())
+        finally:
+            root.chmod(0o700)
+
+    def test_task_finish_rechecks_references_before_remove(self):
+        import resource_worktrees as trees
+        root = self.managed_task()
+        _, settings = self.install_settings(root)
+        extra = self.root / "extra"
+        extra.touch()
+        self.git("config", "--local", "include.path", extra)
+        snapshot = trees._snapshot
+        def change(*args):
+            if len(args) == 3:
+                extra.write_text(f"[include]\n    path = {settings}\n")
+            return snapshot(*args)
+        with patch("resource_worktrees._snapshot", change):
+            self.assertEqual(self.finish()["status"], "retained")
+        self.assertTrue(settings.exists())
+
+    def test_task_finish_rechecks_external_config_after_scan(self):
+        import repair_security_hooks as hooks
+        root = self.managed_task()
+        _, settings = self.install_settings(root)
+        extra = self.root / "external"
+        extra.touch()
+        self.git("config", "--local", f"includeIf.gitdir:{self.repo / '.git'}.path", extra)
+        scan = hooks.worktree_state
+        def change(*args, **kwargs):
+            result = scan(*args, **kwargs)
+            extra.write_text(f"[include]\n    path = {settings}\n")
+            return result
+        with patch("repair_security_hooks.worktree_state", change):
+            self.assertEqual(self.finish()["status"], "retained")
+        self.assertTrue(settings.exists())
+
+    def test_task_finish_checks_admin_directory_before_removal(self):
+        root = self.managed_task()
+        _, settings = self.install_settings(root)
+        settings.parent.chmod(0o500)
+        try:
+            self.assertEqual(self.finish()["status"], "retained")
+            self.assertTrue(root.exists())
+            self.assertTrue(settings.exists())
+        finally:
+            settings.parent.chmod(0o700)
+
+    def test_task_finish_rechecks_contents_after_cross_tree_scan(self):
+        import repair_security_hooks as hooks
+        root = self.managed_task()
+        _, settings = self.install_settings(root)
+        scan = hooks.worktree_state
+        def change(*args, **kwargs):
+            result = scan(*args, **kwargs)
+            (root / "source").write_text("unsaved")
+            return result
+        with patch("repair_security_hooks.worktree_state", change):
+            self.assertEqual(self.finish()["status"], "retained")
+        self.assertTrue(settings.exists())
+        self.assertEqual((root / "source").read_text(), "unsaved")
+
+    def test_task_finish_reports_lost_lock_after_publish(self):
+        import repair_security_hooks as hooks
+        root = self.managed_task()
+        self.install_settings(root)
+        publish = hooks.publish
+        def lost(*args, **kwargs):
+            result = publish(*args, **kwargs)
+            (self.repo / ".git/config.lock").unlink()
+            return result
+        with patch("repair_security_hooks.publish", lost), patch("sys.stderr") as warning:
+            self.assertEqual(self.finish()["status"], "failed")
+        self.assertIn("锁已丢失", str(warning.write.call_args_list))
+
+    def test_task_finish_rechecks_transient_visibility_before_removal(self):
+        root = self.managed_task()
+        original = os.listdir
+        def recover(path):
+            if path == "/proc" and not self.pids:
+                self.pids.append(str(os.getpid()))
+                return []
+            return original(path)
+        self.pids.clear()
+        with patch("os.listdir", recover):
+            self.assertEqual(self.finish()["status"], "removed")
+        self.assertFalse(root.exists())
+
+    def test_unreadable_process_keeps_hooks_but_not_expired_lease(self):
+        import resource_inventory as inv
+        root = self.managed_task()
+        key, settings = self.install_settings(root, private=True)
+        with inv.managed_run(root) as lease:
+            pass
+        original = os.readlink
+        def deny(path, *args, **kwargs):
+            if path == Path("/proc") / str(os.getpid()) / "cwd":
+                raise PermissionError("private detail")
+            return original(path, *args, **kwargs)
+        with patch("os.readlink", deny):
+            result = self.finish()
+        self.assertEqual(result["reason"], "usage_unverified")
+        self.assertEqual(result["usage_detail"], "permission_denied")
+        self.assertNotIn("private detail", json.dumps(result))
+        self.assertFalse(lease.path.exists())
+        self.assertEqual(self.git("config", "--get", key), str(settings))
+        self.assertTrue(settings.exists())
+        self.assertEqual(self.finish()["status"], "removed")
 
     def test_managed_task_retires_only_its_own_copy_after_squash(self):
         root = self.managed_task()

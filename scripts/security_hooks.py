@@ -62,13 +62,13 @@ class Diagnosis:
         return True
 
 
-def git(*args):
-    return os.fsdecode(subprocess.check_output(['git', *args], stderr=subprocess.DEVNULL)).removesuffix('\n')
+def git(*args, cwd=None):
+    return os.fsdecode(subprocess.check_output(['git', *args], cwd=cwd, stderr=subprocess.DEVNULL, timeout=15)).removesuffix('\n')
 
 
-def values(key):
+def values(key, cwd=None):
     try:
-        fields = git('config', '--null', '--show-origin', '--get-all', key).split('\0')[:-1]
+        fields = git('config', '--null', '--show-origin', '--get-all', key, cwd=cwd).split('\0')[:-1]
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:
             return []
@@ -76,19 +76,23 @@ def values(key):
     return list(zip(fields[::2], fields[1::2]))
 
 
-def inspect_config():
-    """Classify the effective setup from the worktree root, never authorize a write."""
-    if Path(git('rev-parse', '--show-toplevel')) != ROOT:
+def inspect_config(root=None):
+    """Classify the effective setup for the given worktree, never authorize a write."""
+    if root is None:
+        root = ROOT
+        if Path.cwd() != root:
+            raise ValueError('wrong worktree')
+    if Path(git('rev-parse', '--show-toplevel', cwd=root)) != root:
         raise ValueError('wrong worktree')
-    gitdir = Path(git('rev-parse', '--absolute-git-dir'))
-    refs = values(f'includeIf.gitdir:{gitdir}.path')
-    hooks = values('core.hooksPath')
-    directory = Path(git('rev-parse', '--git-path', 'hooks'))
+    gitdir = Path(git('rev-parse', '--absolute-git-dir', cwd=root))
+    refs = values(f'includeIf.gitdir:{gitdir}.path', cwd=root)
+    hooks = values('core.hooksPath', cwd=root)
+    directory = root / Path(git('rev-parse', '--git-path', 'hooks', cwd=root))
     current = gitdir / 'relaygauge-security.config'
     legacy = gitdir / 'modelcheck-security.config'
     old = bool(refs and refs[0][1] == str(legacy))
-    previous = values('modelcheck.sensitivePatterns')
-    present = values('relaygauge.sensitivePatterns')
+    previous = values('modelcheck.sensitivePatterns', cwd=root)
+    present = values('relaygauge.sensitivePatterns', cwd=root)
     if previous and not old:
         return Configuration('unknown', 'legacy-key')
     if present and (old or not refs):
@@ -98,7 +102,7 @@ def inspect_config():
     settings = legacy if old else current
     if not refs or refs[0][1] != str(settings):
         if hooks:
-            if directory.resolve() == ROOT / '.githooks':
+            if directory.resolve() == root / '.githooks':
                 return Configuration('unknown', 'unverified')
             return Configuration('custom', 'custom')
         if refs:
@@ -113,9 +117,9 @@ def inspect_config():
         return Configuration('unknown', 'legacy-missing-file' if old else 'missing-file')
     if not hooks:
         return Configuration('unknown', 'missing-hookspath')
-    if directory.resolve() != ROOT / '.githooks':
+    if directory.resolve() != root / '.githooks':
         return Configuration('custom', 'overridden')
-    local = Path(git('rev-parse', '--git-common-dir')) / 'config'
+    local = Path(git('rev-parse', '--git-common-dir', cwd=root)) / 'config'
     origin = f'file:{settings}'
     info = settings.lstat()
     if (refs[0][0] != f'file:{local}' or settings.is_symlink() or not settings.is_file() or
@@ -123,13 +127,13 @@ def inspect_config():
             os.path.lexists(current if old else legacy) or hooks != [(origin, '.githooks')]):
         return Configuration('unknown', 'unverified')
     private = previous if old else present
-    if not matches_installer(settings, 'modelcheck' if old else 'relaygauge', private):
+    if not matches_installer(settings, 'modelcheck' if old else 'relaygauge', private, root):
         return Configuration('unknown', 'unverified')
     mode = 'private' if private else 'public'
     return Configuration('legacy', 'legacy', mode) if old else Configuration('managed', 'active', mode)
 
 
-def matches_installer(settings, project, private):
+def matches_installer(settings, project, private, root):
     expected = ['core.hookspath\n.githooks']
     if private:
         base = os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config'
@@ -137,7 +141,7 @@ def matches_installer(settings, project, private):
         if private != [(f'file:{settings}', str(path))]:
             return False
         expected.append(f'{project}.sensitivepatterns\n{path}')
-    entries = git('config', '--no-includes', '--file', str(settings), '-z', '--list').split('\0')[:-1]
+    entries = git('config', '--no-includes', '--file', str(settings), '-z', '--list', cwd=root).split('\0')[:-1]
     return entries == expected
 
 

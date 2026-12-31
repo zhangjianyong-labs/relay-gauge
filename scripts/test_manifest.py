@@ -336,9 +336,13 @@ SCANNER_INPUTS = {
     ".githooks/pre-push",
 }
 HOOK_INPUTS = SCANNER_INPUTS | {"scripts/security_hooks.py", "scripts/commit_preflight.py"}
+TASK_HOOK_INPUTS = {
+    "scripts/resource_tasks.py", "scripts/resource_worktrees.py", "scripts/resource_inventory.py",
+    "scripts/resource_cleanup.py", "scripts/reg_push.py", "scripts/repair_security_hooks.py",
+}
 GITLEAKS_SUITES = {
     "scripts/test_check_sensitive.py": SCANNER_INPUTS | {".gitignore"},
-    "scripts/test_security_hooks.py": HOOK_INPUTS,
+    "scripts/test_security_hooks.py": HOOK_INPUTS | TASK_HOOK_INPUTS,
     "scripts/test_security_hooks_repair.py": HOOK_INPUTS | {
         "scripts/repair_security_hooks.py", "scripts/test_security_hooks.py"},
     "scripts/test_preflight_check.py": GITHUB_INPUTS | HOOK_INPUTS | {
@@ -360,9 +364,8 @@ RESOURCE_ENTRY = {
     "scripts/resource_cleanup.py", "scripts/resource_capacity.py", "scripts/resource_admission.py",
     "scripts/resource_legacy.py", "scripts/resource_worktrees.py", "scripts/resource_dependencies.py",
 }
-RESOURCE_TASK_INPUTS = {
-    "scripts/resource_tasks.py", "scripts/resource_worktrees.py", "scripts/resource_capacity.py",
-    "scripts/resource_inventory.py", "scripts/resource_cleanup.py", "scripts/reg_push.py", "scripts/delivery_check.py",
+RESOURCE_TASK_INPUTS = TASK_HOOK_INPUTS | HOOK_INPUTS | {
+    "scripts/resource_capacity.py", "scripts/delivery_check.py",
 }
 RESOURCE_SUITES = {
     "scripts/test_resource_lifecycle.py": RESOURCE_ENTRY | RESOURCE_TASK_INPUTS,

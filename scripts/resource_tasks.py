@@ -1,6 +1,7 @@
 """为新的 main 任务创建独占工作树，在交付复核后收尾。"""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import resource_capacity
 import resource_cleanup
 import resource_inventory
 import resource_worktrees as trees
+import security_hooks
 
 
 MAIN = trees.MAIN
@@ -51,6 +53,58 @@ def _location(common, number, create=False):
     return parent / f"{trees._id(common)[:16]}-{number}"
 
 
+def _hook_mode(repo):
+    config = security_hooks.inspect_config(repo)
+    if config.state == "not-installed":
+        print("协调树未配置安全钩子，仅创建开发工作树。提交前请核对 docs/deployment.md。", file=sys.stderr)
+        return None
+    if (repo != security_hooks.ROOT or Path.cwd() != repo or config.owner != "managed"
+            or config.state != "active"):
+        raise RuntimeError("请先按 docs/deployment.md 核对协调树的安全钩子配置。")
+    diagnosis = security_hooks.diagnose()
+    if diagnosis.config != config or not diagnosis.healthy:
+        raise RuntimeError("无法核实协调树的标准钩子及规则，请先核对 docs/deployment.md。")
+    return config.mode
+
+
+def _attach_hooks(repo, root, mode):
+    import repair_security_hooks as hooks
+
+    admin = trees._admin(trees._common(repo), root)
+    settings = admin / "relaygauge-security.config"
+    with ExitStack() as stack:
+        verify, check, apply = trees._hook_update(repo, settings, stack, installing=True)
+        if security_hooks.inspect_config(root).state != "not-installed":
+            raise ValueError
+        verify()
+        data = trees._settings_bytes(mode)
+        info = hooks.publish(settings, data, 0o600)
+        if not hooks.unchanged(settings, info, data):
+            raise ValueError
+        check()
+        apply()
+    if trees._task_settings(root, admin) != settings:
+        raise ValueError
+
+
+def _install_hooks(repo, root, mode):
+    # 仅在安装器和检查入口与可信协调树一致时，按标准格式配置并运行检查。
+    for name in ("scripts/install-security-hooks.sh", "scripts/reg_push.py", "scripts/check-sensitive.sh", "scripts/check_sensitive.py",
+                 "scripts/security_hooks.py", "scripts/commit_preflight.py", ".gitleaks.toml",
+                 "scripts/reviewed-lines.json", *(".githooks/" + hook for hook in security_hooks.HOOKS)):
+        source, target = repo / name, root / name
+        if trees._owned(source).st_size != trees._owned(target).st_size or source.read_bytes() != target.read_bytes():
+            raise ValueError
+    if security_hooks.inspect_config(repo) != security_hooks.Configuration("managed", "active", mode):
+        raise ValueError
+    _attach_hooks(repo, root, mode)
+    subprocess.run(["./scripts/check-sensitive.sh", "working"], cwd=root, capture_output=True, check=True, timeout=120)
+    subprocess.run([sys.executable, "-I", "-B", "scripts/commit_preflight.py"],
+                   cwd=root, capture_output=True, check=True, timeout=45)
+    if security_hooks.inspect_config(root).mode != mode:
+        raise ValueError
+
+
 def start(repo, number):
     common = trees._common(repo)
     origin = _origin(repo)
@@ -62,6 +116,7 @@ def start(repo, number):
             if not os.path.lexists(admin / trees.TASK_MARKER):
                 raise RuntimeError("工作树登记未完成，请保留现场并核对 Git 记录")
         raise RuntimeError("任务目录或分支已存在，请核对原工作树后继续")
+    mode = _hook_mode(repo)
     capacity = resource_capacity.probe(heavy=True, paths=dict(workspace=root.parent, python_cache=common))
     if not capacity["ok"]:
         raise RuntimeError(capacity["reason"])
@@ -73,6 +128,11 @@ def start(repo, number):
     marker = admin / trees.TASK_MARKER
     with os.fdopen(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         stream.write(trees.task_binding(resource_inventory.worktree_id(root), admin, branch, origin))
+    if mode:
+        try:
+            _install_hooks(repo, root, mode)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            raise RuntimeError("任务树已登记并保留，安全钩子未确认。用 git worktree list 核对并按 docs/deployment.md 诊断。") from None
     return root
 
 
@@ -117,6 +177,16 @@ def finish(repo, number, pr, parent):
                 Path(r["worktree"]) == root or r.get("branch") == "refs/heads/" + branch
                 for r in records):
             return dict(status="retained", reason="registration_remaining")
+        # Git 在管理目录名冲突时可能追加数字。只报告缺失的同名前缀配置，不自动改写。
+        prefix = common / "worktrees" / root.name
+        for entry in trees._git(repo, "config", "--local", "-z", "--list").split(b"\0"):
+            key, _, value = os.fsdecode(entry).partition("\n")
+            if not key.startswith("includeif.") or not value.endswith("/relaygauge-security.config"):
+                continue
+            admin = Path(value).parent
+            if (re.fullmatch(re.escape(str(prefix)) + r"[0-9]*", str(admin))
+                    and not os.path.lexists(admin)):
+                return dict(status="failed", reason="hook_reference_remaining")
         return dict(status="absent", reason="no_task_directory")
     _fetch(repo)
     delivery = trees.TaskDelivery(root, branch, origin, task["head"], task["merge"])
@@ -138,6 +208,15 @@ def finish(repo, number, pr, parent):
         return dict(status="failed", reason="cleanup_incomplete", runs=runs)
     if any(row["status"] != "removed" for row in runs):
         return dict(status="retained", reason="runs_retained", runs=runs)
+    if item["reason"] == "usage_unverified":
+        # 进程退出或权限变化可能只是瞬时现象。清理独占租约后，用原身份完整复查一次。
+        rows = trees.preview(repo, delivery)
+        if len(rows) != 1 or rows[0]["resource_id"] != item["resource_id"]:
+            return dict(status="retained", reason="task_changed", runs=runs)
+        item = rows[0]
+        retained["reason"] = item["reason"]
+        if "usage_detail" in item:
+            retained["usage_detail"] = item["usage_detail"]
     if item["status"] == "eligible":
         retained = trees.cleanup(repo, delivery, rows)[0]
     return dict(retained, runs=runs)

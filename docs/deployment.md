@@ -23,6 +23,8 @@ python3 -I scripts/commit_preflight.py
 
 ### 安装安全钩子
 
+用 [`task start` 创建受管任务工作树](resource-management.md#任务工作树自动收尾)时，可信协调树上健康的标准钩子会按原模式安装到新树。协调树未安装时，新树只供开发。若提示无法核实，请检查两棵树的版本、配置归属及私有规则，保留现场，禁止改用较弱的规则。开工检查不能替代每次提交前的独立预检。
+
 本地钩子仅在明确安装的工作树生效，不修改全局配置。使用 Git、Bash、Python 3.9+ 和 Gitleaks 8.30.1。安装脚本在缺少 CLI 时使用 curl 和 tar 下载官方发布包，核对固定 SHA-256 后安装到 `~/.local/bin`，支持 Linux 和 macOS 的 x64/arm64。已有不同版本、钩子或配置冲突时停止，不覆盖。
 
 ```bash

@@ -10,8 +10,9 @@ import subprocess
 import sys
 import tempfile
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from security_hooks import ADVICE, HOOKS, ROOT, SCANNER, diagnose, git, inspect_config, load_scanner
 
 
@@ -68,14 +69,14 @@ def backup_home():
     return home
 
 
-def worktree_configs():
-    trees = git('worktree', 'list', '--porcelain', '-z')
-    home = backup_home()
+def worktree_configs(repo=None):
+    trees = git('worktree', 'list', '--porcelain', '-z', cwd=repo or ROOT)
+    home = backup_home() if repo is None else None
     for field in trees.split('\0'):
         if not field.startswith('worktree '):
             continue
         root = Path(field.removeprefix('worktree ')).resolve(strict=True)
-        if home.is_relative_to(root):
+        if home and home.is_relative_to(root):
             raise Refused('备份位置必须在所有工作树之外。')
         records = git('-C', str(root), 'config', '--show-origin', '-z', '--list')
         fields = records.split('\0')[:-1]
@@ -91,23 +92,38 @@ def include_target(root, origin, entry):
     return ((root / origin[5:]).parent / Path(value).expanduser()).resolve()
 
 
-def worktree_state(config, expected, forbidden):
+def worktree_state(config, expected, forbidden, repo=None, *, installing=False, watch=None):
     state = []
-    for root, records in worktree_configs():
+    # 所有工作树都能看到共享配置。在同一次枚举中只解析一次绝对路径引用。
+    targets = {}
+    for root, records in worktree_configs(repo):
         state.append(root)
         managed = 0
+        origins = set()
         for origin, entry in records:
-            if root == ROOT and origin == f'file:{expected}':
+            if watch and origin.startswith('file:') and origin not in origins:
+                origins.add(origin)
+                watch(root / origin[5:])
+            if repo is None and root == ROOT and origin == f'file:{expected}':
                 continue
-            target = include_target(root, origin, entry)
+            if repo is not None and origin.startswith('file:/') and entry.startswith('include'):
+                key = (origin, entry)
+                if key not in targets:
+                    targets[key] = include_target(root, origin, entry)
+                target = targets[key]
+            else:
+                target = include_target(root, origin, entry)
             if target not in (expected, forbidden):
-                state.append((origin, entry))
+                if watch and target is not None:
+                    watch(target)
+                if repo is None:
+                    state.append((origin, entry))
                 continue
             if ((root / origin[5:]).resolve() != config or
                     entry != f'includeif.gitdir:{expected.parent}.path\n{expected}'):
                 raise Refused('存在其他工作树或自定义引用，不能安全迁移。')
             managed += 1
-        if managed != 1:
+        if managed != (0 if installing else 1):
             raise Refused('工作树条件引用缺失或重复。')
     return hashlib.sha256(repr(state).encode()).hexdigest()
 
@@ -203,10 +219,10 @@ def git_lock(path, label):
                     raise OSError
                 lock.unlink()
             except FileNotFoundError:
-                print(f'{label}锁已丢失，请人工核对。')
+                print(f'{label}锁已丢失，请人工核对。', file=sys.stderr)
                 raise
             except OSError:
-                print(f'解锁失败，可能有残留锁：{label}。停止提交，核实锁归属后再处理。')
+                print(f'解锁失败，可能有残留锁：{label}。停止提交，核实锁归属后再处理。', file=sys.stderr)
                 raise
 
 
@@ -216,7 +232,7 @@ def verify_locks(locks):
             if not unchanged(lock, info, b''):
                 raise OSError
     except OSError:
-        print('配置锁已变化，停止写入，请人工核对。')
+        print('配置锁已变化，停止写入，请人工核对。', file=sys.stderr)
         raise
 
 
@@ -226,7 +242,7 @@ def unchanged(path, info, data, links=1):
             now.st_mtime_ns == info.st_mtime_ns and path.read_bytes() == data)
 
 
-def publish(path, data, permissions, replace=None):
+def publish(path, data, permissions, replace=None, *, preserve_group=False):
     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temporary = Path(stream.name)
     info = os.fstat(stream.fileno())
@@ -238,6 +254,9 @@ def publish(path, data, permissions, replace=None):
             os.fchmod(stream.fileno(), permissions)
             os.fsync(stream.fileno())
             info = os.fstat(stream.fileno())
+        if preserve_group and (info.st_gid != replace[0].st_gid or stat.S_IMODE(info.st_mode) != permissions
+                               or os.listxattr(temporary)):
+            raise OSError
         if not unchanged(temporary, info, data):
             raise OSError
         if replace:
@@ -253,7 +272,7 @@ def publish(path, data, permissions, replace=None):
             try:
                 temporary.unlink()
             except OSError:
-                print('临时文件未清理，请人工核对。')
+                print('临时文件未清理，请人工核对。', file=sys.stderr)
                 if linked and unchanged(path, info, data, links=2):
                     path.unlink()
                 raise
