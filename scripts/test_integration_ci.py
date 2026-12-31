@@ -212,6 +212,18 @@ class CombinationTests(GitFixture):
 
                 ci.verify_history(base, reg, head, candidate, tasks)
 
+    def test_bootstrap_head_requires_the_exact_declared_task_and_current_reg_parents(self):
+        base = self.make_commit("bootstrap base", {"file": "base"})
+        task = self.make_commit("bootstrap task", {"file": "task"}, base)
+        reg = self.make_commit("bootstrap reg", {"file": "reg"}, base)
+        merged = self.make_commit("bootstrap resolved integration", {"file": "resolved"}, task, reg)
+        unrelated = self.make_commit("unrelated integration", {"file": "resolved"}, task, base)
+
+        self.assertTrue(ci.bootstrap_head_matches(task, reg, task))
+        self.assertTrue(ci.bootstrap_head_matches(merged, reg, task))
+        self.assertFalse(ci.bootstrap_head_matches(merged, reg, unrelated))
+        self.assertFalse(ci.bootstrap_head_matches(unrelated, reg, task))
+
     def test_partially_resolved_conflict_tree_is_rejected(self):
         base, left, right, provisional_tree = self.conflicting_history()
         unresolved = self.git("show", f"{provisional_tree}:conflict.txt")

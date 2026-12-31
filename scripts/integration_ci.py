@@ -156,6 +156,17 @@ def verify_history(main, reg, head, candidate, tasks):
     require(cursor == main, "组合并非从当前 main 开始")
 
 
+def bootstrap_head_matches(head, reg, task_head):
+    """允许候选策略直接承载任务，或在 head 中合入 reg 后解决冲突。"""
+    if head == task_head:
+        return True
+    try:
+        parents = git("show", "-s", "--format=%P", head).split()
+    except ValueError:
+        return False
+    return len(parents) == 2 and set(parents) == {reg, task_head}
+
+
 def check_pr(pr, repository, number, target, base, head):
     require(positive(pr["number"]) and pr["number"] == number and pr["state"] == "open"
             and pr["merged"] is False and pr["mergeable"] is True
@@ -211,7 +222,8 @@ def verify(event, candidate, *, repository, policy, get=read_api):
     bootstrap = batch.get("bootstrap", False)
     if bootstrap:
         require(os.environ.get("RELAYGAUGE_POLICY_SOURCE") == "candidate-bootstrap"
-                and len(batch["tasks"]) == 1 and batch["tasks"][0]["head"] == head,
+                and len(batch["tasks"]) == 1
+                and bootstrap_head_matches(head, reg, batch["tasks"][0]["head"]),
                 "引导集成清单必须由候选策略单任务启动")
     for task in batch["tasks"]:
         check_task(repository, main, task, policy, get, bootstrap=bootstrap)
