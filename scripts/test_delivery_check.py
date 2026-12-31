@@ -944,8 +944,10 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.data[exact] = {"sequence": [active, active, runs(self.run_info)]}
         self.jobs[0].update(started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:07Z")
         self.jobs[-1].update(started_at="2026-01-01T00:00:10Z", completed_at="2026-01-01T00:00:54Z")
-        shard = dict(self.jobs[0], id=5, name="Task regression shard (race-2)", completed_at="2026-01-01T00:10:01Z")
-        boundary = dict(shard, id=6, name="Python delivery shard (1)", completed_at="2026-01-01T00:10:00Z")
+        shard = dict(self.jobs[0], id=5, name="Task regression shard (race-2)",
+                     url=f"https://api.github.com/repos/{REPO}/actions/jobs/5", completed_at="2026-01-01T00:10:01Z")
+        boundary = dict(shard, id=6, name="Python delivery shard (1)",
+                        url=f"https://api.github.com/repos/{REPO}/actions/jobs/6", completed_at="2026-01-01T00:10:00Z")
         partial = [*self.jobs[:-1], dict(shard, status="in_progress", conclusion=None)]
         self.data[JOBS] = {"sequence": [[dict(total_count=4, jobs=partial)]] * 2 +
                            [[dict(total_count=6, jobs=self.jobs), dict(total_count=6, jobs=[shard, boundary])]]}
