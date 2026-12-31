@@ -174,7 +174,7 @@ def _snapshot(fd):
     return total, entries
 
 
-def _venv_layout(path):
+def _venv_layout(path, fd):
     # 仅识别无依赖、无链接的 copies 引导环境；不执行候选中的任何解释器。
     exe = Path(sys._base_executable).absolute()
     version = "python%d.%d" % sys.version_info[:2]
@@ -188,8 +188,13 @@ def _venv_layout(path):
     names = {exe.name, "python", "python3", version}
     if sys.version_info[:2] == (3, 14) and sys.getfilesystemencoding() == "utf-8":
         names.add("\U0001d70bthon")
+    # CPython 3.12 在 include 下建立同版本空目录，3.14 只建立 include。
+    # 仅接受这两种精确布局，仍由 _copies 逐层核实权限、类型和完整内容。
+    with ExitStack() as stack:
+        include = _open(stack, fd, "include")
+        headers = {version: {}} if os.listdir(include) else {}
     return {"pyvenv.cfg": cfg.encode(), "bin": dict.fromkeys(names, binary),
-            "include": {}, "lib": {version: {"site-packages": {}}}}
+            "include": headers, "lib": {version: {"site-packages": {}}}}
 
 
 def _build_layout(repo, admin):
@@ -370,7 +375,7 @@ def _inspect(stack, repo, root, cache, linked):
             if row["kind"] == "legacy-build":
                 size, entries = _copies(fd, _build_layout(repo, admin))
             elif row["kind"] == "legacy-venv":
-                size, entries = _copies(fd, _venv_layout(cache))
+                size, entries = _copies(fd, _venv_layout(cache, fd))
             else:
                 size, entries = _snapshot(fd)
             identity = (root, _stamp(root.stat())[:2], _stamp(os.fstat(parent))[:2],

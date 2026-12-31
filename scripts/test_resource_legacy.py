@@ -302,6 +302,14 @@ class LegacyTests(unittest.TestCase):
         self.assertEqual(row["status"], "eligible")
         with patch.dict(os.environ, VIRTUAL_ENV=str(directory)):
             self.assertNotEqual(self.item("venv")["status"], "eligible")
+        headers = directory / "include" / ("python%d.%d" % sys.version_info[:2])
+        headers.mkdir(exist_ok=True)
+        self.assertEqual(self.item("venv")["status"], "eligible")
+        (headers / "custom.h").touch()
+        self.assertNotEqual(self.item("venv")["status"], "eligible")
+        (headers / "custom.h").unlink()
+        headers.rmdir()
+        self.assertEqual(self.item("venv")["status"], "eligible")
         binary = directory / "bin/python"
         original = binary.read_bytes()
         binary.write_bytes(b"valuable")
