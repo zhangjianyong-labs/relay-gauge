@@ -238,8 +238,10 @@ jobs:
       - name: Prepare isolated database tools
         if: matrix.role == 'full' || matrix.role == 'traffic' || matrix.role == 'race' || matrix.role == 'accept'
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+          command -v mysql >/dev/null
+          command -v mysqladmin >/dev/null
+          sudo systemctl start mysql.service
+          mysqladmin --protocol=socket ping --silent
       - name: Install Playwright and Chromium
         if: matrix.role == 'accept'
         run: |
