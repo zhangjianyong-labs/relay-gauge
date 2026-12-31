@@ -24,8 +24,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       main: ${{ steps.verify.outputs.main }}
-      traffic: ${{ steps.verify.outputs.traffic }}
-      race: ${{ steps.verify.outputs.race }}
       attempt: ${{ steps.verify.outputs.attempt }}
       source: ${{ steps.policy.outputs.source }}
     steps:
@@ -111,9 +109,8 @@ jobs:
           GIT_DIR="$git_dir" GIT_WORK_TREE="$GITHUB_WORKSPACE" python3 -I -B "$trusted_root/scripts/check_sensitive.py" snapshot "$snapshot"
 
   delivery:
-    needs: [manifest, security]
+    needs: delivery-shard
     name: Python delivery
-    if: needs.manifest.result == 'success' && needs.security.result == 'success'
     outputs:
       tests: ${{ steps.tests.outcome }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -123,15 +120,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
-      - name: Install pinned Gitleaks CLI
-        run: |
-          ./scripts/install-security-hooks.sh --tool-only
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: relaygauge-python-*-${{ github.run_id }}-${{ github.run_attempt }}
+          merge-multiple: false
+          path: ${{ runner.temp }}/parts
       - name: Verify and run all Python delivery suites
         id: tests
-        run: ./scripts/test.sh delivery --ci-role delivery --report "$RUNNER_TEMP/relaygauge-delivery.json"
+        run: python3 -I -B scripts/ci_delivery.py collect "$RUNNER_TEMP/parts" "$RUNNER_TEMP/relaygauge-delivery.json"
       - name: Upload test report
         id: upload
         if: always()
@@ -156,7 +153,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
@@ -168,10 +164,12 @@ jobs:
           package-manager-cache: false
       - name: Run quick suite
         id: tests
-        run: ./scripts/test.sh quick --ci-role quick --report "$RUNNER_TEMP/relaygauge-quick.json"
+        run: python3 -I -B scripts/ci_quick.py ./scripts/test.sh quick --ci-role quick --report "$RUNNER_TEMP/relaygauge-quick.json"
       - name: Run simulated local deployment check
         id: deploy
-        run: bash deploy/test-deploy-local.sh
+        env:
+          DEPLOY_RESULT: ${{ steps.tests.outputs.deploy }}
+        run: test "$DEPLOY_RESULT" = success
       - name: Upload test report
         id: upload
         if: always()
@@ -243,7 +241,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Go
@@ -251,10 +248,11 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: '1.25.7'
+          cache-dependency-path: ${{ matrix.suite == 'race' && 'go.mod' || 'go.sum' }}
           cache: true
 
       - name: Set up Node.js
-        if: env.RUN_SUITE == 'true'
+        if: env.RUN_SUITE == 'true' && matrix.suite == 'full'
         uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -345,6 +343,24 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  delivery-shard:
+    name: Python delivery shard (${{ matrix.executor }})
+    needs: [manifest, security]
+    strategy:
+      fail-fast: false
+      matrix:
+        executor: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CI_EXECUTOR: ${{ matrix.executor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/python-delivery
+
   browser_accept:
     needs: [manifest, security]
     name: Browser acceptance with isolated MySQL
@@ -358,26 +374,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: '1.25.7'
           cache: true
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
       - name: Install MySQL server and client
         run: |
           command -v mysql >/dev/null
           command -v mysqld >/dev/null
-      - name: Install Python Playwright and Chromium
-        run: |
-          python3 -m venv "$RUNNER_TEMP/relaygauge-venv"
-          "$RUNNER_TEMP/relaygauge-venv/bin/python" -m pip install -r requirements.txt
-          "$RUNNER_TEMP/relaygauge-venv/bin/python" -m playwright install --with-deps chromium
-          echo "$RUNNER_TEMP/relaygauge-venv/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/browser
       - name: Run browser acceptance suite
         id: tests
         run: ./scripts/test.sh accept --ci-role accept --report "$RUNNER_TEMP/relaygauge-accept.json"
@@ -405,7 +411,6 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
           persist-credentials: false
       - name: Require parallel suites
         run: python3 -I -B scripts/ci_evidence.py matrix-require

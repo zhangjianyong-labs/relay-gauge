@@ -116,7 +116,7 @@ class ReviewTests(unittest.TestCase):
             return [dict(total_count=1, jobs=[self.source_job])]
         if "/runs/102/attempts/1/jobs?" in path:
             jobs = [self.job(102, i, name, self.marker if i == 1 else "test")
-                    for i, name in enumerate(gate.task_ci.REQUIRED_JOBS, 1)]
+                    for i, name in enumerate(gate.task_ci.candidate_jobs(), 1)]
             return [dict(total_count=len(jobs), jobs=jobs)]
         self.fail("未知请求")
 

@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,27 @@ func mockPersonal(t *testing.T, s *relayService, respond func(*http.Request) (in
 	}
 }
 
+// The mock panel returns immediately. Advance only its ordinary pacing
+// deadlines, leaving cooldowns and the shared rate-limit tests untouched.
+// Keep a short sensitive-operation delay so the worker still has to requeue
+// after creating a key before it can reveal it.
+func advanceMockImportTime(t *testing.T, db *sql.DB, r *http.Request) {
+	t.Helper()
+	hash, err := browserQuotaOriginHash(r.URL.Scheme + "://" + r.URL.Host)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	_, err = db.ExecContext(r.Context(), `UPDATE relay_browser_quota
+		SET state = JSON_REPLACE(JSON_REMOVE(CONVERT(state USING utf8mb4), '$.next_read_at'), '$.next_sensitive_at',
+			LEAST(CAST(JSON_EXTRACT(CONVERT(state USING utf8mb4), '$.next_sensitive_at') AS UNSIGNED), ?))
+		WHERE origin_hash = ? AND JSON_EXTRACT(CONVERT(state USING utf8mb4), '$.cooldown_until') IS NULL`,
+		time.Now().Add(200*time.Millisecond).UnixMilli(), hash[:])
+	if err != nil {
+		t.Error(err)
+	}
+}
+
 func TestPersonalImportMySQL(t *testing.T) {
 	parallelDatabaseTest(t)
 	db, _, sqlDB := testNodePair(t)
@@ -36,6 +58,7 @@ func TestPersonalImportMySQL(t *testing.T) {
 	creates := 0
 	uid := 42
 	mockPersonal(t, s, func(r *http.Request) (int, string) {
+		advanceMockImportTime(t, sqlDB, r)
 		mu.Lock()
 		defer mu.Unlock()
 		if r.URL.Path == "/v1/models" {

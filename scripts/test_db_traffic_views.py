@@ -1,10 +1,12 @@
-"""独立页面回放的入口与证据边界；不启动数据库。"""
+"""页面回放和 CI 并行采样的入口与证据边界，不启动数据库。"""
 
 import hashlib
 from itertools import product
 import json
 from pathlib import Path
 import tempfile
+import threading
+from contextlib import contextmanager, redirect_stdout
 import unittest
 from copy import deepcopy
 from unittest.mock import patch
@@ -20,6 +22,108 @@ CURRENT = dict(Client='workbench', Overview='live', History='paged')
 
 
 class TrafficViewTests(unittest.TestCase):
+    def test_ci_smoke_isolates_each_pair_and_verifies_every_cleanup(self):
+        from test_run_tests import TrafficTests
+
+        sample = TrafficTests().sample_report()['traffic']
+        args = run_tests.parse_args(['db-traffic', '--smoke', '--baseline', 'HEAD'])
+        report = dict(mode=args.mode, parallel=args.parallel, status='pass', baseline=args.baseline,
+                      ci=dict(role='traffic', pending={'orchestrator_tests': {}}))
+        frozen = {key: sample[key] for key in ('dirty', 'commits', 'runner', 'builds', 'fixtures')}
+        binaries = {arm: Path(arm) for arm in 'AB'}
+        pairs = {}
+        ready = threading.Barrier(5, timeout=3)
+        building = threading.Barrier(6, timeout=3)
+        calibrating = threading.Barrier(2, timeout=3)
+        calibrated = {}
+        closed = set()
+        fail_cleanup = False
+        fail_calibration = None
+
+        def build(root, env, args, frozen):
+            building.wait()
+            self.assertNotIn('instance', env)
+            return binaries
+
+        @contextmanager
+        def mysql(env, disk):
+            self.assertNotIn('instance', env)
+            token = object()
+            env.update(RELAYGAUGE_TEST_MYSQL_STORAGE='tmpfs', instance=token)
+            building.wait()
+            pairs[token] = []
+            try:
+                yield None, None
+            finally:
+                closed.add(token)
+                if fail_cleanup and pairs[token][0][0] == 'relay':
+                    raise RuntimeError('模拟清理失败')
+
+        def go(command, args, env, selection, entry, **options):
+            name = test_manifest.TRAFFIC_GO_PACKAGE + '/' + entry['test']
+            entry.update(tests={name: dict(status='pass')}, phases=dict(create_database=1, drop_database=1, drop_user=1))
+            if entry['test'] in test_manifest.TRAFFIC_CALIBRATIONS:
+                if entry['test'] == test_manifest.TRAFFIC_CALIBRATIONS[0]:
+                    calibrating.wait()
+                    if entry['build'] == fail_calibration:
+                        raise RuntimeError('模拟校准失败')
+                calibrated.setdefault(env['instance'], []).append((entry['build'], entry['test']))
+            if entry['test'] == test_manifest.TRAFFIC_WINDOW:
+                self.assertCountEqual(list(calibrated.values()), [
+                    [(arm, test) for test in test_manifest.TRAFFIC_CALIBRATIONS] for arm in 'AB'])
+                scenario = env['RELAYGAUGE_TEST_TRAFFIC']
+                slots = pairs[env['instance']]
+                if not slots:
+                    ready.wait()
+                slots.append((scenario, entry['build']))
+                window = next(w for w in sample['windows'] if w['scenario'] == scenario)
+                raw = {k: v for k, v in window.items() if k not in ('scenario', 'pair', 'arm', 'gaps', 'total')}
+                if scenario == 'workspace' and len(slots) == 1:
+                    raw['After'] = dict(raw['After'], Questions=raw['After']['Questions'] + 1)
+                return 'DB_TRAFFIC ' + json.dumps(raw)
+
+        with (redirect_stdout(None), patch.object(db_traffic, 'available_memory', return_value=8 * 1024**3),
+              patch.object(run_tests, 'temporary_mysql', mysql),
+              patch.object(run_tests, 'snapshot', return_value=()), patch.object(run_tests, 'execute_go', go),
+              patch.object(run_tests.evidence, 'checkpoint'), patch.object(db_traffic, 'freeze', return_value=frozen),
+              patch.object(db_traffic, 'build', build)):
+            with run_tests.measured_stage(report, 'orchestrator'):
+                run_tests.execute(args, None, {}, report)
+            self.assertEqual(closed, set(pairs))
+            self.assertCountEqual(list(pairs.values()), [[(scenario, arm) for arm in order] for scenario, order in
+                                 [('idle', 'AB'), ('workspace', 'AAB'), ('relay', 'AB'), ('mixed', 'AB'), ('mixed', 'BA')]])
+            pairs.clear()
+            calibrated.clear()
+            closed.clear()
+            fail_cleanup = True
+            failed = {k: report[k] for k in ('mode', 'parallel', 'baseline', 'ci')}
+            with self.assertRaisesRegex(RuntimeError, '模拟清理失败'):
+                run_tests.execute(args, None, {}, failed)
+            self.assertEqual(closed, set(pairs))
+            fail_cleanup = False
+            for fail_calibration in 'AB':
+                pairs.clear()
+                closed.clear()
+                calibrated.clear()
+                incomplete = {k: report[k] for k in ('mode', 'parallel', 'baseline', 'ci')}
+                with self.assertRaisesRegex(RuntimeError, '模拟校准失败'):
+                    run_tests.execute(args, None, {}, incomplete)
+                self.assertFalse(any(pairs.values()))
+                self.assertEqual(closed, set(pairs))
+                self.assertEqual(incomplete['traffic']['batches'][0]['status'], 'fail')
+                self.assertIn(fail_calibration, [item['build'] for item in incomplete['go_runs']])
+        self.assertEqual(failed['traffic']['extra_instances'][1]['cleanup'], 'unverified')
+        self.assertEqual(failed['traffic']['batches'][0]['status'], 'fail')
+        self.assertEqual(failed['cleanup'], 'unverified')
+        self.assertEqual(failed['traffic']['batches'][0]['cleanup'], 'unverified')
+        check_db_traffic.verify_replay(report, True)
+        traffic = report['traffic']
+        with patch.dict(traffic, extra_instances=[]), self.assertRaises(ValueError):
+            check_db_traffic.verify_replay(report, True)
+        for field in ('mysql_inventory', 'mysql_identity', 'cleanup'):
+            with patch.dict(traffic['extra_instances'][1], {field: 'unverified'}), self.assertRaises(ValueError):
+                check_db_traffic.verify_replay(report, True)
+
     def test_views_never_enter_the_weighted_schedule(self):
         args = run_tests.parse_args(['db-traffic', '--views', '--smoke'])
         self.assertTrue(args.views)

@@ -27,6 +27,7 @@ func TestAutomaticDetectionPendingMySQL(t *testing.T) {
 		{"keep only renewed count", 2, 60, 180, 2, 120, 0, "count"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			parallelDatabaseTest(t)
 			s, _ := openRelayTestStore(t)
 			start := time.Date(2026, 1, 2, 8, 0, 0, 0, time.UTC)
 			setPelicanTestClock(t, start, s)

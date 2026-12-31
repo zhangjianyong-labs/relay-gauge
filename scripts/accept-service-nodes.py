@@ -129,8 +129,7 @@ async def main():
             "--host-resolver-rules=MAP a.example 127.0.0.1, MAP b.example 127.0.0.1, MAP * ~NOTFOUND",
         ])
         try:
-            first = await viewer(browser)
-            second = await viewer(browser)
+            first, second = await asyncio.gather(viewer(browser), viewer(browser))
             await check_events([first, second])
             await second[0].close()
             await switch_nodes(first[0])

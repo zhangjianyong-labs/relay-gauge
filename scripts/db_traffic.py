@@ -1,6 +1,8 @@
 """独占测试实例中的双版本配对回放。"""
 
 from collections import Counter, defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 import hashlib
 import json
 import math
@@ -12,6 +14,7 @@ import tarfile
 import tempfile
 from typing import NamedTuple
 
+from runner_preflight import available_memory
 from test_manifest import FULL_RUNNER_PATHS, TRAFFIC_CALIBRATIONS, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW
 
 
@@ -727,11 +730,13 @@ def open_checkpoint(args, manifest):
     return checkpoint
 
 
-def collect(args, env, report, invoke, binaries, checkpoint, saved):
+def collect(args, env, report, invoke, binaries, checkpoint, saved, *, plan=None):
     traffic = report['traffic']
     saved = iter(saved)
     traffic['restored_attempts'] = 0
-    for scenario, pair, arm in traffic['parameters']['plan']:
+    if plan is None:
+        plan = traffic['parameters']['plan']
+    for scenario, pair, arm in plan:
         for attempt in range(MAX_RETRIES + 1):
             record = next(saved, None)
             if record is not None:
@@ -765,6 +770,92 @@ def collect(args, env, report, invoke, binaries, checkpoint, saved):
         raise RuntimeError('断点包含排程外的窗口')
 
 
+def calibrate(invoke, binaries, env):
+    for binary in dict.fromkeys(binaries.values()):
+        for test in TRAFFIC_CALIBRATIONS:
+            invoke(binary, env, test)
+
+
+def parallel_smoke(args, report):
+    return ('ci' in report and args.smoke and args.baseline == 'HEAD' and not args.views
+            and not args.mixed_only and not args.checkpoint and not args.resume)
+
+
+def manifest(args, env, frozen, report):
+    contracts = build_contracts(frozen['fixtures'])
+    return dict(**frozen, paired_versions=bool(args.baseline), smoke=args.smoke, contracts=contracts,
+                parameters=parameters(args.smoke, args.parallel, mixed_only=args.mixed_only, views=args.views,
+                                      workbench='workbench' in contracts.values()),
+                storage=report['mysql_storage'], interpolate=env.get('RELAYGAUGE_TEST_INTERPOLATE') == '1')
+
+
+def collect_ci_pairs(args, env, report, invoke, root, frozen, pair_database):
+    """双构建和所有可用实例并行准备。两版校准都通过才允许开始任何采样。"""
+    traffic = report['traffic']
+    plan = list(schedule(True))
+    pairs = [plan[i:i + 2] for i in range(0, len(plan), 2)]
+    extras = [dict(go_runs=[], traffic=dict(windows=[], discarded=[], errors=[])) for _ in pairs[1:]]
+    ready, calibrated_b, calibrated = Future(), Future(), Future()
+    second = dict(go_runs=[])
+
+    def sample(pair, local):
+        if ready.cancelled() or calibrated.cancelled():
+            return
+        try:
+            with pair_database(local) as private:
+                binaries = ready.result()
+                if local is extras[0]:
+                    calibrate(partial(invoke, target=second), {'B': binaries['B']}, private)
+                    calibrated_b.set_result(None)
+                calibrated.result()
+                local['traffic'] = dict(traffic, windows=[], discarded=[], errors=[])
+                collect(args, private, local, partial(invoke, target=local), binaries, None, [], plan=pair)
+        except BaseException as error:
+            if local is extras[0] and not calibrated_b.done():
+                calibrated_b.set_exception(error)
+            raise
+
+    # 同时为主库预留 1 GiB，其余实例每个再需 1 GiB。资源不足时按批执行。
+    workers = min(len(extras), available_memory() // 1024**3 - 1)
+    if workers < 1:
+        raise RuntimeError('并行短窗需至少 2 GiB 可用内存')
+    try:
+        with ThreadPoolExecutor(max_workers=1) as compiler, ThreadPoolExecutor(max_workers=workers) as pool:
+            # 构建必须使用临时库启动前的环境，避免继承其身份与 TMPDIR。
+            build_result = compiler.submit(build, root, env.copy(), args, frozen)
+            try:
+                pending = [pool.submit(sample, pair, local) for pair, local in zip(pairs[1:], extras)]
+                with pair_database(report):
+                    binaries = build_result.result()
+                    traffic.update(manifest(args, env, frozen, report))
+                    ready.set_result(binaries)
+                    calibrate(invoke, {'A': binaries['A']}, env)
+                    calibrated_b.result()
+                    report['go_runs'].extend(second['go_runs'])
+                    second['go_runs'].clear()
+                    calibrated.set_result(None)
+                    collect(args, env, report, invoke, binaries, None, [], plan=pairs[0])
+                    for future in pending:
+                        future.result()
+            finally:
+                ready.cancel()
+                calibrated.cancel()
+    finally:
+        # 保留原始排程和补采顺序，失败时也要带回已完成的证据。
+        report.setdefault('go_runs', []).extend(second['go_runs'])
+        traffic['extra_instances'] = []
+        for pair, local in zip(pairs[1:], extras):
+            instance = dict(scenario=pair[0][0], pair=pair[0][1])
+            for field in ('mysql_identity', 'mysql_inventory', 'mysql_storage', 'cleanup'):
+                instance[field] = local.get(field, 'unverified')
+            traffic['extra_instances'].append(instance)
+            report.setdefault('go_runs', []).extend(local['go_runs'])
+            for field in ('windows', 'discarded', 'errors'):
+                traffic[field].extend(local['traffic'][field])
+        if any(item['cleanup'] != 'pass' for item in traffic['extra_instances']):
+            report['cleanup'] = 'unverified'
+
+
 def run(args, env, report, invoke, frozen, database):
     traffic = report['traffic'] = dict(windows=[], errors=[], discarded=[], smoke=args.smoke,
                                        paired_versions=bool(args.baseline), verdict='不可判定',
@@ -779,36 +870,37 @@ def run(args, env, report, invoke, frozen, database):
             available_cpus = None
         traffic.update(mixed_only=True, available_cpus=available_cpus)
         print('混合短窗仅诊断，可用 CPU 数：', available_cpus or '未知')
+
+    def finish():
+        print(attempt_summary(traffic, verified=True))
+        if not args.mixed_only:
+            traffic['verdict'] = evaluate(traffic)
+            print_comparisons(traffic)
+
     checkpoint = None
     status = 'fail'
     with tempfile.TemporaryDirectory() as directory:
-        binaries = build(Path(directory), env, args, frozen)
         try:
-            with database:
-                contracts = build_contracts(frozen['fixtures'])
-                manifest = dict(**frozen, paired_versions=bool(args.baseline), smoke=args.smoke,
-                                contracts=contracts,
-                                parameters=parameters(args.smoke, args.parallel, mixed_only=args.mixed_only, views=args.views,
-                                                      workbench='workbench' in contracts.values()),
-                                storage=report['mysql_storage'],
-                                interpolate=env.get('RELAYGAUGE_TEST_INTERPOLATE') == '1')
-                traffic.update(manifest)
-                candidate = open_checkpoint(args, manifest)
-                saved = candidate.begin(traffic['batches']) if candidate else []
-                checkpoint = candidate
-                for binary in dict.fromkeys(binaries.values()):
-                    for test in TRAFFIC_CALIBRATIONS:
-                        invoke(binary, env, test)
-                try:
-                    collect(args, env, report, invoke, binaries, checkpoint, saved)
-                except SamplingInterrupted:
-                    status = 'interrupted'
-                    raise
-                print(attempt_summary(traffic, verified=True))
-                if not args.mixed_only:
-                    traffic['verdict'] = evaluate(traffic)
-                    print_comparisons(traffic)
-                status = 'pass'
+            if parallel_smoke(args, report):
+                with database as pair_database:
+                    collect_ci_pairs(args, env, report, invoke, Path(directory), frozen, pair_database)
+                    finish()
+            else:
+                binaries = build(Path(directory), env, args, frozen)
+                with database:
+                    metadata = manifest(args, env, frozen, report)
+                    traffic.update(metadata)
+                    candidate = open_checkpoint(args, metadata)
+                    saved = candidate.begin(traffic['batches']) if candidate else []
+                    checkpoint = candidate
+                    try:
+                        calibrate(invoke, binaries, env)
+                        collect(args, env, report, invoke, binaries, checkpoint, saved)
+                    except SamplingInterrupted:
+                        status = 'interrupted'
+                        raise
+                    finish()
+            status = 'pass'
         finally:
             attempts = checkpoint.attempts if checkpoint else len(traffic['windows']) + len(traffic['discarded'])
             batch = dict(status=status, attempts=attempts, cleanup=report.get('cleanup', 'unverified'))

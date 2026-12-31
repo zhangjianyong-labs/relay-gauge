@@ -76,7 +76,7 @@
 ./scripts/test.sh verify-report --report "$OUT/affected.json" --commit "$TARGET" --mode affected --base "$BASE"
 ```
 
-CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](test-framework.md#持续集成)。CI 对普通 Go 逐包核对编译结果，MySQL / full 引用同轮 Quick 的逐项 Node 结果和已审查等价的普通 Go 通过结果。Full 在计划阶段无法证明等价时完整实跑。若已转交而 Quick 未能证明构建条件，汇总拒绝放行。本机独立运行无需指定角色，不转交用例，仍按原范围执行自测；本机 `quick` 和 `full` 各自执行全部 Node 单元测试，开发态 `quick` 仍允许 Go 结果缓存。分片不能用于 `verify-report`、`--historical` 或 `--reuse-report`。
+任务、集成及 `reg` 推送 CI 按固定角色生成[待汇总分片](test-framework.md#持续集成)。普通 Go 和 Node 由 quick 实跑，full 核对同轮 quick 的逐项 Node 引用。各 Go 角色按当前提交枚举归属和逐包核对编译结果。本机无需指定角色，`quick` 和 `full` 各自执行全部 Node 单元测试，开发态 `quick` 仍允许 Go 结果缓存。CI 分片不能用于 `verify-report`、`--historical` 或 `--reuse-report`。
 
 本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。需要数据库凭证时加 `--require-mysql`。局部 MySQL 专项不含全仓故障注入。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。PR 合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查；[直接推送 reg](issue-check.md#直接推送-reg) 由钩子检查实际提交范围，无需基线 CI 报告。
 
@@ -145,14 +145,14 @@ source .venv/bin/activate
 
 ## 浏览器自动验收
 
-`affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 依次运行全部七个场景。只验收评审与确认弹窗时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。
+`affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 运行全部七个场景。前四项共用一个工作台，与独立工作台上的指纹检测并行，两组结束后再运行质量覆盖和服务节点。只验收评审与确认弹窗时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。
 
 ```bash
 ./scripts/test.sh accept --scenario review --formal --report "$OUT/review.json"
 ./scripts/test.sh verify-report --mode accept --scenario review --commit "$TARGET" --report "$OUT/review.json"
 ```
 
-准备 `requirements.txt` 中固定版本的 Python Playwright 和配套 Chromium（CI 使用 `python3 -m playwright install --with-deps chromium`）。Ubuntu 26.04 需使用 Playwright 1.66 或更新版本；Playwright 1.65 起还需系统库 `libatomic1`。`accept` 使用隔离的浏览器配置、合成数据和模拟接口。Chromium 禁用外部域名解析，模拟官网页面和 API 由 Playwright 本地响应；若扩展新标签页在拦截器就绪前发起导航，只对核验过的预期地址重放模拟页面。工作台进程通过本轮[模拟上游](test-upstream.md)读取模型目录。
+准备 `requirements.txt` 中固定版本的 Python Playwright 和配套 Chromium（CI 先检查缓存能否启动真实 Chromium，缺失时使用 `python3 -m playwright install --with-deps --no-shell chromium`）。Ubuntu 26.04 需使用 Playwright 1.66 或更新版本；Playwright 1.65 起还需系统库 `libatomic1`。`accept` 使用隔离的浏览器配置、合成数据和模拟接口。Chromium 禁用外部域名解析，模拟官网页面和 API 由 Playwright 本地响应；若扩展新标签页在拦截器就绪前发起导航，只对核验过的预期地址重放模拟页面。工作台进程通过本轮[模拟上游](test-upstream.md)读取模型目录。
 
 单跑路线或指纹场景分别用 `./scripts/test.sh accept --scenario route`、`./scripts/test.sh accept --scenario fingerprint`。离线写入配置不会更新已启动节点的内存快照。路线夹具在创建和清理后都调用本节点的 `POST /api/workbench/sync-config`，并从工作台核对路由数量。指纹场景在读取模型目录和执行批次前同步工作台；工作台保存策略后，中转节点也要显式同步，重新登录不能替代同步。
 

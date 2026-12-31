@@ -460,8 +460,18 @@ class WorkflowTests(unittest.TestCase):
         workflow = (root / ".github/workflows/integration-ci.yml").read_text()
 
         self.assertIn("docs/test-framework.md", test_manifest.PYTHON_SUITES["scripts/test_integration_ci.py"])
-        self.assertIn("组合 Python 交付按登记专项并行运行", section)
-        self.assertIn("并与影响选测、流量及竞态专项分离", section)
+        shard = (root / ".github/actions/python-delivery/action.yml").read_text()
+        self.assertIn('delivery --ci-role delivery --report "$RUNNER_TEMP/delivery-${CI_EXECUTOR}.json"', shard)
+        self.assertIn("name: relaygauge-python-${{ env.CI_EXECUTOR }}-${{ github.run_id }}-${{ github.run_attempt }}", shard)
+        self.assertIn("./scripts/install-security-hooks.sh --tool-only", shard)
+        self.assertIn("if-no-files-found: error", shard)
+        browser = (root / ".github/actions/browser/action.yml").read_text()
+        self.assertIn("hashFiles('requirements.txt')", browser)
+        self.assertIn('channel="chromium"', browser)
+        self.assertIn("install --with-deps --no-shell chromium", browser)
+        self.assertIn("组合 Python 交付按用例分片并行运行", section)
+        self.assertIn("与 Quick、浏览器、数据库、流量及竞态专项分离", section)
+        self.assertIn(f"{test_manifest.DELIVERY_SHARD_COUNT} 个 Python 分片", section)
         self.assertIn("各 job 限时 10 分钟", section)
         self.assertIn("fail-fast: false", workflow)
         for job in ("delivery", "quick", "mysql", "browser_accept"):
@@ -473,7 +483,16 @@ class WorkflowTests(unittest.TestCase):
         for role in ("full", "race"):
             for index in range(test_manifest.CI_SHARD_COUNT):
                 self.assertIn(f"slot: {role}-{index}\n", matrix(workflow))
+        for text in (workflow, legacy, (root / ".github/workflows/task-ci.yml").read_text()):
+            self.assertIn("name: Python delivery shard (${{ matrix.executor }})", text)
+            self.assertIn("executor: " + str(list(range(test_manifest.DELIVERY_SHARD_COUNT))), text)
+            self.assertIn("uses: ./.github/actions/python-delivery", text)
+            self.assertIn('scripts/ci_delivery.py collect "$RUNNER_TEMP/parts"', text)
+            self.assertIn("pattern: relaygauge-python-*-${{ github.run_id }}-${{ github.run_attempt }}", text)
+            self.assertIn("uses: ./.github/actions/browser", text)
         for text in (workflow, legacy):
+            self.assertIn("if: env.RUN_SUITE == 'true' && matrix.suite == 'full'\n        uses: actions/setup-node@", text)
+            self.assertNotIn("actions/setup-node@", text.split("  browser_accept:\n", 1)[1].split("  evidence:\n", 1)[0])
             self.assertIn("      CI_EXECUTOR: ${{ matrix.executor }}", text)
             self.assertIn("      CI_SLOT: ${{ matrix.slot }}", text)
             self.assertIn("scripts/ci_evidence.py matrix-require", text)
@@ -523,7 +542,7 @@ class WorkflowTests(unittest.TestCase):
                       '"$trusted_root/scripts/check_sensitive.py" snapshot "$snapshot"',
                       "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
                       "Select the trusted integration verifier", "candidate-bootstrap",
-                      "./scripts/test.sh delivery --ci-role delivery",
+                      "uses: ./.github/actions/python-delivery",
                       "./scripts/test.sh quick --ci-role quick",
                       "./scripts/test.sh full --parallel 4 --ci-role full",
                       "./scripts/test.sh db-traffic --smoke --baseline HEAD --ci-role traffic",

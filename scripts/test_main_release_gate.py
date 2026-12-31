@@ -12,19 +12,20 @@ HEAD, BASE, CANDIDATE = "a" * 40, "b" * 40, "c" * 40
 
 
 def event(branch="task/42"):
-    return dict(repository=dict(full_name=REPO), number=42, pull_request=dict(body="Refs #42",
+    return dict(repository=dict(full_name=REPO), number=42, pull_request=dict(draft=False, body="Refs #42",
         head=dict(repo=dict(full_name=REPO), ref=branch, sha=HEAD),
         base=dict(repo=dict(full_name=REPO), ref="main", sha=BASE)))
 
 
 def current_pr():
     value = event()["pull_request"]
-    return dict(number=42, state="open", merge_commit_sha=CANDIDATE, body=value["body"],
+    return dict(number=42, draft=False, state="open", merge_commit_sha=CANDIDATE, body=value["body"],
                 body_html="<p>Refs #42</p>", head=value["head"], base=value["base"])
 
 
 def run(number):
-    return dict(id=number, run_attempt=1, event="pull_request", head_branch="task/42",
+    return dict(id=number, run_attempt=1, display_title=f"Task CI pull_request {CANDIDATE} candidate",
+                event="pull_request", head_branch="task/42",
                 head_sha=HEAD, path=gate.task_ci.WORKFLOW, status="completed", conclusion="success",
                 repository=dict(full_name=REPO), head_repository=dict(full_name=REPO),
                 pull_requests=[dict(number=42, head=dict(ref="task/42", sha=HEAD),
@@ -48,7 +49,7 @@ class MainReleaseGateTests(unittest.TestCase):
             gate.verify(event(), "task-only", REPO)
             self.assertEqual(verify_task.call_count, 3)
 
-    def task_api(self, *, candidate=CANDIDATE, first=None, final=None, final_pr=None):
+    def task_api(self, *, candidate=CANDIDATE, first=None, final=None, final_pr=None, omit=None):
         rows = [run(101), run(102)]
         lists = iter((rows if first is None else first, rows if final is None else final))
         pulls = iter((current_pr(), current_pr() if final_pr is None else final_pr))
@@ -57,7 +58,11 @@ class MainReleaseGateTests(unittest.TestCase):
         jobs = [dict(id=i, run_id=102, run_attempt=1, head_branch="task/42", head_sha=HEAD,
                      name=name, status="completed", conclusion="success",
                      url=f"https://api.github.com/repos/{REPO}/actions/jobs/{i}")
-                for i, name in enumerate(gate.task_ci.REQUIRED_JOBS, 1)]
+                for i, name in enumerate(gate.task_ci.REQUIRED_JOBS +
+                         tuple(f"Python delivery shard ({i})" for i in range(12)) +
+                         tuple(f"Task regression shard ({key})" for key in (
+                             "quick", "accept", "traffic", *(f"full-{i}" for i in range(5)),
+                             *(f"race-{i}" for i in range(5)))), 1) if name != omit]
         jobs[0]["steps"] = [dict(name=gate.task_ci.marker(identity), status="completed", conclusion="success")]
         root = f"repos/{REPO}"
         attempt = f"{root}/actions/runs/102/attempts/1"
@@ -115,13 +120,60 @@ class MainReleaseGateTests(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "复查"):
                 gate.verify_task(event(), REPO, get=self.task_api(final=rows))
 
+    def test_draft_cannot_authorize_merge_even_with_the_same_head(self):
+        draft = event()
+        draft["pull_request"]["draft"] = True
+        with self.assertRaisesRegex(ValueError, "草稿"):
+            gate.verify_task(draft, REPO, get=self.task_api())
+        with self.assertRaisesRegex(ValueError, "变化"):
+            gate.verify_task(event(), REPO, get=self.task_api(final_pr=dict(current_pr(), draft=True)))
+        wrong = dict(run(102), display_title=f"Task CI pull_request {HEAD} candidate")
+        with self.assertRaisesRegex(ValueError, "合并候选不符"):
+            gate.verify_task(event(), REPO, get=self.task_api(first=[run(101), wrong]))
+        for title in ("", f"Task CI pull_request {CANDIDATE}", f"Task CI pull_request {CANDIDATE} draft"):
+            stale = dict(run(102), display_title=title)
+            now = [0]
+            with self.subTest(title=title), patch.object(gate.time, "monotonic", side_effect=lambda: now[0]), \
+                    self.assertRaisesRegex(ValueError, "超时"):
+                gate.verify_task(event(), REPO, get=self.task_api(first=[run(101), stale]),
+                                 sleep=lambda seconds: now.__setitem__(0, seconds), timeout=1)
+            self.assertFalse(any("/attempts/" in path for path in self.calls))
+
+    def test_candidate_requires_all_shards_even_when_summaries_pass(self):
+        for name in ("Python delivery shard (11)", "Task regression shard (accept)",
+                     "Task regression shard (race-4)", "Task regression shard (full-0)"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "未全部通过"):
+                gate.verify_task(event(), REPO, get=self.task_api(omit=name))
+
+    def test_task_polling_keeps_short_intervals_in_the_first_thirty_seconds(self):
+        now = [0]
+        waits = []
+        final = self.task_api()
+        pending = dict(run(102), status="in_progress", conclusion=None)
+
+        def get(path, *args):
+            if now[0] < 24:
+                if path.endswith("/pulls/42"):
+                    return current_pr()
+                if "/actions/workflows/" in path:
+                    return [dict(total_count=1, workflow_runs=[pending])]
+            return final(path, *args)
+
+        def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+
+        with patch.object(gate.time, "monotonic", side_effect=lambda: now[0]):
+            gate.verify_task(event(), REPO, get=get, sleep=sleep)
+        self.assertEqual(waits, [2] * 12)
+
     def test_pending_run_cannot_extend_the_nine_minute_deadline(self):
         now = [0]
         pending = dict(run(102), status="queued", conclusion=None)
         get = self.task_api(first=[pending])
 
         def sleep(seconds):
-            self.assertEqual(seconds, 30)
+            self.assertEqual(seconds, 2)
             now[0] = 9 * 60
 
         with patch.object(gate.time, "monotonic", side_effect=lambda: now[0]), self.assertRaisesRegex(ValueError, "超时"):

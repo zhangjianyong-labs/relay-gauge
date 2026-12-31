@@ -255,7 +255,6 @@ def verify(event, candidate, *, repository, policy, get=read_api):
 
 def main():
     import task_ci
-    from test_manifest import race_scope, traffic_scope
 
     env = os.environ
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes(), object_pairs_hook=unique_fields)
@@ -267,8 +266,6 @@ def main():
     require(parse_manifest(event["pull_request"]["body"])["main"] == trusted, "可信策略基线不符")
     base = verify(event, env["GITHUB_SHA"], repository=env["GITHUB_REPOSITORY"], policy=task_ci)
     print(f"main={base}")
-    print(f"race={race_scope(base)}")
-    print(f"traffic={traffic_scope(base)}")
     print(f"attempt={int(env['GITHUB_RUN_ATTEMPT'])}")
 
 

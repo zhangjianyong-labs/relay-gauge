@@ -233,7 +233,7 @@ func TestEndpointImportMySQL(t *testing.T) {
 }
 
 func TestPersonalEndpointReviewMySQL(t *testing.T) {
-	db, _ := openRelayTestStore(t)
+	db, sqlDB := openRelayTestStore(t)
 	activateTestEndpoints(t, db)
 	s := newRelayService(db)
 	old := safeRelayTransport
@@ -246,6 +246,7 @@ func TestPersonalEndpointReviewMySQL(t *testing.T) {
 	})
 	var name string
 	mockPersonal(t, s, func(r *http.Request) (int, string) {
+		advanceMockImportTime(t, sqlDB, r)
 		meta := fmt.Sprintf(`{"id":17,"name":%q,"group":"test","status":1,"expired_time":-1,"unlimited_quota":true}`, name)
 		switch r.URL.Path {
 		case "/api/user/self":
