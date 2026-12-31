@@ -1618,6 +1618,8 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                      "runner_docs.py", "runner_node.py", "mysql_repeat.py", "test_mysql_repeat.py",
                      "runner_coordination.py", "test_runner_coordination.py"):
             shutil.copy2(Path("scripts") / name, scripts / name)
+        for module in Path("scripts").glob("resource_*.py"):
+            shutil.copy2(module, scripts)
         synthetic_storage(scripts)
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
@@ -2143,7 +2145,8 @@ elif __name__ == "__main__":"""))
         missing = "test_run_tests.Second.test_inherited"
         self.assertIn(missing, report["orchestrator_passed"])
         self.assertEqual(report["orchestrator_started"], report["orchestrator_passed"])
-        self.assertEqual(set(report["python_counts"]), self.github | self.security)
+        self.assertEqual(set(report["python_counts"]),
+                         self.github | self.security | set(test_manifest.RESOURCE_SUITES))
         entry = self.repo / "scripts/test_run_tests.py"
         source = entry.read_text()
         entry.write_text(source.replace("passed=names", "passed=names[:-1]") + "\nif __name__ == '__main__': raise SystemExit(1)\n")
@@ -4264,7 +4267,11 @@ class sync_playwright:
         plan = self.preview()
         self.assertFalse(plan["full"])
         self.assertTrue(plan["framework_tests"])
-        self.assertEqual(plan["python_tests"], [])
+        self.assertEqual(plan["python_tests"], [
+            "scripts/test_resource_dependencies.py",
+            "scripts/test_resource_lifecycle.py",
+            "scripts/test_resource_manager.py",
+        ])
 
     def test_preflight_bootstrap_does_not_disclose_failed_git_input(self):
         result = self.command("affected", "--preflight", "--base", "private-marker")
@@ -4764,7 +4771,8 @@ class AffectedSelectionTests(unittest.TestCase):
                 self.assertTrue(selected["framework_tests"])
                 self.assertFalse(selected["full"] or selected["go"] or selected["node"] or selected["accept"])
                 self.assertFalse(selected["needs_mysql"])
-                self.assertEqual(selected["python_tests"], [])
+                expected = {name for name, deps in test_manifest.RESOURCE_SUITES.items() if path in deps}
+                self.assertEqual(set(selected["python_tests"]), expected)
 
 
 class CoverageResult(unittest.TextTestResult):

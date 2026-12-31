@@ -545,24 +545,25 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
 	a, b, db := testNodePair(t)
 	group := saveCodexFixtureGroup(t, a, "open-owner-coverage", "gpt-5")
 	day := beijingDay(time.Now())
-	// Leave enough room for the open-day cursor even just after midnight.
-	if wait := time.Until(day.Add(storeTimeout + 2*time.Second)); wait > 0 {
-		time.Sleep(wait)
+	// Anchor all three owners inside today's published prefix, even in the first hour.
+	// The open-day cursor trails wall time by storeTimeout.
+	if delay := time.Until(day.Add(storeTimeout + 4*time.Second)); delay > 0 {
+		time.Sleep(delay)
 	}
-	at := day.Add(time.Second)
 	for _, item := range []struct {
-		s  *store
-		id string
-	}{{a, "open-owner-a"}, {b, "open-owner-b"}} {
+		s    *store
+		id   string
+		when time.Time
+	}{{a, "open-owner-a", day}, {b, "open-owner-b", day.Add(time.Second)}} {
 		if err := item.s.recordCodexRequest(responses.RequestRecord{
 			ID: item.id, GroupID: group, Model: "gpt-5", Protocol: "responses",
-			StartedAt: at.UTC(), FinishedAt: at.Add(time.Second).UTC(), Status: "success",
+			StartedAt: item.when.UTC(), FinishedAt: item.when.Add(time.Second).UTC(), Status: "success",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,group_id,group_name,model,started_at,finished_at,status)
- VALUES('open-owner-unowned',?,'fixture','gpt-5',?,?, 'success')`, group, at, at.Add(time.Second)); err != nil {
+ VALUES('open-owner-unowned',?,'fixture','gpt-5',?,?, 'success')`, group, day.Add(2*time.Second), day.Add(3*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.catchUpDays(t.Context()); err != nil {

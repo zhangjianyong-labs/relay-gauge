@@ -266,6 +266,9 @@ def available_memory():
 
 def chromium(root):
     from importlib.metadata import version
+    from resource_dependencies import validate_browser
+
+    validate_browser()
 
     if available_memory() < 1024**3:
         return dict(reason="浏览器和临时数据库可用内存不足 1 GiB，请延后本任务或减少并发")
