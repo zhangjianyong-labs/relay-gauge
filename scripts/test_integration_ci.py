@@ -103,6 +103,147 @@ class CombinationTests(GitFixture):
         with self.assertRaises(ValueError):
             ci.verify_history(self.base, reg, self.head, candidate, self.tasks)
 
+    def make_tree(self, files):
+        self.git("read-tree", "--empty")
+        for path, content in files.items():
+            blob = self.git("hash-object", "-w", "--stdin", data=content)
+            self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+        return self.git("write-tree")
+
+    def make_commit(self, message, files, *parents):
+        tree = self.make_tree(files)
+        return self.git("commit-tree", tree, "-m", message,
+                        *(arg for parent in parents for arg in ("-p", parent)))
+
+    def conflicting_history(self):
+        base = self.make_commit("conflict base", {
+            "conflict.txt": "base line\n", "modify-delete.txt": "base line\n",
+            "clean.txt": "base line\n",
+        })
+        left = self.make_commit("left changes", {
+            "conflict.txt": "left line\n", "modify-delete.txt": "left retained\n",
+            "clean.txt": "base line\n", "left-only.txt": "left\n",
+        }, base)
+        right = self.make_commit("right changes", {
+            "conflict.txt": "right line\n", "clean.txt": "right line\n",
+        }, base)
+        merge = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "-z", left, right],
+                               check=False, capture_output=True, text=True)
+        self.assertEqual(merge.returncode, 1, merge.stderr)
+        fields = merge.stdout.split("\0")
+        provisional_tree = fields[0]
+        conflict_paths = set(fields[1:fields.index("")])
+        self.assertEqual(conflict_paths, {"conflict.txt", "modify-delete.txt"})
+        return base, left, right, provisional_tree
+
+    def test_conflicted_merge_accepts_explicit_content_and_modify_delete_resolution(self):
+        base, left, right, _ = self.conflicting_history()
+        head = self.make_commit("resolve merge conflicts", {
+            "conflict.txt": "reviewed combined result\n",
+            "clean.txt": "right line\n", "left-only.txt": "left\n",
+        }, left, right)
+        candidate_tree = self.git("merge-tree", "--write-tree", base, head)
+        candidate = self.git("commit-tree", candidate_tree, "-m", "integration candidate",
+                             "-p", base, "-p", head)
+        tasks = [dict(pr=11, head=left, run_id=101, run_attempt=1),
+                 dict(pr=12, head=right, run_id=102, run_attempt=1)]
+
+        ci.verify_history(base, base, head, candidate, tasks)
+
+    def test_conflicted_merge_can_resolve_modify_delete_by_retaining_modified_file(self):
+        base, left, right, _ = self.conflicting_history()
+        head = self.make_commit("resolve by retaining modified file", {
+            "conflict.txt": "reviewed combined result\n",
+            "modify-delete.txt": "left retained\n", "clean.txt": "right line\n",
+            "left-only.txt": "left\n",
+        }, left, right)
+        candidate_tree = self.git("merge-tree", "--write-tree", base, head)
+        candidate = self.git("commit-tree", candidate_tree, "-m", "integration candidate",
+                             "-p", base, "-p", head)
+        tasks = [dict(pr=11, head=left, run_id=101, run_attempt=1),
+                 dict(pr=12, head=right, run_id=102, run_attempt=1)]
+
+        ci.verify_history(base, base, head, candidate, tasks)
+
+    def test_candidate_must_not_rely_on_resolving_reg_conflict_itself(self):
+        base, left, right, _ = self.conflicting_history()
+        head = self.make_commit("resolve task conflicts", {
+            "conflict.txt": "task resolution\n", "clean.txt": "right line\n",
+            "left-only.txt": "left\n",
+        }, left, right)
+        reg = self.make_commit("keep reg-only difference", {
+            "conflict.txt": "reg version\n", "clean.txt": "base line\n",
+            "modify-delete.txt": "base line\n", "reg-only.txt": "kept from reg\n",
+        }, base)
+        candidate = self.make_commit("resolve reg integration conflict", {
+            "conflict.txt": "reviewed reg and task result\n",
+            "clean.txt": "right line\n", "left-only.txt": "left\n",
+            "reg-only.txt": "kept from reg\n",
+        }, reg, head)
+        tasks = [dict(pr=11, head=left, run_id=101, run_attempt=1),
+                 dict(pr=12, head=right, run_id=102, run_attempt=1)]
+
+        with self.assertRaises(ValueError):
+            ci.verify_history(base, reg, head, candidate, tasks)
+
+    def test_integration_head_can_merge_reg_before_conflict_free_pr_candidate(self):
+        base, left, right, _ = self.conflicting_history()
+        chain = self.make_commit("resolve task conflicts", {
+            "conflict.txt": "task resolution\n", "clean.txt": "right line\n",
+            "left-only.txt": "left\n",
+        }, left, right)
+        reg = self.make_commit("reg keeps its separate history", {
+            "conflict.txt": "reg version\n", "clean.txt": "base line\n",
+            "modify-delete.txt": "base line\n", "reg-only.txt": "kept from reg\n",
+        }, base)
+        tasks = [dict(pr=11, head=left, run_id=101, run_attempt=1),
+                 dict(pr=12, head=right, run_id=102, run_attempt=1)]
+
+        for parents in ((chain, reg), (reg, chain)):
+            with self.subTest(parents=parents):
+                head = self.make_commit("resolve reg conflict on integration head", {
+                    "conflict.txt": "reviewed reg and task result\n",
+                    "clean.txt": "right line\n", "left-only.txt": "left\n",
+                    "reg-only.txt": "kept from reg\n",
+                }, *parents)
+                candidate_tree = self.git("merge-tree", "--write-tree", reg, head)
+                candidate = self.git("commit-tree", candidate_tree, "-m", "integration candidate",
+                                     "-p", reg, "-p", head)
+
+                ci.verify_history(base, reg, head, candidate, tasks)
+
+    def test_partially_resolved_conflict_tree_is_rejected(self):
+        base, left, right, provisional_tree = self.conflicting_history()
+        unresolved = self.git("show", f"{provisional_tree}:conflict.txt")
+        head = self.make_commit("only one conflict resolved", {
+            "conflict.txt": unresolved,
+            "modify-delete.txt": "resolved by deletion\n",
+            "clean.txt": "right line\n", "left-only.txt": "left\n",
+        }, left, right)
+        candidate_tree = self.git("merge-tree", "--write-tree", base, head)
+        candidate = self.git("commit-tree", candidate_tree, "-m", "integration candidate",
+                             "-p", base, "-p", head)
+        tasks = [dict(pr=11, head=left, run_id=101, run_attempt=1),
+                 dict(pr=12, head=right, run_id=102, run_attempt=1)]
+
+        with self.assertRaises(ValueError):
+            ci.verify_history(base, base, head, candidate, tasks)
+
+    def test_conflict_resolution_cannot_change_unconflicted_paths(self):
+        base, left, right, _ = self.conflicting_history()
+        head = self.make_commit("resolution changes unrelated path", {
+            "conflict.txt": "reviewed combined result\n",
+            "clean.txt": "unauthorized changed result\n", "left-only.txt": "left\n",
+        }, left, right)
+        candidate_tree = self.git("merge-tree", "--write-tree", base, head)
+        candidate = self.git("commit-tree", candidate_tree, "-m", "integration candidate",
+                             "-p", base, "-p", head)
+        tasks = [dict(pr=11, head=left, run_id=101, run_attempt=1),
+                 dict(pr=12, head=right, run_id=102, run_attempt=1)]
+
+        with self.assertRaises(ValueError):
+            ci.verify_history(base, base, head, candidate, tasks)
+
     def prepare(self):
         repo = dict(full_name="example/project")
         self.api = {}

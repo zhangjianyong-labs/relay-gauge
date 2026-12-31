@@ -53,22 +53,96 @@ def git(*args):
         raise ValueError("无法核实提交历史或存在合并冲突") from None
 
 
+def run_git_bytes(*args, accepted=(0,), with_status=False):
+    try:
+        result = subprocess.run([b"git", b"--no-replace-objects", *args],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("无法核实提交历史或存在合并冲突") from None
+    require(result.returncode in accepted, "无法核实提交历史或存在合并冲突")
+    return (result.stdout, result.returncode) if with_status else result.stdout
+
+
+def merged_tree(left, right):
+    """返回 Git 合并的候选树及 Git 明确报告冲突的路径。"""
+    output, status = run_git_bytes(b"merge-tree", b"--write-tree", b"--name-only", b"-z",
+                                   left.encode("ascii"), right.encode("ascii"),
+                                   accepted=(0, 1), with_status=True)
+    fields = output.split(b"\0")
+    require(fields and re.fullmatch(rb"[0-9a-f]{40,64}", fields[0]) is not None,
+            "无法核实 Git 合并树")
+    if status == 0:
+        require(len(fields) == 1 or (len(fields) == 2 and not fields[1]), "无法核实 Git 合并树")
+        return fields[0].decode("ascii"), set()
+    try:
+        end = fields.index(b"", 1)
+    except ValueError:
+        raise ValueError("无法核实 Git 冲突路径") from None
+    conflicts = set(fields[1:end])
+    require(conflicts and all(conflicts), "无法核实 Git 冲突路径")
+    return fields[0].decode("ascii"), conflicts
+
+
+def tree_blob(tree, path):
+    """返回树中指定路径的 blob；目录、缺失项或非 blob 返回 None。"""
+    entries = run_git_bytes(b"ls-tree", b"-z", tree.encode("ascii"), b"--", path)
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        metadata, name = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split(b" ", 2)
+        if name == path and kind == b"blob":
+            return run_git_bytes(b"cat-file", b"blob", oid)
+    return None
+
+
 def verify_history(main, reg, head, candidate, tasks):
-    """从 PR 合成提交倒推清单。每个 merge 必须完全等于 Git 的无冲突合并结果。"""
+    """从 PR 合成提交倒推清单，并约束冲突解决只触及 Git 报告的冲突路径。"""
     def parents(oid):
         return git("show", "-s", "--format=%P", oid).split()
 
-    def verify_tree(oid, left, right):
-        require(git("rev-parse", oid + "^{tree}") == git("merge-tree", "--write-tree", left, right),
-                "合并树与声明的输入不符")
+    def verify_tree(oid, left, right, *, allow_conflicts=True):
+        expected, conflicts = merged_tree(left, right)
+        actual = git("rev-parse", oid + "^{tree}")
+        if not conflicts:
+            require(actual == expected, "合并树与声明的输入不符")
+            return
+        require(allow_conflicts, "GitHub 合并候选必须无冲突")
+
+        changed = set(run_git_bytes(b"diff", b"--no-ext-diff", b"--no-renames",
+                                    b"--name-only", b"-z", expected.encode("ascii"),
+                                    actual.encode("ascii")).split(b"\0"))
+        changed.discard(b"")
+        # Git's merge-tree provisional tree contains conflict markers for content
+        # conflicts. A committed tree cannot carry unmerged index stages; still
+        # reject a path that retains the provisional marker text. For modify/delete,
+        # retaining the modified side is a valid resolution and cannot be told apart
+        # from an un-staged worktree choice after it has been committed.
+        require(all(any(path == conflict or path.startswith(conflict + b"/")
+                        or conflict.startswith(path + b"/") for conflict in conflicts)
+                    for path in changed), "冲突解决改动了未冲突路径")
+        marker = re.compile(rb"(?m)^(?:<{7,}(?: |$)|\|{7,}(?: |$)|={7,}$|>{7,}(?: |$))")
+        for path in conflicts:
+            provisional = tree_blob(expected, path)
+            resolved = tree_blob(actual, path)
+            if provisional is not None and marker.search(provisional):
+                require(resolved is None or not marker.search(resolved), "合并冲突尚未完整解决")
 
     require(all(commit(oid) for oid in (main, reg, head, candidate)), "提交格式无效")
     require(git("merge-base", main, reg) == main, "请先将 reg 更新至最新 main")
     require(parents(candidate) == [reg, head], "集成合并候选父提交不符")
     # GitHub 的 PR 候选是当前 reg 与集成分支头提交的精确合并。
     # reg 可以保留历史集成改动，因此候选树不要求等于集成分支本身。
-    verify_tree(candidate, reg, head)
+    verify_tree(candidate, reg, head, allow_conflicts=False)
     cursor = head
+    # 冲突解决发生在 integration head 上时，它会先合入当前 reg，随后
+    # GitHub 生成 [reg, head] 的 PR candidate。剥离这一层 reg merge 后，
+    # 再按清单检查任务合并链，避免把 reg 当成一个未声明任务。
+    head_parents = parents(head)
+    if len(head_parents) == 2 and head_parents.count(reg) == 1:
+        chain = head_parents[1] if head_parents[0] == reg else head_parents[0]
+        verify_tree(head, chain, reg)
+        cursor = chain
     for index in reversed(range(len(tasks))):
         task = tasks[index]["head"]
         require(commit(task) and task != main and git("merge-base", main, task) == main,
