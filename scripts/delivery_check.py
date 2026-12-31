@@ -800,11 +800,69 @@ def inspect_run(repository, report, api, *, baseline=False):
     return report.run.status != "completed" and not failures
 
 
+def inspect_task_merge(repository, pr, report, api):
+    """核对 task-ci 在实际 main 合并 SHA 上的 push 运行，不复用 PR 候选。"""
+    import task_ci
+    from task_evidence import Identity, verify_attempt
+
+    merge = report.merge_sha
+    endpoint = (f"{ROOT}/actions/workflows/{task_ci.WORKFLOW}/runs?branch=main&event=push"
+                f"&head_sha={quote(merge, safe='')}&per_page=100")
+    runs = pages(endpoint, "workflow_runs", api)
+    if len(runs) != 1:
+        raise VerificationError("任务合并提交的 push CI 不唯一或缺失")
+    run = runs[0]
+    path = attempt_path(run.get("id"), run.get("run_attempt"))
+    report.run = RunSnapshot(run.get("id"), run.get("run_attempt"), run.get("status"), run.get("conclusion"))
+    report.url = f"https://github.com/{repository}/{path}"
+    if (not positive(run.get("id")) or not positive(run.get("run_attempt"))
+            or run.get("path") != task_ci.WORKFLOW or run.get("event") != "push"
+            or run.get("head_branch") != "main" or run.get("head_sha") != merge):
+        raise VerificationError("任务合并提交 CI 来源、提交或轮次不符")
+    jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
+    binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=api)
+    if not binding or (binding["pr"] != pr["number"] or binding["head_ref"] != pr["head"].get("ref")
+                       or binding["head_sha"] != pr["head"].get("sha") or binding["candidate_sha"] != merge):
+        raise VerificationError("任务合并提交证据未绑定当前 PR 与实际合并 SHA")
+    expected = Identity(**binding)
+    evidence = verify_attempt(expected, task_ci.REQUIRED_JOBS, binding=binding, run=run, jobs=jobs)
+    report.jobs = dict(evidence.job_states)
+    if evidence.state == "passed":
+        report.result = "passed"
+        report.decision = "ci_accepted"
+    elif evidence.state == "blocked":
+        report.result = "blocked"
+        report.reasons.append("任务合并提交 CI 的 required jobs 未全部通过")
+    elif run.get("status") != "completed":
+        report.result = "pending"
+        report.decision = "merged_pending"
+        report.reasons.append("任务合并提交 CI 尚未完成")
+    else:
+        report.result = "unverified"
+        report.reasons.append("任务合并提交 CI 证据无法核实")
+
+
 def ci_only(args):
     api = CIQuery((args.timeout_minutes or 60) if args.wait else None)
     report = CIReport(args.pr, args.branch, base_sha=args.base_sha, head_sha=args.head_sha)
     try:
-        inspect_ci(args, report, api)
+        if args.branch == "main":
+            repository_info = api(ROOT)
+            repository = repository_info.get("full_name") if isinstance(repository_info, dict) else None
+            pr = api(f"{ROOT}/pulls/{args.pr}")
+            if (isinstance(repository, str) and isinstance(pr, dict)
+                    and isinstance(pr.get("head"), dict)
+                    and isinstance(pr["head"].get("ref"), str)
+                    and re.fullmatch(r"task/[1-9][0-9]*", pr["head"]["ref"])):
+                result = AuditResult()
+                report.merge_sha = check_pr(pr, args, repository, result)
+                report.reasons.extend(result.blockers)
+                if not report.reasons:
+                    inspect_task_merge(repository, pr, report, api)
+            else:
+                inspect_ci(args, report, api)
+        else:
+            inspect_ci(args, report, api)
     except TimeoutError:
         report.reasons.append("等待 CI 超时")
     except VerificationError as error:

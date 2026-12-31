@@ -11,43 +11,76 @@ import runner_evidence as evidence
 import runner_node
 import check_db_traffic
 from check_mysql_faults import require_ci_cases
-from test_manifest import CI_ROLES, ci_plan, race_scope, traffic_scope
+from test_manifest import CI_ROLES, CI_SHARD_COUNT, ci_plan, race_scope, traffic_scope
 from runner_evidence import require
 
 
 def context(job):
     env = os.environ
     repository = env.get("GITHUB_REPOSITORY", "")
-    ref = "refs/heads/reg"
-    workflow = ".github/workflows/ci.yml"
+    event = env.get("GITHUB_EVENT_NAME")
+    task = bool(env.get("TASK_BINDING"))
+    if task:
+        # Task-role reports use the same #612 CI plan, but their source is
+        # independently frozen by task_ci's platform identity binding.
+        from task_ci import current_identity
+        identity = current_identity()
+        ref = env.get("GITHUB_REF", "")
+        workflow = ".github/workflows/task-ci.yml"
+        workflow_ref = f"{repository}/{workflow}@{ref}"
+        valid_source = (identity.repository == repository and identity.workflow == workflow
+                        and identity.event == event and identity.candidate_sha == env.get("GITHUB_SHA"))
+        actual_job = env.get("GITHUB_JOB") in ("regression-shard", "delivery")
+    elif event == "push":
+        ref = "refs/heads/reg"
+        workflow = ".github/workflows/ci.yml"
+        workflow_ref = f"{repository}/{workflow}@{ref}"
+        valid_source = True
+    elif event == "pull_request":
+        ref = env.get("GITHUB_REF", "")
+        workflow = ".github/workflows/integration-ci.yml"
+        workflow_ref = f"{repository}/{workflow}@{ref}"
+        number = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", ref)
+        valid_source = (bool(number) and env.get("GITHUB_BASE_REF") == "reg"
+                        and re.fullmatch(r"integration/[A-Za-z0-9_-][A-Za-z0-9_.-]*",
+                                         env.get("GITHUB_HEAD_REF", "")) is not None)
+    else:
+        raise RuntimeError("CI 事件来源不符")
     sha = env.get("GITHUB_SHA", "")
     run = env.get("GITHUB_RUN_ID", "")
     attempt = env.get("GITHUB_RUN_ATTEMPT", "")
-    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_JOB") != job
-            or env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != ref
+    if (env.get("GITHUB_ACTIONS") != "true" or (not task and env.get("GITHUB_JOB") != job)
+            or (task and not actual_job)
+            or not valid_source or env.get("GITHUB_REF") != ref
             or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository)
-            or env.get("GITHUB_WORKFLOW_REF") != f"{repository}/{workflow}@{ref}"
+            or env.get("GITHUB_WORKFLOW_REF") != workflow_ref
             or not all(re.fullmatch("[1-9][0-9]*", value) for value in (run, attempt))
             or not re.fullmatch("[a-f0-9]{40}", sha) or evidence.resolve("HEAD") != sha
             or evidence.revision()["worktree"] != "clean"):
         raise RuntimeError("无法核实 CI 任务、版本或轮次")
-    return dict(repository=repository, workflow=workflow, sha=sha, actions_run_id=run, attempt=attempt)
+    return dict(repository=repository, workflow=workflow, ref=ref, sha=sha,
+                actions_run_id=run, attempt=attempt)
 
 
 def begin(args):
     role = args.ci_role
     job, mode, parallel = CI_ROLES[role]
+    executor = os.environ.get("CI_EXECUTOR") or None
+    if executor is not None:
+        if role not in ("full", "race") or executor not in {str(index) for index in range(CI_SHARD_COUNT)}:
+            raise RuntimeError("CI 执行分片不符")
+        executor = int(executor)
     if (args.mode != mode or args.parallel != parallel or not args.report or args.formal or args.preflight
             or args.dry_run or args.parallel_verification or args.shuffle or args.scenario or args.checkpoint
             or args.resume or args.views or args.mixed_only or args.reads or args.pools
             or (job == "mysql" and os.environ.get("CI_MATRIX_SUITE") != role)
             or (role == "traffic" and not (args.smoke and args.baseline == "HEAD"))):
         raise RuntimeError("CI 分工与执行参数不符")
-    return dict(**context(job), **ci_plan(role))
+    return dict(**context(job), **ci_plan(role, executor=executor))
 
 
 def stamp(ctx, task):
-    return (f"{ctx['repository']}/{ctx['workflow']}@refs/heads/reg:{ctx['sha']}:"
+    return (f"{ctx['repository']}/{ctx['workflow']}@{ctx['ref']}:{ctx['sha']}:"
             f"{ctx['actions_run_id']}:{ctx['attempt']}:{task}")
 
 
@@ -99,12 +132,25 @@ def expected_artifacts(ctx, needs):
 
 def verify_shard(ctx, role, report):
     try:
-        expected = dict(**ctx, **ci_plan(role, executor=report["ci"]))
+        expected = dict(**ctx, **ci_plan(role))
         evidence.verify(report, None, ci=expected)
     except evidence.Rejected as error:
         raise evidence.Rejected(f"{role}: {error}") from None
     except evidence.INVALID:
         raise evidence.Rejected(f"{role}: 分片字段缺失或无法核实") from None
+
+
+def verify_unique_go_runs(actual):
+    owners = {}
+    for role, report in actual.items():
+        if role == "traffic":
+            names = [evidence.GO_PREFIX + entry["test"] for entry in report.get("go_runs", [])]
+        else:
+            names = report.get("go_started", [])
+        for name in names:
+            require(name not in owners or owners[name] == role,
+                    f"Go 用例重复执行：{name}（{owners.get(name)} 与 {role}）")
+            owners.setdefault(name, role)
 
 
 def verify_round(ctx, needs, root):
@@ -124,6 +170,7 @@ def verify_round(ctx, needs, root):
         actual[role] = report
     require({item.name for item in root.iterdir()} == set(artifacts.values()), "存在额外制品")
     require(len({r["run_id"] for r in actual.values()}) == len(actual), "分片执行标识重复")
+    verify_unique_go_runs(actual)
     source = actual["delivery"]
     cases = sorted(source["orchestrator_passed"])
     if "traffic" in actual:
@@ -141,10 +188,6 @@ def verify_round(ctx, needs, root):
                 lines.extend(f"    {file} {json.dumps(path, ensure_ascii=False)}"
                              for file, paths in files.items() for path in paths)
                 continue
-            if group == "go_cases":
-                import ci_go
-                lines.extend(ci_go.references(role, ref, actual["quick"]))
-                continue
             require(group == "orchestrator_tests" and ref == dict(source="delivery", cases=cases),
                     f"{role} 未直接引用 delivery 的完整实跑结果")
             lines.append(f"{role} → delivery：已核验 {group}，逐项见下方唯一实跑清单")
@@ -158,7 +201,8 @@ def verify_round(ctx, needs, root):
 def main():
     action, *args = sys.argv[1:]
     if action == "scope":
-        for name, value in scope(context("security"), evidence.resolve("refs/remotes/origin/main")).items():
+        base = evidence.resolve(args[0] if args else "refs/remotes/origin/main")
+        for name, value in scope(context("security"), base).items():
             print(f"{name}={value}")
         return
     if action in CI_ROLES:
@@ -166,9 +210,6 @@ def main():
         require(job != "mysql" or os.environ.get("CI_MATRIX_SUITE") == action, "矩阵行不符")
         report = json.loads(Path(args[0]).read_bytes(), object_pairs_hook=evidence.unique_fields)
         verify_shard(context(job), action, report)
-        if action in ("quick", "full"):
-            import ci_go
-            ci_go.verify_local_build(report["ci"], os.environ)
         if action == "traffic":
             print("\n".join(check_db_traffic.markdown(report["traffic"])))
         print(f"{action} 实跑已核验，引用待同轮汇总")

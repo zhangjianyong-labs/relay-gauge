@@ -1,0 +1,448 @@
+name: Integration CI
+
+on:
+  pull_request:
+    branches: [reg]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-ci/${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  manifest:
+    name: Integration manifest
+    if: startsWith(github.head_ref, 'integration/')
+    permissions: &audit
+      contents: read
+      actions: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      main: ${{ steps.verify.outputs.main }}
+      traffic: ${{ steps.verify.outputs.traffic }}
+      race: ${{ steps.verify.outputs.race }}
+      attempt: ${{ steps.verify.outputs.attempt }}
+      source: ${{ steps.policy.outputs.source }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          path: policy
+          persist-credentials: false
+      - name: Select the trusted integration verifier
+        id: policy
+        env:
+          PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/policy/scripts/integration_ci.py"
+          source=main
+          if [[ ! -f "$script" ]]; then
+            [[ "$PHASE" == shadow ]] || { echo "集成验收策略尚未发布到 main，不能在当前阶段回退到候选代码。" >&2; exit 1; }
+            script="$GITHUB_WORKSPACE/candidate/scripts/integration_ci.py"
+            source=candidate-bootstrap
+          fi
+          test -f "$script"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+      - name: Verify current manifest, Git history and task attempts
+        id: verify
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy
+          RELAYGAUGE_POLICY_SOURCE: ${{ steps.policy.outputs.source }}
+        run: python3 -I -B "${{ steps.policy.outputs.script }}" >> "$GITHUB_OUTPUT"
+
+  security:
+    name: Integration security
+    needs: manifest
+    if: needs.manifest.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      base: ${{ steps.scope.outputs.base }}
+      stamp: ${{ steps.scope.outputs.stamp }}
+      scope: ${{ steps.scope.outcome }}
+      scan: ${{ steps.scan.outcome }}
+      traffic: ${{ steps.scope.outputs.traffic || 'true' }}
+      race: ${{ steps.scope.outputs.race || 'unknown' }}
+    env:
+      BASE_SHA: ${{ needs.manifest.outputs.main }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select database traffic and race coverage
+        id: scope
+        run: python3 -I -B scripts/ci_evidence.py scope "$BASE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Install pinned Gitleaks CLI
+        run: |
+          ./scripts/install-security-hooks.sh --tool-only
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check all commits pending for main and current files
+        id: scan
+        run: |
+          ./scripts/check-sensitive.sh range "$BASE_SHA" "$GITHUB_SHA"
+          ./scripts/check-sensitive.sh working
+
+  delivery:
+    needs: [manifest, security]
+    name: Python delivery
+    if: needs.manifest.result == 'success' && needs.security.result == 'success'
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Gitleaks CLI
+        run: |
+          ./scripts/install-security-hooks.sh --tool-only
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Verify and run all Python delivery suites
+        id: tests
+        run: ./scripts/test.sh delivery --ci-role delivery --report "$RUNNER_TEMP/relaygauge-delivery.json"
+      - name: Upload test report
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-delivery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-delivery.json
+          if-no-files-found: error
+          retention-days: 14
+
+  quick:
+    needs: [manifest, security]
+    name: Quick checks
+    if: needs.manifest.result == 'success' && needs.security.result == 'success'
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      deploy: ${{ steps.deploy.outcome }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: true
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run quick suite
+        id: tests
+        run: ./scripts/test.sh quick --ci-role quick --report "$RUNNER_TEMP/relaygauge-quick.json"
+      - name: Run simulated local deployment check
+        id: deploy
+        run: bash deploy/test-deploy-local.sh
+      - name: Upload test report
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-quick-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-quick.json
+          if-no-files-found: error
+          retention-days: 14
+
+  mysql:
+    needs: [manifest, security]
+    name: MySQL / ${{ matrix.suite }}
+    if: needs.manifest.result == 'success' && needs.security.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [full, traffic, race]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI_MATRIX_SUITE: ${{ matrix.suite }}
+      RUN_SUITE: >-
+        ${{ matrix.suite == 'full' ||
+            (matrix.suite == 'traffic' && needs.security.outputs.traffic != 'false') ||
+            (matrix.suite == 'race' && needs.security.outputs.race != 'exempt') }}
+    outputs:
+      full: ${{ matrix.suite == 'full' && steps.full.outcome || '' }}
+      faults: ${{ matrix.suite == 'full' && steps.faults.outcome || '' }}
+      full_stamp: ${{ matrix.suite == 'full' && steps.identity.outputs.stamp || '' }}
+      full_artifact: ${{ matrix.suite == 'full' && steps.upload.outputs.artifact-id || '' }}
+      traffic: ${{ matrix.suite == 'traffic' && steps.traffic.outcome || '' }}
+      explain: ${{ matrix.suite == 'traffic' && steps.explain.outcome || '' }}
+      traffic_stamp: ${{ matrix.suite == 'traffic' && steps.identity.outputs.stamp || '' }}
+      traffic_artifact: ${{ matrix.suite == 'traffic' && steps.upload.outputs.artifact-id || '' }}
+      race: ${{ matrix.suite == 'race' && steps.race.outcome || '' }}
+      verify: ${{ matrix.suite == 'race' && steps.verify.outcome || '' }}
+      race_stamp: ${{ matrix.suite == 'race' && steps.identity.outputs.stamp || '' }}
+      race_artifact: ${{ matrix.suite == 'race' && steps.upload.outputs.artifact-id || '' }}
+    steps:
+      - name: Record matrix identity
+        id: identity
+        run: echo "stamp=${GITHUB_WORKFLOW_REF}:${GITHUB_SHA}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:${GITHUB_JOB}:${CI_MATRIX_SUITE}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        if: env.RUN_SUITE == 'true'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        if: env.RUN_SUITE == 'true'
+        with:
+          go-version: '1.25.7'
+          cache: true
+      - uses: actions/setup-node@v6
+        if: env.RUN_SUITE == 'true'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Record available CPU capacity
+        if: env.RUN_SUITE == 'true'
+        run: |
+          echo "Available CPUs: $(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+            echo "CPU quota and period: $(cat /sys/fs/cgroup/cpu.max)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Install MySQL server and client
+        if: env.RUN_SUITE == 'true'
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+      - name: Run full suite
+        id: full
+        if: matrix.suite == 'full'
+        run: ./scripts/test.sh full --parallel 4 --ci-role full --report "$RUNNER_TEMP/relaygauge-full.json"
+      - name: Require real MySQL fault coverage
+        id: faults
+        if: matrix.suite == 'full'
+        run: python3 -I -B scripts/ci_evidence.py full "$RUNNER_TEMP/relaygauge-full.json"
+      - name: Check paired database traffic smoke report
+        id: traffic
+        if: matrix.suite == 'traffic' && env.RUN_SUITE == 'true'
+        run: |
+          ./scripts/test.sh db-traffic --smoke --baseline HEAD --ci-role traffic --report "$RUNNER_TEMP/relaygauge-traffic.json"
+          python3 -I -B scripts/ci_evidence.py traffic "$RUNNER_TEMP/relaygauge-traffic.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Explain traffic exemption
+        id: explain
+        if: matrix.suite == 'traffic' && needs.security.outputs.traffic == 'false'
+        run: echo "相对 main 的累计改动未命中数据库流量检查范围。" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run full race suite
+        id: race
+        if: matrix.suite == 'race' && env.RUN_SUITE == 'true'
+        run: ./scripts/test.sh race --parallel 4 --ci-role race --report "$RUNNER_TEMP/relaygauge-race.json"
+      - name: Verify race scope
+        id: verify
+        if: matrix.suite == 'race'
+        env:
+          RACE_SCOPE: ${{ needs.security.outputs.race }}
+          RACE_OUTCOME: ${{ steps.race.outcome }}
+        run: |
+          if [[ "$RACE_SCOPE" == exempt && "$RACE_OUTCOME" == skipped ]]; then
+            echo "竞态免测。相对 main 的累计改动仅含已知普通文档或页面样式。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$RACE_OUTCOME" != success ]]; then
+            echo "缺少成功的竞态专项。" >&2
+            exit 1
+          fi
+          python3 -I -B scripts/ci_evidence.py race "$RUNNER_TEMP/relaygauge-race.json"
+      - name: Upload test report
+        id: upload
+        if: always() && env.RUN_SUITE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-${{ matrix.suite }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  browser_accept:
+    needs: [manifest, security]
+    name: Browser acceptance with isolated MySQL
+    if: needs.manifest.result == 'success' && needs.security.result == 'success'
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: true
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install MySQL server and client
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+      - name: Install Python Playwright and Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/relaygauge-venv"
+          "$RUNNER_TEMP/relaygauge-venv/bin/python" -m pip install -r requirements.txt
+          "$RUNNER_TEMP/relaygauge-venv/bin/python" -m playwright install --with-deps chromium
+          echo "$RUNNER_TEMP/relaygauge-venv/bin" >> "$GITHUB_PATH"
+      - name: Run browser acceptance suite
+        id: tests
+        run: ./scripts/test.sh accept --ci-role accept --report "$RUNNER_TEMP/relaygauge-accept.json"
+      - name: Upload test report
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: relaygauge-accept-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/relaygauge-accept.json
+          if-no-files-found: error
+          retention-days: 14
+
+  full:
+    needs: [manifest, security, delivery, quick, mysql, browser_accept]
+    if: ${{ always() && startsWith(github.head_ref, 'integration/') }}
+    name: Integration evidence
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CI_NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require parallel suites
+        run: python3 -I -B scripts/ci_evidence.py require
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.7'
+          cache: false
+      - name: Download delivery report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.delivery.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.delivery.outputs.artifact }}
+      - name: Download quick report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.quick.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.quick.outputs.artifact }}
+      - name: Download browser report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.browser_accept.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.browser_accept.outputs.artifact }}
+      - name: Download full report
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.mysql.outputs.full_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.full_artifact }}
+      - name: Download traffic report
+        if: needs.mysql.outputs.traffic_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.mysql.outputs.traffic_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.traffic_artifact }}
+      - name: Download race report
+        if: needs.mysql.outputs.race_artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.mysql.outputs.race_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence/${{ needs.mysql.outputs.race_artifact }}
+      - name: Verify same-round evidence
+        run: python3 -I -B scripts/ci_evidence.py round "$RUNNER_TEMP/evidence" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    name: Integration gate
+    needs: [manifest, security, delivery, quick, mysql, browser_accept, full]
+    if: ${{ always() && startsWith(github.head_ref, 'integration/') }}
+    permissions: *audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Require a complete same-round evidence set
+        env:
+          PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
+          HEAD_REF: ${{ github.head_ref }}
+          MANIFEST: ${{ needs.manifest.result }}
+          SECURITY: ${{ needs.security.result }}
+          DELIVERY: ${{ needs.delivery.result }}
+          QUICK: ${{ needs.quick.result }}
+          MYSQL: ${{ needs.mysql.result }}
+          BROWSER: ${{ needs.browser_accept.result }}
+          EVIDENCE: ${{ needs.full.result }}
+          FIRST: ${{ needs.manifest.outputs.attempt }}
+        run: |
+          case "$PHASE" in shadow|dual|task|task-only) ;; *) exit 1 ;; esac
+          [[ "$HEAD_REF" == integration/* ]]
+          for state in "$MANIFEST" "$SECURITY" "$DELIVERY" "$QUICK" "$MYSQL" "$BROWSER" "$EVIDENCE"; do
+            test "$state" = success || exit 1
+          done
+          test "$FIRST" = "$GITHUB_RUN_ATTEMPT"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          path: policy
+          persist-credentials: false
+      - name: Select the trusted integration verifier
+        id: policy
+        env:
+          PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
+          SOURCE: ${{ needs.manifest.outputs.source }}
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/policy/scripts/integration_ci.py"
+          if [[ "$SOURCE" == candidate-bootstrap ]]; then script="$GITHUB_WORKSPACE/candidate/scripts/integration_ci.py"; fi
+          test -f "$script"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+      - name: Recheck current PRs and main after regression
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy
+          RELAYGAUGE_POLICY_SOURCE: ${{ steps.policy.outputs.source }}
+        run: python3 -I -B "${{ steps.policy.outputs.script }}"
