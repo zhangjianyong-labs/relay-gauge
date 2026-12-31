@@ -29,7 +29,9 @@ def parse_manifest(body):
     require(isinstance(body, str), reason)
     body = body.replace("\r\n", "\n")
     blocks = re.findall(r"(?ms)^```integration[ \t]*\n(.*?)^```[ \t]*$", body)
-    require(len(blocks) == 1 and body.count("```integration") == 1, reason)
+    # 只解析标准围栏，但计数时也包含缩进、加长和波浪号围栏。
+    markers = re.findall(r"(?:```|~~~)[ \t]*integration", body)
+    require(len(blocks) == 1 and len(markers) == 1, reason)
     batch = json.loads(blocks[0], object_pairs_hook=unique_fields)
     require(isinstance(batch, dict) and commit(batch.get("main"))
             and isinstance(batch.get("purpose"), str) and batch["purpose"].strip(), reason)
@@ -132,14 +134,16 @@ def verify_history(main, reg, head, candidate, tasks, *, sync=False):
                 require(resolved is None or not marker.search(resolved), "合并冲突尚未完整解决")
 
     require(all(commit(oid) for oid in (main, reg, head, candidate)), "提交格式无效")
-    current = git("merge-base", main, reg) == main
+    common = git("merge-base", main, reg)
     if sync:
-        require(not current and not tasks, "基线同步只允许引入缺少的 main")
-        if head != main:
+        require(common != main and not tasks, "基线同步只允许引入缺少的 main")
+        if head == main:
+            require(common == reg, "分叉时必须先将当前 main 合入 reg 基线上的同步分支")
+        else:
             require(parents(head) == [reg, main], "基线同步父提交不符")
             verify_tree(head, reg, main, allow_conflicts=False)
     else:
-        require(current, "请先将 reg 更新至最新 main")
+        require(common == main, "请先将 reg 更新至最新 main")
     require(parents(candidate) == [reg, head], "集成合并候选父提交不符")
     # GitHub 的 PR 候选是当前 reg 与集成分支头提交的精确合并。
     # reg 可以保留历史集成改动，因此候选树不要求等于集成分支本身。
@@ -233,7 +237,7 @@ def verify(event, candidate, *, repository, policy, get=read_api):
     tasks = batch.get("tasks", [])
     sync = batch.get("sync", False)
     if sync:
-        require(os.environ.get("RELAYGAUGE_POLICY_SOURCE", "main") == "main", "基线同步不能使用引导策略")
+        require(os.environ.get("RELAYGAUGE_POLICY_SOURCE") == "main", "基线同步必须显式使用 main 策略")
         require(original.get("merge_commit_sha") in (None, candidate), "同步事件与当前合并候选不符")
     verify_history(main, reg, head, candidate, tasks, sync=sync)
     bootstrap = batch.get("bootstrap", False)
