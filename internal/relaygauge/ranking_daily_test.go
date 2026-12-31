@@ -438,20 +438,24 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
 	a, b, db := testNodePair(t)
 	group := saveCodexFixtureGroup(t, a, "open-owner-coverage", "gpt-5")
 	day := beijingDay(time.Now())
+	// Leave enough room for the open-day cursor even just after midnight.
+	if wait := time.Until(day.Add(storeTimeout + 2*time.Second)); wait > 0 {
+		time.Sleep(wait)
+	}
+	at := day.Add(time.Second)
 	for _, item := range []struct {
-		s    *store
-		id   string
-		when time.Time
-	}{{a, "open-owner-a", time.Now().Add(-time.Hour)}, {b, "open-owner-b", time.Now().Add(-30 * time.Minute)}} {
+		s  *store
+		id string
+	}{{a, "open-owner-a"}, {b, "open-owner-b"}} {
 		if err := item.s.recordCodexRequest(responses.RequestRecord{
 			ID: item.id, GroupID: group, Model: "gpt-5", Protocol: "responses",
-			StartedAt: item.when.UTC(), FinishedAt: item.when.Add(time.Second).UTC(), Status: "success",
+			StartedAt: at.UTC(), FinishedAt: at.Add(time.Second).UTC(), Status: "success",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,group_id,group_name,model,started_at,finished_at,status)
- VALUES('open-owner-unowned',?,'fixture','gpt-5',?,?, 'success')`, group, time.Now().Add(-10*time.Minute), time.Now().Add(-9*time.Minute)); err != nil {
+ VALUES('open-owner-unowned',?,'fixture','gpt-5',?,?, 'success')`, group, at, at.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.catchUpDays(t.Context()); err != nil {
@@ -462,9 +466,9 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
  WHERE c.start_day=? AND c.revision=s.published_revision AND s.complete`, dayName(day)).Scan(&coveredOwners); err != nil || coveredOwners != 3 {
 		t.Fatalf("open owner/day summaries were not published for all original owners: got=%d err=%v", coveredOwners, err)
 	}
-	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), inferStationFromGroup: true}}
 	compare := func(stage string) groupRankings {
 		t.Helper()
+		filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), inferStationFromGroup: true}}
 		direct, err := queryRankings(t.Context(), db, filter, false)
 		if err != nil {
 			t.Fatal(err)
@@ -488,7 +492,7 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
 	if err := db.QueryRow("SELECT covered_before FROM codex_daily_coverage WHERE node_id=? AND start_day=?", a.nodeID, dayName(day)).Scan(&coveredBefore); err != nil {
 		t.Fatal(err)
 	}
-	lateStart := coveredBefore.Add(-time.Minute)
+	lateStart := coveredBefore.Add(-time.Second)
 	if err := a.acceptCodexRequest(responses.RequestRecord{ID: "open-owner-late-finish", StartedAt: lateStart.UTC(), Protocol: "responses"}); err != nil {
 		t.Fatal(err)
 	}

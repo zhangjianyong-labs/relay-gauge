@@ -139,6 +139,7 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 			q += "&snapshot=" + snapshot
 		}
 		req := httptest.NewRequest("GET", "/api/group-rankings?"+q, nil)
+		req.Header.Set("Cache-Control", "no-cache")
 		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
 		w := httptest.NewRecorder()
 		t0 := time.Now()
@@ -173,12 +174,17 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		}
 		return count
 	}
-	measure := func(label, firstSnapshot string) (groupRankings, []time.Duration) {
+	// Reproduce partial coverage before the first page load. Only the
+	// current node's oldest day is published, leaving all peer days live.
+	if err := s.rebuildDay(t.Context(), start, false); err != nil {
+		t.Fatal(err)
+	}
+	measure := func(label string) (groupRankings, []time.Duration) {
 		t.Helper()
-		first, elapsed := request(firstSnapshot, 1)
+		first, elapsed := request("", 1)
 		durations := []time.Duration{elapsed}
 		for range 5 {
-			_, elapsed = request(first.HistoryPage.Snapshot, 1)
+			_, elapsed = request("", 1)
 			durations = append(durations, elapsed)
 		}
 		refreshes := slices.Clone(durations[1:])
@@ -187,17 +193,33 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 			liveRows(mustRankingBoundary(t, first.HistoryPage.Snapshot)), durations[0], refreshes[2], refreshes[4], refreshes[4])
 		return first, durations
 	}
-	baseline, _ := measure("before daily catch-up", "")
+	baseline, _ := measure("before daily catch-up")
 	baselineSnapshot := baseline.HistoryPage.Snapshot
 	baselineBoundary := mustRankingBoundary(t, baselineSnapshot)
 	baselineLive := liveRows(baselineBoundary)
 	baselineUnowned := liveUnownedRows(baselineBoundary)
+	var covered int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM codex_relay_requests r
+ JOIN codex_relay_request_nodes n ON n.request_id=r.id
+ WHERE n.node_id=? AND r.started_at<?`, s.nodeID, start.AddDate(0, 0, 1)).Scan(&covered); err != nil {
+		t.Fatal(err)
+	}
+	if covered == 0 || baselineLive != int64(size)+dailyWrites-covered || baselineUnowned != int64(size/4*2+max(0, size%4-2)) {
+		t.Fatalf("unexpected mixed baseline: details=%d unowned=%d expected_covered=%d", baselineLive, baselineUnowned, covered)
+	}
 	backfillStart := time.Now()
 	if err := s.catchUpDays(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("daily catch-up rows=%d elapsed=%v", size, time.Since(backfillStart))
-	result, durations := measure("after daily catch-up", baselineSnapshot)
+	t.Logf("ranking_perf daily catch-up rows=%d elapsed=%v", size, time.Since(backfillStart))
+	fresh, durations := measure("after daily catch-up")
+	// Manual refreshes above request a new snapshot. Replay the original
+	// boundary separately for exact comparisons and pagination.
+	result, replay := request(baselineSnapshot, 1)
+	if fresh.HistoryPage.Total != result.HistoryPage.Total || !sameRankings(baseline, result) {
+		t.Fatal("fixed snapshot changed after catch-up or fresh group count differs")
+	}
+	t.Logf("ranking_perf fixed_snapshot_replay=%v", replay)
 	resultBoundary := mustRankingBoundary(t, result.HistoryPage.Snapshot)
 	if !resultBoundary.Equal(baselineBoundary) {
 		t.Fatalf("before/after measurements used different ranking snapshots: before=%s after=%s", baselineBoundary, resultBoundary)
@@ -319,12 +341,12 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	}
 	t.Logf("ranking_perf fixed_snapshot_live_details_before=%d_after=%d unowned_before=%d_after=%d",
 		baselineLive, currentLive, baselineUnowned, currentUnowned)
-	if baselineLive < int64(size) || baselineUnowned < int64(size/3) || currentUnowned != 0 || currentLive > int64(dailyWrites) {
+	if currentUnowned != 0 || currentLive > int64(dailyWrites) {
 		t.Fatalf("historical owner/day coverage or today's detail fallback is wrong: live_before=%d live_after=%d unowned_before=%d unowned_after=%d today_rows=%d total_rows=%d",
 			baselineLive, currentLive, baselineUnowned, currentUnowned, dailyWrites, size)
 	}
-	if durations[0] >= 350*time.Millisecond || slices.Max(durations[1:]) >= 350*time.Millisecond {
-		t.Fatalf("the fixed-snapshot first load and repeated refreshes must each stay below 350ms: first=%v refresh_max=%v", durations[0], slices.Max(durations[1:]))
+	if slices.Max(durations) >= 350*time.Millisecond || replay >= 350*time.Millisecond {
+		t.Fatalf("ranking must stay below 350ms: first=%v refresh_max=%v replay=%v", durations[0], slices.Max(durations[1:]), replay)
 	}
 	second, _ := request(result.HistoryPage.Snapshot, 2)
 	if second.HistoryPage.Total != result.HistoryPage.Total || len(second.Groups) != 10 {
