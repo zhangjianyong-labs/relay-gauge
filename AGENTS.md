@@ -37,24 +37,23 @@ Managed by mini-trellis. Edits outside this block are preserved.
 
 ## Agent skills
 
+按需查[初始化](docs/agents/setup.md)、[技能选择](docs/agents/skills.md)、[知识交接](docs/agents/knowledge.md)和[协作验收](docs/agents/agent-acceptance.md)。尊重用户指定方法，调用技能不扩大授权。个人配置留在仓库外。
+
 ### Issue tracker
 
-任务与规格记录在本项目的 GitHub Issues，操作约定见 `docs/agents/issue-tracker.md`。
+任务、规格和验收条件见本仓库 GitHub Issues。按需查[风险与分工](docs/agents/issue-tracker.md#按风险安排工作)和[Git、交付与关单](docs/agents/issue-tracker.md)。
 
 ### Triage labels
 
-工单分类使用五个默认标签，含义见 `docs/agents/triage-labels.md`。
+工单分类见[五个默认标签](docs/agents/triage-labels.md)。
 
 ### Domain docs
 
-项目采用单一领域上下文，术语表和架构决策的读取规则见 `docs/agents/domain.md`。
+本项目采用单一领域上下文，见[领域术语和架构决策](docs/agents/domain.md)。
 
 ## 开发与验证
 
-- **小范围改动**：优先复用现有能力，以满足需求的最小改动解决问题。实现细节自主决定；扩大需求范围、引入新运行依赖或改变安全策略前，先核实必要性，关键取舍再向用户确认。
-- 所有分支（含 main）按 `docs/test-environment.md` 与 `docs/mysql-test-environment.md` 在本机隔离验证。不为测试部署或复用常驻服务、账号及数据库。临时 MySQL 优先 tmpfs，不可用时自动使用私有磁盘临时目录；`disk` 强制使用私有磁盘临时实例。
-- **开发阶段**：优先定向验证，覆盖当前改动风险后即可结束本轮开发验证。
-- **集成验证**：扩大验证范围前先用 `./scripts/test.sh affected --dry-run` 预览选测范围。若明显超出预期，先排查原因。确认范围后运行 `./scripts/test.sh affected`。
-- **正式交付**：正式验收和追加 `full` 的条件见[推荐执行分工](docs/test-framework.md#推荐执行分工)。合并与 CI 验收按[持续集成](docs/test-framework.md#持续集成)区分目标分支；关单前后按[交付检查](docs/issue-check.md)核验。
-- 前端和浏览器相关改动由 `affected` 按需选择静态检查、定向用例或相关浏览器场景。`accept` 默认运行完整浏览器验收，`full` 不含浏览器。若 `affected` 已通过全部浏览器场景，本机无需重复运行整套 `accept`。手动调试用 `./scripts/test.sh serve`，按输出的临时地址、workspace 目录和密码文件路径操作，用完按 `Ctrl+C` 清理。
-- 测试中的模型请求只走模拟上游。外部站点仅限另行授权的独立手动验收。真实 CLI 通过 `RELAYGAUGE_TEST_CODEX` 指定本机可执行程序运行 `full`。常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`，真实在线价格仅限单独授权的指定 `go test` 用例。
+- 优先复用，解决根因，保护无关修改。扩大范围、新增运行时依赖、付费资源、外部服务、重大许可证或安全策略变化须先确认。见[审查规范](CODING_STANDARDS.md)。
+- 所有分支在[本机隔离环境](docs/test-environment.md)用[私有临时 MySQL](docs/mysql-test-environment.md)验证，不为测试部署或复用常驻服务、账号及数据库。模型只走模拟上游，常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`。外站手动验收和指定在线价格用例按[外部访问边界](docs/test-environment.md#外部访问边界)分别授权。
+- 优先定向验证。扩大范围前用 `./scripts/test.sh affected --dry-run` 预览，排除异常后运行 `./scripts/test.sh affected`。按需查[验证分工与正式验收](docs/test-framework.md#推荐执行分工)、[浏览器验收](docs/test-environment.md#浏览器自动验收)、[临时工作台与清理](docs/test-environment.md#临时工作台)和[重型回归协调](docs/test-environment.md#重型回归协调)。
+- 见[合并门禁](docs/test-framework.md#持续集成)和[关单前后核验](docs/issue-check.md)。
