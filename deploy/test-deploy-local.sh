@@ -91,11 +91,19 @@ interactive_deploy() {
   if [[ $status != "$1" ]]; then cat "$fixture/log"; exit 1; fi
 }
 run 0 --help
-# A task worktree is never an acceptable main release source, even with a
-# syntactically valid commit SHA.
-release_sha=$(git rev-parse HEAD)
-run_args 1 --deploy-main "$release_sha"
-grep -Fq 'main 发布来源' "$fixture/log"
+# Use a clean task checkout even when the caller is on a real main release.
+# The fixture has no remote and cannot query the caller's release history.
+(
+  git init -q -b task/1 "$fixture/task"
+  mkdir "$fixture/task/deploy" "$fixture/task/scripts"
+  cp deploy/deploy-local.sh "$fixture/task/deploy/"
+  cp scripts/release_source.py "$fixture/task/scripts/"
+  cd "$fixture/task"
+  git add deploy/deploy-local.sh scripts/release_source.py
+  git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false commit -qm fixture
+  run_args 1 --deploy-main "$(git rev-parse HEAD)"
+  grep -Fq 'main 发布来源' "$fixture/log"
+)
 # Upgrade refuses to start before migration credentials are configured.
 run 1 --upgrade
 grep -Fq RELAYGAUGE_DB_MIGRATION_CNF "$fixture/log"
