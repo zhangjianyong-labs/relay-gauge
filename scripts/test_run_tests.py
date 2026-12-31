@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -659,6 +660,16 @@ class TrafficTests(unittest.TestCase):
             target = Path(test_manifest.TRAFFIC_PACKAGE).resolve() / 'db_traffic_views_test.go'
             self.assertEqual(Path(files[str(target)]).read_bytes(), Path(db_traffic.VIEW_SOURCE).read_bytes())
 
+    def test_race_shard_hash_uses_overlay_execution_package(self):
+        fixture = 'TestTrafficPageEvidence'
+        plan = dict(mode='race', role='race', executor=ci_go.full_shard(
+            f'{test_manifest.TRAFFIC_GO_PACKAGE}/{fixture}'))
+        with (patch.object(ci_go, 'compile_scope', return_value={test_manifest.TRAFFIC_GO_PACKAGE: 'pass'}),
+              patch.object(ci_go, 'Snapshot'),
+              patch.object(ci_go, 'go_declarations', return_value=[(db_traffic.VIEW_SOURCE, fixture)])):
+            ci_go.assign(plan)
+        self.assertEqual(plan['test_filters'], {test_manifest.TRAFFIC_PACKAGE: [fixture]})
+
     def test_pool_experiments_are_not_ordinary_or_formal_runs(self):
         self.assertTrue(run_tests.parse_args(['db-traffic', '--pools', '--preflight']).pools)
         with tempfile.TemporaryDirectory() as directory:
@@ -1256,8 +1267,61 @@ class StageTimingTests(unittest.TestCase):
         self.assertEqual(report["stages"][0]["status"], "fail")
         self.assertIn("finished_at", report["stages"][0])
 
+    def test_delivery_accepts_only_overlapping_python_suite_stages(self):
+        names = ["orchestrator", "preflight", "orchestrator_tests", "suite_a", "suite_b", "suite_c"]
+        selection = {"python_tests": names[3:], "paths": []}
+        points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
+        checkpoints = [dict(point=point, policy="enforce", commit="a" * 40, tree="b" * 40, worktree="clean")
+                       for point in points]
+        def stage(name, start, finish):
+            return dict(name=name, started_at=f"2026-01-01T00:00:{start:02d}.000Z",
+                        finished_at=f"2026-01-01T00:00:{finish:02d}.000Z", duration_seconds=finish - start,
+                        status="pass")
+        report = dict(mode="delivery", planned_stages=names, not_run=[], seconds=30,
+                      started_at="2026-01-01T00:00:00.000Z", finished_at="2026-01-01T00:00:30.000Z",
+                      orchestrator_passed=sorted(REQUIRED_SELF_TESTS),
+                      python_counts=dict.fromkeys(names[3:], 1),
+                      checked_scripts=[],
+                      commit="a" * 40, tree="b" * 40, checkpoints=checkpoints,
+                      stages=[stage("orchestrator", 0, 1), stage("preflight", 1, 2),
+                              stage("orchestrator_tests", 2, 10), stage("suite_a", 10, 20),
+                              stage("suite_b", 12, 21), stage("suite_c", 11, 22)])
+        run_tests.evidence.verify_stages(report, selection, None)
+        report["stages"][3] = stage("suite_a", 1, 20)
+        with self.assertRaises(run_tests.evidence.Rejected):
+            run_tests.evidence.verify_stages(report, selection, None)
+        report["stages"][3] = stage("suite_a", 10, 20)
+        report["stages"][-1]["name"] = "preflight"
+        with self.assertRaises(run_tests.evidence.Rejected):
+            run_tests.evidence.verify_stages(report, selection, None)
+
 
 class ExecutionPolicyTests(unittest.TestCase):
+    def test_delivery_python_suites_run_in_parallel_and_keep_ordered_evidence(self):
+        lock = threading.Lock()
+        active = 0
+        maximum = 0
+
+        def fake_run(command, env):
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return SimpleNamespace(returncode=0, stdout="suite_passed=1\n")
+
+        suites = [f"scripts/test_fixture_{index}.py" for index in range(8)]
+        report = {"checkpoints": []}
+        with patch.object(run_tests.evidence, "checkpoint"), patch.object(run_tests, "captured", side_effect=fake_run):
+            run_tests.run_delivery_python_suites(suites, {}, report)
+        self.assertGreater(maximum, 1)
+        self.assertLessEqual(maximum, run_tests.DELIVERY_PYTHON_WORKERS)
+        self.assertEqual([stage["name"] for stage in report["stages"]], suites)
+        self.assertEqual(report["python_counts"], dict.fromkeys(suites, 1))
+        self.assertEqual(report["process_cleanup"], "pass")
+
     def test_trimmed_builds_keep_execution_policy(self):
         for mode, formal in (("quick", False), ("quick", True), ("full", True), ("affected", False), ("accept", True)):
             with self.subTest(mode=mode, formal=formal), redirect_stdout(None), patch.object(run_tests, "execute_go") as go:

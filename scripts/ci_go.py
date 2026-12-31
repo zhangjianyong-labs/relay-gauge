@@ -7,7 +7,7 @@ from pathlib import Path
 import hashlib
 
 from runner_evidence import Snapshot, go_declarations, require
-from test_manifest import CI_SHARD_COUNT, go_command, go_packages, test_owner
+from test_manifest import CI_SHARD_COUNT, TRAFFIC_PACKAGE, go_command, go_packages, test_owner
 
 
 def full_shard(name):
@@ -43,13 +43,14 @@ def assign(plan):
         owned = {}
         selected_packages = set(go_packages(plan["mode"], None))
         for path, name in go_declarations(go_packages(plan["mode"], None), source, historical=False):
-            package = "./" + str(Path(path).parent)
-            if "./..." not in selected_packages and package not in selected_packages and not (
-                    plan["role"] == "race" and path == "testdata/db_traffic_views_test.go"):
+            page_overlay = plan["role"] == "race" and path == "testdata/db_traffic_views_test.go"
+            package = TRAFFIC_PACKAGE if page_overlay else "./" + str(Path(path).parent)
+            if "./..." not in selected_packages and package not in selected_packages:
                 continue
             if test_owner(name) == plan["role"]:
                 if plan["role"] in ("full", "race") and plan.get("executor") is not None:
-                    if full_shard(f"relaygauge/{Path(path).parent}/{name}") != plan["executor"]:
+                    execution_package = package.removeprefix("./")
+                    if full_shard(f"relaygauge/{execution_package}/{name}") != plan["executor"]:
                         continue
                 owned.setdefault(package, []).append(name)
         plan["test_filters"] = {package: sorted(names) for package, names in sorted(owned.items())}

@@ -199,11 +199,25 @@ def verify_stages(report, selection, source, ci=None):
     names = stages(mode, selection, ci=ci)
     require(report["planned_stages"] == names == [stage["name"] for stage in report["stages"]]
             and report["not_run"] == [], "阶段缺失、重复或顺序错误")
-    start, end = span(report, "seconds")
+    report_start, end = span(report, "seconds")
+    start = report_start
+    parallel_delivery_group = False
+    parallel_delivery_end = None
+    parallel_delivery_python = set(selection.get("python_tests", [])) if mode == "delivery" and selection else set()
     for stage in report["stages"]:
         first, last = span(stage, "duration_seconds")
-        require(stage["status"] == "pass" and start <= first <= last <= end, "阶段未通过或时间异常")
-        start = first
+        parallel_python = stage["name"] in parallel_delivery_python
+        ordered_start = start <= first
+        if parallel_python:
+            parallel_delivery_end = max(parallel_delivery_end or last, last)
+        elif parallel_delivery_group:
+            ordered_start = ordered_start and parallel_delivery_end <= first
+            parallel_delivery_end = None
+        require(stage["status"] == "pass" and report_start <= first <= last <= end and ordered_start,
+                "阶段未通过或时间异常")
+        if not parallel_python:
+            start = first
+        parallel_delivery_group = parallel_python
     points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
     if mode == "db-traffic":
         index = points.index("mysql_cleanup")
