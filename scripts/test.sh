@@ -6,4 +6,11 @@ if ! command -v python3 >/dev/null; then
   echo '测试入口需要 Python 3.9+，请核对 PATH 或激活项目虚拟环境。' >&2
   exit 1
 fi
+if [[ ${1:-} == resources ]]; then
+  shift
+  exec python3 -I -B scripts/resource_manager.py "$@"
+fi
+if [[ -f requirements.txt && ${GITHUB_ACTIONS:-} != true ]]; then
+  exec python3 -I -B scripts/resource_dependencies.py auto -- python3 -B scripts/run_tests.py "$@"
+fi
 exec python3 -B scripts/run_tests.py "$@"

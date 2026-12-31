@@ -24,6 +24,7 @@ import time
 
 import db_traffic
 import mysql_repeat
+import resource_manager
 import runner_coordination
 import runner_docs
 import runner_evidence as evidence
@@ -1153,7 +1154,8 @@ def main():
         selected = plan['accept']
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
         report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight, ci=ci)
-        with runner_coordination.coordinate(args, report, select_tests), child_scope(report):
+        with runner_coordination.coordinate(args, report, select_tests), \
+                resource_manager.local_run(args, plan, env, report), child_scope(report):
             if args.mode == "affected":
                 announce_selection(selection)
             with measured_stage(report, "orchestrator"):
@@ -1278,7 +1280,7 @@ def execute(args, selection, env, report):
                 report["deploy_local"] = script
         if args.mode == "affected" and selection["tooling"]:
             with measured_stage(report, "script_checks"):
-                report["checked_scripts"] = check_changed_scripts(selection["paths"], env)
+                report["checked_scripts"] = check_changed_scripts(selection["paths"], env, getattr(args, "script_cache", None))
         if args.mode == "delivery":
             run_delivery_python_suites(selection["python_tests"], env, report)
         else:
@@ -1459,14 +1461,21 @@ def run_delivery_python_suites(suites, env, report):
         raise RuntimeError("Python 专项失败或缺少完成凭证：" + ", ".join(failures))
 
 
-def check_changed_scripts(paths, env):
+def check_changed_scripts(paths, env, cache=None):
     checked = []
     for path in paths:
         file = Path(path)
         if not file.is_file() or not file.parts or file.parts[0] != "scripts":
             continue
         if file.suffix == ".py":
-            subprocess.run([sys.executable, "-m", "py_compile", str(file)], env=env, check=True)
+            if cache is None:
+                subprocess.run([sys.executable, "-m", "py_compile", str(file)], env=env, check=True)
+            else:
+                # 只让编译进程使用租约；不把报告、数据库或用户路径带入自动清理范围。
+                subprocess.run([sys.executable, "-I", "-B", "-c",
+                                "import py_compile,sys; py_compile.compile(sys.argv[1],sys.argv[2],doraise=True)",
+                                str(file), cache.path / f"{len(checked)}.pyc"],
+                               env=env, pass_fds=(cache.fd,), check=True)
         elif file.suffix == ".sh":
             subprocess.run(["bash", "-n", str(file)], env=env, check=True)
         else:
