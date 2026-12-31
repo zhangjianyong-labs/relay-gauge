@@ -13,6 +13,7 @@ import time
 import unittest
 
 from db_traffic import VIEW_SOURCE
+from test_manifest import PYTHON_SUITES
 from test_mysql_repeat import synthetic_storage
 
 
@@ -37,6 +38,10 @@ class CoordinationTests(unittest.TestCase):
         self.git(self.repo, "init", "-q")
         scripts = self.repo / "scripts"
         scripts.mkdir()
+        for name in PYTHON_SUITES:
+            if not name.startswith("scripts/"):
+                (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / name).touch()
         for source in Path("scripts").glob("*.py"):
             shutil.copy2(source, scripts)
         shutil.copy2("scripts/test.sh", scripts)
@@ -47,8 +52,9 @@ from pathlib import Path
 events = Path(os.environ["EVENTS"])
 (events / "child").write_text(str(os.getpid()))
 (events / "entered").touch()
-deadline = time.monotonic() + 20
-while not (events / "release").exists() and time.monotonic() < deadline:
+# 由用例显式释放。最长场景串行探测二十余次，每个进程可等 8 秒。
+deadline = time.monotonic() + 180
+while events.is_dir() and not (events / "release").exists() and time.monotonic() < deadline:
     time.sleep(0.02)
 (events / "finished").touch()
 raise SystemExit(1)
@@ -554,6 +560,7 @@ def child_ids():
         (tree / "private-marker.md").touch()
         conflict = self.start(tree, "affected")
         browser = self.report(conflict)
+        self.assertIsNone(owner.poll(), "冲突检查完成前模拟任务已退出")
         self.assertNotIn("private-marker", (conflict.events / "output").read_text())
         self.assertTrue(browser["selection"]["accept"])
         self.assertFalse(browser["selection"]["full"])

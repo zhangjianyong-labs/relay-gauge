@@ -23,8 +23,8 @@ class DeliveryFixture(DeliveryBase):
             target + '/sub_issues?per_page=100': [[]], target + '/dependencies/blocked_by?per_page=100': [[]],
             target + '/comments?per_page=100': [[]]})
 
-    def init(self, *, timeout=10):
-        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json',
+    def init(self, *options, timeout=10):
+        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json', *options,
                        timeout=timeout)
         stats = self.check_stats('init')['stats']
         plan = json.loads(self.plan.read_text())

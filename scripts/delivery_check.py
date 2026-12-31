@@ -949,24 +949,31 @@ HTTP_STATUS_PAIR = re.compile(
     r"(?<![a-z0-9_])HTTP[ \t]+(?:状态码[ \t]*[：:]?[ \t]*)?[1-5][0-9]{2}\s*/\s*[1-5][0-9]{2}"
     r"(?![\d/]|\s*(?:项|个|条|组|次|例|用例))", re.IGNORECASE)
 TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
+RESULT_END = r"(?=$|[\s，。；、：！,.;:!（(])"
 VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|失败恢复流程验证|模拟回滚验证|affected|full|race|accept|\bCI)"
-                      r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)(?=$|[\s，。；、：！,.;:!（(])", re.IGNORECASE)
+                      r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)" + RESULT_END, re.IGNORECASE)
 
 
-# Match feature names only in a test subject or an explicit coverage list.
+# Match test subjects and explicit examples in change summaries or coverage lists.
 # Keep the rest of the text intact so later corrections still block delivery.
 TEST_SUBJECT = re.compile(
     r"(?:^|(?<=[：:，。；、])|(?<=覆盖))[ \t]*"
     r"(?:(取消)保存功能测试|请求(取消)功能测试|(失败)恢复流程验证)通过", re.MULTILINE)
 COVERED_CANCEL = re.compile(
     r"(?:^|(?<=[：:，。；]))[ \t]*覆盖[：:]?[ \t]*(?:[^。；\n]*?[、，][ \t]*)?(取消)保存(?=[、，。；和及\n]|$)", re.MULTILINE)
+# A nested label (e.g. 验收标准) can introduce a requirement even alongside a green CI.
+RESULT_START = r"(?:\A|^[ \t]*(?:验证|实测)[ \t]*[：:])[ \t]*"
+EVIDENCE_TEST = re.compile(rf"{RESULT_START}(证据失效)反例测试通过{RESULT_END}", re.MULTILINE)
+EVIDENCE_EXAMPLE = re.compile(
+    rf"(?:^[ \t]*{CHANGE.pattern}|{RESULT_START}(?:{VERIFIED.pattern}[，,][ \t]*)?覆盖[：:]?)"
+    r"(?:[^。；\n]*?[、，和及])?[ \t]*(证据失效)反例(?=[、，。；和及\n]|$)", re.MULTILINE)
 CONDITION_AFTER = re.compile(r"(?:通过|成功)[，,\s]*才(?:可|能|允许)")
 CONDITION_LINE = re.compile(r"(?:如果|若|满足)[^。；\n]*条件[：:]?\s*\n")
 
 
 def has_unresolved(text):
-    subjects = {match.start(match.lastindex) for pattern in (TEST_SUBJECT, COVERED_CANCEL)
-                for match in pattern.finditer(text)}
+    patterns = (TEST_SUBJECT, COVERED_CANCEL, EVIDENCE_TEST, EVIDENCE_EXAMPLE)
+    subjects = {match.start(match.lastindex) for pattern in patterns for match in pattern.finditer(text)}
     if any(match.start() not in subjects for match in UNRESOLVED.finditer(text)):
         return True
     if CONDITION_AFTER.search(text) or CONDITION_LINE.search(text):
