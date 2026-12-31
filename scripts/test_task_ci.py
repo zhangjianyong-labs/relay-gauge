@@ -479,8 +479,8 @@ class ScopeTests(unittest.TestCase):
         from test_manifest import PYTHON_SUITES
 
         # 只跑静态 CSS。清单核对需要专项文件存在，但本例不选择任何 Python 专项。
-        (self.root / "scripts").mkdir()
         for name in PYTHON_SUITES:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).touch()
         self.base = self.snapshot()
         self.git("branch", "-f", "base", self.base)

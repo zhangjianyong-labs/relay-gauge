@@ -13,13 +13,16 @@ REV=$(git rev-parse --verify HEAD)
 git status --short
 python3 -I docs/agents/check-setup.py "$BASE"
 python3 -I docs/agents/check-setup.py "$REV"
-python3 -I -B .agents/skills/code-review/scripts/test_scope.py -v
-python3 -I -B .codex/hooks/test_session_start.py
+python3 -I docs/agents/check-skills.py
+python3 -I -B scripts/run_python_suite.py .agents/skills/code-review/scripts/test_scope.py
+python3 -I -B scripts/run_python_suite.py .codex/hooks/test_session_start.py
 python3 -I -B scripts/run_python_suite.py scripts/test_task_evidence.py
 python3 -I -B scripts/test_delivery_check.py -v -k test_task_push -k test_only_authorized_verified_pr -k test_known_run_failure -k test_joint_check_stops_ci
 python3 -B scripts/test_run_tests.py TestOwnershipTests
 python3 -B scripts/test_run_tests.py -k test_reuse_checks_frozen_inputs -k test_formal_requires_explicit_clean_revision -k test_final_stage_drift
 ```
+
+复跑 #637 原候选时使用上面的技能检查脚本。当前版本可运行 `python3 -I -B scripts/run_python_suite.py scripts/test_agent_skills.py`，同时验证策略不符的反例。技能清单、审查范围、会话钩子和任务证据已纳入[统一选测和交付专项](../test-framework.md#测试归属声明)。上面的单项命令用于定位与复现，同版本和条件下已有完整结果时可直接复用。换机演练与客户端发现另行核验。
 
 通过须有对应输入、版本、断言和完整结果。断言失败、取消、策略允许跳过、未运行、证据不匹配或无法核实各自记录。需要的检查只有通过才可放行。以下走查对照文本判断决策分支，未执行真实业务变更或模拟案例中的远端操作。
 

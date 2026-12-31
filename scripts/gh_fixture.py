@@ -73,6 +73,9 @@ elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent
             body = payload['body']
             html = ''.join(f'<p><a href="{p}">link</a></p>' if p.startswith('https://') else f'<p>{p}</p>'
                            for p in body.splitlines())
+            if data.get('link_deployment'):
+                html = re.sub(r'（main） ([a-f0-9]{40})，',
+                              rf'（main） <a href="https://github.com/{repo}/commit/\1">short</a>，', html)
             pages = data[key + '/comments?per_page=100']
             ident = max((note['id'] for page in pages for note in page), default=0) + 1
             pages[-1].append(dict(id=ident, author_association='OWNER', body=body, body_html=html,
@@ -122,8 +125,8 @@ def graph_response(request):
         pr = data['repos/{owner}/{repo}/pulls/' + match[1]]
         repo['pullRequest'] = dict(number=pr['number'], bodyHTML=pr.get('body_html'))
 
-    if 'ref(qualifiedName:"refs/heads/reg")' in query:
-        branch = data['repos/{owner}/{repo}/branches/reg']
+    if match := re.search(r'ref\(qualifiedName:"refs/heads/(reg|main)"\)', query):
+        branch = data['repos/{owner}/{repo}/branches/' + match[1]]
         repo['ref'] = dict(name=branch['name'], target=dict(oid=branch['commit']['sha']))
 
     def reference(row):

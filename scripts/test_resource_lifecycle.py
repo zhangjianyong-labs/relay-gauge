@@ -10,8 +10,9 @@ import tempfile
 import time
 import unittest
 
-
 SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+from test_manifest import PYTHON_SUITES
 
 
 class ResourceLifecycleTests(unittest.TestCase):
@@ -30,10 +31,14 @@ class ResourceLifecycleTests(unittest.TestCase):
         self.git("init", "-q", "--template=", "-b", "main")
         scripts = self.repo / "scripts"
         scripts.mkdir()
+        for name in PYTHON_SUITES:
+            if not name.startswith("scripts/"):
+                (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / name).touch()
         # affected 核验整个专项清单，但只运行合成改动选中的语法检查。
         for source in [*SCRIPTS.glob("*.py"), SCRIPTS / "test.sh"]:
             shutil.copy2(source, scripts)
-        self.git("add", "scripts")
+        self.git("add", ".")
         self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.org",
                  "commit", "-qm", "fixture")
 

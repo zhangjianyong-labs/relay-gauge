@@ -108,7 +108,13 @@ def check_documents(git, paths, commit):
             raise RuntimeError(f"{path} 格式无效，请核对正文、行尾空白、换行和代码围栏")
         return headings, links
 
-    for path in sorted(files & DOCUMENTS):
+    referring = files & DOCUMENTS
+    if set(paths) - files:
+        # 技能定义引用普通文档时只依赖文件存在，删除或改名才检查这些入链。
+        referring.update(path for path in files if re.fullmatch(r"\.agents/skills/[^/]+/SKILL\.md", path))
+    for path in sorted(referring):
+        if not commit and not plain_file(path):
+            raise RuntimeError(f"{path} 不能作为普通文件检查引用")
         for href in parse(path)[1]:
             if re.match(r"(?:https?://|mailto:|//)", href, re.I):
                 continue
