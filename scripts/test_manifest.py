@@ -348,7 +348,7 @@ RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", 
 PYTHON_SUITES = {
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
     "scripts/test_task_ci.py": TASK_CI_INPUTS,
-    "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS,
+    "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md"},
     "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
     "scripts/test_release_source.py": RELEASE_SOURCE_INPUTS,
     "scripts/test_issue_check.py": GITHUB_INPUTS,

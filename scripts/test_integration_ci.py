@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import sys
 from copy import deepcopy
@@ -13,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import integration_ci as ci
+import test_manifest
 
 
 def body(manifest):
@@ -186,6 +188,23 @@ class CombinationTests(GitFixture):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_documented_integration_ci_contract_matches_implementation(self):
+        root = Path(__file__).resolve().parents[1]
+        doc = (root / "docs/test-framework.md").read_text()
+        section = doc.split("### 持续集成", 1)[1].split("\n### ", 1)[0]
+        workflow = (root / ".github/workflows/integration-ci.yml").read_text()
+
+        self.assertIn("docs/test-framework.md", test_manifest.PYTHON_SUITES["scripts/test_integration_ci.py"])
+        self.assertIn("组合 Python 交付按登记专项并行运行", section)
+        self.assertIn("并与影响选测、流量及竞态专项分离", section)
+        self.assertIn("各 job 限时 10 分钟", section)
+        self.assertIn("fail-fast: false", workflow)
+        for job in ("delivery", "quick", "mysql", "browser_accept"):
+            self.assertRegex(workflow, rf"(?m)^  {job}:\n")
+        self.assertIn("suite: [full, traffic, race]", workflow)
+        self.assertTrue(all(int(value) <= 10 for value in re.findall(
+            r"(?m)^    timeout-minutes: (\d+)$", workflow)))
+
     def test_phase_and_round_rules_for_reg_pr(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/integration-ci.yml").read_text()
         gate = workflow.split("  gate:\n", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0]
