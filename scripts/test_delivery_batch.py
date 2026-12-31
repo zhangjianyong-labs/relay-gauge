@@ -271,6 +271,44 @@ atexit.register(event, 'end')
         self.apply(1, *release)
         self.assertFalse(self.writes())
 
+    def test_release_cannot_approve_conflicting_deployment_evidence(self):
+        self.group()
+        self.closed_at_reg(CHILD, 322)
+        self.init()
+        release = self.deployment()
+        plan = json.loads(self.plan.read_text())
+        for outcome in ('已回滚', '运行版本无法确认', '部署失败', '健康检查未完成'):
+            with self.subTest(outcome=outcome):
+                plan['tickets']['320']['verification'] = f'隔离回归测试通过；{outcome}。'
+                self.plan.write_text(json.dumps(plan))
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *release)
+                self.assertNotIn('计划摘要：', self.stdout)
+                self.assertFalse(self.writes())
+
+    def test_unresolved_deployment_in_parent_comment_blocks_release_plan(self):
+        self.group()
+        self.closed_at_reg(CHILD, 322)
+        for outcome in ('已自动回滚', '已回滚至上一健康版本', '版本无法确认', '无法核实运行版本',
+                        '部署版本不明', '运行版本未核实', '健康检查未通过'):
+            with self.subTest(outcome=outcome):
+                self.plan = self.plan.parent / f'{outcome}.json'
+                self.parent_progress(f'本机部署：{outcome}。')
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325')
+                self.assertIn('否定或待办', self.stderr)
+                self.assertFalse(self.plan.exists())
+
+    def test_simulated_rollback_verification_does_not_block_verified_release(self):
+        self.group()
+        self.closed_at_reg(CHILD, 322)
+        self.init()
+        plan = json.loads(self.plan.read_text())
+        plan['tickets']['320']['verification'] = '模拟回滚验证通过。上一健康版本的回滚副本与部署前程序摘要一致。'
+        self.plan.write_text(json.dumps(plan))
+        release = self.deployment()
+        self.preview(*release)
+        self.apply(0, *release)
+        self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
+
     def test_release_chain_and_main_recheck_before_close(self):
         release = self.release_plan()
         self.apply(1, release[0], DEPLOYED[:7], *release[2:])
