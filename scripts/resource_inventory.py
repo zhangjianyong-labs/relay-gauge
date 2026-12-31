@@ -98,6 +98,14 @@ def _root(stack, repo, create=False):
     return common / ROOT, root, _identity(base)
 
 
+def worktree_id(root):
+    """路径复用后，新工作树不能继承旧租约。调用方传入已核实的绝对路径。"""
+    info = root.lstat()
+    pointer = (root / ".git").lstat()
+    stamp = pointer.st_ctime_ns if stat.S_ISREG(pointer.st_mode) else None
+    return _opaque(repr((root, info.st_dev, info.st_ino, stamp)))
+
+
 @contextmanager
 def managed_run(repo=Path("."), task_id=None, run_id=None, kind="scratch", *, references=None):
     """登记且锁住全新目录；调用方须让使用目录的子进程持有 fd 或在释放前等待其退出。"""
@@ -106,7 +114,13 @@ def managed_run(repo=Path("."), task_id=None, run_id=None, kind="scratch", *, re
             run = uuid.uuid4().hex if run_id is None else run_id
             if kind not in KINDS or not IDENTIFIER.fullmatch(run):
                 raise ValueError
-            task = _opaque(Path(repo).resolve() if task_id is None else task_id)
+            root = Path(repo).resolve()
+            # 与工作树移除共用目录锁，允许并行测试，收尾期间拒绝新租约。
+            guard = _open(stack, root, DIRECTORY)
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(guard), root.lstat()):
+                raise ValueError
+            task = worktree_id(root) if task_id is None else _opaque(task_id)
             if references is None:
                 references = {}
             if not isinstance(references, dict) or not references.keys() <= REFERENCES:
@@ -389,6 +403,14 @@ def inventory(repo=Path(".")):
                     if row["run_id"] not in ref["run_ids"]:
                         ref["run_ids"].append(row["run_id"])
     return rows + list(references.values())
+
+
+def task_items(repo, task):
+    """返回本任务的独占登记。无法排除遗漏时返回 None，区别于确认没有登记。"""
+    rows = inventory(repo)
+    if any(row["status"] == "unknown" and row.get("task_id") is None for row in rows):
+        return None
+    return [row for row in rows if row.get("task_id") == task]
 
 
 if __name__ == "__main__":

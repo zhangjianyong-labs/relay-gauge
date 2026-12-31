@@ -352,10 +352,14 @@ RESOURCE_ENTRY = {
     "scripts/resource_cleanup.py", "scripts/resource_capacity.py", "scripts/resource_admission.py",
     "scripts/resource_legacy.py", "scripts/resource_worktrees.py", "scripts/resource_dependencies.py",
 }
+RESOURCE_TASK_INPUTS = {
+    "scripts/resource_tasks.py", "scripts/resource_worktrees.py", "scripts/resource_capacity.py",
+    "scripts/resource_inventory.py", "scripts/resource_cleanup.py", "scripts/reg_push.py", "scripts/delivery_check.py",
+}
 RESOURCE_SUITES = {
-    "scripts/test_resource_lifecycle.py": RESOURCE_ENTRY,
+    "scripts/test_resource_lifecycle.py": RESOURCE_ENTRY | RESOURCE_TASK_INPUTS,
     "scripts/test_resource_manager.py": RESOURCE_ENTRY,
-    "scripts/test_resource_worktrees.py": {"scripts/resource_worktrees.py"},
+    "scripts/test_resource_worktrees.py": RESOURCE_TASK_INPUTS,
     "scripts/test_resource_legacy.py": {"scripts/resource_legacy.py"},
     "scripts/test_resource_admission.py": {"scripts/resource_admission.py", "scripts/resource_capacity.py"},
     "scripts/test_resource_cleanup.py": {"scripts/resource_cleanup.py", "scripts/resource_inventory.py"},
