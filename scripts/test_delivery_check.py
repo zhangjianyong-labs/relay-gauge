@@ -742,6 +742,20 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.assertEqual(changed["run_attempt"], 3)
         self.assertEqual(set(changed["jobs"].values()), {"unknown"})
 
+    def test_only_verified_closed_task_exposes_identity_for_local_retirement(self):
+        self.task_push()
+        args = ("after", "--branch", "main", "--json")
+        self.check(0, *args)
+        self.assertEqual(json.loads(self.stdout)["task"], dict(repository=REPO, parent=320, pr=325,
+                                                              branch="task/322", head=HEAD, merge=MERGE))
+        self.jobs[0]["steps"][0]["name"] = self.jobs[0]["steps"][0]["name"].replace("task/322", "task/333")
+        self.pr["head"]["ref"] = "task/333"
+        self.check(0, *args)
+        self.assertNotIn("task", json.loads(self.stdout))
+        self.parent.update(state="open", state_reason=None)
+        self.check(1, *args)
+        self.assertNotIn("task", json.loads(self.stdout))
+
     def test_task_push_joint_check_and_independent_require_main_membership_and_same_source(self):
         exact = self.task_push()
         self.check(0, "before", "--branch", "main")

@@ -1085,7 +1085,8 @@ def check_supplement(args, repository, merge, scope, result):
     print("补充验收通过，原 CI 仍为取消")
 
 
-def audit(args):
+def audit(args, *, accepted=None):
+    task_pr = None
     issues = check_issues(args.parent)
     print_report(issues)
     result = AuditResult()
@@ -1135,7 +1136,12 @@ def audit(args):
                         check_record(issue, commits, result)
                     except VerificationError as error:
                         result.errors.append(f"交付评论 #{issue.number}：{error}")
-    return result.report(args.phase)
+    code = result.report(args.phase)
+    if (code == 0 and args.phase == "after" and task_pr and accepted is not None
+            and task_pr["head"]["ref"] in {f"task/{number}" for number in declared}):
+        accepted.update(repository=repository, parent=args.parent, pr=args.pr,
+                        branch=task_pr["head"]["ref"], head=task_pr["head"]["sha"], merge=merge)
+    return code
 
 
 class DeliveryParser(argparse.ArgumentParser):
@@ -1207,9 +1213,10 @@ def main(argv=None, *, push_repository=None):
     stats.reset("ci" if independent else args.phase)
     if independent:
         return ci_only(args)
+    accepted = {}
     try:
         with redirect_stdout(None if args.json else sys.stdout):
-            code = audit(args)
+            code = audit(args, accepted=accepted)
     except VerificationError as error:
         if not args.json:
             print(f"无法核实：{error}", file=sys.stderr)
@@ -1218,6 +1225,8 @@ def main(argv=None, *, push_repository=None):
         report = dict(result=("passed", "blocked", "unverified")[code], phase=args.phase, stats=stats.snapshot())
         if code == 0 and args.phase == "after":
             report["decision"] = "accepted_closed"
+            if accepted:
+                report["task"] = accepted
         print(json.dumps(report))
     else:
         print(stats.summary())
