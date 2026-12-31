@@ -1,41 +1,12 @@
 ---
 name: implement-spec
-description: "Implement the result of /to-spec and /to-tickets in code."
+description: 协调已有规格的多个关联任务，解决依赖、冲突和组合验证。单项工作可直接实施。
 ---
 
-You have been provided a spec. This spec should have tickets associated with it, describing how to implement the spec.
+1. 读规格、讨论和验收条件。按[项目约定](../../../docs/agents/issue-tracker.md)查原生与正文依赖、当前负责人、PR、工作树和在途任务。区分同一交付内已验证的前置成果与仍开放的外部阻塞。缺失决策或循环只暂停相关部分，先做独立工作。
+2. 明确公共接口、所有权、改动边界和可观察结果。独立任务可并行，按冲突和复核需要委派。互不干扰且一起交付时可共享工作树、统一提交，重叠部分隔离或串行。保护已有修改，禁止重置他人工作。接口变更及时通知受影响方并重判相关证据。
+3. 依据[单项实施方法](../implement/SKILL.md)按需选择验证。委派时提供目标、基线、接口、权限、写入范围、已知依据和收尾责任。开发者回报实际版本、差异、验证、缺口及资源状态。主会话核对结果、处理冲突和重大分歧，负责组合审查与最终验收。无需固定代理编制。
+4. 随依赖解除推进。长任务按需在仓库外私下记录进度，遵守保存偏好。恢复时按 [handoff](../handoff/SKILL.md) 核对任务、提交、未提交内容、远端回执、资源和已有效证据。写入结果不明先回读，不重复分派或写入。
+5. 对照规格复核完整组合，包括接口两端、冲突解决和失败恢复。冻结基线和目标，用 [code-review](../code-review/SKILL.md) 区分实际实现、PR 及组合候选。主会话按[重型回归协调](../../../docs/test-environment.md#重型回归协调)安排验证，确认无遗漏后仅回收本轮已整合且无未保存成果的资源。
 
-The issue tracker should have been provided to you. If not, tell the user to run `/setup-matt-pocock-skills`.
-
-The goal is the entire spec implemented on a single **integration branch**, with every ticket resolved the way the issue tracker closes work.
-
-The tickets are not a list of steps. They are a **task graph** with blocking relationships between them. This means there is always a **frontier** of tickets which are ready to be grabbed.
-
-Start every subagent with a fresh context window.
-
-Communication to and from subagents should be sparse. Communicate primarily through **context pointers**: to the spec, tickets, research notes, and previous commits. Don't duplicate information already available via pointers.
-
-**Implementer subagents** should be run in the background where possible for maximum concurrency.
-
-## Steps
-
-1. Read the spec and tickets to understand the task graph.
-
-2. (optional) Use an **exploration subagent** to conduct any exploration required by the tickets - relevant codebase files or external documentation. Ensure the exploration subagent can save files - it should save its markdown notes in a directory outside the repo, accessible by all future subagents. This lets **implementer subagents** focus on implementation rather than exploration.
-
-3. Create the integration branch. If the issue tracker closes work through PRs, or the user asks for one, open a draft PR after the first merge in step 5 (a branch with no commits ahead of main can't open one), marked as closing the spec and tickets.
-
-4. Use **implementer subagents** to implement each ticket, each in its own worktree on its own branch. Each implementer subagent:
-   - confirms its worktree is based on the integration branch before starting, and resets onto it if not;
-   - calls the Skill tool with `tdd` to build the ticket;
-   - merges the integration branch tip into its own branch before reporting done
-
-5. Once an **implementer subagent** completes, merge its work to the integration branch with a **merger subagent**.
-
-6. If this changes the **frontier** of available tickets, kick off more **implementer subagents** to work on the new tickets. This allows for maximum concurrency.
-
-7. Once all tickets are complete, call the Skill tool with `code-review` on the integration branch. Fix all issues raised by the code review in a single **implementer subagent**.
-
-8. If a draft PR exists, mark it ready for review. Otherwise, resolve each ticket the way the issue tracker closes work, and report the integration branch.
-
-9. Clean up all **implementer subagent** worktrees.
+只有明确委托交付才进入相应阶段，参考 [issue-delivery](../issue-delivery/SKILL.md)。单个规格的共同交付按任务 PR 处理，独立任务的联调按[当前发布阶段](../../../docs/test-framework.md#持续集成)处理，组合结果不能代替各自验收。

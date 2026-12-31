@@ -9,7 +9,7 @@ metadata:
     url: "https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md"
 ---
 
-Use this template for writing the PR body:
+Draft only. Publishing or merging requires the corresponding authorization. Follow [repository delivery rules](../../../docs/agents/issue-tracker.md) for language, scope, separate Refs lines, evidence and risks. Adapt the template to the change and user format. Use only sanitized evidence and state gaps.
 
 ```markdown
 ## Summary
@@ -159,9 +159,9 @@ You may use one of these, you may use several, it is unlikely you will use all o
 
 Concrete evidence that the change works. Show a before and after.
 
-Screenshots are S-tier - when the environment is set up for it and the change is visual.
+For visual details that assertions cannot convey, use sanitized synthetic captures only when appropriate.
 
-Execution-based evidence is A-tier. Test results, console output. Show the exact test that now fails and passes, using pseudocode.
+Summarize the checks actually run, version, outcome and limitations. Distinguish a walkthrough from executed tests.
 
 ### Merge Danger
 

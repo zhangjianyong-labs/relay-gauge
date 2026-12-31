@@ -1,6 +1,6 @@
 ---
 name: migrate-to-shoehorn
-description: Migrate test files from `as` type assertions to @total-typescript/shoehorn. Use when user mentions shoehorn, wants to replace `as` in tests, or needs partial test data.
+description: Migrate test files from `as` type assertions to @total-typescript/shoehorn. Use for an intended TypeScript test migration to shoehorn.
 ---
 
 # Migrate to Shoehorn
@@ -20,7 +20,7 @@ Problems with `as` in tests:
 ## Install
 
 ```bash
-npm i @total-typescript/shoehorn
+npm install --save-dev @total-typescript/shoehorn
 ```
 
 ## Migration patterns
@@ -104,13 +104,10 @@ getUser(fromAny({ body: { id: 123 } }));
 
 ## Workflow
 
-1. **Gather requirements** - ask user:
-   - What test files have `as` assertions causing problems?
-   - Are they dealing with large objects where only some properties matter?
-   - Do they need to pass intentionally wrong data for error testing?
+1. Inspect the target TypeScript tests and package manager. Distinguish partial objects from deliberately invalid fixtures and assess dependency impact before adding a test-only dependency.
 
 2. **Install and migrate**:
-   - [ ] Install: `npm i @total-typescript/shoehorn`
+   - [ ] Install: `npm install --save-dev @total-typescript/shoehorn`
    - [ ] Find test files with `as` assertions: `grep -r " as [A-Z]" --include="*.test.ts" --include="*.spec.ts"`
    - [ ] Replace `as Type` with `fromPartial()`
    - [ ] Replace `as unknown as Type` with `fromAny()`

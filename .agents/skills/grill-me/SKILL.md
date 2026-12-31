@@ -1,6 +1,6 @@
 ---
 name: grill-me
-description: A relentless interview to sharpen a plan or design.
+description: 显式发起无状态深度访谈，分轮挑战方案，只在对话中总结。
 ---
 
-Call the Skill tool with "grilling".
+使用[深度访谈方法](../grilling/SKILL.md)，即使在仓库中也保持无状态。可在允许范围内只读查证事实。访谈中的决定、草案和总结留在本次对话，不写文件、项目记忆或工单。用户另有明确保存要求时仅按指定范围处理。
