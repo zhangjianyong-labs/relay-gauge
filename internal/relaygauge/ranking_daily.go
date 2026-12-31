@@ -305,13 +305,30 @@ func (s *store) computeDailyNodeDay(parent context.Context, nodeID string, day t
 	}
 	defer read.Rollback()
 	var revision int64
-	var complete bool
-	if err = read.QueryRowContext(ctx, "SELECT revision,complete FROM codex_daily_state WHERE node_id=? AND start_day=?", id, date).Scan(&revision, &complete); err != nil || complete {
-		return err
-	}
 	to := day.Add(24 * time.Hour)
 	if !coveredBefore.IsZero() {
 		to = coveredBefore
+	}
+	// Another node may have started a terminal write before the cutoff
+	// and be committing without invalidation. Check its admission in the
+	// aggregation snapshot. Leave the state incomplete until a later pass.
+	var complete bool
+	var pending sql.NullTime
+	err = read.QueryRowContext(ctx, `SELECT revision,complete,(
+ SELECT MIN(started_at) FROM codex_relay_requests WHERE node_id=? AND status='active' AND started_at>=? AND started_at<?)
+ FROM codex_daily_state WHERE node_id=? AND start_day=?`, id, day, to, id, date).Scan(&revision, &complete, &pending)
+	if err != nil || complete {
+		return err
+	}
+	if pending.Valid && coveredBefore.IsZero() {
+		if force {
+			return validationError("当天仍有在途请求，请稍后重算。")
+		}
+		return nil
+	}
+	if pending.Valid {
+		// An open prefix can still cover work before the first active row.
+		to, coveredBefore = pending.Time, pending.Time
 	}
 	parts, err := aggregateDaily(ctx, read, dailyRange{node: id, unowned: id == "", from: day, to: to, pricing: true}, false)
 	if err != nil {

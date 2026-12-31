@@ -400,6 +400,11 @@ const invalidClosedDay = `(NOT v.complete OR v.published_revision<>v.revision
   SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
   GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))`
 
+const pendingClosedDays = `SELECT v.node_id,v.start_day FROM codex_daily_state v WHERE v.start_day<?
+ AND ` + invalidClosedDay + `
+ UNION SELECT p.node_id,p.start_day FROM codex_daily_stats p WHERE p.start_day<?
+ AND NOT EXISTS(SELECT 1 FROM codex_daily_state v WHERE v.node_id=p.node_id AND v.start_day=p.start_day)`
+
 const readScanBoundary = "SELECT scanned_before FROM codex_daily_scan_boundary WHERE id=1"
 
 // Short same-day writes may not create state. Bound the detail scan only
@@ -419,9 +424,8 @@ func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time,
 	first, end := q.wholeDays()
 	var floor sql.NullTime
 	query := `SELECT MIN(TIMESTAMPADD(HOUR,-8,CAST(v.start_day AS DATETIME)))
- FROM codex_daily_state v WHERE v.start_day>=? AND v.start_day<?
- AND ` + invalidClosedDay
-	args := []any{dayName(first), dayName(end)}
+ FROM (` + pendingClosedDays + `) v WHERE v.start_day>=?`
+	args := []any{dayName(end), dayName(end), dayName(first)}
 	if q.node != "" {
 		query += " AND v.node_id=?"
 		args = append(args, q.node)
@@ -537,6 +541,8 @@ func readPublished(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, e
 // NULL keeps exceptional representations for the original exact Go check.
 // ICU $ also matches before a final newline. Require a final ASCII digit.
 // MAX tokens only select the shared unit prices, never the batch tier.
+// Materialize checked once so the WHERE and grouping keys do not each
+// repeat per-request decimal validation and tier computation.
 const dailyPricingSQL = `, tiers AS (
  SELECT prices.*,long_context AND input_tokens>threshold_tokens AS extended
  FROM prices WHERE input_tokens>=0 AND output_tokens>=0 AND cached_tokens BETWEEN 0 AND input_tokens
@@ -553,7 +559,7 @@ const dailyPricingSQL = `, tiers AS (
  ELSE NULL END AS verified
  FROM tiers
 )
- SELECT start_day,owner_id,station,protocol_key,verified IS TRUE,SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),
+ SELECT /*+ NO_MERGE(checked) */ start_day,owner_id,station,protocol_key,verified IS TRUE,SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),
  group_id,MAX(standard_cost),MAX(input_tokens),MAX(output_tokens),MAX(cached_tokens),model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
  FROM checked WHERE verified IS NOT FALSE GROUP BY start_day,owner_id,station,protocol_key,group_id,model_key,version_key,

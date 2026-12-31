@@ -133,6 +133,47 @@ func TestGroupRankingsDailyClosedPrefixMySQL(t *testing.T) {
 	if err := verifyRankings(t.Context(), db); err != nil {
 		t.Errorf("closed day was not rebuilt: %v", err)
 	}
+	if _, err := db.Exec("DELETE FROM codex_daily_state WHERE node_id=?", peer.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	check("missing peer state")
+}
+
+func TestGroupRankingsDailyPendingPeerMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "pending-peer", "gpt-5")
+	day := beijingDay(time.Now()).Add(-24 * time.Hour)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,protocol,started_at,status)
+ VALUES('delayed',?,?,'fixture','gpt-5','responses',?,'active')`, peer.nodeID, group, day.Add(24*time.Hour-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A short completion started before midnight and has already decided
+	// to skip invalidation. A different node now scans while COMMIT is pending.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE codex_relay_requests SET status='success',finished_at=started_at WHERE id='delayed'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), page: &HistoryPage{Page: 1, PageSize: 10}}}
+	got, err := queryRankings(t.Context(), db, filter, true)
+	if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 1 {
+		t.Error("lost delayed peer completion", err)
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestGroupRankingsDailyUnreadableSummaryMySQL(t *testing.T) {

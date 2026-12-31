@@ -57,6 +57,10 @@ func (s *store) scheduleRanking() {
 	}
 }
 
+// A short terminal can be committing on a peer at midnight. Its already
+// committed admission must participate in discovery even without a terminal.
+const dailyCandidates = "(" + codexTerminalSQL + " OR r.status='active')"
+
 // Startup performs one historical discovery. Later passes use durable day
 // invalidations and dates since the last discovery, so wake-ups never rescan
 // the completed request history. Live runtime state remains node-local.
@@ -82,19 +86,16 @@ func (s *store) catchUpDays(parent context.Context) error {
 		var candidates string
 		var params []any
 		if !scannedBefore.IsZero() {
-			candidates = `SELECT v.node_id,v.start_day FROM codex_daily_state v WHERE v.start_day<?
- AND ` + invalidClosedDay + `
- UNION SELECT p.node_id,p.start_day FROM codex_daily_stats p WHERE p.start_day<?
- AND NOT EXISTS(SELECT 1 FROM codex_daily_state v WHERE v.node_id=p.node_id AND v.start_day=p.start_day)
+			candidates = pendingClosedDays + `
 			 UNION SELECT node_id,start_day FROM codex_daily_state WHERE start_day=?
  UNION SELECT CAST(` + dailyOwner + ` AS CHAR CHARACTER SET ascii) COLLATE ascii_bin,` + dailyDate + ` FROM codex_relay_requests r` + dailyOwnerJoin + `
- WHERE r.started_at>=? AND r.started_at<? AND ` + codexTerminalSQL
+ WHERE r.started_at>=? AND r.started_at<? AND ` + dailyCandidates
 			params = []any{dayName(today), dayName(today), dayName(today), scannedBefore, today.Add(24 * time.Hour)}
 		} else {
 			candidates = `SELECT node_id,start_day FROM codex_daily_state WHERE start_day<=?`
 			params = []any{dayName(today)}
 			candidates += ` UNION SELECT CAST(` + dailyOwner + ` AS CHAR CHARACTER SET ascii) COLLATE ascii_bin,` + dailyDate + ` FROM codex_relay_requests r` + dailyOwnerJoin + `
- WHERE r.started_at<? AND ` + codexTerminalSQL
+ WHERE r.started_at<? AND ` + dailyCandidates
 			params = append(params, today.Add(24*time.Hour))
 		}
 		if s.nodeID != "" {
