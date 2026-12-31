@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
 )
 
@@ -69,7 +70,7 @@ func TestGroupRankingsDailyCatchupAfterDiscoveryMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var scanned bool
-	if err := db.QueryRow("SELECT complete FROM codex_daily_scan_state WHERE id=1").Scan(&scanned); err != nil || !scanned {
+	if err := db.QueryRow("SELECT scanned_before=? FROM codex_daily_scan_boundary WHERE id=1", beijingDay(time.Now())).Scan(&scanned); err != nil || !scanned {
 		t.Fatalf("historical discovery did not complete: scanned=%t err=%v", scanned, err)
 	}
 	day := beijingDay(time.Now()).Add(-48 * time.Hour)
@@ -87,6 +88,151 @@ func TestGroupRankingsDailyCatchupAfterDiscoveryMySQL(t *testing.T) {
  WHERE node_id=? AND start_day=?`, s.nodeID, dayName(day)).Scan(&valid); err != nil || !valid {
 		t.Fatalf("post-discovery historical invalidation was not rebuilt: valid=%t err=%v", valid, err)
 	}
+}
+
+func TestGroupRankingsDailyClosedPrefixMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "closed-prefix", "gpt-5")
+	day := beijingDay(time.Now()).Add(-24 * time.Hour)
+	insert := func(id, owner string, at time.Time) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,protocol,started_at,finished_at,status)
+ VALUES(?,?,?,'fixture','gpt-5','responses',?,?,'success')`, id, owner, group, at, at.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("prefix", s.nodeID, day)
+	if err := s.computeDailyNodeDay(t.Context(), s.nodeID, day, true, day.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a completed discovery followed by short requests before
+	// midnight. Neither a tail write nor a new owner wakes the worker yet.
+	if _, err := db.Exec("INSERT INTO codex_daily_scan_boundary(id,scanned_before) VALUES(1,?)", day); err != nil {
+		t.Fatal(err)
+	}
+	insert("tail", s.nodeID, day.Add(2*time.Hour))
+	insert("other", peer.nodeID, day.Add(3*time.Hour))
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{
+		from: day, to: time.Now().UTC(), inferStationFromGroup: true, page: &HistoryPage{Page: 1, PageSize: 10},
+	}}
+	want, err := queryRankings(t.Context(), db, filter, false)
+	if err != nil || len(want.Groups) != 1 || want.Groups[0].Total != 3 {
+		t.Fatal("unexpected detail fixture", err)
+	}
+	check := func(stage string) {
+		t.Helper()
+		got, err := queryRankings(t.Context(), db, filter, true)
+		if err != nil || !sameRankings(want, got) {
+			t.Errorf("%s: incomplete ranking after midnight, err=%v", stage, err)
+		}
+	}
+	check("before catch-up")
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check("after catch-up")
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Errorf("closed day was not rebuilt: %v", err)
+	}
+	if _, err := db.Exec("DELETE FROM codex_daily_state WHERE node_id=?", peer.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	check("missing peer state")
+
+	// An incomplete offline restore can also lose every part for the peer.
+	// Full invalidation must force discovery even before the old boundary.
+	if _, err := db.Exec("DELETE FROM codex_daily_stats WHERE node_id=?", peer.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	const rollback = "../../deploy/ranking-rollback.sql"
+	if err := applyRollbackScript(t, db, rollback); err != nil {
+		t.Fatal(err)
+	}
+	check("offline invalidation")
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatalf("peer day not rediscovered after restore: %v", err)
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("DROP TABLE codex_daily_scan_boundary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyRollbackScript(t, db, rollback); err != nil {
+		t.Fatalf("legacy rollback without boundary table: %v", err)
+	}
+}
+
+func TestGroupRankingsDailyPendingPeerMySQL(t *testing.T) {
+	s, peer, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "pending-peer", "gpt-5")
+	day := beijingDay(time.Now()).Add(-24 * time.Hour)
+	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,node_id,group_id,group_name,model,protocol,started_at,status)
+ VALUES('delayed',?,?,'fixture','gpt-5','responses',?,'active')`, peer.nodeID, group, day.Add(24*time.Hour-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A short completion started before midnight and has already decided
+	// to skip invalidation. A different node now scans while COMMIT is pending.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE codex_relay_requests SET status='success',finished_at=started_at WHERE id='delayed'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), page: &HistoryPage{Page: 1, PageSize: 10}}}
+	got, err := queryRankings(t.Context(), db, filter, true)
+	if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 1 {
+		t.Error("lost delayed peer completion", err)
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGroupRankingsDailyUnreadableSummaryMySQL(t *testing.T) {
+	s, _, db := testNodePair(t)
+	group := saveCodexFixtureGroup(t, s, "bad-summary", "gpt-5")
+	day := beijingDay(time.Now()).Add(-48 * time.Hour)
+	if err := s.recordCodexRequest(responses.RequestRecord{ID: "bad-summary", GroupID: group, Model: "gpt-5", Protocol: "responses", StartedAt: day, FinishedAt: day.Add(time.Second), Status: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE codex_daily_stats SET data='{}',data_crc=CRC32('{}') WHERE requests>0"); err != nil {
+		t.Fatal(err)
+	}
+	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), page: &HistoryPage{Page: 1, PageSize: 10}}}
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.openPool(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	got, err := queryRankings(t.Context(), pool, filter, true)
+	if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 1 {
+		t.Fatal("unreadable summary lost the historical detail", err)
+	}
+	for _, row := range config.meter.Drain().Rows {
+		if row.Business == string(dbtraffic.SummaryFallback) && row.SQL > 0 {
+			return
+		}
+	}
+	t.Fatal("full detail fallback was not metered")
 }
 
 func TestGroupRankingsDailyScheduleMySQL(t *testing.T) {
@@ -467,9 +613,9 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
  WHERE c.start_day=? AND c.revision=s.published_revision AND s.complete`, dayName(day)).Scan(&coveredOwners); err != nil || coveredOwners != 3 {
 		t.Fatalf("open owner/day summaries were not published for all original owners: got=%d err=%v", coveredOwners, err)
 	}
-	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), inferStationFromGroup: true}}
 	compare := func(stage string) groupRankings {
 		t.Helper()
+		filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), inferStationFromGroup: true}}
 		direct, err := queryRankings(t.Context(), db, filter, false)
 		if err != nil {
 			t.Fatal(err)

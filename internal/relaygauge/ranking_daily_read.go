@@ -7,6 +7,8 @@ import (
 	"errors"
 	"math/big"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 type dailyRange struct {
@@ -14,6 +16,7 @@ type dailyRange struct {
 	node, model, protocol   string
 	from, to, liveFrom      time.Time
 	pricing, includeRunning bool
+	rankingOnly             bool // Live leaderboard reads never publish daily rows.
 	unowned                 bool
 	view                    dailyView
 }
@@ -107,41 +110,47 @@ func (q dailyRange) details(mixed bool) (string, []any) {
 // historical amounts stay separate, as in aggregateCodexPeriod.
 func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) ([]dailyRow, error) {
 	where, args := q.details(mixed)
-	var flags, counts string
-	for _, r := range periodReasons {
-		flags += ", (" + r.predicate + ") AS " + r.code
-		counts += ", COUNT(IF(" + r.code + ",1,NULL))"
+	// Both projections share the rank denominators, digest and pricing. Only
+	// published rows and non-ranking views need the latest row per key,
+	// period digests, token totals and exceptional amount partitions.
+	var extraFacts, extraStats, partition string
+	samples := "SELECT facts.*, " + codexRequestMetricSamplesSQL + " FROM facts"
+	if !q.rankingOnly {
+		extraFacts = `,r.started_at,r.id,` + codexRequestStationName + ` station_name,r.group_name,
+ IF(r.node_id IS NULL,d.total_tokens,r.total_tokens) total_tokens,
+ ` + historyAmountSQL + ` amount,` + periodRowSQL + ` period_stamp`
+		extraStats = `,MAX(started_at),MAX(IF(newest=1,id,NULL)),COALESCE(MAX(IF(newest=1,station_name,NULL)),''),COALESCE(MAX(IF(newest=1,group_name,NULL)),''),
+ BIT_XOR(period_stamp),SUM(status='disconnected'),SUM(status='interrupted'),
+ exceptional,COUNT(amount),SUM(IF(exceptional IS NULL,CAST(amount AS DECIMAL(65,30)),NULL)),
+ SUM(IF(input_tokens>=0,input_tokens,0)),COUNT(IF(input_tokens>=0,1,NULL)),
+ SUM(IF(output_tokens>=0,output_tokens,0)),COUNT(IF(output_tokens>=0,1,NULL)),
+ SUM(IF(total_tokens>=0,total_tokens,0)),COUNT(IF(total_tokens>=0,1,NULL))`
+		for _, r := range periodReasons {
+			extraFacts += ", (" + r.predicate + ") AS " + r.code
+			extraStats += ", COUNT(IF(" + r.code + ",1,NULL))"
+		}
+		partition = ",exceptional"
+		samples = `SELECT priced.*,ROW_NUMBER() OVER(PARTITION BY ` + dailyDimensions + partition + ` ORDER BY started_at DESC,id DESC) newest
+ FROM (SELECT facts.*,IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,BINARY amount) exceptional,
+ ` + codexRequestMetricSamplesSQL + ` FROM facts) priced`
 	}
 	query := `WITH facts AS (
  SELECT ` + dailyDate + ` start_day,` + dailyOwner + ` owner_id,` + codexChannelStationID + ` station,` + codexRequestGroupID + ` grp,
  BINARY r.model model_key,BINARY ` + dailyProtocol + ` protocol_key,BINARY COALESCE(IF(r.node_id IS NULL,fees.currency,r.currency),'') unit,
- r.started_at,r.id,` + codexRequestStationName + ` station_name,r.group_name,` + codexRequestStatus + ` status,
- ` + codexRequestDuration + ` duration_us,` + codexRequestFirstByte + ` first_byte_us,
+ ` + codexRequestStatus + ` status,` + codexRequestDuration + ` duration_us,` + codexRequestFirstByte + ` first_byte_us,
  IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) input_tokens,IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) output_tokens,
- IF(r.node_id IS NULL,d.total_tokens,r.total_tokens) total_tokens,IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) cached_tokens,
+ IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) cached_tokens,
  ` + codexCacheInputStatus + ` input_status,` + codexCacheCachedStatus + ` cached_status,
- ` + historyAmountSQL + ` amount,` + channelRowSQL + ` channel_stamp,` + periodRowSQL + ` period_stamp` + flags +
+ ` + channelRowSQL + ` channel_stamp` + extraFacts +
 		historyJoins + dailyOwnerJoin + historyCostsSQL + codexInterruptionJoin + codexCacheUsageJoin + where + `
- ), priced AS (
- SELECT facts.*,IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,BINARY amount) exceptional,
- ` + codexRequestMetricSamplesSQL + `
- FROM facts
- ), samples AS (
- SELECT priced.*,ROW_NUMBER() OVER(PARTITION BY ` + dailyDimensions + `,exceptional ORDER BY started_at DESC,id DESC) newest
- FROM priced
- )
+ ), samples AS (` + samples + `)
  SELECT DATE_FORMAT(start_day,'%Y-%m-%d'),owner_id,station,grp,model_key,protocol_key,unit,
- MAX(started_at),MAX(IF(newest=1,id,NULL)),COALESCE(MAX(IF(newest=1,station_name,NULL)),''),COALESCE(MAX(IF(newest=1,group_name,NULL)),''),
- BIT_XOR(channel_stamp),BIT_XOR(period_stamp),COUNT(*),SUM(status='success'),SUM(status='error'),SUM(status='disconnected'),SUM(status='interrupted'),
+ BIT_XOR(channel_stamp),COUNT(*),SUM(status='success'),SUM(status='error'),
  COALESCE(SUM(IF(status='success',duration_us,NULL)),0),COUNT(IF(status='success',duration_us,NULL)),
  COALESCE(SUM(first_byte_us),0),COUNT(first_byte_us),
  SUM(IF(speed_sample,output_tokens,0)),SUM(IF(speed_sample,duration_us,0)),
- COALESCE(SUM(IF(cache_sample AND cached_status='valid',cached_tokens,0)),0),SUM(IF(cache_sample,input_tokens,0)),COUNT(IF(cache_sample,1,NULL)),
- exceptional,COUNT(amount),SUM(IF(exceptional IS NULL,CAST(amount AS DECIMAL(65,30)),NULL)),
- SUM(IF(input_tokens>=0,input_tokens,0)),COUNT(IF(input_tokens>=0,1,NULL)),
- SUM(IF(output_tokens>=0,output_tokens,0)),COUNT(IF(output_tokens>=0,1,NULL)),
- SUM(IF(total_tokens>=0,total_tokens,0)),COUNT(IF(total_tokens>=0,1,NULL))` + counts + `
- FROM samples GROUP BY ` + dailyDimensions + `,exceptional`
+ COALESCE(SUM(IF(cache_sample AND cached_status='valid',cached_tokens,0)),0),SUM(IF(cache_sample,input_tokens,0)),COUNT(IF(cache_sample,1,NULL))` + extraStats + `
+ FROM samples GROUP BY ` + dailyDimensions + partition
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -153,19 +162,25 @@ func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) (
 		a := &p.Stats
 		var special, amount sql.NullString
 		dest := []any{&p.Day, &p.Node, &p.Station, &p.Group, &p.Model, &p.Protocol, &p.Currency,
-			&p.Latest, &p.LatestID, &p.StationName, &p.GroupName, &a.Stamp, &p.PeriodStamp, &a.Total, &a.Success, &a.Failed, &p.Disconnected, &p.Interrupted,
-			&a.Duration, &a.Durations, &a.First, &a.Firsts, &a.Output, &a.Elapsed, &a.Hits, &a.Input, &a.Samples, &special, &p.Estimated, &amount}
-		for i := range p.Tokens {
-			dest = append(dest, &p.Tokens[i], &p.Known[i])
-		}
-		p.Reasons = make([]int64, len(periodReasons))
-		for i := range p.Reasons {
-			dest = append(dest, &p.Reasons[i])
+			&a.Stamp, &a.Total, &a.Success, &a.Failed,
+			&a.Duration, &a.Durations, &a.First, &a.Firsts, &a.Output, &a.Elapsed, &a.Hits, &a.Input, &a.Samples}
+		if !q.rankingOnly {
+			dest = append(dest, &p.Latest, &p.LatestID, &p.StationName, &p.GroupName, &p.PeriodStamp,
+				&p.Disconnected, &p.Interrupted, &special, &p.Estimated, &amount)
+			for i := range p.Tokens {
+				dest = append(dest, &p.Tokens[i], &p.Known[i])
+			}
+			p.Reasons = make([]int64, len(periodReasons))
+			for i := range p.Reasons {
+				dest = append(dest, &p.Reasons[i])
+			}
 		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		p.setAmount(special, amount)
+		if !q.rankingOnly {
+			p.setAmount(special, amount)
+		}
 		parts = append(parts, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -222,7 +237,7 @@ func (q dailyRange) canUseOpenDay() bool {
 
 func (q dailyRange) validDays() (string, []any) {
 	first, end := q.wholeDays()
-	full := "v.start_day<?"
+	full := "v.start_day<? AND c.node_id IS NULL"
 	args := []any{dayName(end)}
 	if !first.IsZero() {
 		full += " AND v.start_day>=?"
@@ -363,7 +378,8 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	}
 	saved, err := readPublished(ctx, tx, q)
 	if err == errRankingPending {
-		return aggregateDaily(ctx, tx, q, false)
+		q.liveFrom = time.Time{}
+		return aggregateDaily(dbtraffic.SummaryFallback.Context(ctx), tx, q, false)
 	}
 	if err != nil {
 		return nil, err
@@ -379,17 +395,29 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	return append(saved, live...), err
 }
 
-// Once the startup discovery pass is committed, missing owner/day rows cannot
-// be silently skipped: writes create or invalidate the corresponding state.
-// Use that durable coverage to bound the detail range to invalid days and the
-// uncovered suffix of today instead of rescanning all historical requests.
+// A cursor always denotes a partial day, even after Beijing midnight.
+const invalidClosedDay = `(NOT v.complete OR v.published_revision<>v.revision
+ OR EXISTS(SELECT 1 FROM codex_daily_coverage c WHERE c.node_id=v.node_id AND c.start_day=v.start_day)
+ OR NOT EXISTS(
+  SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
+  GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))`
+
+const pendingClosedDays = `SELECT v.node_id,v.start_day FROM codex_daily_state v WHERE v.start_day<?
+ AND ` + invalidClosedDay + `
+ UNION SELECT p.node_id,p.start_day FROM codex_daily_stats p WHERE p.start_day<?
+ AND NOT EXISTS(SELECT 1 FROM codex_daily_state v WHERE v.node_id=p.node_id AND v.start_day=p.start_day)`
+
+const readScanBoundary = "SELECT scanned_before FROM codex_daily_scan_boundary WHERE id=1"
+
+// Short same-day writes may not create state. Bound the detail scan only
+// for days already discovered, retaining any invalid or partial dates.
 func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time, bool, error) {
 	if q.includeRunning {
 		return time.Time{}, false, nil
 	}
-	var ready bool
-	err := tx.QueryRowContext(ctx, "SELECT complete FROM codex_daily_scan_state WHERE id=1").Scan(&ready)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !ready {
+	var scannedBefore time.Time
+	err := tx.QueryRowContext(ctx, readScanBoundary).Scan(&scannedBefore)
+	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
 	if err != nil {
@@ -398,11 +426,8 @@ func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time,
 	first, end := q.wholeDays()
 	var floor sql.NullTime
 	query := `SELECT MIN(TIMESTAMPADD(HOUR,-8,CAST(v.start_day AS DATETIME)))
- FROM codex_daily_state v WHERE v.start_day>=? AND v.start_day<?
- AND (NOT v.complete OR v.published_revision<>v.revision OR NOT EXISTS(
-  SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
-  GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))`
-	args := []any{dayName(first), dayName(end)}
+ FROM (` + pendingClosedDays + `) v WHERE v.start_day>=?`
+	args := []any{dayName(end), dayName(end), dayName(first)}
 	if q.node != "" {
 		query += " AND v.node_id=?"
 		args = append(args, q.node)
@@ -411,6 +436,9 @@ func dailyDetailFloor(ctx context.Context, tx *sql.Tx, q dailyRange) (time.Time,
 	}
 	if err := tx.QueryRowContext(ctx, query, args...).Scan(&floor); err != nil {
 		return time.Time{}, false, err
+	}
+	if scannedBefore.Before(end) && (!floor.Valid || scannedBefore.Before(floor.Time)) {
+		floor = sql.NullTime{Time: scannedBefore, Valid: true}
 	}
 	if floor.Valid && floor.Time.Before(q.from) {
 		floor.Time = q.from
@@ -515,6 +543,8 @@ func readPublished(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, e
 // NULL keeps exceptional representations for the original exact Go check.
 // ICU $ also matches before a final newline. Require a final ASCII digit.
 // MAX tokens only select the shared unit prices, never the batch tier.
+// Materialize checked once so the WHERE and grouping keys do not each
+// repeat per-request decimal validation and tier computation.
 const dailyPricingSQL = `, tiers AS (
  SELECT prices.*,long_context AND input_tokens>threshold_tokens AS extended
  FROM prices WHERE input_tokens>=0 AND output_tokens>=0 AND cached_tokens BETWEEN 0 AND input_tokens
@@ -531,7 +561,7 @@ const dailyPricingSQL = `, tiers AS (
  ELSE NULL END AS verified
  FROM tiers
 )
- SELECT start_day,owner_id,station,protocol_key,verified IS TRUE,SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),
+ SELECT /*+ NO_MERGE(checked) */ start_day,owner_id,station,protocol_key,verified IS TRUE,SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),
  group_id,MAX(standard_cost),MAX(input_tokens),MAX(output_tokens),MAX(cached_tokens),model_key,version_key,
  input_price_per_million,output_price_per_million,long_context,threshold_tokens,long_input,long_output,cache_prices,COUNT(*)
  FROM checked WHERE verified IS NOT FALSE GROUP BY start_day,owner_id,station,protocol_key,group_id,model_key,version_key,

@@ -57,14 +57,18 @@ func (s *store) scheduleRanking() {
 	}
 }
 
+// A short terminal can be committing on a peer at midnight. Its already
+// committed admission must participate in discovery even without a terminal.
+const dailyCandidates = "(" + codexTerminalSQL + " OR r.status='active')"
+
 // Startup performs one historical discovery. Later passes use durable day
-// invalidations and today's bounded candidate set, so wake-ups never rescan
+// invalidations and dates since the last discovery, so wake-ups never rescan
 // the completed request history. Live runtime state remains node-local.
 func (s *store) catchUpDays(parent context.Context) error {
 	today := beijingDay(time.Now())
-	var scanned bool
+	var scannedBefore time.Time
 	_, err := pooledRead(dbtraffic.Ranking.Context(parent), s, rankingRead, func(ctx context.Context, conn *sql.Conn) (struct{}, error) {
-		err := conn.QueryRowContext(ctx, "SELECT complete FROM codex_daily_scan_state WHERE id=1").Scan(&scanned)
+		err := conn.QueryRowContext(ctx, readScanBoundary).Scan(&scannedBefore)
 		if errors.Is(err, sql.ErrNoRows) {
 			return struct{}{}, nil
 		}
@@ -81,22 +85,17 @@ func (s *store) catchUpDays(parent context.Context) error {
 		covered, args := (dailyRange{today: today, to: time.Now().UTC()}).validDays()
 		var candidates string
 		var params []any
-		if scanned {
-			candidates = `SELECT v.node_id,v.start_day FROM codex_daily_state v WHERE v.start_day<?
- AND (NOT v.complete OR v.published_revision<>v.revision OR NOT EXISTS(
-  SELECT 1 FROM codex_daily_stats p WHERE p.node_id=v.node_id AND p.start_day=v.start_day
-  GROUP BY p.node_id,p.start_day HAVING ` + intactDay + `))
- UNION SELECT p.node_id,p.start_day FROM codex_daily_stats p WHERE p.start_day<?
- AND NOT EXISTS(SELECT 1 FROM codex_daily_state v WHERE v.node_id=p.node_id AND v.start_day=p.start_day)
+		if !scannedBefore.IsZero() {
+			candidates = pendingClosedDays + `
 			 UNION SELECT node_id,start_day FROM codex_daily_state WHERE start_day=?
  UNION SELECT CAST(` + dailyOwner + ` AS CHAR CHARACTER SET ascii) COLLATE ascii_bin,` + dailyDate + ` FROM codex_relay_requests r` + dailyOwnerJoin + `
- WHERE r.started_at>=? AND r.started_at<? AND ` + codexTerminalSQL
-			params = []any{dayName(today), dayName(today), dayName(today), today, today.Add(24 * time.Hour)}
+ WHERE r.started_at>=? AND r.started_at<? AND ` + dailyCandidates
+			params = []any{dayName(today), dayName(today), dayName(today), scannedBefore, today.Add(24 * time.Hour)}
 		} else {
 			candidates = `SELECT node_id,start_day FROM codex_daily_state WHERE start_day<=?`
 			params = []any{dayName(today)}
 			candidates += ` UNION SELECT CAST(` + dailyOwner + ` AS CHAR CHARACTER SET ascii) COLLATE ascii_bin,` + dailyDate + ` FROM codex_relay_requests r` + dailyOwnerJoin + `
- WHERE r.started_at<? AND ` + codexTerminalSQL
+ WHERE r.started_at<? AND ` + dailyCandidates
 			params = append(params, today.Add(24*time.Hour))
 		}
 		if s.nodeID != "" {
@@ -139,9 +138,9 @@ func (s *store) catchUpDays(parent context.Context) error {
 			failed = errors.Join(failed, err)
 		}
 	}
-	if failed == nil && !scanned {
-		if _, err := s.db.ExecContext(dbtraffic.Ranking.Context(parent), `INSERT INTO codex_daily_scan_state(id,complete) VALUES(1,TRUE)
- ON DUPLICATE KEY UPDATE complete=TRUE`); err != nil {
+	if failed == nil && scannedBefore.Before(today) {
+		if _, err := s.db.ExecContext(dbtraffic.Ranking.Context(parent), `INSERT INTO codex_daily_scan_boundary(id,scanned_before) VALUES(1,?)
+ ON DUPLICATE KEY UPDATE scanned_before=GREATEST(scanned_before,VALUES(scanned_before))`, today); err != nil {
 			return err
 		}
 	}
