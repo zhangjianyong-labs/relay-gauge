@@ -1060,22 +1060,23 @@ def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
     scheduled = any(selection.get(key) for key in (
         "go", "node", "tooling", "python_tests", "deploy_local", "framework_tests", "frontend_static"))
-    if scheduled and FEATURE_MAP_DOCUMENTS.intersection(paths):
-        suite = "scripts/test_feature_map.py"
-        if suite not in selection["python_tests"]:
-            selection["python_tests"] = sorted([*selection["python_tests"], suite])
-            selection["reasons"].append(f"功能地图引用的文档与其他输入同时变更 → Python 专项 {suite}")
     if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
         selection["gaps"].clear()
         selection["documentation_only"] = True
         selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
-    elif any((path not in source if source is not None else not Path(path).is_file())
-             for path in runner_docs.DOCUMENTS.intersection(paths)):
-        # 混合改动不会运行文档入链检查。保留原有缺口，单独检查技能对已删文档的引用。
-        selection["python_tests"] = sorted(set(selection["python_tests"]) | {SKILL_SUITE})
-        selection["reasons"].append(f"普通文档删除或改名 → Python 专项 {SKILL_SUITE} 核对技能引用")
-    elif not scheduled:
-        selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
+    else:
+        if FEATURE_MAP_DOCUMENTS.intersection(paths):
+            suite = "scripts/test_feature_map.py"
+            if suite not in selection["python_tests"]:
+                selection["python_tests"] = sorted([*selection["python_tests"], suite])
+                selection["reasons"].append(f"功能地图引用的文档变更 → Python 专项 {suite}")
+        if any((path not in source if source is not None else not Path(path).is_file())
+               for path in runner_docs.DOCUMENTS.intersection(paths)):
+            # 混合改动不会运行文档入链检查。保留原有缺口，单独检查技能对已删文档的引用。
+            selection["python_tests"] = sorted(set(selection["python_tests"]) | {SKILL_SUITE})
+            selection["reasons"].append(f"普通文档删除或改名 → Python 专项 {SKILL_SUITE} 核对技能引用")
+        if not scheduled and not selection["python_tests"]:
+            selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}
 
 

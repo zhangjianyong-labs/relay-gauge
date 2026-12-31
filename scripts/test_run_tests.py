@@ -2809,7 +2809,16 @@ if __name__ == "__main__": raise SystemExit(1)
         result = self.command("affected", "--base", self.base)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("feature-map.md 的本地标题锚点不存在", result.stdout)
-        for path in ("web/login.css", "docs/test-framework.md", "web/index.html"):
+        doc = self.repo / "docs/relay-stations.md"
+        doc.write_text("# Example\n")
+        self.base = self.commit()
+        doc.rename(doc.with_name("renamed.md"))
+        self.commit()
+        renamed = self.preview()
+        self.assertCountEqual(renamed["python_tests"], ["scripts/test_feature_map.py", "scripts/test_agent_skills.py"])
+        self.assertTrue(renamed["gaps"])
+        self.assertNotIn("没有可执行的检查", " ".join(renamed["gaps"]))
+        for path in ("web/login.css", "docs/test-framework.md", "web/index.html", ".trellis/index.md"):
             mixed = run_tests.selected_files(["docs/relay-stations.md", path])
             self.assertEqual(mixed["python_tests"].count("scripts/test_feature_map.py"), 1)
 
