@@ -14,6 +14,7 @@ type dailyRange struct {
 	node, model, protocol   string
 	from, to, liveFrom      time.Time
 	pricing, includeRunning bool
+	rankingOnly             bool // Live leaderboard reads never publish daily rows.
 	unowned                 bool
 	view                    dailyView
 }
@@ -107,41 +108,47 @@ func (q dailyRange) details(mixed bool) (string, []any) {
 // historical amounts stay separate, as in aggregateCodexPeriod.
 func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) ([]dailyRow, error) {
 	where, args := q.details(mixed)
-	var flags, counts string
-	for _, r := range periodReasons {
-		flags += ", (" + r.predicate + ") AS " + r.code
-		counts += ", COUNT(IF(" + r.code + ",1,NULL))"
+	// Both projections share the rank denominators, digest and pricing. Only
+	// published rows and non-ranking views need the latest row per key,
+	// period digests, token totals and exceptional amount partitions.
+	var extraFacts, extraStats, partition string
+	samples := "SELECT facts.*, " + codexRequestMetricSamplesSQL + " FROM facts"
+	if !q.rankingOnly {
+		extraFacts = `,r.started_at,r.id,` + codexRequestStationName + ` station_name,r.group_name,
+ IF(r.node_id IS NULL,d.total_tokens,r.total_tokens) total_tokens,
+ ` + historyAmountSQL + ` amount,` + periodRowSQL + ` period_stamp`
+		extraStats = `,MAX(started_at),MAX(IF(newest=1,id,NULL)),COALESCE(MAX(IF(newest=1,station_name,NULL)),''),COALESCE(MAX(IF(newest=1,group_name,NULL)),''),
+ BIT_XOR(period_stamp),SUM(status='disconnected'),SUM(status='interrupted'),
+ exceptional,COUNT(amount),SUM(IF(exceptional IS NULL,CAST(amount AS DECIMAL(65,30)),NULL)),
+ SUM(IF(input_tokens>=0,input_tokens,0)),COUNT(IF(input_tokens>=0,1,NULL)),
+ SUM(IF(output_tokens>=0,output_tokens,0)),COUNT(IF(output_tokens>=0,1,NULL)),
+ SUM(IF(total_tokens>=0,total_tokens,0)),COUNT(IF(total_tokens>=0,1,NULL))`
+		for _, r := range periodReasons {
+			extraFacts += ", (" + r.predicate + ") AS " + r.code
+			extraStats += ", COUNT(IF(" + r.code + ",1,NULL))"
+		}
+		partition = ",exceptional"
+		samples = `SELECT priced.*,ROW_NUMBER() OVER(PARTITION BY ` + dailyDimensions + partition + ` ORDER BY started_at DESC,id DESC) newest
+ FROM (SELECT facts.*,IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,BINARY amount) exceptional,
+ ` + codexRequestMetricSamplesSQL + ` FROM facts) priced`
 	}
 	query := `WITH facts AS (
  SELECT ` + dailyDate + ` start_day,` + dailyOwner + ` owner_id,` + codexChannelStationID + ` station,` + codexRequestGroupID + ` grp,
  BINARY r.model model_key,BINARY ` + dailyProtocol + ` protocol_key,BINARY COALESCE(IF(r.node_id IS NULL,fees.currency,r.currency),'') unit,
- r.started_at,r.id,` + codexRequestStationName + ` station_name,r.group_name,` + codexRequestStatus + ` status,
- ` + codexRequestDuration + ` duration_us,` + codexRequestFirstByte + ` first_byte_us,
+ ` + codexRequestStatus + ` status,` + codexRequestDuration + ` duration_us,` + codexRequestFirstByte + ` first_byte_us,
  IF(r.node_id IS NULL,d.input_tokens,r.input_tokens) input_tokens,IF(r.node_id IS NULL,d.output_tokens,r.output_tokens) output_tokens,
- IF(r.node_id IS NULL,d.total_tokens,r.total_tokens) total_tokens,IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) cached_tokens,
+ IF(r.node_id IS NULL,d.cached_tokens,r.cached_tokens) cached_tokens,
  ` + codexCacheInputStatus + ` input_status,` + codexCacheCachedStatus + ` cached_status,
- ` + historyAmountSQL + ` amount,` + channelRowSQL + ` channel_stamp,` + periodRowSQL + ` period_stamp` + flags +
+ ` + channelRowSQL + ` channel_stamp` + extraFacts +
 		historyJoins + dailyOwnerJoin + historyCostsSQL + codexInterruptionJoin + codexCacheUsageJoin + where + `
- ), priced AS (
- SELECT facts.*,IF(amount REGEXP '^[0-9]{1,15}([.][0-9]{1,30})?$',NULL,BINARY amount) exceptional,
- ` + codexRequestMetricSamplesSQL + `
- FROM facts
- ), samples AS (
- SELECT priced.*,ROW_NUMBER() OVER(PARTITION BY ` + dailyDimensions + `,exceptional ORDER BY started_at DESC,id DESC) newest
- FROM priced
- )
+ ), samples AS (` + samples + `)
  SELECT DATE_FORMAT(start_day,'%Y-%m-%d'),owner_id,station,grp,model_key,protocol_key,unit,
- MAX(started_at),MAX(IF(newest=1,id,NULL)),COALESCE(MAX(IF(newest=1,station_name,NULL)),''),COALESCE(MAX(IF(newest=1,group_name,NULL)),''),
- BIT_XOR(channel_stamp),BIT_XOR(period_stamp),COUNT(*),SUM(status='success'),SUM(status='error'),SUM(status='disconnected'),SUM(status='interrupted'),
+ BIT_XOR(channel_stamp),COUNT(*),SUM(status='success'),SUM(status='error'),
  COALESCE(SUM(IF(status='success',duration_us,NULL)),0),COUNT(IF(status='success',duration_us,NULL)),
  COALESCE(SUM(first_byte_us),0),COUNT(first_byte_us),
  SUM(IF(speed_sample,output_tokens,0)),SUM(IF(speed_sample,duration_us,0)),
- COALESCE(SUM(IF(cache_sample AND cached_status='valid',cached_tokens,0)),0),SUM(IF(cache_sample,input_tokens,0)),COUNT(IF(cache_sample,1,NULL)),
- exceptional,COUNT(amount),SUM(IF(exceptional IS NULL,CAST(amount AS DECIMAL(65,30)),NULL)),
- SUM(IF(input_tokens>=0,input_tokens,0)),COUNT(IF(input_tokens>=0,1,NULL)),
- SUM(IF(output_tokens>=0,output_tokens,0)),COUNT(IF(output_tokens>=0,1,NULL)),
- SUM(IF(total_tokens>=0,total_tokens,0)),COUNT(IF(total_tokens>=0,1,NULL))` + counts + `
- FROM samples GROUP BY ` + dailyDimensions + `,exceptional`
+ COALESCE(SUM(IF(cache_sample AND cached_status='valid',cached_tokens,0)),0),SUM(IF(cache_sample,input_tokens,0)),COUNT(IF(cache_sample,1,NULL))` + extraStats + `
+ FROM samples GROUP BY ` + dailyDimensions + partition
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -153,19 +160,25 @@ func aggregateDaily(ctx context.Context, tx *sql.Tx, q dailyRange, mixed bool) (
 		a := &p.Stats
 		var special, amount sql.NullString
 		dest := []any{&p.Day, &p.Node, &p.Station, &p.Group, &p.Model, &p.Protocol, &p.Currency,
-			&p.Latest, &p.LatestID, &p.StationName, &p.GroupName, &a.Stamp, &p.PeriodStamp, &a.Total, &a.Success, &a.Failed, &p.Disconnected, &p.Interrupted,
-			&a.Duration, &a.Durations, &a.First, &a.Firsts, &a.Output, &a.Elapsed, &a.Hits, &a.Input, &a.Samples, &special, &p.Estimated, &amount}
-		for i := range p.Tokens {
-			dest = append(dest, &p.Tokens[i], &p.Known[i])
-		}
-		p.Reasons = make([]int64, len(periodReasons))
-		for i := range p.Reasons {
-			dest = append(dest, &p.Reasons[i])
+			&a.Stamp, &a.Total, &a.Success, &a.Failed,
+			&a.Duration, &a.Durations, &a.First, &a.Firsts, &a.Output, &a.Elapsed, &a.Hits, &a.Input, &a.Samples}
+		if !q.rankingOnly {
+			dest = append(dest, &p.Latest, &p.LatestID, &p.StationName, &p.GroupName, &p.PeriodStamp,
+				&p.Disconnected, &p.Interrupted, &special, &p.Estimated, &amount)
+			for i := range p.Tokens {
+				dest = append(dest, &p.Tokens[i], &p.Known[i])
+			}
+			p.Reasons = make([]int64, len(periodReasons))
+			for i := range p.Reasons {
+				dest = append(dest, &p.Reasons[i])
+			}
 		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		p.setAmount(special, amount)
+		if !q.rankingOnly {
+			p.setAmount(special, amount)
+		}
 		parts = append(parts, p)
 	}
 	if err := rows.Err(); err != nil {

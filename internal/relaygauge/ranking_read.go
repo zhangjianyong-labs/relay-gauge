@@ -49,7 +49,10 @@ func loadDailyRankings(ctx context.Context, tx *sql.Tx, groups, catalog []groupR
 	if err := rankingModels(ctx, tx, models, filter.node); err != nil {
 		return err
 	}
-	parts, err := readDailyStats(ctx, tx, dailyRange{node: filter.node, from: filter.from, to: filter.to, model: filter.model, pricing: true, includeRunning: filter.page == nil})
+	parts, err := readDailyStats(ctx, tx, dailyRange{
+		node: filter.node, from: filter.from, to: filter.to, model: filter.model,
+		pricing: true, rankingOnly: true, includeRunning: filter.page == nil,
+	})
 	if err != nil {
 		return err
 	}
