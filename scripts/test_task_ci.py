@@ -99,10 +99,9 @@ class WorkflowTests(unittest.TestCase):
         text = (ROOT / WORKFLOW).read_text()
         database_setup = text.split("      - name: Prepare isolated database tools", 1)[1].split("      - name:", 1)[0]
         self.assertIn("command -v mysql", database_setup)
-        self.assertIn("command -v mysqladmin", database_setup)
-        self.assertIn("sudo systemctl start mysql.service", database_setup)
-        self.assertIn("mysqladmin --protocol=socket ping --silent", database_setup)
+        self.assertIn("command -v mysqld", database_setup)
         self.assertNotIn("apt-get", database_setup)
+        self.assertNotIn("systemctl", database_setup)
 
     def test_task_workflow_is_read_only_and_isolates_pr_updates(self):
         text = (ROOT / WORKFLOW).read_text()

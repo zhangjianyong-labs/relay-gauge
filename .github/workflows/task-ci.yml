@@ -239,9 +239,7 @@ jobs:
         if: matrix.role == 'full' || matrix.role == 'traffic' || matrix.role == 'race' || matrix.role == 'accept'
         run: |
           command -v mysql >/dev/null
-          command -v mysqladmin >/dev/null
-          sudo systemctl start mysql.service
-          mysqladmin --protocol=socket ping --silent
+          command -v mysqld >/dev/null
       - name: Install Playwright and Chromium
         if: matrix.role == 'accept'
         run: |
