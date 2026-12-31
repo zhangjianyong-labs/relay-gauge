@@ -112,5 +112,11 @@ func (s *store) runPriceBatch(batch priceBatch) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return n, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		signalBackground(s.rankingWake)
+	}
+	return n, nil
 }

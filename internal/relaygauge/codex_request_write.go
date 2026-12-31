@@ -127,6 +127,8 @@ var errRequestNotActive = errors.New("中转请求不在本节点活动状态")
 func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
 	historical, done := s.daily.register(r.StartedAt)
 	defer done()
+	late := r.StartedAt.Before(time.Now().UTC().Add(-storeTimeout))
+	invalidatesDay := historical || late
 	token := rand.Text()
 	for attempt := 0; ; attempt++ {
 		var committing bool
@@ -135,7 +137,7 @@ func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
 				if err := s.updateCodexRequest(ctx, tx, r, token); err != nil {
 					return err
 				}
-				if historical {
+				if invalidatesDay {
 					if err := s.invalidatePriceDays(ctx, tx, []priceDay{{s.nodeID, dayName(r.StartedAt)}}); err != nil {
 						return err
 					}
@@ -145,13 +147,16 @@ func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
 			})
 		})
 		if err == nil {
+			if invalidatesDay || s.daily.noteOpenTerminal(r.StartedAt) {
+				signalBackground(s.rankingWake)
+			}
 			return true, nil
 		}
 		if !committing && !errors.Is(err, errRequestNotActive) && !disconnected(err) && !databaseTimeout(err) {
 			return false, err
 		}
 		state, readErr := s.requestState(r.ID)
-		if committing && !historical && (readErr != nil || state.status == "active") {
+		if committing && !invalidatesDay && (readErr != nil || state.status == "active") {
 			// A failed or still-active plain read cannot prove that the server
 			// finished COMMIT. Preserve the row fence before releasing the writer.
 			s.daily.uncertain(r.StartedAt, r.ID)
@@ -163,7 +168,11 @@ func (s *store) finishCodexRequest(r responses.RequestRecord) (bool, error) {
 			return false, errRequestNotActive
 		}
 		if state.status != "active" {
-			return state.finishID.String == token, nil
+			committed := state.finishID.String == token
+			if committing && (invalidatesDay || committed && s.daily.noteOpenTerminal(r.StartedAt)) {
+				signalBackground(s.rankingWake)
+			}
+			return committed, nil
 		}
 		if attempt >= 1 {
 			return false, err

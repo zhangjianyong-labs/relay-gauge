@@ -184,17 +184,19 @@ func TestBackgroundRankingMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.startRankingWorker()
-	waitDailyReady(t, db, 2)
+	waitDailyReady(t, db, 3)
 	now := time.Now().UTC()
 	if err := s.recordCodexRequest(responses.RequestRecord{ID: "today", StartedAt: now, Status: "error", FinishedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	var valid bool
-	if err := db.QueryRow("SELECT COUNT(*)=2 AND MIN(node_id)=? AND MAX(node_id)=? AND MIN(start_day)=? AND MAX(start_day)=? FROM codex_daily_state", s.nodeID, s.nodeID, dayName(day), dayName(day.Add(48*time.Hour))).Scan(&valid); err != nil || !valid {
-		t.Fatal("expected only own missing day and empty yesterday", err)
+	if err := db.QueryRow(`SELECT COUNT(*)=3 AND SUM(node_id=? AND start_day=? AND complete)=1
+ AND SUM(node_id=? AND start_day=? AND complete)=1 AND SUM(node_id=? AND start_day=? AND complete)=1
+ FROM codex_daily_state`, s.nodeID, dayName(day), other.nodeID, dayName(day), s.nodeID, dayName(day.Add(48*time.Hour))).Scan(&valid); err != nil || !valid {
+		t.Fatal("expected both owners' history and the local empty day", err)
 	}
-	if err := db.QueryRow("SELECT SUM(requests)=1 FROM codex_daily_stats").Scan(&valid); err != nil || !valid {
-		t.Fatal("expected historical day", err)
+	if err := db.QueryRow("SELECT SUM(requests)=2 FROM codex_daily_stats").Scan(&valid); err != nil || !valid {
+		t.Fatal("expected both owners' historical requests", err)
 	}
 }
 
