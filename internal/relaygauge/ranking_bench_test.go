@@ -160,7 +160,7 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 		h.ServeHTTP(w, req)
 		elapsed := time.Since(t0)
 		if w.Code != http.StatusOK {
-			t.Fatalf("ranking status=%d", w.Code)
+			t.Fatalf("ranking status=%d elapsed=%v", w.Code, elapsed)
 		}
 		var got groupRankings
 		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.HistoryPage == nil || got.HistoryPage.Snapshot == "" {
@@ -217,10 +217,12 @@ func TestGroupRankingsScaleMySQL(t *testing.T) {
 	measure := func(label string) (groupRankings, []time.Duration) {
 		t.Helper()
 		first, elapsed, calls := request("", 1)
+		t.Logf("ranking_perf stage=%s sample=%d elapsed=%v", label, 0, elapsed)
 		previous := mustRankingBoundary(t, first.HistoryPage.Snapshot)
 		durations := []time.Duration{elapsed}
 		for i := range 5 {
 			refreshed, elapsed, count := request("", 1)
+			t.Logf("ranking_perf stage=%s sample=%d elapsed=%v", label, i+1, elapsed)
 			if count != calls {
 				t.Fatalf("%s refresh %d SQL calls=%d, first=%d", label, i+1, count, calls)
 			}
