@@ -1,6 +1,8 @@
 ---
 name: grill-with-docs
-description: A relentless interview to sharpen a plan or design, which also creates docs (ADR's and glossary) as we go.
+description: 显式发起深度访谈，随讨论维护已确认的领域术语和架构决策。
 ---
 
-Call the Skill tool twice, for "grilling" and "domain-modeling".
+按[深度访谈方法](../grilling/SKILL.md)挑战方案，按[领域建模方法](../domain-modeling/SKILL.md)核对术语和决策。默认在确认时更新符合条件的术语表或 ADR，结束时说明实际变更和未决事项。已有文档能承载时原位更新，不为凑齐产物创建文件。
+
+优先遵守用户的保存偏好。限定文件时只写指定位置，要求只读、暂不保存或缺少可写目标时在对话中提供建议文本，不另写项目记忆或发布工单。

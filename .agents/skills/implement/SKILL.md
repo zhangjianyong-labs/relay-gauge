@@ -1,16 +1,13 @@
 ---
 name: implement
-description: "Implement a piece of work based on a spec or set of tickets."
+description: 按已明确的单项任务或规格交付实现和验证。适用于用户选择实施流程时，普通小改动可直接处理。
 ---
 
-Implement the work described by the user in the spec or tickets.
+核实目标、可观察结果、限制和已有改动。给定工单时读正文与讨论并指出标题，按[项目分工](../../../docs/agents/issue-tracker.md)区分分析、承办和交付。只读请求停在分析。先自行查明已有事实，重大歧义集中澄清，继续独立工作。
 
-If the user passes a ticket reference, fetch it from the issue tracker and state its title before starting. If the reference is ambiguous, ask.
+- 按用户指定方法推进。选用 [tdd](../tdd/SKILL.md) 时按行为逐轮红绿重构，接口不明可先做隔离原型，明确的小改动可直接实施并定向验证。修复应有能识别原始症状的证据。难以复现时可参考 [diagnosing-bugs](../diagnosing-bugs/SKILL.md)，说明依据和置信边界。
+- 解决根因需要时跨模块修改，顺带处理直接相关的低风险问题，独立需求另行决定。评估必要性、来源、许可证和维护成本后可选低风险开发或测试依赖。遵守[依赖与授权边界](../../../AGENTS.md#开发与验证)，保护无关工作。
+- 提交前按 [code-review](../code-review/SKILL.md) 的 `implementation` 对象核对任务起点至 HEAD 和本地三层，包括新文件。按风险自行复核或安排独立审查，分别对照项目规范和任务要求。用复现、契约和反例判断意见，记录重要分歧和依据，合法替代方案无须为偏好返工。修复后重查受影响部分。
+- [高风险变更](../../../docs/agents/issue-tracker.md#按风险安排工作)必须由未参与改动者检查失败路径和恢复，并验证关键反例。独立审查缺失时保持阻塞，关键证据不足时最多在已授权范围内开草稿。按[验证分工](../../../docs/test-framework.md#推荐执行分工)汇报范围、结果、缺口和清理，复用仍有效的证据。
 
-Call the Skill tool with "tdd" where possible, at pre-agreed seams.
-
-Run typechecking regularly, single test files regularly, and the full test suite once at the end.
-
-Once done, call the Skill tool with "code-review" to review the work.
-
-Commit your work to the current branch.
+实施本身不授权提交或发布。另有交付委托时按[交付约定](../../../docs/agents/issue-tracker.md#从规格到交付)推进至授权阶段。

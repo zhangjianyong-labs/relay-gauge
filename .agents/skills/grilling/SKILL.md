@@ -1,30 +1,28 @@
 ---
 name: grilling
-description: Grill the user relentlessly about a plan, decision, or idea. Use when the user wants to stress-test their thinking, or uses any 'grill' trigger phrases.
+description: 用户主动要求深度访谈、逐轮质询方案或挑战关键假设时使用。普通提问和清晰的实施请求可直接完成。
 ---
 
-Interview the user relentlessly until you reach a shared understanding. Map this as a **design tree**: every decision branches into the decisions that hang off it.
+# 深度访谈
 
-Work the tree in **rounds**. The **frontier** is every decision whose prerequisites are already settled: the questions you can ask _now_ without guessing at answers you haven't heard yet. Ask the whole frontier in one round: number each question and give your recommended answer. Then wait for the user's answers before the next round.
+按用户指定的节奏、质询方法、产物和保存范围进行。默认只访谈。普通任务即使有歧义，也可直接集中澄清关键问题，无需进入完整访谈。
 
-Format a round like so:
+## 明确哪些决定值得讨论
 
+围绕目标和验收结果，区分已确认决定、可查事实、推断和待定选择。在允许的资料范围内自行核对文档、代码和反例，沿用已确认选择，自主处理低风险可逆细节。证据有冲突时说明现状和预期的差异。
+
+用具体场景挑战会改变结论的前提。比如“换一条代理路线能否继续使用旧验证结果”涉及验证归属，先查已有约束，再用跨实例反例检验方案。追问失败时的后果、替代选择和取舍，避免把倾向当成用户决定。
+
+## 按依赖分轮
+
+- 理清哪些决定依赖其他答案。同轮集中提出前提已明、仍会实质影响目标、范围、成本、体验、安全或权限的问题。用户要求逐题时一次只问一题。
+- 每题给出推荐答案及其代价，让用户能用“同意”采纳。默认沿用下列格式，题目连续编号。
+
+```markdown
+❓ **Q1** - **<要决定的事项>** <场景、关键反例和可选方案>
+
+➡️ <推荐选择、理由及放弃的好处>
 ```
-❓ **Q1** - **<question title>**: <question body, might be multiple paragraphs, including multiple choices>
 
-➡️ <your recommended answer>
-
----
-
-❓ **Q2** - **<question title>**: <question body, might be multiple paragraphs, including multiple choices>
-
-➡️ <your recommended answer>
-```
-
-Word each question so "yes" accepts your recommended answer.
-
-Each round the user answers reshapes the tree: settled decisions push the frontier outward and unblock questions that depended on them. Recompute the frontier and ask the next round. A question whose answer depends on another question still open in this round belongs to a _later_ round, not this one.
-
-Finding _facts_ is your job, never the user's. When a frontier question needs a fact from the environment (filesystem, tools, etc.), dispatch a sub-agent with a fresh context window to find it; don't ask the user for anything you could look up yourself. Don't block on it: a running exploration is an unsettled prerequisite, so only the questions downstream of it wait for the sub-agent to report; ask the rest of the frontier now. The _decisions_ are the user's: put each to them and wait.
-
-The session is done when the frontier is empty: every branch of the design tree visited, nothing left silently assumed. Do not act on it until the user confirms you have reached a shared understanding.
+- 等待用户回答当前轮，期间可查证独立事实。根据答案移除失效分支，再讨论前提已明确的问题。用户已决定的事项只在新证据实质改变判断时重开。
+- 关键分歧已有结论、明确留待以后或用户要求停止时，总结共识、尚未验证的假设、待定项及影响。保留未解决项，不代答。访谈本身不授权实施或发布。用户同时委托后续工作时按已确认范围继续，只有依赖未决选择的部分需要等待。

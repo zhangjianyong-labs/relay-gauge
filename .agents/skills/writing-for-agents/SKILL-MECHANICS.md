@@ -1,22 +1,9 @@
-# Skill mechanics
+# 项目技能维护
 
-The skill-specific branch of [`writing-for-agents`](SKILL.md): what changes when the document is a skill (frontmatter, the invocation choice, and router skills). Everything else about writing it is the universal reference in `SKILL.md`.
+在 `.agents/skills/<name>/SKILL.md` 的 YAML 头中保留同名 `name` 和非空 `description`。描述用户要的结果和适用边界，避免用关键词或泛化动作触发。正文讲清必要输入、核心体验、授权范围和完成条件。
 
-## Invocation
+Codex 的 `agents/openai.yaml` 可在 `policy` 下声明 `allow_implicit_invocation: false`，保留显式入口。按需候选省略该限制。允许按需发现并不要求每次都调用。不同客户端的策略可能不同。
 
-Two choices, trading the two loads:
+跨技能方法优先链接仓库内相对路径，说明何时复用。需要用户主动选择的技能只作推荐。共同知识放在一处，不要求专用调用工具、个人安装、固定上下游步骤。需要选择入口时可推荐 `$ask-matt`。
 
-- A **model-invoked** skill keeps a `description`, so the agent can fire it autonomously, and other skills can reach it. You can still type its name: model-invocation always _includes_ user reach; a description only ever adds agent discovery, never removes the human's. The description is the skill's top-level context pointer, forced to stay loaded at all times: permanent context load in exchange for discoverability. A model-invoked skill whose content is all reference is also one home for shared reference: another skill can invoke it, so reference needed by several skills lives in one place. Mechanics: omit `disable-model-invocation`, and write a model-facing description carrying the trigger branches (the pointer-writing rules in `SKILL.md` apply in full).
-- A **user-invoked** skill strips the description from the agent's reach: only the human typing its name can invoke it, and no other skill can. Zero context load, but it spends cognitive load: you are the index that must remember it exists. Mechanics: set `disable-model-invocation: true`; the `description` becomes human-facing: a one-line summary, trigger lists stripped.
-
-Pick model-invocation only when the agent must reach the skill on its own, or another skill must. If it only ever fires by hand, make it user-invoked and pay no context load.
-
-Shared reference that two user-invoked skills both need can live in neither: with no descriptions, neither can fire the other. Push it to a plain file outside the skill system: external reference any skill can point at.
-
-## Splitting by invocation
-
-The invocation cut of splitting (the sequence cut lives in `SKILL.md`): split off a model-invoked skill when you have a distinct leading word that should trigger it on its own (a trigger word you actually use in your prompts), or another skill must reach it. You pay context load for the new always-loaded description, so that independent reach has to be worth it.
-
-## Router skills
-
-When user-invoked skills multiply past what you can remember, that piled-up cognitive load is cured by a **router skill**: one user-invoked skill that names the others and when to reach for each, so the human has one skill to remember instead of many. It can only hint, never fire them: user-invoked skills have no description, so nothing but the human can reach them.
+更新[项目技能清单](../../../docs/agents/skills.md)，按文内方法核对发现、正反例和引用。保留改编来源和许可说明。
