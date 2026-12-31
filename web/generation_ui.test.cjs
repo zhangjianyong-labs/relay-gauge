@@ -2034,10 +2034,11 @@ test("评审保存成功后自动打开同组历史中下一张未判断作品",
   assert.equal(page.node("single-preview").src, "/api/runs/2/preview");
 });
 
-test("没有更多待判断作品时保留当前预览并明确提示", async () => {
+test("没有更多待判断作品时保留当前预览并明确提示，不回到更新的未评作品", async () => {
+  const newer = run(3, primary);
   const current = run(2, primary);
   const older = { ...run(1, primary), judgment: "fail" };
-  const page = await generationPage([current, older], [primary]);
+  const page = await generationPage([newer, current, older], [primary]);
   page.navigation("groups").click();
   await settle();
   page.openRow(primary);
@@ -4059,6 +4060,32 @@ test("独立指纹：两目录分别核对、重复模型去重，两目标三�
   })));
   assert.equal(writes[0].data.confirmed, true);
   assert.equal(writes[0].data.rounds, 3);
+});
+
+test("指纹历史：按模型查询、展开明细和查看组合历史不提交检测", async () => {
+  const page = await fingerprintPage({ records: [fpRun(2, secondary, "success"), fpRun(1, primary, "success")] });
+  const { fp, click, writes } = page;
+  await page.enter();
+  fp("records").click();
+  await settle();
+  const rows = () => fp("runs").children.map(row => row.dataset.runId);
+  assert.deepEqual(rows(), ["2", "1"]);
+  fp("history-model").value = primary.model;
+  fp("history-model").dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+  await settle();
+  assert.deepEqual(rows(), ["1"]);
+  const detail = fp("runs").children[0].querySelector("details");
+  detail.open = true;
+  detail.dispatchEvent(new Event("toggle"));
+  await settle();
+  assert.ok(page.requests.includes("/api/model-fingerprint/history?run_id=1"));
+  click("runs", /组合历史/);
+  await settle();
+  assert.equal(fp("history-group").value, String(primary.id));
+  fp("all").click();
+  await settle();
+  assert.deepEqual(rows(), ["2", "1"]);
+  assert.deepEqual(writes, []);
 });
 
 test("指纹历史：跨窗新增和逐题进度只合并本页，翻页不混入新任务", async () => {

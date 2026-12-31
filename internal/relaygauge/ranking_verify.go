@@ -54,7 +54,7 @@ func verifyDailyCoverage(ctx context.Context, tx *sql.Tx, today time.Time) error
 	}
 	slog.Info("ranking.coverage", "event", "ranking.coverage", "covered_days", covered, "mismatched_days", missing+int64(len(counts)), "unowned_requests", unowned)
 	if covered == 0 || missing > 0 || len(counts) > 0 {
-		return errors.New("缺少已归属的历史日样本或日汇总覆盖不完整")
+		return errors.New("缺少历史日样本或日汇总覆盖不完整")
 	}
 	return nil
 }

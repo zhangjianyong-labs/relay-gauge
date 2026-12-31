@@ -8,7 +8,7 @@
 
 ## 开发环境资源治理
 
-运行前查看 [本机资源与安全回收](resource-management.md)，用 `./scripts/test.sh resources preview` 只读检查受管临时目录。历史缓存与工作树必须单独预览和核实移交条件，不按名称、年龄、进程号或工单状态推断闲置。未交付成果、指定保留内容、验收报告、用户数据、备份和分支不自动删除。
+常规测试自动登记并回收本轮临时资源，无需逐轮手动盘点。需要只读排查时按[本机资源与安全回收](resource-management.md)运行 `./scripts/test.sh resources preview`。新任务通过[任务入口](resource-management.md#任务工作树自动收尾)建树并在关单后收尾，历史缓存与非托管工作树必须单独预览和核实移交条件，不按名称、年龄、进程号或工单状态推断闲置。未交付成果、指定保留内容、验收报告、用户数据、备份和分支不自动删除。
 
 本机实跑复用兼容工具，按轮隔离临时数据和证据。已有重型协调仍生效。容量紧张时先复核并回收合格遗留，再下调新增并发、延后复核，仍不足则暂停；不终止已有任务或缩减覆盖。真实历史资源先做隔离安全验证，再只读盘点、预览和核对，未能确认回收条件则保留。
 
@@ -119,6 +119,22 @@ CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](t
 
 失败或超时会列出各项原因和修复指引，汇总能独立检查的问题后非零退出。按提示修复再执行原命令。用 `--report <新 JSON 文件>` 保存[逐项结果](test-framework.md#预检结果)，不要把预检报告当作测试通过凭证。
 
+### 当前 Python 无法加载 Playwright
+
+测试入口优先使用[受控依赖](resource-management.md#共享工具)，会过滤工作树外的临时虚拟环境。已配置受控环境时先核对版本。没有受控环境时，可激活当前工作树已有的兼容虚拟环境。
+
+本机已有 uv、缓存的 `requirements.txt` 依赖和配套 Chromium 时，可在仓库根目录离线准备新环境。仅在 `.venv` 不存在时执行前两行，已有环境不要覆盖。
+
+```bash
+uv venv --offline .venv
+uv pip install --offline --python .venv/bin/python -r requirements.txt
+source .venv/bin/activate
+./scripts/test.sh accept --scenario review --preflight
+./scripts/test.sh accept --scenario review
+```
+
+没有缓存或 Chromium 无法启动时，按[浏览器自动验收](#浏览器自动验收)核对依赖。只跑前端用例时，单独说明浏览器路径尚未验证。
+
 ## Python 交付保障专项
 
 `affected` 会按改动选测。先用 `--dry-run` 查看 `python_tests` 和命中原因；清单失效时按提示补齐[专项归属与依赖](test-framework.md#测试归属声明)。预览、单独运行工单或联合交付专项不需要 Gitleaks。改动工单读取逻辑或共享 `gh` 夹具时还会选中开工预检，它使用临时仓库验证钩子，属于安全专项。选中安全专项时，自动和独立预检都要求 `PATH` 中的 `gitleaks version` 返回 `8.30.1`。缺失或版本不符会停止，请按[敏感信息检查](deployment.md#敏感信息检查)核对工具；测试入口不下载、不安装，也不要求当前工作树已安装钩子。
@@ -146,7 +162,7 @@ CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](t
 
 `accept` 中的 `scripts/accept-desktop.py` 从临时工作台下载正式扩展 ZIP，使用独立 Chromium 配置和合成事件，模拟通知权限、桌面接收、点击与失败。检查订阅筛选、前台抑制、后台和页面关闭后提醒、异常定位、登录返回评审及撤权。真实系统弹窗和送达须另行授权人工检查，不属于自动验收结果。
 
-`accept-review.py` 用两个登录会话检查评审同步，还用浏览器内模拟的机器人设置接口检查移除确认，并覆盖键盘、嵌套、辅助技术语义和窄屏长内容。`TestLocalWorkspaceMySQL/QualityOverride` 单独运行 `accept-quality-override.py`，复用正式扩展与模拟桌面，沿用旧场景名，在双入口验证机器人和补提醒设置、重启继承关闭、暂停通知、取消及确认手动恢复。该子测试的模型和飞书请求都由 Go 测试传输层本地响应，不要在日常工作台运行该脚本。核对报告时须看到该子测试通过，不能只看父测试；详见[自动鹈鹕验收清单](pelican-acceptance.md)。
+`accept-review.py` 为通知直达和铃铛列表分别准备独立数据，每次用两个登录会话检查已读未评、保存后跨组切换、末张停留和待评审归零。`accept-browser.py` 用模拟历史检查同组跨模型切换和末张停留。`accept-review.py` 还用浏览器内模拟的机器人设置接口检查移除确认，并覆盖键盘、嵌套、辅助技术语义和窄屏长内容。`TestLocalWorkspaceMySQL/QualityOverride` 单独运行 `accept-quality-override.py`，复用正式扩展与模拟桌面，沿用旧场景名，在双入口验证机器人和补提醒设置、重启继承关闭、暂停通知、取消及确认手动恢复。该子测试的模型和飞书请求都由 Go 测试传输层本地响应，不要在日常工作台运行该脚本。核对报告时须看到该子测试通过，不能只看父测试；详见[自动鹈鹕验收清单](pelican-acceptance.md)。
 
 ## 手动调试
 

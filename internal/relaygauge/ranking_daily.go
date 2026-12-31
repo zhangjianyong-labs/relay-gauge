@@ -249,8 +249,8 @@ const dailyCoverageDDL = `CREATE TABLE IF NOT EXISTS codex_daily_coverage(
  PRIMARY KEY(node_id,start_day)
 ) ENGINE=InnoDB`
 
-const dailyScanDDL = `CREATE TABLE IF NOT EXISTS codex_daily_scan_state(
- id TINYINT NOT NULL PRIMARY KEY, complete BOOLEAN NOT NULL DEFAULT FALSE
+const dailyScanDDL = `CREATE TABLE IF NOT EXISTS codex_daily_scan_boundary(
+ id TINYINT NOT NULL PRIMARY KEY, scanned_before DATETIME NOT NULL
 ) ENGINE=InnoDB`
 
 func (s *store) computeDay(parent context.Context, day time.Time, force bool) error {
@@ -293,8 +293,9 @@ func (s *store) computeDailyNodeDay(parent context.Context, nodeID string, day t
 	// Commit the incomplete marker separately. Crashes or failed publications
 	// leave a recoverable day, never a mixture of new and old parts.
 	_, err = conn.ExecContext(ctx, `INSERT INTO codex_daily_state(node_id,start_day) VALUES(?,?)
- ON DUPLICATE KEY UPDATE complete=IF(? OR published_revision<>revision OR NOT EXISTS
- (SELECT 1 FROM codex_daily_stats p WHERE p.node_id=? AND p.start_day=? GROUP BY p.node_id,p.start_day HAVING `+intactDay+`),FALSE,complete)`, id, date, force, id, date)
+ ON DUPLICATE KEY UPDATE complete=IF(? OR published_revision<>revision
+ OR EXISTS(SELECT 1 FROM codex_daily_coverage WHERE node_id=? AND start_day=?) OR NOT EXISTS
+ (SELECT 1 FROM codex_daily_stats p WHERE p.node_id=? AND p.start_day=? GROUP BY p.node_id,p.start_day HAVING `+intactDay+`),FALSE,complete)`, id, date, force, id, date, id, date)
 	if err != nil {
 		return err
 	}
@@ -304,13 +305,30 @@ func (s *store) computeDailyNodeDay(parent context.Context, nodeID string, day t
 	}
 	defer read.Rollback()
 	var revision int64
-	var complete bool
-	if err = read.QueryRowContext(ctx, "SELECT revision,complete FROM codex_daily_state WHERE node_id=? AND start_day=?", id, date).Scan(&revision, &complete); err != nil || complete {
-		return err
-	}
 	to := day.Add(24 * time.Hour)
 	if !coveredBefore.IsZero() {
 		to = coveredBefore
+	}
+	// Another node may have started a terminal write before the cutoff
+	// and be committing without invalidation. Check its admission in the
+	// aggregation snapshot. Leave the state incomplete until a later pass.
+	var complete bool
+	var pending sql.NullTime
+	err = read.QueryRowContext(ctx, `SELECT revision,complete,(
+ SELECT MIN(started_at) FROM codex_relay_requests WHERE node_id=? AND status='active' AND started_at>=? AND started_at<?)
+ FROM codex_daily_state WHERE node_id=? AND start_day=?`, id, day, to, id, date).Scan(&revision, &complete, &pending)
+	if err != nil || complete {
+		return err
+	}
+	if pending.Valid && coveredBefore.IsZero() {
+		if force {
+			return validationError("当天仍有在途请求，请稍后重算。")
+		}
+		return nil
+	}
+	if pending.Valid {
+		// An open prefix can still cover work before the first active row.
+		to, coveredBefore = pending.Time, pending.Time
 	}
 	parts, err := aggregateDaily(ctx, read, dailyRange{node: id, unowned: id == "", from: day, to: to, pricing: true}, false)
 	if err != nil {

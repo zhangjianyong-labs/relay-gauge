@@ -215,10 +215,14 @@ func TestWorkbenchMySQL(t *testing.T) {
 	}
 	get(fmt.Sprintf("/api/workbench/history?group_id=%d&cursor=%s", other, first.Cursor), 400, nil)
 	get(path+"&cursor=invalid", 400, nil)
-	var nav struct{ Previous, Next, Pending *runView }
+	var nav, end struct{ Previous, Next, Pending *runView }
 	get("/api/workbench/review?id=7", 200, &nav)
 	if nav.Previous == nil || nav.Previous.ID != 8 || nav.Next == nil || nav.Next.ID != 6 || nav.Pending == nil || nav.Pending.ID != 4 {
 		t.Fatal("cross-page review targets missing")
+	}
+	get("/api/workbench/review?id=1", 200, &end)
+	if end.Previous == nil || end.Previous.ID != 2 || end.Next == nil || end.Next.ID != 9 || end.Pending != nil {
+		t.Fatal("review must skip the older judged work without wrapping to newer unjudged works")
 	}
 
 	type change struct {

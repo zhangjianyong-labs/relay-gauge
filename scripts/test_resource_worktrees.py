@@ -53,6 +53,194 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(primary["status"], "protected")
         return item
 
+    def managed_task(self):
+        import resource_tasks
+        env = patch.dict(os.environ, HOME=str(self.root), GIT_ALLOW_PROTOCOL="file")
+        env.start()
+        self.addCleanup(env.stop)
+        url = "https://github.com/example/project.git"
+        self.git("remote", "add", "origin", url)
+        self.git("config", "url." + self.repo.as_uri() + ".insteadOf", url)
+        with patch("resource_capacity.probe", return_value={"ok": True}):
+            root = resource_tasks.start(self.repo, "321")
+        (root / "source").write_text("delivered")
+        self.git("commit", "-qam", "task", cwd=root)
+        self.git("merge", "--squash", "task/321")
+        self.git("commit", "-qm", "squash")
+        self.receipt = dict(repository="example/project", parent=321, pr=456, branch="task/321",
+                            head=self.git("rev-parse", "task/321"), merge=self.git("rev-parse", "main"))
+        return root
+
+    def finish(self):
+        import resource_tasks
+        # 仅隔离交付检查进程，真实执行 Git、登记、复核与回收。
+        scripts = self.repo / "scripts"
+        scripts.mkdir(exist_ok=True)
+        report = dict(decision="accepted_closed", phase="after", result="passed", task=self.receipt)
+        (scripts / "delivery_check.py").write_text("print(" + repr(json.dumps(report)) + ")")
+        return resource_tasks.finish(self.repo, "321", "456", "321")
+
+    def test_managed_task_retires_only_its_own_copy_after_squash(self):
+        root = self.managed_task()
+        self.assertNotEqual(self.receipt["merge"], self.receipt["head"])
+        self.assertEqual(self.finish()["status"], "removed")
+        self.assertFalse(root.exists())
+        self.assertTrue(self.tree.exists())
+        self.assertEqual(self.git("rev-parse", "task/321"), self.receipt["head"])
+        self.assertEqual(self.finish()["status"], "absent")
+
+    def test_task_finish_recovers_only_matching_leases_and_retains_active_work(self):
+        import resource_inventory as inv
+        root = self.managed_task()
+        with inv.managed_run(self.tree) as other, inv.managed_run(root) as stale:
+            (stale.path / "scratch").touch()
+        with inv.managed_run(root) as busy:
+            result = self.finish()
+            self.assertEqual(result["status"], "retained")
+            self.assertTrue(stale.path.exists())
+            self.assertTrue(busy.path.exists())
+            self.assertTrue(other.path.exists())
+            self.assertTrue(root.exists())
+        self.assertEqual(self.finish()["status"], "removed")
+        self.assertFalse(busy.path.exists())
+        self.assertFalse(stale.path.exists())
+        self.assertTrue(other.path.exists())
+
+    def test_task_finish_retains_unverified_history_and_drift(self):
+        root = self.managed_task()
+        for key, value in (("head", self.receipt["merge"]), ("merge", self.git("rev-parse", "main~")),
+                           ("merge", "a" * 40)):
+            with self.subTest(key=key), patch.dict(self.receipt, {key: value}):
+                self.assertEqual(self.finish()["status"], "retained")
+                self.assertTrue(root.exists())
+        self.git("commit", "--allow-empty", "-qm", "later", cwd=root)
+        self.assertEqual(self.finish()["reason"], "task_changed")
+
+    def test_task_finish_protects_lock_unsaved_files_and_unknown_usage(self):
+        root = self.managed_task()
+        self.git("worktree", "lock", root)
+        self.assertEqual(self.finish()["reason"], "locked_or_keep")
+        self.git("worktree", "unlock", root)
+        for name in ("notes.ignored", ".relay-gauge-keep", "source"):
+            with self.subTest(name=name):
+                path = root / name
+                path.write_text("important")
+                self.assertEqual(self.finish()["status"], "retained")
+                self.assertEqual(path.read_text(), "important")
+                path.unlink()
+        self.git("restore", "source", cwd=root)
+        with (root / "source").open():
+            self.assertEqual(self.finish()["reason"], "active")
+        self.pids.clear()
+        self.assertEqual(self.finish()["reason"], "usage_unverified")
+        self.assertTrue(root.is_dir())
+
+    def test_task_registration_is_required_and_not_a_manual_release(self):
+        root = self.managed_task()
+        self.assertEqual([r["reason"] for r in preview(self.repo, "main")], ["primary", "no_release", "no_release"])
+        marker = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root)) / "relay-gauge-task.json"
+        marker.chmod(0o644)
+        self.assertEqual(self.finish()["reason"], "unsafe_release")
+        marker.chmod(0o600)
+        marker.write_text("wrong")
+        self.assertEqual(self.finish()["reason"], "task_changed")
+        marker.unlink()
+        self.assertEqual(self.finish()["reason"], "no_release")
+        self.assertTrue(root.is_dir())
+
+    def test_task_finish_blocks_new_lease_and_rechecks_late_reader(self):
+        import resource_inventory as inv
+        root = self.managed_task()
+        original = Path.iterdir
+        visits = 0
+        readers = []
+
+        def resume(path):
+            nonlocal visits
+            if path == root:
+                visits += 1
+                if visits == 3:
+                    with self.assertRaises(RuntimeError):
+                        with inv.managed_run(root):
+                            pass
+                    readers.append((root / "source").open())
+            return original(path)
+
+        try:
+            with patch.object(Path, "iterdir", resume):
+                self.assertEqual(self.finish()["status"], "retained")
+            self.assertTrue(readers)
+        finally:
+            for reader in readers:
+                reader.close()
+        self.assertEqual(self.finish()["status"], "removed")
+
+    def test_task_finish_does_not_follow_redirected_cache_owner(self):
+        import resource_inventory as inv
+        root = self.managed_task()
+        with inv.managed_run(self.tree) as other:
+            (other.path / "scratch").touch()
+        original = os.listdir
+        replaced = self.root / "original"
+        self.pids.clear()
+
+        def redirect(path):
+            if path == "/proc" and not replaced.exists():
+                root.rename(replaced)
+                root.symlink_to(self.tree)
+            return original(path)
+
+        with patch("os.listdir", redirect):
+            self.assertEqual(self.finish()["status"], "retained")
+        self.assertTrue(other.path.is_dir())
+        self.assertTrue(replaced.is_dir())
+
+    def test_task_finish_retains_missing_tree_with_admin_record(self):
+        root = self.managed_task()
+        root.rename(self.root / "relocated")
+        self.assertEqual(self.finish()["status"], "retained")
+
+    def test_task_finish_retains_partial_admin_missing_gitdir(self):
+        root = self.managed_task()
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root))
+        root.rename(self.root / "relocated")
+        (admin / "gitdir").unlink()
+        self.assertEqual(self.finish()["reason"], "registration_remaining")
+        self.assertTrue((admin / "HEAD").exists())
+
+    def test_task_finish_retains_unreadable_run_inventory(self):
+        import resource_inventory as inv
+        root = self.managed_task()
+        with inv.managed_run(root) as lease:
+            pass
+        store = lease.path.parent
+        store.chmod(0o755)
+        self.assertEqual(self.finish()["reason"], "inventory_unverified")
+        self.assertTrue(lease.path.is_dir())
+        store.chmod(0o700)
+        self.assertEqual(self.finish()["status"], "removed")
+
+    def test_task_finish_rechecks_inventory_before_removal(self):
+        import resource_inventory as inv
+        root = self.managed_task()
+        with patch.object(inv, "_root", side_effect=[None, PermissionError()]):
+            self.assertEqual(self.finish()["reason"], "inventory_unverified")
+        self.assertTrue(root.exists())
+
+    def test_nested_bind_mount_is_not_disposable(self):
+        self.release()
+        original = Path.read_bytes
+
+        def mounted(path):
+            data = original(path)
+            if str(path) == "/proc/self/mountinfo":
+                mount = os.fsencode(self.tree / "source").replace(b" ", b"\\040")
+                data += b"1 2 0:1 / " + mount + b" rw - ext4 example rw\n"
+            return data
+
+        with patch.object(Path, "read_bytes", mounted):
+            self.assertNotEqual(self.candidate()["status"], "eligible")
+
     def test_clean_history_is_not_authorization(self):
         self.git("branch", "private-other")
         item = self.candidate()

@@ -184,6 +184,8 @@ def check_fingerprint(context, width):
         opened("gpt-5-nano")
         find("#preview-fail").click()
         find('#preview-fail[aria-pressed="true"]').wait_for()
+        find("#preview-review-message").filter(has_text="当前历史中没有更多待判断作品").wait_for()
+        find('#single-preview[src="/api/runs/7/preview"]').wait_for()
         assert judgments == [(8, "pass"), (7, "fail")] and not submitted
         works[0].pop("judgment")
         works[1].pop("judgment")

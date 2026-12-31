@@ -6,6 +6,8 @@
 删除授权文件即可撤销，或用 git worktree lock 保留。执行须在目标树外重新预览并选取完整条目。
 """
 
+from contextlib import ExitStack
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -40,6 +42,31 @@ def _inventory(repo):
 
 
 _RELEASE = "relay-gauge-release.json"
+TASK_MARKER = "relay-gauge-task.json"
+MAIN = "refs/remotes/origin/main"
+
+
+@dataclass(frozen=True)
+class TaskDelivery:
+    """仅供 task finish 的当次联合复核使用，手工预览不接受这种授权。"""
+    root: Path
+    branch: str
+    origin: str
+    head: str
+    merge: str
+
+
+def task_binding(task_id, admin, branch, origin):
+    info = admin.lstat()
+    return _id(task_id, admin, info.st_dev, info.st_ino, branch, origin)
+
+
+def _reference(base):
+    if isinstance(base, TaskDelivery):
+        return MAIN
+    return "refs/heads/" + base.removeprefix("refs/heads/")
+
+
 _ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError)
 
 
@@ -79,7 +106,7 @@ def _admin(common, root):
     return admin
 
 
-def _usage(root, admin):
+def _usage(root, admin, guard=None):
     """同用户进程：不能读取活动进程时不证明闲置，仍继续找确定的占用。"""
     roots = (os.fsencode(root), os.fsencode(admin))
     prefixes = tuple(path + b"/" for path in roots)
@@ -102,6 +129,8 @@ def _usage(root, admin):
             if inside(os.fsencode(os.readlink(proc / "cwd"))):
                 return "busy"
             for fd in os.listdir(proc / "fd"):
+                if pid == str(os.getpid()) and fd == str(guard):
+                    continue
                 try:
                     if inside(os.fsencode(os.readlink(proc / "fd" / fd))):
                         return "busy"
@@ -120,9 +149,9 @@ def _usage(root, admin):
     return "unknown" if uncertain else "idle"
 
 
-def _admin_safe(admin):
+def _admin_safe(admin, marker):
     allowed = {"HEAD", "ORIG_HEAD", "gitdir", "commondir", "index", "COMMIT_EDITMSG",
-               "FETCH_HEAD", "logs/HEAD", _RELEASE}
+               "FETCH_HEAD", "logs/HEAD", marker.name}
     pending = [admin]
     while pending:
         for entry in pending.pop().iterdir():
@@ -150,7 +179,20 @@ def _saved(path, info, oid):
                 and os.fstat(file.fileno()).st_ctime_ns == info.st_ctime_ns)
 
 
-def _snapshot(root, head):
+def _mount_safe(root, admin):
+    # 同设备的绑定挂载不能靠 st_dev 识别，Git 递归移除前也须核实管理目录。
+    mounts = Path("/proc/self/mountinfo").read_bytes().splitlines()
+    for line in mounts:
+        fields = line.split()
+        if len(fields) < 6:
+            return False
+        mount = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])
+        if any(mount == path or mount.startswith(path + b"/") for path in map(os.fsencode, (root, admin))):
+            return False
+    return bool(mounts)
+
+
+def _snapshot(root, head, final_check=None):
     expected = {}
     for entry in _git(root, "ls-tree", "-rz", head).split(b"\0"):
         if not entry:
@@ -187,7 +229,7 @@ def _snapshot(root, head):
                 size += info.st_blocks * 512
             else:
                 raise ValueError()
-    if expected:
+    if expected or (final_check and not final_check()):
         return None
     # 先枚举的子目录在读取其余文件时仍可能变化；从叶到根复核，不只看根目录。
     for path, dev, inode, changed in reversed(stamps):
@@ -197,8 +239,8 @@ def _snapshot(root, head):
     return size, _id(head, stamps)
 
 
-def _revision(root, admin, ref, oid, stamp):
-    return _id(ref, oid, stamp, _owned(admin / _RELEASE).st_ctime_ns, admin.stat().st_ctime_ns,
+def _revision(root, admin, ref, oid, stamp, marker):
+    return _id(ref, oid, stamp, _owned(marker).st_ctime_ns, admin.stat().st_ctime_ns,
                root.stat().st_ctime_ns, (admin / "index").stat().st_ctime_ns,
                (admin / "HEAD").stat().st_ctime_ns)
 
@@ -224,33 +266,48 @@ def _inspect(repo, common, record, base, selected):
             "relay-gauge-keep", "MERGE_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply",
             "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer", "index.lock", "HEAD.lock")):
         return dict(item, status="protected", reason="locked_or_keep")
-    marker = admin / _RELEASE
+    task = isinstance(base, TaskDelivery)
+    marker = admin / (TASK_MARKER if task else _RELEASE)
     if not os.path.lexists(marker):
         return item
     info = _owned(marker)
     if info.st_size > 1024 or stat.S_IMODE(info.st_mode) != 0o600:
         return dict(item, reason="unsafe_release")
     state = "delivered" if integration else "integrated"
-    if json.loads(marker.read_bytes()) != dict(resource_id=identity, state=state):
-        return dict(item, status="protected", reason="release_required")
     if os.path.lexists(common / "info/grafts"):
         return dict(item, reason="grafted_history")
-    target = base.removeprefix("refs/heads/")
-    if not re.fullmatch(r"main|reg|integration/[0-9]+", target):
-        return dict(item, reason="untrusted_base")
-    ref = "refs/heads/" + target
-    if ref == branch or (integration and target not in ("main", "reg")):
-        return dict(item, status="protected", reason="baseline")
+    ref = _reference(base)
+    if task:
+        from resource_inventory import worktree_id
+        item["task_id"] = worktree_id(root)
+        if (root != base.root or branch != "refs/heads/" + base.branch or record["HEAD"] != base.head
+                or marker.read_text() != task_binding(item["task_id"], admin, base.branch, base.origin)):
+            return dict(item, status="protected", reason="task_changed")
+    else:
+        if json.loads(marker.read_bytes()) != dict(resource_id=identity, state=state):
+            return dict(item, status="protected", reason="release_required")
+        target = base.removeprefix("refs/heads/")
+        if not re.fullmatch(r"main|reg|integration/[0-9]+", target):
+            return dict(item, reason="untrusted_base")
+        if ref == branch or (integration and target not in ("main", "reg")):
+            return dict(item, status="protected", reason="baseline")
     if _git(repo, "for-each-ref", "--format=%(symref)", ref) != b"\n":
         return dict(item, reason="untrusted_base")
     oid = _git(repo, "show-ref", "--verify", "--hash", ref).strip()
+    if task:
+        _git(repo, "merge-base", "--is-ancestor", base.merge, oid)
     try:
-        _git(repo, "merge-base", "--is-ancestor", record["HEAD"], oid)
+        _git(repo, "merge-base", "--is-ancestor", record["HEAD"], base.merge if task else oid)
     except subprocess.CalledProcessError as exc:
-        if exc.returncode == 1:
+        if exc.returncode != 1:
+            raise
+        # squash 会更换提交身份。必须同时匹配同仓已验收 PR 的两个 SHA 和完整树。
+        if not task or _git(repo, "rev-parse", base.head + "^{tree}") != _git(
+                repo, "rev-parse", base.merge + "^{tree}"):
             return dict(item, status="protected", reason="unmerged")
-        raise
-    if not _admin_safe(admin):
+    if not _mount_safe(root, admin):
+        return dict(item, reason="mount_boundary")
+    if not _admin_safe(admin, marker):
         return dict(item, status="protected", reason="admin_data")
     if (_git(root, "diff-index", "--cached", "--raw", "--no-ext-diff", "--ignore-submodules=none",
              record["HEAD"], "--") or
@@ -263,8 +320,8 @@ def _inspect(repo, common, record, base, selected):
     if snapshot is None:
         return dict(item, status="protected", reason="extra_content")
     item["estimated_bytes"], stamp = snapshot
-    item["revision"] = _revision(root, admin, ref, oid, stamp)
-    if (_owned(marker).st_ctime_ns != info.st_ctime_ns or not _admin_safe(admin)
+    item["revision"] = _revision(root, admin, ref, oid, stamp, marker)
+    if (_owned(marker).st_ctime_ns != info.st_ctime_ns or not _admin_safe(admin, marker)
             or (admin / "HEAD").read_bytes().rstrip(b"\n") != os.fsencode("ref: " + branch)
             or _git(repo, "show-ref", "--verify", "--hash", branch).strip() != record["HEAD"].encode()
             or _git(repo, "show-ref", "--verify", "--hash", ref).strip() != oid):
@@ -281,6 +338,8 @@ def _scan(repo, base, selected=None):
         raise ValueError()
     for index, record in enumerate(records):
         root = Path(record["worktree"])
+        if isinstance(base, TaskDelivery) and root != base.root:
+            continue
         item = dict(resource_id=_id(root), status="protected", reason="primary", estimated_bytes=0)
         if not index:
             item["branch_ids"] = branches
@@ -304,7 +363,7 @@ def preview(repo: Path, base: str) -> list[dict]:
         return [dict(resource_id=_id(repo), status="unknown", reason="inventory_unavailable", estimated_bytes=None)]
 
 
-def _remove(repo, base, item):
+def _remove(repo, base, item, stack):
     key = item["resource_id"]
     result = dict(resource_id=key, status="retained", reason="not_eligible",
                   estimated_bytes=item["estimated_bytes"], released_bytes=0)
@@ -317,21 +376,36 @@ def _remove(repo, base, item):
         if current != item:
             continue
         try:
+            guard = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, guard)
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             admin = _admin(_common(repo), root)
+            marker = admin / (TASK_MARKER if isinstance(base, TaskDelivery) else _RELEASE)
             head = _git(root, "rev-parse", "--verify", "HEAD")
-            if _usage(root, admin) != "idle" or not _admin_safe(admin):
+            if _usage(root, admin, guard) != "idle" or not _admin_safe(admin, marker):
                 return dict(result, reason="usage_or_admin_changed")
+            if isinstance(base, TaskDelivery):
+                from resource_inventory import task_items
+                remaining = task_items(repo, item["task_id"])
+                if remaining is None:
+                    return dict(result, reason="inventory_unverified")
+                if remaining:
+                    return dict(result, reason="runs_changed")
             if _git(root, "rev-parse", "--verify", "HEAD") != head:
                 return result
-            ref = "refs/heads/" + base.removeprefix("refs/heads/")
+            ref = _reference(base)
             oid = _git(repo, "show-ref", "--verify", "--hash", ref).strip()
             # 占用与引用查询期间子目录可能新增忽略文件，不能复用之前的内容快照。
             # 最后核对完整内容，再通过 revision 确认授权仍有效。
-            snapshot = _snapshot(root, head.strip().decode())
+            def final_check():
+                return (_usage(root, admin, guard) == "idle" and _mount_safe(root, admin)
+                        and os.path.samestat(root.lstat(), os.fstat(guard)))
+
+            snapshot = _snapshot(root, head.strip().decode(), final_check)
             if snapshot is None:
                 return result
             _, stamp = snapshot
-            if item["revision"] != _revision(root, admin, ref, oid, stamp):
+            if item["revision"] != _revision(root, admin, ref, oid, stamp, marker):
                 return result
         except _ERRORS:
             return result
@@ -362,7 +436,8 @@ def cleanup(repo, base, items):
                                     released_bytes=0))
                 continue
             try:
-                results.append(_remove(repo, base, item))
+                with ExitStack() as stack:
+                    results.append(_remove(repo, base, item, stack))
                 stopped = results[-1]["status"] == "failed"
             except _ERRORS:
                 results.append(dict(resource_id=item["resource_id"], status="retained",
