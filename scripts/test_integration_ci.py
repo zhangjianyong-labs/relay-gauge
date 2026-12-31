@@ -355,6 +355,10 @@ class WorkflowTests(unittest.TestCase):
         for job in ("delivery", "quick", "mysql", "browser_accept"):
             self.assertRegex(workflow, rf"(?m)^  {job}:\n")
         self.assertIn("suite: [full, traffic, race]", workflow)
+        self.assertIn("command -v mysql", workflow)
+        self.assertIn("command -v mysqld", workflow)
+        self.assertNotIn("apt-get", workflow)
+        self.assertNotIn("systemctl", workflow)
         self.assertTrue(all(int(value) <= 10 for value in re.findall(
             r"(?m)^    timeout-minutes: (\d+)$", workflow)))
 

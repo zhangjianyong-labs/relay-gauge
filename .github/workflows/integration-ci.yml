@@ -230,8 +230,8 @@ jobs:
       - name: Install MySQL server and client
         if: env.RUN_SUITE == 'true'
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+          command -v mysql >/dev/null
+          command -v mysqld >/dev/null
       - name: Run full suite
         id: full
         if: matrix.suite == 'full'
@@ -305,8 +305,8 @@ jobs:
           package-manager-cache: false
       - name: Install MySQL server and client
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+          command -v mysql >/dev/null
+          command -v mysqld >/dev/null
       - name: Install Python Playwright and Chromium
         run: |
           python3 -m venv "$RUNNER_TEMP/relaygauge-venv"
