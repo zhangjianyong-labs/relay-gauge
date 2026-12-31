@@ -35,9 +35,9 @@ from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests, ver
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (CI_ROLES, BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
                            ENDPOINT_FILTER, FEATURE_MAP_DOCUMENTS, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
-                           PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
+                           PYTHON_SUITES, SKILL_SUITE, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
                            browser_scenarios, self_test_cases, classify_go_path, framework_cases, go_command, go_packages, single_browser,
-                           verify_python_suites)
+                           python_suites_for, verify_python_suites)
 
 FILTERS = {domain["name"]: domain["regex"] for domain in TEST_DOMAINS if domain.get("regex")}
 ADMIN = "relaygauge_test_admin"
@@ -156,7 +156,7 @@ def affected_selection(paths, source=None):
         if scenarios:
             browser_scenarios.update(scenarios)
             reason(f"{path} → 浏览器场景 " + "、".join(sorted(scenarios)))
-        suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
+        suites = python_suites_for(path, source)
         cases = framework_cases(path)
         if cases:
             framework.update(cases)
@@ -1069,6 +1069,11 @@ def selected_files(paths, source=None, base=None):
         selection["gaps"].clear()
         selection["documentation_only"] = True
         selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
+    elif any((path not in source if source is not None else not Path(path).is_file())
+             for path in runner_docs.DOCUMENTS.intersection(paths)):
+        # 混合改动不会运行文档入链检查。保留原有缺口，单独检查技能对已删文档的引用。
+        selection["python_tests"] = sorted(set(selection["python_tests"]) | {SKILL_SUITE})
+        selection["reasons"].append(f"普通文档删除或改名 → Python 专项 {SKILL_SUITE} 核对技能引用")
     elif not scheduled:
         selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}

@@ -30,7 +30,8 @@ def connection(name, after=''):
 
 
 class Group:
-    def __init__(self, repository, parent, pr):
+    def __init__(self, repository, parent, pr, branch):
+        self.branch = branch
         self.repository = repository
         self.parent = parent
         self.pr = pr
@@ -66,7 +67,7 @@ class Group:
           viewer {{ login }}
           repository(owner:$owner, name:$name) {{ nameWithOwner
             pullRequest(number:{self.pr}) {{ number bodyHTML }}
-            ref(qualifiedName:"refs/heads/reg") {{ name target {{ oid }} }}
+            ref(qualifiedName:"refs/heads/{self.branch}") {{ name target {{ oid }} }}
             {tickets}
           }}
         }}
@@ -85,7 +86,7 @@ class Group:
         self.body = pr['bodyHTML']
         ref = repo['ref']
         tip = ref['target']['oid']
-        require(ref['name'] == 'reg' and isinstance(tip, str), '批量目标分支异常')
+        require(ref['name'] == self.branch and isinstance(tip, str), '批量目标分支异常')
         if not self.tips or self.tips[-1] != tip:
             self.tips.append(tip)
         return repo
@@ -153,16 +154,17 @@ def comment(node, repository, number):
                 issue_url=f'https://api.github.com/repos/{repository}/issues/{number}')
 
 
-def read_group(repository, parent, numbers, pr):
-    """返回操作账号、PR 渲染正文、各页观察到的 reg 顶端及 {工单号: (工单, 评论, 直接阻塞项)}；不接受部分数据。"""
+def read_group(repository, parent, numbers, pr, branch='reg'):
+    """返回操作账号、PR 渲染正文、各页观察到的目标分支顶端及 {工单号: (工单, 评论, 直接阻塞项)}；不接受部分数据。"""
     require(isinstance(repository, str) and re.fullmatch(r'[\w.-]+/[\w.-]+', repository), '批量仓库无效')
     require(type(pr) is int and pr > 0, '批量 PR 编号无效')
+    require(branch in ('reg', 'main'), '批量目标分支无效')
     numbers = list(numbers)
     require(type(parent) is int and all(type(n) is int and n > 0 for n in numbers)
             and parent in numbers and len(set(numbers)) == len(numbers), '批量工单编号无效或重复')
     rows = {}
     try:
-        group = Group(repository, parent, pr)
+        group = Group(repository, parent, pr, branch)
         for number, node in group.tickets(numbers):
             raw = status(node, repository)
             require(raw['number'] == number, f'#{number} 返回编号不符')

@@ -123,6 +123,25 @@ printf '%s\\n' "$(<frozen-ci.yml)"
                      ROOT + '/branches/reg': {'name': 'reg', 'commit': {'sha': MERGE}},
                      EXACT: runs(self.run_info), JOBS: [dict(total_count=4, jobs=self.jobs)]}
 
+    def task_push(self):
+        path = ".github/workflows/task-ci.yml"
+        self.pr["base"]["ref"] = "main"
+        self.pr["head"].update(ref="task/322", repo=dict(full_name=REPO))
+        self.data[ROOT + "/branches/main"] = dict(name="main", commit=dict(sha=MERGE))
+        self.run_info.update(path=path, head_branch="main", head_repository=dict(full_name=REPO))
+        exact = EXACT.replace("ci.yml", "task-ci.yml").replace("branch=reg", "branch=main")
+        self.data[exact] = runs(self.run_info)
+        names = ("Task identity", "Task security", "Task delivery", "Task regression")
+        for job, name in zip(self.jobs, names):
+            job.update(head_branch="main", name=name)
+        self.jobs[0].update(url=f"https://api.github.com/repos/{REPO}/actions/jobs/1",
+                            steps=[dict(name=f"task-v1 325 task/322 {HEAD} {'c' * 40} {MERGE} 81 2",
+                                        status="completed", conclusion="success")])
+        self.data[f"repos/{REPO}/contents/{path}?ref={MERGE}"] = dict(
+            type="file", path=path, encoding="base64",
+            content=base64.b64encode((SCRIPT.parents[1] / path).read_bytes()).decode())
+        return exact
+
     def batch_workspace(self):
         scripts = self.root / 'scripts'
         scripts.mkdir()
@@ -703,25 +722,6 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.jobs[0]["steps"] = [dict(name="Select database traffic smoke coverage",
                                      status="completed", conclusion="success")]
         self.assertEqual(self.pre_merge(0)["result"], "passed")
-
-    def task_push(self):
-        path = ".github/workflows/task-ci.yml"
-        self.pr["base"]["ref"] = "main"
-        self.pr["head"].update(ref="task/322", repo=dict(full_name=REPO))
-        self.data[ROOT + "/branches/main"] = dict(name="main", commit=dict(sha=MERGE))
-        self.run_info.update(path=path, head_branch="main", head_repository=dict(full_name=REPO))
-        exact = EXACT.replace("ci.yml", "task-ci.yml").replace("branch=reg", "branch=main")
-        self.data[exact] = runs(self.run_info)
-        names = ("Task identity", "Task security", "Task delivery", "Task regression")
-        for job, name in zip(self.jobs, names):
-            job.update(head_branch="main", name=name)
-        self.jobs[0].update(url=f"https://api.github.com/repos/{REPO}/actions/jobs/1",
-                            steps=[dict(name=f"task-v1 325 task/322 {HEAD} {'c' * 40} {MERGE} 81 2",
-                                        status="completed", conclusion="success")])
-        self.data[f"repos/{REPO}/contents/{path}?ref={MERGE}"] = dict(
-            type="file", path=path, encoding="base64",
-            content=base64.b64encode((SCRIPT.parents[1] / path).read_bytes()).decode())
-        return exact
 
     def test_task_push_waits_for_binding_and_rechecks_attempt(self):
         exact = self.task_push()
@@ -1421,17 +1421,23 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
             batch.audit.check_explanation(ticket, "改动：修复设置保存。\n验证：" + note, result)
             return result.pending
 
-        for note in ("取消保存功能测试通过", "请求取消功能测试通过", "失败恢复流程验证通过",
+        for note in ("取消保存功能测试通过", "请求取消功能测试通过", "失败恢复流程验证通过", "证据失效反例测试通过",
+                     "单元测试通过，取消保存功能测试通过后显示已保存。",
+                     "测试通过，覆盖：证据失效反例、刷新。", "测试通过，覆盖干净环境和证据失效反例。",
                      "回归通过，覆盖：取消保存、刷新。", "回归通过，覆盖保存、取消保存和刷新。",
                      "测试通过，覆盖保存、取消保存及刷新。", "测试通过，覆盖保存，取消保存，刷新。",
                      "隔离 MySQL 和浏览器回归通过，覆盖四种组合保存与刷新、取消保存、并发保存及保留人工结论与质量策略。"):
             self.assertFalse(check(note), note)
             for correction in ("浏览器验收已取消", "测试失败", "仍有待办事项", "CI 被取消", "部分测试通过",
                                "测试失败恢复流程验证通过", "取消保存后测试失败", "覆盖取消保存、验收已取消",
+                               "原证据已失效", "更正：证据失效。", "覆盖：证据失效反例，实际证据失效。",
                                "更正：失败用例数为 2。", "更正：浏览器验收取消、只跑了单测。", "仍有测试待跑",
                                "\n更正：实际仅通过 3/5 项。", "更正：原结论不正确。", "更正：未覆盖取消保存。"):
                 self.assertTrue(check(note + "。" + correction), correction)
         for note in ("如果取消保存功能测试通过", "仅部分验证通过", "失败恢复流程验证通过（3/5 项）",
+                     "回归通过，原证据失效反例测试通过", "测试通过，证据失效反例测试通过率",
+                     "测试通过，覆盖实际证据失效反例。", "测试通过，覆盖证据失效反例外的场景。",
+                     "覆盖：证据失效反例。", "验证：证据失效，反例测试通过。", "证据失效反例测试通过（仅 3/5 项）。",
                      "回归通过，未覆盖取消保存。", "测试通过，但未覆盖保存、取消保存、刷新。",
                      "请求取消功能测试通过，才允许合并。", "失败恢复流程验证通过，才可合并。",
                      "若满足以下条件：\n取消保存功能测试通过。", "测试通过，取消保存", "验证：通过", "验证通过", "验收取消保存功能测试通过"):
@@ -1439,10 +1445,29 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
 
     def test_correction_after_success_blocks_delivery(self):
         ticket = batch.parse_issue(dict(issue(322), comments=2))
-        for note in ("未覆盖取消保存。", "实际仅通过 3/5 项。", "原结论不正确。"):
+        for note in ("未覆盖取消保存。", "实际仅通过 3/5 项。", "原结论不正确。", "证据失效反例测试通过，但原证据已失效。"):
             later = dict(comment(322), id=999, body_html=f"<p>更正：{note}</p>")
             _, correction = batch.audit.review_comments(ticket, [comment(322), later])
             self.assertEqual(999, correction, note)
+
+    def test_evidence_expiry_expectations_do_not_prove_test_results(self):
+        ticket = batch.parse_issue(issue(322))
+        for label in ("预期", "前提", "验收标准", "验收要求"):
+            for history in ("", "任务 CI 通过。\n"):
+                for goal in ("证据失效反例测试通过。", "覆盖证据失效反例，测试通过。", "测试通过，覆盖证据失效反例。"):
+                    with self.subTest(label=label, history=history, goal=goal):
+                        result = batch.audit.AuditResult()
+                        text = f"改动：修复检查器。\n{history}验证：{label}：{goal}"
+                        batch.audit.check_explanation(ticket, text, result)
+                        self.assertTrue(result.pending)
+
+    def test_summary_can_list_evidence_expiry_counterexamples(self):
+        record = self.comments[322]
+        summary = "整合审查、受限交付、干净环境和证据失效反例，注明适用范围"
+        record["body_html"] = record["body_html"].replace("实现工单清单核对", summary)
+        self.assertIn("关单前检查通过", self.check(0))
+        record["body_html"] += "<p>更正：原证据已失效。</p>"
+        self.assertIn("待人工确认：#322 验证说明", self.check(1))
 
     def test_summary_describing_cancelled_runs_is_not_a_cancelled_verification(self):
         record = self.comments[322]

@@ -1576,6 +1576,9 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     preflight = "scripts/test_preflight_check.py"
     transport = "scripts/test_delivery_transport.py"
     batch = "scripts/test_delivery_batch.py"
+    agent_suites = {".agents/skills/code-review/scripts/test_scope.py",
+                    ".codex/hooks/test_session_start.py", "scripts/test_agent_skills.py"}
+    overlap = "scripts/test_pr_overlap.py"
     task_suites = {
         "scripts/test_task_evidence.py",
         "scripts/test_task_ci.py",
@@ -1588,9 +1591,9 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     # 交付证据链的共享依赖。保留在 task_suites 中用于 delivery 全量
     # 覆盖，但不把它错误地归入 issue_check.py 等共享输入的选测结果。
     release_source = {"scripts/test_release_source.py"}
-    shared_github = ({"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight}
+    shared_github = ({"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, overlap}
                      | task_suites - release_source)
-    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight} | task_suites
+    github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, overlap} | task_suites
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
@@ -1625,7 +1628,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         (self.repo / "scripts/test_run_tests.py").write_text(f'print({json.dumps(sorted(REQUIRED_SELF_TESTS))!r})\n')
         for name in ("gh_fixture.py", "issue_check.py", "delivery_check.py", "codex-catalog.py"):
             (scripts / name).touch()
-        for path in Path("scripts").rglob("test_*.py"):
+        for path in test_manifest.discover_python_suites():
             target = self.repo / path
             if not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1634,7 +1637,7 @@ class Example(unittest.TestCase):
     def test_selected(self):
         print("executed {path}")
 ''')
-        self.git("add", "scripts")
+        self.git("add", ".")
         self.base = self.git("write-tree")
 
     def git(self, *args):
@@ -2147,7 +2150,7 @@ elif __name__ == "__main__":"""))
         self.assertIn(missing, report["orchestrator_passed"])
         self.assertEqual(report["orchestrator_started"], report["orchestrator_passed"])
         self.assertEqual(set(report["python_counts"]),
-                         self.github | self.security | set(test_manifest.RESOURCE_SUITES) | {"scripts/test_feature_map.py"})
+                         self.github | self.security | self.agent_suites | set(test_manifest.RESOURCE_SUITES) | {"scripts/test_feature_map.py"})
         entry = self.repo / "scripts/test_run_tests.py"
         source = entry.read_text()
         entry.write_text(source.replace("passed=names", "passed=names[:-1]") + "\nif __name__ == '__main__': raise SystemExit(1)\n")
@@ -2728,6 +2731,23 @@ if __name__ == "__main__": raise SystemExit(1)
         self.tool("gitleaks", 'case "$1" in version) echo 8.30.1;; dir) echo "[]";; *) exit 1;; esac')
         (self.repo / "scripts/test_run_tests.py").write_text("raise SystemExit(1)\n")
         self.base = self.commit()
+
+    def test_documentation_deletion_checks_references_from_skills(self):
+        self.docs_base()
+        doc = self.repo / "CODING_STANDARDS.md"
+        doc.write_text("# Rules\n")
+        (self.repo / ".agents/skills/code-review/SKILL.md").write_text("[rules](../../../CODING_STANDARDS.md)\n")
+        self.base = self.commit()
+        doc.unlink()
+        self.commit()
+        self.assertTrue(self.preview().get("documentation_only"))
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SKILL.md 的本地链接目标不存在", result.stdout)
+        self.assertFalse(report["evidence"]["valid"])
+        local = self.command("affected", "--base", self.base)
+        self.assertNotEqual(local.returncode, 0)
+        self.assertIn("SKILL.md 的本地链接目标不存在", local.stdout)
 
     def test_documentation_only_formal(self):
         self.docs_base()
@@ -3802,6 +3822,8 @@ printf'''))
                 path.write_text("pass\n")
                 expected = {self.preflight} if source in (self.preflight, "scripts/preflight_check.py") else (
                     self.security - {"scripts/test_check_sensitive.py"})
+                if source in ("scripts/preflight_check.py", "scripts/security_hooks.py"):
+                    expected.add(self.overlap)
                 plan = self.preview()
                 self.assert_sample_selection(plan, expected)
                 self.assertTrue(any(source in reason and self.preflight in reason for reason in plan["reasons"]))
@@ -3862,12 +3884,27 @@ printf'''))
         self.verify(report, commit)
         self.verify(dict(report, orchestrator_passed=[]), commit, code=1)
 
+    def test_agent_suites_execute_once_and_require_report_evidence(self):
+        self.base = self.commit()
+        for name in (".agents/skills/code-review/scripts/scope.py", ".codex/hooks/session-start.py",
+                     ".agents/skills/code-review/SKILL.md", ".codex/hooks.json"):
+            (self.repo / name).touch()
+        commit = self.commit()
+        plan = self.preview()
+        self.assertCountEqual(plan["python_tests"], self.agent_suites)
+        result, report = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report["python_counts"], dict.fromkeys(self.agent_suites, 1))
+        self.verify(report, commit)
+        del report["python_counts"][".codex/hooks/test_session_start.py"]
+        self.verify(report, commit, code=1)
+
     def test_affected_executes_preview_and_reports_failure(self):
         suite = "scripts/test_delivery_check.py"
         (self.repo / suite).write_text(f'print("executed {suite}")\nraise SystemExit(1)\n')
         (self.repo / "scripts/delivery_check.py").unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, [suite, self.transport, self.batch, *(self.task_suites - self.release_source)])
+        self.assert_sample_selection(plan, [suite, self.transport, self.batch, self.overlap, *(self.task_suites - self.release_source)])
         result = self.command("affected", "--base", self.base, "--report", "result.json")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.splitlines().count(f"executed {suite}"), 1)
@@ -3924,11 +3961,14 @@ if __name__ == "__main__":
         extra = self.unused_suite_path("test_new_guard.py")
         (self.repo / stale).rename(self.repo / renamed)
         (self.repo / extra).write_text("pass\n")
+        hook = ".codex/hooks/test_session_start.py"
+        moved = ".agents/skills/code-review/scripts/test_unknown.py"
+        (self.repo / hook).rename(self.repo / moved)
         for args in (("affected", "--base", self.base, "--dry-run"), ("delivery",)):
             with self.subTest(args=args):
                 result = self.command(*args)
                 self.assertNotEqual(result.returncode, 0)
-                for item in (stale, renamed, extra, "归属", "依赖"):
+                for item in (stale, renamed, extra, hook, moved, "归属", "依赖"):
                     self.assertIn(item, result.stdout)
 
     def test_registering_another_shared_suite_unblocks_selection_and_execution(self):
@@ -4342,7 +4382,7 @@ class sync_playwright:
         result = self.command("delivery")
         self.assertEqual(result.returncode, 0, result.stdout)
         executed = [line.removeprefix("executed ") for line in result.stdout.splitlines() if line.startswith("executed ")]
-        self.assertTrue(self.github | self.security <= set(executed))
+        self.assertTrue(self.github | self.security | self.agent_suites <= set(executed))
         self.assertEqual(len(executed), len(set(executed)))
 
     def test_version_probe_uses_filtered_test_environment(self):
@@ -4399,6 +4439,40 @@ class AffectedSelectionTests(unittest.TestCase):
     def select(self, *paths):
         return run_tests.affected_selection(list(paths))
 
+    def test_agent_tools_select_only_their_registered_suites(self):
+        inputs = {
+            ".agents/skills/code-review/scripts/test_scope.py": (".agents/skills/code-review/scripts/scope.py",),
+            ".codex/hooks/test_session_start.py": (
+                ".codex/hooks/session-start.py", ".codex/hooks.json", ".trellis/scripts/common/context.py",
+            ),
+            "scripts/test_agent_skills.py": (
+                "docs/agents/check-skills.py", "docs/agents/skills.md", ".agents/skills/removed/SKILL.md",
+                ".agents/skills/added/agents/openai.yaml",
+            ),
+        }
+        for suite, sources in inputs.items():
+            for source in (suite, *sources):
+                with self.subTest(source=source):
+                    plan = run_tests.affected_selection([source], source={source})
+                    self.assertEqual(plan["python_tests"], [suite])
+                    self.assertFalse(plan["gaps"] or plan["framework_tests"])
+        self.assertCountEqual(self.select(*(s for paths in inputs.values() for s in paths))["python_tests"], inputs)
+        for path in (".agents/skills/code-review/replay.md", "AGENTS.md", "docs/agents/setup.md"):
+            self.assertTrue(run_tests.affected_selection([path], source={path})["gaps"])
+            deleted = run_tests.affected_selection([path], source=set())
+            self.assertEqual(deleted["python_tests"], ["scripts/test_agent_skills.py"])
+        mixed = ["CODING_STANDARDS.md", ".codex/hooks.json"]
+        for present in (True, False):
+            files = set(mixed if present else mixed[1:])
+            expected = [".codex/hooks/test_session_start.py"]
+            if not present:
+                expected.append("scripts/test_agent_skills.py")
+            plan = run_tests.selected_files(mixed, source=files)
+            self.assertEqual(plan["python_tests"], expected)
+            self.assertTrue(plan["gaps"])  # 检查引用不代表文档内容经过行为验证。
+        for path in (".trellis/index.md", "docs/agents/check-setup.py"):
+            self.assertTrue(self.select(path)["gaps"])
+
     def test_ci_evidence_suites_have_explicit_source_and_shared_dependencies(self):
         inputs = {
             "feature_map": ("scripts/check_feature_map.py", "web/index.html", "docs/agents/feature-map.md",
@@ -4406,6 +4480,12 @@ class AffectedSelectionTests(unittest.TestCase):
                             "internal/relaygauge/local_workspace_test.go"),
             "task_pr": ("scripts/check_pr_body.py", "scripts/check_task_pr.py", "scripts/main_release_gate.py",
                         ".github/workflows/main-source-branch.yml", "scripts/task_ci.py"),
+            "pr_overlap": (
+                "scripts/pr_overlap.py", "scripts/preflight_check.py", "scripts/security_hooks.py",
+                "scripts/delivery_check.py", "scripts/gh_fixture.py", "scripts/issue_check.py", "scripts/delivery_stats.py",
+            ),
+            "delivery_check": ("scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
+            "delivery_batch": ("scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
             "task_evidence": (
                 "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
                 "scripts/gh_fixture.py", "scripts/delivery_stats.py",

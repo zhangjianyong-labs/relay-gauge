@@ -256,6 +256,7 @@ FRAMEWORK_CASES = {
     "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
     "runner_docs": ("DeliverySelectionTests.test_documentation_only_formal",
                     "DeliverySelectionTests.test_map_links_guard_plain_document_changes",
+                    "DeliverySelectionTests.test_documentation_deletion_checks_references_from_skills",
                     "DeliverySelectionTests.test_documentation_only_requires_complete_plain_file_diff"),
     "runner_preflight": ("DeliverySelectionTests.test_documentation_reuse_requires_valid_unchanged_scanner_rules",
                          "DeliverySelectionTests.test_reuse_binds_go_settings_and_rejects_active_workspaces",
@@ -285,11 +286,15 @@ FRAMEWORK_CASES = {
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
     "test_manifest": ("AffectedSelectionTests.test_optional_skips_have_a_report_category",
+                      "AffectedSelectionTests.test_agent_tools_select_only_their_registered_suites",
+                      "DeliverySelectionTests.test_agent_suites_execute_once_and_require_report_evidence",
+                      "DeliverySelectionTests.test_affected_and_ci_reject_unregistered_and_stale_suites",
                       "AffectedSelectionTests.test_ci_evidence_suites_have_explicit_source_and_shared_dependencies",
                       "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
                       "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
     "run_tests": ("AffectedSelectionTests.test_affected_race_covers_background_and_mysql_lock_behavior",
+                  "AffectedSelectionTests.test_agent_tools_select_only_their_registered_suites",
                   "AffectedSelectionTests.test_embedded_catalog_selects_responses_with_or_without_generator",
                   "DeliverySelectionTests.test_affected_mixed_go_preserves_filters_in_execution_and_verification",
                   "ExecutionPolicyTests.test_framework_rejects_unexpected_skips",
@@ -375,8 +380,16 @@ FEATURE_MAP_DOCUMENTS = {
     "docs/browser-extension-import-acceptance.md", "docs/codex-cli.md", "docs/relay-stations.md",
     "docs/test-environment.md", "docs/test-upstream.md",
 }
+SESSION_SUITE = ".codex/hooks/test_session_start.py"
+SKILL_SUITE = "scripts/test_agent_skills.py"
 PYTHON_SUITES = {
     **RESOURCE_SUITES,
+    ".agents/skills/code-review/scripts/test_scope.py": {".agents/skills/code-review/scripts/scope.py"},
+    SESSION_SUITE: {".codex/hooks/session-start.py", ".codex/hooks.json"},
+    SKILL_SUITE: {"docs/agents/check-skills.py", "docs/agents/skills.md"},
+    "scripts/test_pr_overlap.py": GITHUB_INPUTS | {
+        "scripts/pr_overlap.py", "scripts/preflight_check.py", "scripts/security_hooks.py", "scripts/delivery_check.py",
+    },
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
     "scripts/test_task_ci.py": TASK_CI_INPUTS,
     "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md"},
@@ -394,16 +407,39 @@ PYTHON_SUITES = {
         "web/codex_routes_ui.test.cjs", "web/generation_ui.test.cjs"},
     "scripts/test_release_source.py": RELEASE_SOURCE_INPUTS,
     "scripts/test_issue_check.py": GITHUB_INPUTS,
-    "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml"},
+    "scripts/test_delivery_check.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
+        "scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml",
+    },
     "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
-    "scripts/test_delivery_batch.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py", "scripts/test_delivery_transport.py"},
+    "scripts/test_delivery_batch.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
+        "scripts/test_delivery_check.py", "scripts/test_delivery_transport.py",
+    },
     **GITLEAKS_SUITES,
 }
 
 
+def python_suites_for(path, source=None):
+    suites = {suite for suite, inputs in PYTHON_SUITES.items() if path == suite or path in inputs}
+    # 按变更路径匹配，不依赖工作树仍有被删除或改名的输入。
+    if re.fullmatch(r"\.agents/skills/[^/]+/(SKILL\.md|agents/openai\.yaml)", path):
+        suites.add(SKILL_SUITE)
+    elif path.startswith(".agents/skills/") or path in {"AGENTS.md", "docs/agents/setup.md"}:
+        # 引用检查只验证目标存在。普通文档的删除另由 runner_docs 核对入链。
+        if not (Path(path).is_file() if source is None else path in source):
+            suites.add(SKILL_SUITE)
+    if path.startswith(".trellis/scripts/common/") and path.endswith(".py"):
+        suites.add(SESSION_SUITE)
+    return suites
+
+
+def discover_python_suites():
+    roots = ("scripts", ".agents/skills", ".codex/hooks")
+    return {path.as_posix() for root in roots for path in Path(root).rglob("test_*.py")
+            if path.is_file()} - FULL_RUNNER_PATHS - NON_DELIVERY_SCRIPTS
+
+
 def verify_python_suites():
-    discovered = {path.as_posix() for path in Path("scripts").rglob("test_*.py") if path.is_file()}
-    discovered -= FULL_RUNNER_PATHS | NON_DELIVERY_SCRIPTS
+    discovered = discover_python_suites()
     missing = discovered - PYTHON_SUITES.keys()
     stale = PYTHON_SUITES.keys() - discovered
     if missing or stale:

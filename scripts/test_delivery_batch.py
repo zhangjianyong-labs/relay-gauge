@@ -23,6 +23,8 @@ SUB = '/sub_issues?per_page=100'
 BLOCKERS = '/dependencies/blocked_by?per_page=100'
 COMMENTS = '/comments?per_page=100'
 STEPS = ('comment', 'checklist', 'close')
+DIRECT = ('--no-deploy-reason', '仅调整项目技能和测试')
+TEN_CHILDREN = (322, 323, 324, 326, 327, 328, 329, 330, 331, 332)
 NEXT = '待发布：合入 main 并完成本地部署'
 
 
@@ -95,6 +97,154 @@ atexit.register(event, 'end')
         self.data[key + COMMENTS] = [[dict(comment(number), user=self.data['user'], updated_at='time',
                                            body=f'改动：实现工单清单核对。\nhttps://github.com/example/project/commit/{MERGE}'
                                                 '\n验证：隔离回归测试通过。')]]
+
+    def direct_fixture(self, children=(322,)):
+        self.group(children)
+        exact = self.task_push()
+        for name in ('task_ci.py', 'task_evidence.py'):
+            shutil.copy(Path(__file__).with_name(name), self.root / 'scripts')
+        workflow = Path('.github/workflows/task-ci.yml')
+        (self.root / workflow.parent).mkdir(parents=True)
+        shutil.copy(Path(__file__).resolve().parents[1] / workflow, self.root / workflow)
+        return exact
+
+    def direct_plan(self):
+        exact = self.direct_fixture()
+        self.init('--branch', 'main')
+        return exact
+
+    def test_direct_delivery_closes_parent_last_with_task_evidence(self):
+        exact = self.direct_plan()
+        self.preview(*DIRECT)
+        self.assertIn('无需部署', self.stdout)
+        self.assertIn('PR #325', self.stdout)
+        self.assertIn('actions/runs/81/attempts/2', self.stdout)
+        self.apply(0, *DIRECT)
+        self.assertEqual(self.writes(), [f'{step} {n}' for n in (322, 320) for step in STEPS])
+        self.assertIsNone(self.report['waiting_parent'])
+        self.assertEqual(self.report['before_parent']['children'], [322])
+        self.assertIn('GET ' + exact, self.requests())
+        self.assertNotIn('GET ' + EXACT, self.requests())
+        self.assertEqual(self.requests().count('GET ' + JOBS), 2)
+
+    def test_direct_requires_open_parent_for_new_plan(self):
+        self.direct_fixture()
+        self.closed_at_reg(CHILD, 322)
+        self.closed_at_reg(PARENT, 320)
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325',
+                       '--branch', 'main')
+        self.assertFalse(self.plan.exists())
+
+    def test_direct_requires_same_task_and_successful_jobs(self):
+        self.direct_plan()
+        self.preview(*DIRECT)
+        for row, change in (
+                (self.pr['head'], dict(ref='reg')),
+                (self.pr['head'], dict(repo=dict(full_name='example/fork'))),
+                (self.jobs[0], dict(steps=[])),
+                (self.jobs[-1], dict(conclusion='skipped')),
+                (self.run_info, dict(head_repository=dict(full_name='example/fork'))),
+                (self.data[JOBS][0], dict(total_count=3, jobs=self.jobs[:-1]))):
+            with self.subTest(change=change):
+                saved = row.copy()
+                row.update(change)
+                self.apply(1, *DIRECT)
+                self.assertFalse(self.writes())
+                row.update(saved)
+
+    def test_direct_requires_same_deployment_statement(self):
+        self.direct_plan()
+        self.preview(*DIRECT)
+        deployed = ('--verified-local-main', MERGE)
+        for options in ((), ('--no-deploy-reason', '仅文档'), deployed, (*DIRECT, *deployed),
+                        (*deployed, '--verified-release-pr', '340'), ('--branch', 'reg', *DIRECT)):
+            with self.subTest(options=options):
+                self.apply(1, *options)
+                self.assertFalse(self.writes())
+        self.data['link_deployment'] = True
+        self.preview(*deployed)
+        self.assertIn('本地部署核验通过', self.stdout)
+        self.apply(0, *deployed)
+
+    def test_direct_cannot_hide_verification_or_deployment_reason(self):
+        self.direct_plan()
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan,
+                       '--no-deploy-reason', '<!--仅文档-->')
+        plan = json.loads(self.plan.read_text())
+        plan['tickets']['322']['verification'] = '<!--隔离回归测试通过。-->'
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *DIRECT)
+        self.assertFalse(self.writes())
+
+    def test_direct_generated_ci_and_health_cannot_replace_visible_test_result(self):
+        self.direct_plan()
+        plan = json.loads(self.plan.read_text())
+        plan['tickets']['322'].update(verification='<del>隔离回归测试通过。</del>', manual='通过：人工已核实结果')
+        self.plan.write_text(json.dumps(plan))
+        self.preview('--verified-local-main', MERGE)
+        self.apply(1, '--verified-local-main', MERGE)
+        self.assertEqual(self.writes(), ['comment 322'])
+        self.assertEqual(self.report['reason'], 'write_unverified')
+
+    def test_direct_must_recheck_deployed_version_before_writing(self):
+        self.direct_plan()
+        self.deployment()
+        deployed = ('--verified-local-main', DEPLOYED)
+        self.preview(*deployed)
+        self.data['graph_changes'] = [{}, {ROOT + '/branches/main': dict(commit=dict(sha=MERGE))}]
+        self.data[f'{ROOT}/compare/{DEPLOYED}...{MERGE}?per_page=1'] = dict(
+            status='behind', base_commit=dict(sha=DEPLOYED), merge_base_commit=dict(sha=MERGE))
+        self.apply(1, *deployed)
+        self.assertFalse(self.writes())
+
+    def test_direct_rerun_after_scan_stops_before_first_write(self):
+        exact = self.direct_plan()
+        self.preview(*DIRECT)
+        self.data[exact] = {'sequence': [runs(self.run_info)] * 2 + [runs(dict(self.run_info, run_attempt=3))]}
+        self.apply(1, *DIRECT)
+        self.assertFalse(self.writes())
+
+    def test_direct_recovers_after_lost_ack_and_interrupted_readback(self):
+        self.direct_plan()
+        self.preview(*DIRECT)
+        self.data['writes']['comment'] = 'lost'
+        self.data['graphql'] = {'sequence': ['auto'] * 5 + ['denied']}
+        self.apply(1, *DIRECT)
+        self.assertEqual(self.report['recovered'], 1)
+        self.assertEqual(self.report['reason'], 'write_unverified')
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        del self.data['graphql']
+        self.apply(0, *DIRECT)
+        self.assertEqual(self.report['resumed'], 4)
+        self.assertEqual(self.writes(), ['checklist 320', 'close 320'])
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        self.apply(0, *DIRECT)
+        self.assertFalse(self.writes())
+
+    def test_direct_eleven_ticket_request_budget(self):
+        exact = self.direct_fixture(TEN_CHILDREN)
+        self.data[CHILD]['issue_dependencies_summary'] = {'total_blocked_by': 1}
+        self.data[CHILD + BLOCKERS] = [[self.data[ROOT + '/issues/331']]]
+        init = self.init('--branch', 'main', timeout=None)
+        preview = self.preview(*DIRECT, timeout=None)
+        apply = self.apply(0, *DIRECT, timeout=None)
+        writes = self.writes()
+        closed = [int(line.split()[1]) for line in writes if line.startswith('close ')]
+        self.assertCountEqual(closed, (*TEN_CHILDREN, 320))
+        self.assertLess(closed.index(331), closed.index(322))
+        self.assertEqual(closed[-1], 320)
+        self.assertEqual(writes, [f'{step} {n}' for n in closed for step in STEPS])
+        self.assertEqual(self.report['confirmed'], 33)
+        self.assertEqual(self.report['before_parent']['children'], list(TEN_CHILDREN))
+        self.assertEqual(apply['phases']['readback']['graphql'], 33)
+        self.assertGreaterEqual(self.requests().count('GET ' + exact), 11)
+        self.assertEqual(self.requests().count('GET ' + JOBS), 2)
+        total = init['logical'] + preview + apply['logical']
+        print(f"模拟主线 11 单：初始化 {init['logical']}，预览 {preview}，执行 {apply['logical']}，"
+              f"合计 {total}（含写 {len(writes)}，写后回读 {apply['phases']['readback']['logical']}）")
+        # 原逐单联合检查 140 次，不含写入和写后回读。批量执行即使计入回读，读请求也应减半。
+        self.assertLessEqual(total - len(writes) - apply['phases']['readback']['logical'], 70)
+        self.assertLessEqual(apply['logical'] - len(writes), 70)
 
     def test_closed_parent_with_only_reg_evidence_requires_manual_review(self):
         self.group()
@@ -370,7 +520,7 @@ atexit.register(event, 'end')
 
     def check_ten_issues_budget(self):
         # 默认交付十张子单，另有一张保持开放的父单。
-        children = (322, 323, 324, 326, 327, 328, 329, 330, 331, 332)
+        children = TEN_CHILDREN
         self.group(children)
         # 逆序依赖：仅按子单列表顺序写入会过早关闭 #322。
         self.data[CHILD]['issue_dependencies_summary'] = {'total_blocked_by': 1}
