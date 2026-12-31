@@ -43,6 +43,30 @@ class PreflightTests(HookFixture):
         self.git("config", "--local", self.key, str(self.settings))
         self.data = {}
 
+    def assert_snapshot_unchanged(self, before):
+        after = self.snapshot()
+        if before == after:
+            return
+        changes = set()
+        for path in before.keys() | after.keys():
+            if before.get(path) == after.get(path):
+                continue
+            if path == self.metadata / "index":
+                group = "Git 索引"
+            elif path.is_relative_to(self.metadata):
+                group = "Git 其他元数据"
+            elif path.is_relative_to(self.repo):
+                group = "工作树"
+            else:
+                group = "仓库外夹具"
+            if path not in before or path not in after:
+                changes.add(group + ("新增" if path not in before else "删除"))
+            else:
+                for field, old, new in zip(("时间戳", "权限", "内容"), before[path], after[path]):
+                    if old != new:
+                        changes.add(group + field + "变化")
+        self.fail("预检修改了临时快照，" + "、".join(sorted(changes)))
+
     def check(self, expected, *args):
         (self.home / "fixtures.json").write_text(json.dumps(self.data))
         before = self.snapshot()
@@ -50,7 +74,7 @@ class PreflightTests(HookFixture):
                                 cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=15)
         report = result.stdout + result.stderr
         self.assertFalse((self.home / "unexpected").exists())
-        self.assertTrue(before == self.snapshot(), "预检修改了临时工作树或 Git 元数据")
+        self.assert_snapshot_unchanged(before)
         for hidden in ("private-", str(self.home), "Traceback"):
             self.assertNotIn(hidden, report)
         self.assertEqual(result.returncode, expected, report)

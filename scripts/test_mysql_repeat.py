@@ -301,15 +301,46 @@ sys.exit(int(scenario == 'fail'))
 
     def test_mysql_repeat_interrupt_keeps_completed_samples(self):
         self.repeat_tools('pass', 'stall', 'pass')
+        # stalled 只证明替身发出了事件。在临时副本里等编排器也记录了第二轮启动。
+        with (self.repo / 'scripts/mysql_repeat.py').open('a') as stream:
+            stream.write('''
+_observe = observe
+def observe(events, event):
+    _observe(events, event)
+    if event['Action'] == 'output' and events['go_started'] == [evidence.GO_PREFIX + 'TestFixtureMySQL']:
+        root = Path(os.environ['FIXTURE'])
+        if len((root / 'runs').read_text().splitlines()) == 2:
+            (root / 'observed').touch()
+''')
+        stalled = self.tools / 'stalled'
+        observed = self.tools / 'observed'
         path = self.tools / 'report.json'
         command = ['./scripts/test.sh', 'mysql-repeat', 'TestFixtureMySQL', '--count', '3', '--report', path]
-        with subprocess.Popen(command, cwd=self.repo, env=self.env, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL) as runner:
+        with subprocess.Popen(command, cwd=self.repo, env=dict(self.env, TMPDIR=str(self.tools)),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as runner:
             deadline = time.monotonic() + 10
-            while not (self.tools / 'stalled').exists() and runner.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.02)
-            runner.terminate()
-            self.assertEqual(runner.wait(timeout=8), 130)
+            try:
+                while not (stalled.exists() and observed.exists()):
+                    if runner.poll() is not None:
+                        self.fail(f'第二轮就绪前编排器退出，退出码 {runner.returncode}')
+                    if time.monotonic() >= deadline:
+                        missing = '替身未进入等待' if not stalled.exists() else '编排器未记录启动'
+                        self.fail(f'等待第二轮就绪超时，{missing}')
+                    time.sleep(0.02)
+                self.assertIsNone(runner.poll(), '第二轮就绪后编排器已提前退出')
+                runs = (self.tools / 'runs').read_text().splitlines()
+                self.assertEqual(len(runs), 2, '已错过第二轮的中断时机')
+                self.assertTrue(Path('/proc', runs[-1]).exists(), '第二轮替身已提前退出')
+            finally:
+                if runner.poll() is None:
+                    runner.terminate()
+                try:
+                    code = runner.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    runner.kill()
+                    runner.wait()
+                    raise self.failureException('中断后等待编排器退出超时') from None
+            self.assertEqual(code, 130, '第二轮中断后退出码异常')
         report = json.loads(path.read_text())
         self.assertEqual(report['status'], 'interrupted')
         self.check_stopped(report, 'interrupted')

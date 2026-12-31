@@ -12,14 +12,15 @@ HEAD, BASE, CANDIDATE = "a" * 40, "b" * 40, "c" * 40
 
 
 def event(branch="task/42"):
-    return dict(repository=dict(full_name=REPO), number=42, pull_request=dict(
+    return dict(repository=dict(full_name=REPO), number=42, pull_request=dict(body="Refs #42",
         head=dict(repo=dict(full_name=REPO), ref=branch, sha=HEAD),
         base=dict(repo=dict(full_name=REPO), ref="main", sha=BASE)))
 
 
 def current_pr():
     value = event()["pull_request"]
-    return dict(number=42, state="open", merge_commit_sha=CANDIDATE, head=value["head"], base=value["base"])
+    return dict(number=42, state="open", merge_commit_sha=CANDIDATE, body=value["body"],
+                body_html="<p>Refs #42</p>", head=value["head"], base=value["base"])
 
 
 def run(number):
@@ -88,6 +89,12 @@ class MainReleaseGateTests(unittest.TestCase):
         rows = [run(101), dict(run(102), conclusion="failure")]
         with self.assertRaisesRegex(ValueError, "未全部通过"):
             gate.verify_task(event(), REPO, get=self.task_api(first=rows))
+
+    def test_newer_unidentified_run_blocks_fallback_to_success(self):
+        for head in (HEAD, CANDIDATE):
+            rows = [run(102), dict(run(105), head_sha=head, pull_requests=[], conclusion="failure")]
+            with self.assertRaisesRegex(ValueError, "最新任务"):
+                gate.verify_task(event(), REPO, get=self.task_api(first=rows))
 
     def test_job_marker_cannot_supply_the_expected_merge_candidate(self):
         with self.assertRaisesRegex(ValueError, "未全部通过"):

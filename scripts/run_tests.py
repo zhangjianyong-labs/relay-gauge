@@ -34,7 +34,7 @@ import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests, verify_ci_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (CI_ROLES, BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
-                           ENDPOINT_FILTER, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
+                           ENDPOINT_FILTER, FEATURE_MAP_DOCUMENTS, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
                            PYTHON_SUITES, SKILL_SUITE, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
                            browser_scenarios, self_test_cases, classify_go_path, framework_cases, go_command, go_packages, single_browser,
                            python_suites_for, verify_python_suites)
@@ -1064,13 +1064,19 @@ def selected_files(paths, source=None, base=None):
         selection["gaps"].clear()
         selection["documentation_only"] = True
         selection["reasons"].append("仅普通文档 → documentation_only，不运行编排器自测和业务回归")
-    elif any((path not in source if source is not None else not Path(path).is_file())
-             for path in runner_docs.DOCUMENTS.intersection(paths)):
-        # 混合改动不会运行文档入链检查。保留原有缺口，单独检查技能对已删文档的引用。
-        selection["python_tests"] = sorted(set(selection["python_tests"]) | {SKILL_SUITE})
-        selection["reasons"].append(f"普通文档删除或改名 → Python 专项 {SKILL_SUITE} 核对技能引用")
-    elif not scheduled:
-        selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
+    else:
+        if FEATURE_MAP_DOCUMENTS.intersection(paths):
+            suite = "scripts/test_feature_map.py"
+            if suite not in selection["python_tests"]:
+                selection["python_tests"] = sorted([*selection["python_tests"], suite])
+                selection["reasons"].append(f"功能地图引用的文档变更 → Python 专项 {suite}")
+        if any((path not in source if source is not None else not Path(path).is_file())
+               for path in runner_docs.DOCUMENTS.intersection(paths)):
+            # 混合改动不会运行文档入链检查。保留原有缺口，单独检查技能对已删文档的引用。
+            selection["python_tests"] = sorted(set(selection["python_tests"]) | {SKILL_SUITE})
+            selection["reasons"].append(f"普通文档删除或改名 → Python 专项 {SKILL_SUITE} 核对技能引用")
+        if not scheduled and not selection["python_tests"]:
+            selection["gaps"].append("没有可执行的检查，请核对比较基线或补充定向验证")
     return {key: sorted(value) if isinstance(value, set) else value for key, value in selection.items()}
 
 
