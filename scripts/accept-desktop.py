@@ -43,6 +43,12 @@ def check(context, connection, works):
 
     seed()
     tick(0)
+    # fetch 返回时扩展可能还在判断前台状态。通过同一串行队列确认本轮已处理完毕。
+    status = page.evaluate("""id => chrome.runtime.sendMessage(id, {
+        type: "relaygauge-desktop", action: "status"
+    })""", worker.evaluate("chrome.runtime.id"))
+    assert status["ok"] and status["granted"]
+    assert worker.evaluate("mock.notices.length") == 0
     other = context.new_page()
     other.bring_to_front()
     seed("count")

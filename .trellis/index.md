@@ -4,6 +4,7 @@
 - docs/agents/feature-map.md — 复现工作台交互或选浏览器场景时，按用户说法查找导入、生成、评审、路由和指纹检测的入口、操作与结果。
 - docs/agents/issue-tracker.md — 按风险决定提问与拆单，核对草稿、并行契约、审查与交付顺序。数据库、并发和异步配置写入见文内的 CODING_STANDARDS.md 链接。
 - docs/test-environment.md — 区分保留数据的日常开发服务和临时工作台，选择本机回归与浏览器验收入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
+- docs/resource-management.md — 预检容量、复用依赖、预览和回收独占临时资源，核对保留条件及中断恢复。
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
 - docs/test-framework.md — 区分业务回归与性能实验，核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
 - .trellis/spec/guides/delivery-assurance.md — 核对 B1–B4 的预检、验收证据、重型回归协调和隔离诊断，以及 T1–T5 的交付效率约定与验收目标。
