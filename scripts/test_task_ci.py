@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,77 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", text)
         self.assertNotIn("github.token", text.split("  security:")[1].split("  release_gate:")[0])
         self.assertNotIn("actions/checkout", text.split("  security:")[0])
+
+    def test_security_scan_uses_base_scanner_and_rules_but_scans_candidate_range(self):
+        workflow = (ROOT / WORKFLOW).read_text()
+        security = workflow.split("  security:\n", 1)[1].split("\n  delivery:\n", 1)[0]
+        self.assertIn('git archive --format=tar "$BASE_SHA"', security)
+        self.assertIn("scripts/check_sensitive.py scripts/install-security-hooks.sh", security)
+        self.assertIn(".gitleaks.toml scripts/reviewed-lines.json", security)
+        self.assertIn('"$trusted_root/scripts/check_sensitive.py" range "$BASE_SHA" "$GITHUB_SHA"', security)
+        self.assertNotIn("./scripts/check-sensitive.sh", security)
+        self.assertNotIn("pull_request_target", workflow)
+        self.assertNotIn(": write", workflow)
+        scan_step = security.split("      - name: Scan candidate history with trusted base rules\n", 1)[1]
+        workflow_script = textwrap.dedent(scan_step.split("        run: |\n", 1)[1])
+
+        for candidate_has_marker in (False, True):
+            with self.subTest(candidate_has_marker=candidate_has_marker), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                repo, bin_dir = root / "repo", root / "bin"
+                repo.mkdir()
+                bin_dir.mkdir()
+                env = dict(os.environ, HOME=folder, GIT_CONFIG_NOSYSTEM="1",
+                           GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.org",
+                           GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.org")
+
+                def git(*args):
+                    return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+                git("init", "-q")
+                source_files = ("scripts/check_sensitive.py", "scripts/install-security-hooks.sh",
+                                ".gitleaks.toml", "scripts/reviewed-lines.json")
+                for name in source_files:
+                    source = ROOT / name
+                    destination = repo / name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, destination)
+                git("add", ".")
+                git("commit", "-qm", "trusted base")
+                base = git("rev-parse", "HEAD")
+
+                (repo / "scripts/check_sensitive.py").write_text(
+                    "raise SystemExit('candidate scanner must not execute')\n")
+                (repo / ".gitleaks.toml").write_text("candidate rules must not execute\n")
+                (repo / "scripts/reviewed-lines.json").write_text("{}\n")
+                if candidate_has_marker:
+                    (repo / "candidate.txt").write_text("SYNTHETIC_PRIVATE_MARKER\n")
+                git("add", ".")
+                git("commit", "-qm", "candidate changes scanner and rules")
+                candidate = git("rev-parse", "HEAD")
+
+                private_rules = root / "private-rules.json"
+                private_rules.write_text('["SYNTHETIC_PRIVATE_MARKER"]\n')
+                private_rules.chmod(0o600)
+                git("config", "relaygauge.sensitivePatterns", str(private_rules))
+                fake = bin_dir / "gitleaks"
+                fake.write_text("#!/bin/sh\nif [ \"$1\" = version ]; then echo 8.30.1; else echo '[]'; fi\n")
+                fake.chmod(0o700)
+                runner_temp = root / "runner-temp"
+                runner_temp.mkdir()
+                scan_env = dict(env, PATH=f"{bin_dir}:{os.environ['PATH']}", GITHUB_SHA=candidate,
+                                BASE_SHA=base, RUNNER_TEMP=str(runner_temp), GITHUB_WORKSPACE=str(repo))
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", workflow_script], cwd=repo,
+                                        env=scan_env, text=True, capture_output=True, timeout=5)
+                trusted_root = runner_temp / "trusted-security-base"
+                for name in source_files:
+                    expected = subprocess.check_output(["git", "show", f"{base}:{name}"], cwd=repo, env=env)
+                    self.assertEqual((trusted_root / name).read_bytes(), expected)
+                if candidate_has_marker:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("[private-1]", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_main_push_identity_is_a_task_candidate_and_allows_squash_parent_shape(self):
         identity = replace(PR, kind="main", event="push", base_ref="main")
@@ -387,8 +459,7 @@ class JobTests(unittest.TestCase):
         workflow = (ROOT / WORKFLOW).read_text()
         for name in task_ci.REQUIRED_JOBS:
             self.assertEqual(workflow.count("    name: " + name + "\n"), 1)
-        self.assertIn('./scripts/check-sensitive.sh range "$BASE_SHA" "$GITHUB_SHA"', workflow)
-        self.assertIn("./scripts/check-sensitive.sh working", workflow)
+        self.assertIn('"$trusted_root/scripts/check_sensitive.py" range "$BASE_SHA" "$GITHUB_SHA"', workflow)
         self.assertIn("steps.freeze.outputs.binding }}\n        run:", workflow)
         for role in ("delivery",):
             section = workflow.split(f"\n  {role}:\n")[1]

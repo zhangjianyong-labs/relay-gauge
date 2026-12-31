@@ -142,12 +142,20 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Scan candidate and all pending commits
+      - name: Scan candidate history with trusted base rules
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          ./scripts/install-security-hooks.sh --tool-only
-          ./scripts/check-sensitive.sh range "$BASE_SHA" "$GITHUB_SHA"
-          ./scripts/check-sensitive.sh working
+          git cat-file -e "$BASE_SHA^{commit}"
+          trusted_root="$RUNNER_TEMP/trusted-security-base"
+          mkdir -m 700 "$trusted_root"
+          git archive --format=tar "$BASE_SHA" \
+            scripts/check_sensitive.py scripts/install-security-hooks.sh \
+            .gitleaks.toml scripts/reviewed-lines.json | tar -xf - -C "$trusted_root"
+          bash "$trusted_root/scripts/install-security-hooks.sh" --tool-only
+          git_dir=$(git rev-parse --absolute-git-dir)
+          GIT_DIR="$git_dir" GIT_WORK_TREE="$GITHUB_WORKSPACE" \
+            python3 -I -B "$trusted_root/scripts/check_sensitive.py" range "$BASE_SHA" "$GITHUB_SHA"
 
   delivery:
     name: Task delivery
