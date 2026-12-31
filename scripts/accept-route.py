@@ -27,7 +27,8 @@ def read_fixture(path):
 def load_models(page):
     page.get_by_role("button", name="模型与接入").click()
     page.locator("#page-models:not([hidden])").wait_for()
-    page.locator("#codex-relay-models tr").nth(1).wait_for()
+    # 缓存的路由行先显示，人工评审随渠道详情异步渲染。
+    page.locator("#codex-relay-models tr").nth(1).locator(".route-channel-details").wait_for()
 
 
 def site_data(page, station_id):
