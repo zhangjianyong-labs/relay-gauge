@@ -4,6 +4,7 @@ import argparse
 import base64
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 import json
@@ -419,7 +420,10 @@ def select_jobs(run, jobs, names, *, strict, matrix=False):
 
 def required_jobs(run, path, api=read_api, *, strict=False):
     jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
-    version = workflow_version(run["head_sha"], api)
+    return workflow_jobs(run, jobs, workflow_version(run["head_sha"], api), strict=strict)
+
+
+def workflow_jobs(run, jobs, version, *, strict):
     extra = {"parallel": PARALLEL, "round": PARALLEL, "matrix": MATRIX}.get(version, ())
     required = select_jobs(run, jobs, REQUIRED + extra, strict=strict, matrix=version == "matrix")
     full = required["Full suite with isolated MySQL"]
@@ -555,6 +559,79 @@ class RunSnapshot:
         return "conflict" if previous.status == "completed" else "advanced"
 
 
+def job_seconds(job):
+    times = (job.get("started_at"), job.get("completed_at"))
+    utc = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,6})?Z"
+    if not all(isinstance(value, str) and re.fullmatch(utc, value) for value in times):
+        return None
+    try:
+        start, end = (datetime.fromisoformat(value[:-1]) for value in times)
+    except ValueError:
+        return None
+    if end >= start:
+        seconds = (end - start).total_seconds()
+        return int(seconds) if seconds.is_integer() else seconds
+
+
+def job_label(job, required):
+    name = job["name"]
+    if (name in required or name in ("Task regression plan", "Task affected")
+            or re.fullmatch(r"Task regression shard \((?:quick|accept|traffic|(?:full|race)-[0-9]{1,2})\)", name)
+            or re.fullmatch(r"Python delivery shard \([0-9]{1,2}\)", name)):
+        return name
+    return f"job #{job['id']}"
+
+
+@dataclass
+class JobProgress:
+    total: int = 0
+    completed: int = 0
+    running: list[str] = field(default_factory=list)
+    other_failures: list[str] = field(default_factory=list)
+    slowest_job: Optional[dict] = None
+    over_600s: list[dict] = field(default_factory=list)
+
+    @classmethod
+    def from_jobs(cls, jobs, required):
+        """仅汇总 select_jobs 已核对来源和轮次的全部行，不扩充必需任务集合。"""
+        progress = cls(total=len(jobs))
+        for job in jobs:
+            name = job_label(job, required)
+            try:
+                state = verified_outcome(job, name)
+            except VerificationError:
+                # 必需任务已严格核验；额外任务的异常状态不能用作计时依据。
+                continue
+            if state == "in_progress":
+                progress.running.append(name)
+            if job["status"] != "completed":
+                continue
+            progress.completed += 1
+            if state == "skipped":
+                continue
+            if state != "success" and job["name"] not in required:
+                progress.other_failures.append(f"{name}：{OUTCOMES[state]}")
+            seconds = job_seconds(job)
+            if seconds is None:
+                continue
+            timing = {"name": name, "seconds": seconds}
+            if not progress.slowest_job or seconds > progress.slowest_job["seconds"]:
+                progress.slowest_job = timing
+            if seconds > 600:
+                progress.over_600s.append(timing)
+        return progress
+
+    def summary(self):
+        parts = []
+        if self.slowest_job:
+            parts.append(f"最慢任务：{self.slowest_job['name']} {self.slowest_job['seconds']} 秒")
+        if self.over_600s:
+            parts.append("耗时 >600s：" + "，".join(f"{item['name']} {item['seconds']} 秒" for item in self.over_600s))
+        if self.other_failures:
+            parts.append("其他任务异常，请核对失败步骤：" + "，".join(self.other_failures))
+        return "；".join(parts)
+
+
 @dataclass
 class CIReport:
     pr: Optional[int]
@@ -572,6 +649,7 @@ class CIReport:
     query_count: int = 1
     retries: int = 0
     elapsed_seconds: float = 0
+    job_progress: JobProgress = field(default_factory=JobProgress)
 
     @property
     def label(self):
@@ -580,6 +658,8 @@ class CIReport:
     def observe(self, run, url):
         snapshot = RunSnapshot(run["id"], run["run_attempt"], run["status"], run["conclusion"])
         transition = snapshot.transition(self.run)
+        if transition in ("new_attempt", "conflict"):
+            self.job_progress = JobProgress()
         if transition == "new_attempt":
             self.jobs = dict.fromkeys(self.jobs, "unknown")
         if transition == "conflict":
@@ -591,15 +671,40 @@ class CIReport:
         self.url = url
         return transition
 
+    def failed_jobs(self):
+        return [f"{name}：{OUTCOMES[state]}" for name, state in self.jobs.items()
+                if state not in ("success", "missing", "in_progress", "waiting", "unknown")]
+
     def progress(self):
         if not self.run.run_id:
             return "等待 CI：未出现"
+        if not self.base_sha:
+            info = self.job_progress
+            pending = [f"{name}：运行中" for name in info.running]
+            pending.extend(f"{name}：{OUTCOMES[state]}" for name, state in self.jobs.items()
+                           if state in ("waiting", "missing"))
+            parts = [f"等待 CI：{self.url} {self.run.status}", f"已完成 {info.completed}/{info.total}",
+                     "，".join(pending), info.summary()]
+            return "；".join(filter(None, parts))
         jobs = "，".join(f"{name}：{OUTCOMES[state]}" for name, state in self.jobs.items())
         return f"等待 CI：{self.url} {self.run.status}；{jobs}"
 
-    def output(self, machine):
+    def output(self, machine, *, tracking=False):
+        if tracking:
+            failures = self.failed_jobs()
+            if self.run.conclusion not in (None, "success"):
+                failures.insert(0, f"运行：{OUTCOMES[self.run.conclusion]}")
+            if failures:
+                print(f"CI 未通过：{self.url} {'，'.join(failures)}；请核对该轮失败步骤和日志，先做最小复现", file=sys.stderr)
+            summary = self.job_progress.summary()
+            if summary and (failures or self.result == "passed"):
+                print(summary, file=sys.stderr)
         if machine:
             fields = asdict(self)
+            if tracking:
+                fields["slowest_job"] = fields["job_progress"].pop("slowest_job")
+            else:
+                del fields["job_progress"]
             fields["stats"] = stats.snapshot()
             fields.update(fields.pop("run"), next_step=NEXT_STEPS[self.decision])
             for key in (("merge_sha", "contains_merge") if self.base_sha else ("base_sha", "head_sha")):
@@ -630,6 +735,7 @@ class CIQuery:
     def __init__(self, minutes):
         self.started = time.monotonic()
         self.deadline = self.started + minutes * 60 if minutes else None
+        self.workflow_versions = {}
 
     @property
     def retries(self):
@@ -801,6 +907,7 @@ def read_run(repository, report, api, *, task=False):
 
 def inspect_run(repository, report, api, *, baseline=False, task_pr=None):
     task = task_pr is not None
+    tracking = not report.base_sha and api.deadline is not None
     current = read_run(repository, report, api, task=task)
     if not current:
         report.reasons.append(f"{report.label} 未出现")
@@ -813,13 +920,30 @@ def inspect_run(repository, report, api, *, baseline=False, task_pr=None):
             return True
         failed_run = report.run.conclusion not in (None, "success")
         get = api.once if failed_run else api
+        rows = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", get)
         if task:
-            jobs = task_merge_jobs(repository, task_pr, run, path, get)
+            jobs = task_merge_jobs(repository, task_pr, run, path, rows, api)
         else:
-            jobs = required_jobs(run, path, get, strict=True)
+            # 仅复用冻结 SHA 对应的规则，不复用运行、任务或步骤。
+            versions = api.workflow_versions if tracking else {}
+            commit = run["head_sha"]
+            if commit not in versions:
+                versions[commit] = workflow_version(commit, get)
+            jobs = workflow_jobs(run, rows, versions[commit], strict=True)
         report.jobs = {name: verified_outcome(job, name) if job else "missing" for name, job in jobs.items()}
-        failures = [f"{name}：{OUTCOMES[state]}" for name, state in report.jobs.items()
-                    if state not in ("success", "missing", "in_progress", "waiting")]
+        failures = report.failed_jobs()
+        if tracking:
+            report.job_progress = JobProgress.from_jobs(rows, jobs)
+        # 只有任务 CI 明确仍在执行且未发现失败时，才把复查留到下轮的首读。
+        # 此快照只能用于等待；终态必须重新读取整轮任务、身份绑定并复核运行。
+        if (task and tracking and run["status"] != "completed" and not failures
+                and not report.job_progress.other_failures
+                and (report.job_progress.running or any(state != "success" for state in report.jobs.values()))):
+            break
+        # 即使首次读取就成功，身份核验期间分支也可能漂移。先复核包含关系，最后复核运行。
+        if (task and run["conclusion"] == "success" and all(state == "success" for state in report.jobs.values())
+                and not check_merge_branch(report, api)):
+            return False
         current = read_run(repository, report, api.once if failed_run or failures else api, task=task)
         transition = current[2]
         if transition == "new_attempt":
@@ -868,22 +992,25 @@ def task_source(repository, pr, report):
     return pr
 
 
-def inspect_merge(repository, report, api, task_pr):
-    tip = branch_tip(report.branch, api)
+def check_merge_branch(report, api):
     report.contains_merge = None
+    tip = branch_tip(report.branch, api)
     report.contains_merge = tip == report.merge_sha or contains_merge(report.merge_sha, tip, api, strict=True)
     if not report.contains_merge:
         report.reasons.append("目标分支不包含合并提交")
+    return report.contains_merge
+
+
+def inspect_merge(repository, report, api, task_pr):
+    if (not task_pr or report.query_count == 1) and not check_merge_branch(report, api):
         return False
     return inspect_run(repository, report, api, task_pr=task_pr)
 
 
-def task_merge_jobs(repository, pr, run, path, api):
+def task_merge_jobs(repository, pr, run, path, jobs, api):
     import task_ci
     from task_evidence import Identity, verify_attempt
 
-    endpoint = f"{ROOT}/{path}/jobs?per_page=100"
-    jobs = pages(endpoint, "jobs", api)
     selected = select_jobs(run, jobs, task_ci.REQUIRED_JOBS, strict=True)
     # 排队及执行中的身份步骤可能尚未产生绑定；此时只观察任务，不据此放行。
     if outcome(run) != "success" or any(outcome(job) != "success" for job in selected.values()):
@@ -896,6 +1023,8 @@ def task_merge_jobs(repository, pr, run, path, api):
         return api(endpoint, *options)
 
     binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=snapshot)
+    # load_binding 会把 TimeoutError 当作 OSError 捕获，须先区分总时限耗尽和身份读取失败。
+    api.remaining()
     if not binding:
         raise VerificationError("任务合并提交 CI 缺少可信身份绑定")
     expected = Identity(repository, pr["number"], pr["head"]["ref"], "main", pr["head"]["sha"],
@@ -919,7 +1048,7 @@ def ci_only(args):
         report.reasons.append(str(error))
     report.elapsed_seconds = round(time.monotonic() - api.started, 3)
     report.retries = api.retries
-    return report.output(args.json)
+    return report.output(args.json, tracking=args.ci_only and args.wait)
 
 
 def pr_commits(pr):

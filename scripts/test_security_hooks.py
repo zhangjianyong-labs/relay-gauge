@@ -311,6 +311,41 @@ class HookTests(HookFixture):
         self.git('config', self.key, str(self.home / 'marker.invalid/relaygauge-security.config'))
         self.diagnose('owner=unknown', 'config=broken-reference')
 
+    def test_task_start_inherits_private_hooks_and_supports_a_real_commit(self):
+        private = self.home / '.config/relaygauge/sensitive-patterns.json'
+        private.parent.mkdir(parents=True)
+        private.write_text('["marker.invalid"]')
+        private.chmod(0o600)
+        self.git('add', '.')
+        shutil.copy2(ROOT / 'scripts/reg_push.py', self.repo / 'scripts')
+        self.git('add', 'scripts/reg_push.py')
+        self.git('commit', '-qm', 'fixture')
+        self.install('--private')
+        for name in ('resource_tasks', 'resource_inventory', 'resource_worktrees', 'resource_cleanup', 'repair_security_hooks'):
+            shutil.copy2(ROOT / f'scripts/{name}.py', self.repo / 'scripts')
+        (self.repo / 'scripts/resource_capacity.py').write_text(
+            'def probe(heavy, paths): return {"ok": True}\n')
+        url = 'https://github.com/example/project.git'
+        self.git('remote', 'add', 'origin', url)
+        self.git('config', 'url.' + self.repo.as_uri() + '.insteadOf', url)
+        self.env['GIT_ALLOW_PROTOCOL'] = 'file'
+        command = [sys.executable, '-I', '-B', 'scripts/resource_tasks.py', 'start', '123']
+        result = subprocess.run(command, cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        coordinator = self.repo
+        self.repo = Path(result.stdout.strip())
+        self.preflight('mode=private', status=0)
+        subprocess.run(['.githooks/pre-push', 'origin', url], cwd=self.repo, env=self.env,
+                       input=b'', capture_output=True, timeout=10, check=True)
+        (self.repo / 'sample').write_text('accepted')
+        self.git('add', 'sample')
+        self.git('commit', '-qm', '验证任务提交')
+        rejected = subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'marker.invalid'],
+                                  cwd=self.repo, env=self.env, capture_output=True, timeout=20)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.repo = coordinator
+        self.preflight('mode=private', status=0)
+
     def test_actual_installation_is_worktree_specific(self):
         self.git('add', '.')
         self.git('commit', '-qm', 'fixture')

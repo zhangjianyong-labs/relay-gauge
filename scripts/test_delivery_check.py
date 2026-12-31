@@ -914,6 +914,159 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
             self.assertEqual(self.stderr.count(state), 1, self.stderr)
         self.assertEqual(report["result"], "passed")
 
+    def test_ci_only_wait_reuses_jobs_and_rechecks_branch_before_accepting_task(self):
+        exact = self.task_push()
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[exact] = {"sequence": [active, active, runs(self.run_info)]}
+        self.jobs[0].update(started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:07Z")
+        self.jobs[-1].update(started_at="2026-01-01T00:00:10Z", completed_at="2026-01-01T00:00:54Z")
+        shard = dict(self.jobs[0], id=5, name="Task regression shard (race-2)", completed_at="2026-01-01T00:10:01Z")
+        boundary = dict(shard, id=6, name="Python delivery shard (1)", completed_at="2026-01-01T00:10:00Z")
+        partial = [*self.jobs[:-1], dict(shard, status="in_progress", conclusion=None)]
+        self.data[JOBS] = {"sequence": [[dict(total_count=4, jobs=partial)]] * 2 +
+                           [[dict(total_count=6, jobs=self.jobs), dict(total_count=6, jobs=[shard, boundary])]]}
+        report = self.ci(0, "--branch", "main", "--wait", "--json")
+        self.assertEqual((report["elapsed_seconds"], report["query_count"]), (60, 3))
+        self.assertEqual(report["jobs"], {job["name"]: "success" for job in self.jobs})
+        self.assertEqual(report["slowest_job"], {"name": shard["name"], "seconds": 601})
+        self.assertEqual(report["job_progress"]["over_600s"], [report["slowest_job"]])
+        self.assertEqual(self.stderr.count("已完成 3/4"), 1)
+        self.assertIn("Task regression shard (race-2)：运行中", self.stderr)
+        self.assertIn("最慢任务：Task identity 7 秒", self.stderr)
+        self.assertIn("最慢任务：Task regression shard (race-2) 601 秒", self.stderr)
+        self.assertEqual(self.stderr.count(">600s"), 1)
+        requests = self.requests()
+        branch = ROOT + "/branches/main"
+        self.assertEqual(requests.count("GET " + branch), 2)
+        self.assertEqual(requests.count("GET " + exact), 4)
+        self.assertEqual(requests.count("GET " + JOBS), 3)
+        self.assertEqual(requests.count("GET " + JOBS + "&page=2"), 1)
+        self.assertEqual(requests[3:7], ["GET " + exact, "GET " + JOBS] * 2)
+        self.assertEqual(requests[-1], "GET " + exact)
+
+        self.data[branch] = {"sequence": [self.data[branch], dict(name="main", commit=dict(sha=HEAD))]}
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = dict(
+            status="behind", base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=HEAD))
+        # 第二次轮询在读取任务期间转绿，不能绕过分支复核。
+        self.data[exact] = {"sequence": [active, active, runs(self.run_info)]}
+        self.data[JOBS]["sequence"][1] = [dict(total_count=4, jobs=self.jobs)]
+        report = self.ci(1, "--branch", "main", "--wait", "--json")
+        self.assertIs(report["contains_merge"], False)
+        self.assertEqual(report["decision"], "stop")
+
+    def test_ci_only_task_first_success_rechecks_branch_after_binding_then_run(self):
+        exact = self.task_push()
+        branch = ROOT + "/branches/main"
+        workflow = f"repos/{REPO}/contents/.github/workflows/task-ci.yml?ref={MERGE}"
+        options = ("--branch", "main", "--wait", "--json")
+        report = self.ci(0, *options)
+        self.assertEqual(report["query_count"], 1)
+        endpoints = (branch, exact, JOBS, workflow, branch, exact)
+        self.assertEqual(self.requests()[2:], ["GET " + endpoint for endpoint in endpoints])
+
+        self.data[branch] = {"sequence": [self.data[branch], dict(name="main", commit=dict(sha=HEAD))]}
+        self.data[f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"] = dict(
+            status="behind", base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=HEAD))
+        report = self.ci(1, *options)
+        self.assertEqual((report["contains_merge"], report["decision"]), (False, "stop"))
+        self.assertFalse(self.ci(1, "--branch", "main", "--json")["contains_merge"])
+        self.check(1, "before", "--branch", "main")
+
+    def test_ci_only_task_binding_distinguishes_deadline_from_request_timeout(self):
+        self.task_push()
+        workflow = f"repos/{REPO}/contents/.github/workflows/task-ci.yml?ref={MERGE}"
+        self.data[workflow] = "request_timeout"
+        for minutes, code, result in (("1", 1, "blocked"), ("2", 2, "unverified")):
+            with self.subTest(minutes=minutes):
+                report = self.ci(code, "--branch", "main", "--wait", "--timeout-minutes", minutes, "--json")
+                self.assertEqual((report["result"], report["decision"], report["elapsed_seconds"]),
+                                 (result, "stop", 60))
+                self.assertEqual((report["run_attempt"], report["conclusion"]), (2, "success"))
+                self.assertEqual("等待 CI 超时" in report["reasons"], code == 1)
+                self.assertEqual(self.requests()[-1], "GET " + workflow)
+
+    def test_ci_only_wait_redacts_extra_jobs_and_requires_same_round_even_for_diagnostics(self):
+        self.task_push()
+        extra = dict(self.jobs[1], id=9, name="Task regression shard (private-input)\nspoof",
+                     conclusion="failure", started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:10:00Z")
+        self.data[JOBS] = [dict(total_count=5, jobs=[*self.jobs, extra])]
+        report = self.ci(0, "--branch", "main", "--wait", "--json")
+        self.assertEqual(report["decision"], "ci_accepted")
+        self.assertEqual(report["slowest_job"], {"name": "job #9", "seconds": 600})
+        self.assertIn("job #9：失败", self.stderr)
+        self.assertNotIn(">600s", self.stderr)
+        for change in (dict(run_attempt=1), dict(head_sha=HEAD), dict(run_id=12), dict(id=1)):
+            with self.subTest(change=change), patch.dict(extra, **change):
+                report = self.ci(2, "--branch", "main", "--wait", "--json")
+                self.assertIsNone(report["slowest_job"])
+                self.assertNotIn("job #9", self.stderr)
+
+    def test_ci_only_task_wait_rechecks_failure_and_never_accepts_pending_identity(self):
+        exact = self.task_push()
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[exact] = {"sequence": [active, runs(self.run_info)]}
+        partial = [*self.jobs[:-1], dict(self.jobs[-1], status="in_progress", conclusion=None)]
+        self.data[JOBS] = {"sequence": [[dict(total_count=4, jobs=partial)], self.data[JOBS]]}
+        with patch.dict(partial[1], conclusion="failure"):
+            report = self.ci(1, "--branch", "main", "--wait", "--json")
+            self.assertEqual((report["elapsed_seconds"], report["jobs"]["Task security"]), (0, "failure"))
+            self.assertEqual(self.requests().count("GET " + exact), 2)
+        with patch.dict(self.jobs[0], steps=[]):
+            report = self.ci(2, "--branch", "main", "--wait", "--json")
+            self.assertEqual((report["elapsed_seconds"], report["decision"]), (30, "stop"))
+            self.assertEqual(self.requests().count("GET " + JOBS), 2)
+
+    def test_ci_only_task_wait_detects_run_drift_after_pending_jobs(self):
+        exact = self.task_push()
+        active = dict(self.run_info, status="in_progress", conclusion=None)
+        self.data[JOBS] = [dict(total_count=1, jobs=[dict(self.jobs[0], status="queued", conclusion=None)])]
+        for changed in (runs(), runs(dict(active, id=99)), runs(dict(active, run_attempt=1))):
+            with self.subTest(changed=bool(changed[0]["total_count"])):
+                self.data[exact] = {"sequence": [runs(active), changed]}
+                report = self.ci(2, "--branch", "main", "--wait", "--json")
+                self.assertEqual((report["elapsed_seconds"], report["decision"]), (30, "stop"))
+                self.assertEqual(self.requests().count("GET " + JOBS), 1)
+
+    def test_ci_only_wait_timing_is_optional_and_never_crosses_attempts(self):
+        self.jobs[0].update(started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:08:00Z")
+        self.data[EXACT] = {"sequence": [runs(self.run_info), runs(dict(self.run_info, run_attempt=3))]}
+        jobs = [dict(job, run_attempt=3) for job in self.jobs]
+        jobs[0]["completed_at"] = "private-time"
+        jobs[1].update(started_at="2026-01-01T00:01:00Z", completed_at="2026-01-01T00:00:00Z")
+        jobs[2].update(started_at=42, completed_at=[])
+        jobs[3].update(started_at="2026-01-01T00:00:00", completed_at="2026-01-01T00:02:00")
+        jobs.append(dict(jobs[0], id=5, name="extra", started_at="2026-01-01T00:00:00+00:99",
+                         completed_at="2026-01-01T00:15:00+00:99"))
+        jobs.append(dict(jobs[0], id=6, name="another", completed_at="2026-01-01T24:00:00Z"))
+        self.data[JOBS.replace("attempts/2", "attempts/3")] = [dict(total_count=len(jobs), jobs=jobs)]
+        report = self.ci(0, "--wait", "--json")
+        self.assertEqual(report["run_attempt"], 3)
+        self.assertIsNone(report["slowest_job"])
+        self.assertEqual(report["job_progress"]["over_600s"], [])
+        self.assertNotIn("480 秒", self.stderr)
+        self.data[EXACT] = {"sequence": [runs(self.run_info), runs(dict(self.run_info, conclusion="failure"))]}
+        self.assertIsNone(self.ci(1, "--wait", "--json")["slowest_job"])
+
+    def test_ci_only_wait_reports_failed_job_and_reuses_frozen_workflow(self):
+        (self.root / "git").unlink()
+        key = ROOT + "/contents/.github/workflows/ci.yml?ref=" + MERGE
+        self.data[key] = dict(type="file", path=".github/workflows/ci.yml", encoding="base64",
+                              content=base64.b64encode(self.workflow.read_bytes()).decode())
+        active = runs(dict(self.run_info, status="in_progress", conclusion=None))
+        self.data[EXACT] = {"sequence": [active] * 3 + [runs(self.run_info)]}
+        failed = dict(self.jobs[1], conclusion="failure", started_at="2026-01-01T00:00:00Z",
+                      completed_at="2026-01-01T00:00:12.500Z")
+        self.data[JOBS] = {"sequence": [[dict(total_count=0, jobs=[])], [dict(total_count=1, jobs=[failed])]]}
+        report = self.ci(1, "--wait", "--json")
+        self.assertEqual(report["jobs"][NAMES[1]], "failure")
+        self.assertEqual(report["slowest_job"], {"name": NAMES[1], "seconds": 12.5})
+        self.assertIn("Quick checks：失败", self.stderr)
+        self.assertIn("失败步骤", self.stderr)
+        self.assertIn(report["url"], self.stderr)
+        self.assertEqual(self.requests().count("GET " + key), 1)
+        self.assertEqual(self.requests().count("GET " + JOBS), 2)
+        self.assertEqual(self.requests().count("GET " + EXACT), 4)
+
     def test_ci_only_wait_deadline_expiring_during_request_keeps_last_state(self):
         self.run_info.update(status="in_progress", conclusion=None)
         self.data[JOBS] = "request_timeout"

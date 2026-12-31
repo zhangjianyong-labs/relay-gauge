@@ -115,8 +115,11 @@ def _usage(root, admin, guard=None):
         path = path.removesuffix(b" (deleted)")
         return path in roots or path.startswith(prefixes)
 
-    pids = os.listdir("/proc")
-    uncertain = str(os.getpid()) not in pids
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return "proc_unavailable"
+    uncertain = "proc_incomplete" if str(os.getpid()) not in pids else None
     for pid in pids:
         if not pid.isdigit():
             continue
@@ -143,18 +146,138 @@ def _usage(root, admin, guard=None):
                         return "busy"
         except (FileNotFoundError, ProcessLookupError):
             if proc.exists():
-                uncertain = True
+                uncertain = uncertain or "process_changed"
+        except PermissionError:
+            uncertain = "permission_denied"
         except OSError:
-            uncertain = True
-    return "unknown" if uncertain else "idle"
+            uncertain = uncertain or "proc_unreadable"
+    return uncertain or "idle"
+
+
+def _task_settings(root, admin):
+    """只认安装器的原始内容及当前工作树的唯一引用，文件名本身不构成授权。"""
+    import security_hooks
+
+    settings = admin / "relaygauge-security.config"
+    if not os.path.lexists(settings):
+        if security_hooks.values(f"includeIf.gitdir:{admin}.path", cwd=root):
+            raise ValueError
+        return None
+    info = _owned(settings)
+    if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 8192:
+        raise ValueError
+    config = security_hooks.inspect_config(root)
+    if config.owner != "managed" or config.state != "active":
+        raise ValueError
+    if settings.read_bytes() != _settings_bytes(config.mode):
+        raise ValueError
+    return settings
+
+
+def _settings_bytes(mode):
+    from repair_security_hooks import installer_settings
+
+    private = None
+    if mode == "private":
+        private = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "relaygauge/sensitive-patterns.json"
+        if not private.is_absolute() or re.search(r'[\n\r"\\#;]', str(private)):
+            raise ValueError
+    elif mode != "public":
+        raise ValueError
+    return installer_settings("relaygauge", private)
+
+
+def _config_entries(data):
+    return subprocess.check_output(["git", "config", "--no-includes", "--file", "-", "-z", "--list"],
+                                   input=data, stderr=subprocess.DEVNULL, timeout=15).split(b"\0")[:-1]
+
+
+def _hook_update(repo, settings, stack, *, installing=False):
+    """只增删目标树的独立配置段。共享锁持有到安装完成或移除确认之后。"""
+    import repair_security_hooks as hooks
+
+    admin = settings.parent
+    config = _common(repo) / "config"
+    if (admin.parent != config.parent / "worktrees" or re.search(r'[\n\r*?\[\]"\\#;]', str(admin))
+            or any(name in os.environ for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+                                                    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"))):
+        raise ValueError
+    try:
+        lock = stack.enter_context(hooks.git_lock(config, "共享配置"))
+    except hooks.Refused as error:
+        raise ValueError from error
+    info = _owned(config)
+    if (info.st_mode & 0o7002 or not info.st_mode & stat.S_IWUSR or info.st_gid != os.getegid()
+            or os.listxattr(config) or os.listxattr(config.parent)):
+        raise ValueError
+    original = config.read_bytes()
+    block = os.fsencode(f'[includeIf "gitdir:{admin}"]\n\tpath = {settings}\n')
+    if installing:
+        if not original.endswith(b"\n") or os.path.lexists(settings):
+            raise ValueError
+        updated = original + block
+    else:
+        before, found, after = original.partition(block)
+        if (not found or (before and not before.endswith(b"\n"))
+                or (after.strip() and not after.lstrip().startswith(b"["))):
+            raise ValueError
+        updated = before + after
+    # 由 Git 自己解析，拒绝续行、同节追加字段或任何其他配置语义变化。
+    with_hook, without_hook = (updated, original) if installing else (original, updated)
+    entries = _config_entries(with_hook)
+    expected = os.fsencode(f"includeif.gitdir:{admin}.path\n{settings}")
+    if entries.count(expected) != 1 or [e for e in entries if e != expected] != _config_entries(without_hook):
+        raise ValueError
+
+    # Git 的共享配置锁不覆盖条件引用指向的其他文件，空文件和缺失目标也要复核。
+    watched = {}
+
+    def identity(path):
+        try:
+            current = path.stat()
+        except FileNotFoundError:
+            return None
+        return current.st_dev, current.st_ino, current.st_ctime_ns
+
+    def watch(path):
+        if path not in watched:
+            watched[path] = identity(path)
+
+    def check():
+        if any(identity(path) != stamp for path, stamp in watched.items()):
+            raise ValueError
+        hooks.verify_locks([lock])
+        if _owned(config).st_ctime_ns != info.st_ctime_ns or not hooks.unchanged(config, info, original):
+            raise ValueError
+
+    def verify():
+        try:
+            hooks.worktree_state(config, settings, admin / "modelcheck-security.config", repo,
+                                 installing=installing, watch=watch)
+        except hooks.Refused as error:
+            raise ValueError from error
+        check()
+
+    def apply():
+        hooks.verify_locks([lock])
+        hooks.publish(config, updated, stat.S_IMODE(info.st_mode), (info, original), preserve_group=True)
+
+    return verify, check, apply
 
 
 def _admin_safe(admin, marker):
     allowed = {"HEAD", "ORIG_HEAD", "gitdir", "commondir", "index", "COMMIT_EDITMSG",
                "FETCH_HEAD", "logs/HEAD", marker.name}
+    if marker.name == TASK_MARKER:
+        allowed.add("relaygauge-security.config")
+    if not os.access(admin.parent, os.W_OK | os.X_OK):
+        return False
     pending = [admin]
     while pending:
-        for entry in pending.pop().iterdir():
+        directory = pending.pop()
+        if not directory.stat().st_mode & stat.S_IWUSR or not os.access(directory, os.W_OK | os.X_OK):
+            return False
+        for entry in directory.iterdir():
             name = str(entry.relative_to(admin))
             if name in ("refs", "logs"):
                 _owned(entry, directory=True)
@@ -209,6 +332,8 @@ def _snapshot(root, head, final_check=None):
     pending = [root]
     while pending:
         directory = pending.pop()
+        if not directory.stat().st_mode & stat.S_IWUSR or not os.access(directory, os.W_OK | os.X_OK):
+            return None
         paths = sorted(directory.iterdir())
         if not paths:
             return None
@@ -240,7 +365,9 @@ def _snapshot(root, head, final_check=None):
 
 
 def _revision(root, admin, ref, oid, stamp, marker):
-    return _id(ref, oid, stamp, _owned(marker).st_ctime_ns, admin.stat().st_ctime_ns,
+    settings = admin / "relaygauge-security.config"
+    hook_stamp = _owned(settings).st_ctime_ns if marker.name == TASK_MARKER and os.path.lexists(settings) else None
+    return _id(ref, oid, stamp, hook_stamp, _owned(marker).st_ctime_ns, admin.stat().st_ctime_ns,
                root.stat().st_ctime_ns, (admin / "index").stat().st_ctime_ns,
                (admin / "HEAD").stat().st_ctime_ns)
 
@@ -309,13 +436,20 @@ def _inspect(repo, common, record, base, selected):
         return dict(item, reason="mount_boundary")
     if not _admin_safe(admin, marker):
         return dict(item, status="protected", reason="admin_data")
+    if task:
+        try:
+            _task_settings(root, admin)
+        except _ERRORS:
+            return dict(item, status="protected", reason="hook_config_unverified")
     if (_git(root, "diff-index", "--cached", "--raw", "--no-ext-diff", "--ignore-submodules=none",
              record["HEAD"], "--") or
             any(line and not line.startswith(b"H ") for line in _git(root, "ls-files", "-v", "-z").split(b"\0"))):
         return dict(item, status="protected", reason="unsaved")
     usage = _usage(root, admin)
+    if usage == "busy":
+        return dict(item, status="busy", reason="active")
     if usage != "idle":
-        return dict(item, status=usage, reason="active" if usage == "busy" else "usage_unverified")
+        return dict(item, status="unknown", reason="usage_unverified", usage_detail=usage)
     snapshot = _snapshot(root, record["HEAD"])
     if snapshot is None:
         return dict(item, status="protected", reason="extra_content")
@@ -395,9 +529,24 @@ def _remove(repo, base, item, stack):
                 return result
             ref = _reference(base)
             oid = _git(repo, "show-ref", "--verify", "--hash", ref).strip()
+            settings = _task_settings(root, admin) if isinstance(base, TaskDelivery) else None
+            try:
+                if settings:
+                    verify_hooks, check_config, release_hooks = _hook_update(repo, settings, stack)
+            except _ERRORS:
+                return dict(result, reason="hook_config_unverified")
             # 占用与引用查询期间子目录可能新增忽略文件，不能复用之前的内容快照。
             # 最后核对完整内容，再通过 revision 确认授权仍有效。
             def final_check():
+                # 跨树枚举可能耗时，放在最终进程检查和逐文件变更复核之前。
+                if settings:
+                    try:
+                        verify_hooks()
+                        if _task_settings(root, admin) != settings or not _admin_safe(admin, marker):
+                            return False
+                    except _ERRORS:
+                        result["reason"] = "hook_config_unverified"
+                        return False
                 return (_usage(root, admin, guard) == "idle" and _mount_safe(root, admin)
                         and os.path.samestat(root.lstat(), os.fstat(guard)))
 
@@ -405,6 +554,8 @@ def _remove(repo, base, item, stack):
             if snapshot is None:
                 return result
             _, stamp = snapshot
+            if settings:
+                check_config()
             if item["revision"] != _revision(root, admin, ref, oid, stamp, marker):
                 return result
         except _ERRORS:
@@ -416,6 +567,12 @@ def _remove(repo, base, item, stack):
                 raise ValueError()
         except _ERRORS:
             return dict(result, status="failed", reason="removal_unconfirmed", released_bytes=None)
+        # 删除失败的工作树仍须保留钩子。删除确认后才移除这一条精确引用。
+        if settings:
+            try:
+                release_hooks()
+            except _ERRORS:
+                return dict(result, status="failed", reason="hook_reference_remaining", released_bytes=None)
         result.update(status="removed", reason="space_unmeasured", released_bytes=None)
         break
     return result
@@ -437,11 +594,13 @@ def cleanup(repo, base, items):
                 continue
             try:
                 with ExitStack() as stack:
-                    results.append(_remove(repo, base, item, stack))
+                    result = _remove(repo, base, item, stack)
+                results.append(result)
                 stopped = results[-1]["status"] == "failed"
             except _ERRORS:
-                results.append(dict(resource_id=item["resource_id"], status="retained",
-                                    reason="unverified", estimated_bytes=item["estimated_bytes"], released_bytes=0))
+                stopped = True
+                results.append(dict(resource_id=item["resource_id"], status="failed",
+                                    reason="cleanup_unconfirmed", estimated_bytes=item["estimated_bytes"], released_bytes=None))
         return results
     except _ERRORS:
         return [dict(resource_id=item["resource_id"], status="retained",
