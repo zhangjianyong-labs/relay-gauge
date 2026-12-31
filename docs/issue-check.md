@@ -162,7 +162,10 @@ python3 -I scripts/delivery_check.py 320 335 --phase after
 
 ### 合并与证据
 
-未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`，按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。这四个受保护的检查及整体运行均须完成且成功。
+未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`。先按来源区分证据：
+
+- **同仓库 `task/<issue>` 直接合入 `main`**：联合检查指定 `--branch main`，按[独立模式](#独立验收合并后-ci)核对该提交的任务 CI。交付评论记录完整合并 SHA、运行编号及轮次。若任务提交随 `reg` 发布而间接进入 `main`，不能仅凭任务 PR 的已合并状态或仅执行身份检查的绿色运行判定独立发布成功。
+- **合入 `reg` 的组合**：按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。这四个受保护的检查及整体运行均须完成且成功。
 
 并行工作流还要核对同一提交和轮次的 `Python delivery`、`MySQL / full`、`MySQL / traffic`、`MySQL / race`。核对汇总任务、交付自测、全量回归、真实故障覆盖、流量检查、竞态执行及核验步骤。只有明确无需流量检查时才接受对应步骤跳过。仅在竞态明确免测且核验成功时允许跳过竞态执行。除此之外，缺失、重复、等待、取消、跳过、失败及未知结果均不放行。按冻结提交的 `ci.yml` 正向识别版本，优先读取本地 Git 对象，缺失时按 SHA 只读查询。历史串行版和原并行版按各自步骤核验。新版还要求范围判定、扫描、模拟部署、Quick 和浏览器实跑、矩阵行身份、免测说明、对应制品上传下载以及 `Verify same-round evidence` 均与该轮执行范围一致。Node 转交后，汇总按当前提交核对 Quick 的逐文件、完整父子路径通过记录和 MySQL / full 的直接引用；数据库任务先通过不代表已验证 Node。普通 Go 的同轮核验由汇总使用与执行任务相同版本的 Go 完成；按包核编译结果，按包路径及完整用例子树核 Quick 实跑。Full 未转交时须核对其独立实跑，已转交时须确认两端构建等价。Quick 构建条件未知时不能用其通过结果抵扣 Full。缺少汇总或无法识别版本时不降级。任务名随[持续集成](test-framework.md#持续集成)维护；不是 `reg` 到 `main` 的合并门禁检查。
 
