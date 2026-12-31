@@ -123,7 +123,12 @@ func rollbackRequestSnapshots(t *testing.T, db *sql.DB) {
 
 func applyRequestRollback(t *testing.T, db *sql.DB) error {
 	t.Helper()
-	script, err := os.ReadFile("../../deploy/codex-requests-rollback.sql")
+	return applyRollbackScript(t, db, "../../deploy/codex-requests-rollback.sql")
+}
+
+func applyRollbackScript(t *testing.T, db *sql.DB, path string) error {
+	t.Helper()
+	script, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

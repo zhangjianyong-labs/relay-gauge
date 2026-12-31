@@ -483,17 +483,19 @@ SELECT v.start_day, COUNT(*) AS pending FROM codex_daily_state v
 ### 手动重算与回退
 
 - 登录后 GET `/api/daily-stats` 查看本节点每日时间，POST `/api/daily-stats/schedule`，JSON 如 `{"time":"00:30"}`（北京时间，默认 00:30）。到时处理昨天和待补日期，跳过未变化的完整日。时间变更仅重排本节点定时器。
-- POST `/api/daily-stats/rebuild`，JSON 如 `{"from":"2026-01-01","to":"2026-01-03"}`。只允许本节点已经结束的北京时间日期，两端含，最多 366 天，按日同步提交。366 天仅为输入上限，不保证在 HTTP 写超时内完成。大批量按单日提交（`from`、`to` 相同）。超时不代表回滚；逐日查询下面的状态，缺行、未完成、版本不同或分片损坏时从该日重试。若当日仍有未完成的活动请求，需等其终态写入或由原节点启动收尾后重算。强制重算若无法确认是否执行过，可安全重复提交，已提交日期不受影响。
+- POST `/api/daily-stats/rebuild`，JSON 如 `{"from":"2026-01-01","to":"2026-01-03"}`。只允许本节点已经结束的北京时间日期，两端含，最多 366 天，按日同步提交。366 天仅为输入上限，不保证在 HTTP 写超时内完成。大批量按单日提交（`from`、`to` 相同）。超时不代表回滚；逐日查询下面的状态，缺行、未完成、版本不同、仍有部分覆盖游标（`closed_day=0`）或分片损坏时从该日重试。若当日仍有未完成的活动请求，需等其终态写入或由原节点启动收尾后重算。强制重算若无法确认是否执行过，可安全重复提交，已提交日期不受影响。
 
 ```sql
 SELECT v.start_day, v.complete, v.revision=v.published_revision AS current_revision,
+       c.node_id IS NULL AS closed_day,
        COUNT(p.part)>0 AND MIN(p.part)=0 AND MAX(p.part)=COUNT(p.part)-1
        AND MIN(p.parts)=COUNT(p.part) AND MAX(p.parts)=COUNT(p.part)
        AND MIN(p.data_crc=CRC32(p.data))=1 AS intact
  FROM codex_daily_state v LEFT JOIN codex_daily_stats p USING(node_id,start_day)
+ LEFT JOIN codex_daily_coverage c USING(node_id,start_day)
  WHERE v.node_id='<节点编号>' AND v.start_day BETWEEN '2026-01-01' AND '2026-01-03'
- GROUP BY v.start_day,v.complete,v.revision,v.published_revision;
+ GROUP BY v.start_day,v.complete,v.revision,v.published_revision,c.node_id;
 ```
 
-- **同版回退**：所有节点设置 `RELAYGAUGE_DB_SUMMARY_READ=0` 和 `RELAYGAUGE_DB_SUMMARY_WORKER=0`，重启使排名切回明细并停自动汇总，禁止手动重算。读取开关只控制排名，不禁止首页和渠道使用完整日。要让所有读者回明细，须先停写、排空、隔离全部进程并备份，核对目标后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)，确认无完成状态；明细、配置和旧片均保留。
-- **版本回退或离线改写**：切换到不维护日版本的旧写者前，必须全量失效，直到重新升级都不得重建。执行请求反向转换时脚本在同一事务内完成失效，无须另跑上项 SQL；其他离线改写按上项单独执行。若无法证明已失效且未重建，或曾手工改动历史、转移旧数据、从不完整备份恢复，必须在任何新版读写进程启动前离线全量失效。保留回退期间增量，按升级流程逐节点重建并核对；不得混跑、复用旧队列或用旧备份覆盖新增明细。另遵守[请求反向转换](#服务节点与请求恢复)及[仅估算约束](billing-upgrade.md)。隔离库合成数据的结构恢复和增量测试不替代完整备份试恢复和安全旧版演练。
+- **同版回退**：所有节点设置 `RELAYGAUGE_DB_SUMMARY_READ=0` 和 `RELAYGAUGE_DB_SUMMARY_WORKER=0`，重启使排名切回明细并停自动汇总，禁止手动重算。读取开关只控制排名，不禁止首页和渠道使用完整日。要让所有读者回明细，须先停写、排空、隔离全部进程并备份，核对目标后执行 [ranking-rollback.sql](../deploy/ranking-rollback.sql)，确认无完成状态，明细、配置和旧片均保留。
+- **版本回退或离线改写**：切换到不维护日版本的旧写者前，必须全量失效，直到重新升级都不得重建。执行请求反向转换时脚本在同一事务内完成失效，无须另跑上项 SQL；其他离线改写按上项单独执行。若无法证明已失效且未重建，或曾手工改动历史、转移旧数据、从不完整备份恢复，必须在任何新版读写进程启动前离线全量失效。两个回退脚本均在同一会话、同一事务中失效已有状态，并在扫描界线表存在时清除其记录。若旧版曾重建汇总、旧脚本未清除界线或恢复后仍有界线，重新执行新版全量失效脚本，确认 `codex_daily_scan_boundary` 不存在或没有 `id=1` 的记录。否则无状态且无分片的历史节点日可能被跳过。保留回退期间增量，按升级流程关闭汇总读、重新发现历史并重建，待 `-check-rankings` 覆盖和对照通过后再开启汇总读。不得混跑、复用旧队列或用旧备份覆盖新增明细。另遵守[请求反向转换](#服务节点与请求恢复)及[仅估算约束](billing-upgrade.md)。隔离库合成数据的结构恢复和增量测试不替代完整备份试恢复和安全旧版演练。

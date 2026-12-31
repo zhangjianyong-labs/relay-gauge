@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"relaygauge/internal/dbtraffic"
 	"relaygauge/internal/responses"
 )
 
@@ -137,6 +138,31 @@ func TestGroupRankingsDailyClosedPrefixMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("missing peer state")
+
+	// An incomplete offline restore can also lose every part for the peer.
+	// Full invalidation must force discovery even before the old boundary.
+	if _, err := db.Exec("DELETE FROM codex_daily_stats WHERE node_id=?", peer.nodeID); err != nil {
+		t.Fatal(err)
+	}
+	const rollback = "../../deploy/ranking-rollback.sql"
+	if err := applyRollbackScript(t, db, rollback); err != nil {
+		t.Fatal(err)
+	}
+	check("offline invalidation")
+	if err := s.catchUpDays(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRankings(t.Context(), db); err != nil {
+		t.Fatalf("peer day not rediscovered after restore: %v", err)
+	}
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec("DROP TABLE codex_daily_scan_boundary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyRollbackScript(t, db, rollback); err != nil {
+		t.Fatalf("legacy rollback without boundary table: %v", err)
+	}
 }
 
 func TestGroupRankingsDailyPendingPeerMySQL(t *testing.T) {
@@ -190,10 +216,23 @@ func TestGroupRankingsDailyUnreadableSummaryMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	filter := rankingFilter{codexChannelFilter: codexChannelFilter{from: day, to: time.Now().UTC(), page: &HistoryPage{Page: 1, PageSize: 10}}}
-	got, err := queryRankings(t.Context(), db, filter, true)
+	config := preflightTestTarget(t, db)
+	config.meter = new(dbtraffic.Meter)
+	pool, err := config.openPool(true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	got, err := queryRankings(t.Context(), pool, filter, true)
 	if err != nil || len(got.Groups) != 1 || got.Groups[0].Total != 1 {
 		t.Fatal("unreadable summary lost the historical detail", err)
 	}
+	for _, row := range config.meter.Drain().Rows {
+		if row.Business == string(dbtraffic.SummaryFallback) && row.SQL > 0 {
+			return
+		}
+	}
+	t.Fatal("full detail fallback was not metered")
 }
 
 func TestGroupRankingsDailyScheduleMySQL(t *testing.T) {

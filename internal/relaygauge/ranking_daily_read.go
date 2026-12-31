@@ -7,6 +7,8 @@ import (
 	"errors"
 	"math/big"
 	"time"
+
+	"relaygauge/internal/dbtraffic"
 )
 
 type dailyRange struct {
@@ -377,7 +379,7 @@ func dailySources(ctx context.Context, tx *sql.Tx, q dailyRange) ([]dailyRow, er
 	saved, err := readPublished(ctx, tx, q)
 	if err == errRankingPending {
 		q.liveFrom = time.Time{}
-		return aggregateDaily(ctx, tx, q, false)
+		return aggregateDaily(dbtraffic.SummaryFallback.Context(ctx), tx, q, false)
 	}
 	if err != nil {
 		return nil, err
