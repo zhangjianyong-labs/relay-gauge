@@ -1,6 +1,15 @@
 # 父子工单验收清单与交付检查
 
-功能 PR 合入 `reg` 前使用[集成基线检查](#集成基线检查)，直接推送见[直接推送 reg](#直接推送-reg)；只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。`issue_check.py` 与 `delivery_check.py` 只发起 GET 请求。另有独立的[批量交付](#批量交付)脚本，默认预览，仅显式执行才写入远端。
+组合 PR 合入 `reg` 前使用[集成基线检查](#集成基线检查)，直接推送见[直接推送 reg](#直接推送-reg)；只验收已合并 PR 的 CI，使用[独立模式](#独立验收合并后-ci)；关单前后核对工单、PR、CI 和交付评论，使用[联合检查](#prci-与交付联合检查)。只看父子工单清单时使用下方的 `issue_check.py`。`issue_check.py` 与 `delivery_check.py` 只发起 GET 请求。另有独立的[批量交付](#批量交付)脚本，默认预览，仅显式执行才写入远端。
+
+## 任务直接发布
+
+先查仓库变量 `RELAYGAUGE_RELEASE_PHASE` 和[迁移条件](test-framework.md#持续集成)。新任务按 `task/<工单号>` → `main` 独立发布。工具默认目标仍为 `reg`，检查任务时显式指定 `--branch main`，不要套用组合基线或批量发布计划。
+
+1. 冻结当前主线和任务头，核对 PR 中的工单声明、本机正式报告、同轮任务 CI、可信来源门禁和合入授权。基线或候选改变即重验。
+2. 合入后执行 `python3 -I scripts/delivery_check.py --ci-only --pr <任务PR号> --branch main`。只有身份检查成功而其他任务跳过时暂停；核实实际 SHA 唯一对应该 PR 后完整重跑，不拼接轮次。
+3. 需要部署时，从干净且已核实的主线用[现有部署脚本](deployment.md#本机部署确认)部署指定 SHA，核对运行版本、健康检查和安全回滚副本。失败、回滚或无法确认版本均保留阻塞；不改写主线。仅文档等无需部署的变更须说明原因。
+4. 按[联合检查](#prci-与交付联合检查)执行关单前后复核。分多次交付时各自保留 PR、提交、运行与轮次，整合复核另记覆盖关系，不把组合作为单任务的通过依据。
 
 ## 发布前检查
 
@@ -84,7 +93,7 @@ RELAYGAUGE_REG_EMERGENCY_COMMENT=<审批评论编号> \
   git push origin reg
 ```
 
-普通功能提交使用集成 PR；不得将阶段设为 `shadow` 当作绕过授权的方式。紧急直推不代替组合 PR 验收、任务独立证据或 `main` 发布门禁。
+普通任务使用任务 PR，组合联调使用集成 PR；不得将阶段设为 `shadow` 当作绕过授权的方式。紧急直推不代替组合 PR 验收、任务独立证据或 `main` 发布门禁。
 
 ### 发布前的基线预查
 
@@ -116,7 +125,7 @@ RELAYGAUGE_REG_EMERGENCY_COMMENT=<审批评论编号> \
 
 同步沿用完整集成 CI，由 `main` 策略在回归前后核对最新两端、PR 清单和候选。版本变化时重新核验。获授权后必须以 **merge commit** 合入 `reg`，不得 squash 或 rebase。合入后用 `git show -s --format=%P <实际合并SHA>` 核对双亲严格为 `[合入前 reg, 冻结的同步分支头]`，并用 `git merge-base --is-ancestor <冻结的main_SHA> <实际合并SHA>` 确认该 `main` 已是祖先。核对失败或最新 `main` 未被包含时暂停普通组合；通过后按新基线重建组合，不复用旧证据。
 
-创建发布 PR 前和合并前都要复核最新两端的提交。若 `main` 再次前进，重新判断是否需要同步。即使文件树相同，新 `reg` 提交也须使用自身的 CI。按[持续集成](test-framework.md#持续集成)核对五项必需检查。预查不授予推送、合并或部署权限。
+兼容期内旧发布 PR 收尾前和合并前都要复核最新两端的提交。若 `main` 再次前进，重新判断是否需要同步。即使文件树相同，新 `reg` 提交也须使用自身的 CI。按[持续集成](test-framework.md#持续集成)核对来源门禁及其依赖的四项 CI。预查不授予推送、合并或部署权限。
 
 ## 单次例外记录
 
@@ -174,7 +183,10 @@ python3 -I scripts/delivery_check.py 320 335 --phase after
 
 ### 合并与证据
 
-未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`，按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。这四个受保护的检查及整体运行均须完成且成功。
+未合并时不采用试合并 SHA。合并后只认 PR 返回的 `merge_commit_sha`。先按来源区分证据：
+
+- **同仓库 `task/<issue>` 直接合入 `main`**：联合检查指定 `--branch main`，按[独立模式](#独立验收合并后-ci)核对该提交的任务 CI。交付评论记录完整合并 SHA、运行编号及轮次。若任务提交随 `reg` 发布而间接进入 `main`，不能仅凭任务 PR 的已合并状态或仅执行身份检查的绿色运行判定独立发布成功。
+- **合入 `reg` 的组合**：按目标分支、`push`、`.github/workflows/ci.yml` 和该 SHA 查唯一运行，再核对该轮次的 `Security checks`、`Quick checks`、`Full suite with isolated MySQL`、`Browser acceptance with isolated MySQL`。这四个受保护的检查及整体运行均须完成且成功。
 
 并行工作流还要核对同一提交和轮次的 `Python delivery`、`MySQL / full`、`MySQL / traffic`、`MySQL / race`。核对汇总任务、交付自测、全量回归、真实故障覆盖、流量检查、竞态执行及核验步骤。只有明确无需流量检查时才接受对应步骤跳过。仅在竞态明确免测且核验成功时允许跳过竞态执行。除此之外，缺失、重复、等待、取消、跳过、失败及未知结果均不放行。按冻结提交的 `ci.yml` 正向识别版本，优先读取本地 Git 对象，缺失时按 SHA 只读查询。历史串行版和原并行版按各自步骤核验。新版还要求范围判定、扫描、模拟部署、Quick 和浏览器实跑、矩阵行身份、免测说明、对应制品上传下载以及 `Verify same-round evidence` 均与该轮执行范围一致。Node 转交后，汇总按当前提交核对 Quick 的逐文件、完整父子路径通过记录和 MySQL / full 的直接引用；数据库任务先通过不代表已验证 Node。普通 Go 的同轮核验由汇总使用与执行任务相同版本的 Go 完成；按包核编译结果，按包路径及完整用例子树核 Quick 实跑。Full 未转交时须核对其独立实跑，已转交时须确认两端构建等价。Quick 构建条件未知时不能用其通过结果抵扣 Full。缺少汇总或无法识别版本时不降级。任务名随[持续集成](test-framework.md#持续集成)维护；不是 `reg` 到 `main` 的合并门禁检查。
 
