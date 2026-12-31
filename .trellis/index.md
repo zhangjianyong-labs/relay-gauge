@@ -1,6 +1,7 @@
 # 项目知识索引
 
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
+- docs/agents/feature-map.md — 复现工作台交互或选浏览器场景时，按用户说法查找导入、生成、评审、路由和指纹检测的入口、操作与结果。
 - docs/agents/issue-tracker.md — 按风险决定提问与拆单，核对草稿、并行契约、审查与交付顺序。数据库、并发和异步配置写入见文内的 CODING_STANDARDS.md 链接。
 - docs/test-environment.md — 区分保留数据的日常开发服务和临时工作台，选择本机回归与浏览器验收入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
 - docs/resource-management.md — 预检容量、复用依赖、预览和回收独占临时资源，核对保留条件及中断恢复。
@@ -31,6 +32,11 @@
 - docs/billing-upgrade.md — 仅估算与多端点双标记安全版本的留存、逐节点部署与回滚。
 - docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
 - docs/issue-check.md — 预查发布基线，核对父子工单清单、关单前后联合检查、独立合并后 CI 验收，以及批量交付的预览、授权与中断恢复。
+- docs/agents/setup.md — 在无个人工作流的临时环境验证技能发现、工单草稿和安全预检。
+- docs/agents/skills.md — 按目标选择项目技能，核对显式调用、按需使用、来源和维护方法。
+- docs/agents/knowledge.md — 复核启动与检索对照、保存边界和交接样例。
+- docs/agents/investigation-cases.md — 走查访谈、调查和故障诊断的授权与证据边界。
+- docs/agents/agent-acceptance.md — 重放 #637 合成基线、审查范围、协作与受限交付，区分工程结果和模型试验。
 - docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
 - .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
 - .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。

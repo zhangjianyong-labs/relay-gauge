@@ -1,3 +1,3 @@
 interface:
   display_name: "Issue Delivery"
-  short_description: "Take an approved issue spec through release and deployment"
+  short_description: "按授权阶段持续跟进工单、验收和交付"

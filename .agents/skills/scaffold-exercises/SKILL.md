@@ -5,7 +5,7 @@ description: Create exercise directory structures with sections, problems, solut
 
 # Scaffold Exercises
 
-Create exercise directory structures that pass `pnpm ai-hero-cli internal lint`, then commit with `git commit`.
+Use this layout in a designated exercise workspace. Run `pnpm ai-hero-cli internal lint` if available and report any gaps. Stage or commit only within explicit authorization.
 
 ## Directory naming
 
@@ -66,7 +66,7 @@ The linter (`pnpm ai-hero-cli internal lint`) checks:
 
 When renumbering or moving exercises:
 
-1. Use `git mv` (not `mv`) to rename directories - preserves git history
+1. Use `git mv` only when staging is authorized, otherwise rename without staging
 2. Update the numeric prefix to maintain order
 3. Re-run lint after moves
 

@@ -1,14 +1,16 @@
 ---
 name: handoff
-description: Compact the current conversation into a handoff document for another agent to pick up.
+description: Prepare a concise continuation document when asked to hand work to another session.
 ---
 
-Write a handoff document summarising the current conversation so a fresh agent can continue the work. Save to the temporary directory of the user's OS (`$TMPDIR`, else `/tmp`; `%TEMP%` on Windows) - not the current workspace.
+Tailor the handoff to the requested focus. If saving is allowed, use a new private file in the OS temporary directory outside the repository, restrict it to the current user and return its path. If the user requests no storage, provide the summary inline only. Never copy raw dialogue, logs, private configuration, host details or credentials. Follow [project privacy rules](../../../AGENTS.md#公开仓库与敏感信息保护).
 
-Include a "suggested skills" section in the document, naming which skills the next agent should call the Skill tool for.
+Include the following as applicable.
 
-Do not duplicate content already captured in other artifacts (specs, plans, ADRs, issues, commits, diffs). Reference them by path or URL instead.
+- Goal, latest corrections, explicit method, acceptance conditions, constraints, authorized operations and pending decisions.
+- Current branch, baseline and revision, relevant local changes, unrelated user work to preserve, active assignments, pending writes and resources. Use project-relative references.
+- Verified outcomes and failures, with links to existing evidence and the exact version, scope and conditions it covers. Separate inference, skipped work and missing evidence. Reference specs, issues and reports instead of duplicating them.
+- Remaining work, blockers and next action. On resume, check live ownership, Git, remote state and pending operations before retrying. Reuse unchanged evidence and reassess affected parts after drift.
+- **Suggested skills** with reasons and prerequisites, or “none”. Suggestions grant no permissions and require no automatic invocation.
 
-Redact any sensitive information, such as API keys, passwords, or personally identifiable information.
-
-If the user passed arguments, treat them as a description of what the next session will focus on and tailor the doc accordingly.
+A handoff alone does not require a journal, a commit or external publication.

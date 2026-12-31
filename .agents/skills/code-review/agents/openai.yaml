@@ -1,3 +1,3 @@
 interface:
-  display_name: "Code Review"
-  short_description: "Review a diff on standards and spec"
+  display_name: "代码审查"
+  short_description: "按实际实现、暂存或冻结版本审查规范和需求，指出覆盖缺口"
