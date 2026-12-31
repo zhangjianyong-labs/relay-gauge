@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import db_traffic
@@ -1376,15 +1377,35 @@ DELIVERY_PYTHON_WORKERS = 6
 
 def run_delivery_python_suites(suites, env, report):
     """Run independent Python delivery suites concurrently and retain their evidence."""
+    processes = set()
+    process_lock = threading.Lock()
+    cancelled = threading.Event()
+
     def run(suite):
         started_at = timestamp()
         started = time.monotonic()
         try:
-            result = captured([sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite], env)
-            count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", result.stdout, re.MULTILINE)
-            status = "pass" if result.returncode == 0 and count else "fail"
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
+                with process_lock:
+                    if cancelled.is_set():
+                        return dict(suite=suite, started_at=started_at, started=started,
+                                    finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
+                                    status="interrupted")
+                    process = subprocess.Popen(
+                        [sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite],
+                        env=env, stdout=output, start_new_session=True)
+                    processes.add(process)
+                try:
+                    returncode = process.wait()
+                    output.seek(0)
+                    stdout = output.read()
+                finally:
+                    with process_lock:
+                        processes.discard(process)
+            count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", stdout, re.MULTILINE)
+            status = "pass" if returncode == 0 and count else "fail"
             return dict(suite=suite, started_at=started_at, started=started,
-                        finished_at=timestamp(), finished=time.monotonic(), output=result.stdout,
+                        finished_at=timestamp(), finished=time.monotonic(), output=stdout,
                         count=int(count[1]) if status == "pass" else None, status=status)
         except Exception:
             return dict(suite=suite, started_at=started_at, started=started,
@@ -1392,12 +1413,30 @@ def run_delivery_python_suites(suites, env, report):
                         status="fail")
 
     with child_scope(report):
-        with ThreadPoolExecutor(max_workers=min(DELIVERY_PYTHON_WORKERS, max(1, len(suites)))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(DELIVERY_PYTHON_WORKERS, max(1, len(suites))))
+        try:
             futures = []
             for suite in suites:
                 evidence.checkpoint(report, suite)
                 futures.append(pool.submit(run, suite))
             results = [future.result() for future in futures]
+        except BaseException:
+            cancelled.set()
+            with process_lock:
+                active = tuple(processes)
+            for process in active:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and any(process.poll() is None for process in active):
+                time.sleep(0.02)
+            for process in active:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     failures = []
     for item in results:

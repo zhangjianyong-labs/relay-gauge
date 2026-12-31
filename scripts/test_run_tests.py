@@ -1283,7 +1283,7 @@ class StageTimingTests(unittest.TestCase):
                       python_counts=dict.fromkeys(names[3:], 1),
                       checked_scripts=[],
                       commit="a" * 40, tree="b" * 40, checkpoints=checkpoints,
-                      stages=[stage("orchestrator", 0, 1), stage("preflight", 1, 2),
+                      stages=[stage("orchestrator", 0, 30), stage("preflight", 1, 2),
                               stage("orchestrator_tests", 2, 10), stage("suite_a", 10, 20),
                               stage("suite_b", 12, 21), stage("suite_c", 11, 22)])
         run_tests.evidence.verify_stages(report, selection, None)
@@ -1291,6 +1291,10 @@ class StageTimingTests(unittest.TestCase):
         with self.assertRaises(run_tests.evidence.Rejected):
             run_tests.evidence.verify_stages(report, selection, None)
         report["stages"][3] = stage("suite_a", 10, 20)
+        report["stages"][2] = stage("orchestrator_tests", 2, 15)
+        with self.assertRaises(run_tests.evidence.Rejected):
+            run_tests.evidence.verify_stages(report, selection, None)
+        report["stages"][2] = stage("orchestrator_tests", 2, 10)
         report["stages"][-1]["name"] = "preflight"
         with self.assertRaises(run_tests.evidence.Rejected):
             run_tests.evidence.verify_stages(report, selection, None)
@@ -1302,25 +1306,62 @@ class ExecutionPolicyTests(unittest.TestCase):
         active = 0
         maximum = 0
 
-        def fake_run(command, env):
-            nonlocal active, maximum
-            with lock:
-                active += 1
-                maximum = max(maximum, active)
-            time.sleep(0.03)
-            with lock:
-                active -= 1
-            return SimpleNamespace(returncode=0, stdout="suite_passed=1\n")
+        class FakeProcess:
+            pid = 123
+
+            def __init__(self, output):
+                self.output = output
+
+            def wait(self):
+                nonlocal active, maximum
+                with lock:
+                    active += 1
+                    maximum = max(maximum, active)
+                time.sleep(0.03)
+                self.output.write("suite_passed=1\n")
+                with lock:
+                    active -= 1
+                return 0
+
+        def fake_popen(command, env, stdout, start_new_session):
+            self.assertTrue(start_new_session)
+            return FakeProcess(stdout)
 
         suites = [f"scripts/test_fixture_{index}.py" for index in range(8)]
         report = {"checkpoints": []}
-        with patch.object(run_tests.evidence, "checkpoint"), patch.object(run_tests, "captured", side_effect=fake_run):
+        with patch.object(run_tests.evidence, "checkpoint"), patch.object(
+                run_tests.subprocess, "Popen", side_effect=fake_popen):
             run_tests.run_delivery_python_suites(suites, {}, report)
         self.assertGreater(maximum, 1)
         self.assertLessEqual(maximum, run_tests.DELIVERY_PYTHON_WORKERS)
         self.assertEqual([stage["name"] for stage in report["stages"]], suites)
         self.assertEqual(report["python_counts"], dict.fromkeys(suites, 1))
         self.assertEqual(report["process_cleanup"], "pass")
+
+    def test_delivery_interrupt_terminates_active_process_groups(self):
+        real_popen = subprocess.Popen
+        children = []
+
+        def sleeping_popen(command, *, env, stdout, start_new_session):
+            self.assertTrue(start_new_session)
+            process = real_popen([sys.executable, "-c", "import time; time.sleep(15)"],
+                                 env=env, stdout=stdout, start_new_session=True)
+            children.append(process)
+            return process
+
+        previous = signal.signal(signal.SIGTERM, run_tests.interrupt)
+        timer = threading.Timer(0.2, os.kill, args=(os.getpid(), signal.SIGTERM))
+        timer.start()
+        try:
+            with patch.object(run_tests.evidence, "checkpoint"), patch.object(
+                    run_tests.subprocess, "Popen", side_effect=sleeping_popen):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_tests.run_delivery_python_suites(["slow-a", "slow-b"], {}, {"checkpoints": []})
+        finally:
+            timer.cancel()
+            signal.signal(signal.SIGTERM, previous)
+        self.assertEqual(len(children), 2)
+        self.assertTrue(all(process.poll() is not None for process in children))
 
     def test_trimmed_builds_keep_execution_policy(self):
         for mode, formal in (("quick", False), ("quick", True), ("full", True), ("affected", False), ("accept", True)):

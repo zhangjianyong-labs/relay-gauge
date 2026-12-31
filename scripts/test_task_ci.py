@@ -307,6 +307,7 @@ class ScopeTests(unittest.TestCase):
         from task_ci import verify_pending_references
 
         cases = ["test_a", "test_b"]
+        case_ids = ["test_module.Test.test_a", "test_module.Test.test_b"]
         files = {"web/a.test.cjs": [["a test"]]}
         reports = {
             "delivery": {"orchestrator_passed": cases},
@@ -315,17 +316,38 @@ class ScopeTests(unittest.TestCase):
         }
         units = [
             {"key": "quick", "role": "quick", "ci": {"pending": {
-                "orchestrator_tests": {"source": "delivery", "cases": cases}}}},
+                "orchestrator_tests": {"source": "delivery", "cases": case_ids}}}},
             {"key": "full-0", "role": "full", "ci": {"pending": {
-                "orchestrator_tests": {"source": "delivery", "cases": cases},
+                "orchestrator_tests": {"source": "delivery", "cases": case_ids},
                 "node_tests": {"source": "quick", "files": files}}}},
             {"key": "delivery", "role": "delivery", "ci": {"pending": {}}},
         ]
-        verify_pending_references(reports, units)
+        with patch("test_manifest.self_test_cases", return_value=case_ids):
+            verify_pending_references(reports, units)
         units[1]["ci"]["pending"]["node_tests"]["files"] = {}
         from runner_evidence import Rejected
         with self.assertRaises(Rejected):
-            verify_pending_references(reports, units)
+            with patch("test_manifest.self_test_cases", return_value=case_ids):
+                verify_pending_references(reports, units)
+
+    def test_traffic_source_tests_are_checked_against_delivery_evidence(self):
+        from runner_evidence import Rejected
+
+        report = {"traffic": {"synthetic": True}}
+        with patch("check_db_traffic.required_ci_tests", return_value={"test_case.Required.test_required_traffic_case"}):
+            task_ci.verify_traffic_source_tests(
+                report, {"orchestrator_passed": ["test_required_traffic_case", "other_case"]})
+            with self.assertRaises(Rejected):
+                task_ci.verify_traffic_source_tests(report, {"orchestrator_passed": ["test_other_case"]})
+
+    def test_traffic_paired_builds_are_not_duplicate_test_owners(self):
+        reports = {"traffic": {"go_runs": [{"test": "TestTraffic"}, {"test": "TestTraffic"}]},
+                   "full-0": {"go_started": ["relaygauge/internal/relaygauge/TestOther"]}}
+        units = [{"key": "traffic", "role": "traffic"}, {"key": "full-0", "role": "full"}]
+        task_ci.verify_unique_role_tests(reports, units)
+        reports["full-0"]["go_started"].append("relaygauge/internal/relaygauge/TestTraffic")
+        with self.assertRaisesRegex(ValueError, "Go 用例跨分片重复执行"):
+            task_ci.verify_unique_role_tests(reports, units)
 
     def test_real_lightweight_report_is_bound_and_not_replayable(self):
         from test_manifest import PYTHON_SUITES

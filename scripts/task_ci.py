@@ -163,21 +163,37 @@ def verify_bundle(bundle, expected, delivery_report):
         evidence.verify(report, None, ci=unit["ci"])
         if unit["role"] == "traffic":
             evidence.verify_mysql(report)
-            check_db_traffic.verify_source_tests(report)
+            verify_traffic_source_tests(report, delivery_report)
             evidence.verify_traffic(report, smoke=True)
-    # Preserve the manifest's one-owner invariant at the aggregate boundary.
+    verify_unique_role_tests(reports, expected["units"])
+    verify_pending_references(dict(reports, delivery=delivery_report), expected["units"])
+
+
+def verify_traffic_source_tests(report, delivery_report):
+    """Check traffic's delegated source tests against this run's delivery evidence."""
+    import check_db_traffic
+    from runner_evidence import require
+
+    passed = delivery_report.get("orchestrator_passed")
+    require(isinstance(passed, list) and passed and len(passed) == len(set(passed)),
+            "delivery 编排器自测结果缺失或重复")
+    required = {case.rsplit(".", 1)[-1]
+                for case in check_db_traffic.required_ci_tests(report["traffic"])}
+    require(required.issubset(passed), "delivery 编排器自测未覆盖流量来源检查")
+
+
+def verify_unique_role_tests(reports, units):
+    """Reject cross-role duplicate Go/Node tests while allowing traffic A/B pairs."""
     go_owners = {}
     node_owners = {}
-    for key, entry in reports.items():
-        unit = next(item for item in expected["units"] if item["key"] == key)
-        mode = unit["role"]
-        report = entry
+    for key, report in reports.items():
+        role = next(item["role"] for item in units if item["key"] == key)
         names = (["relaygauge/internal/relaygauge/" + item["test"] for item in report.get("go_runs", [])]
-                 if mode == "traffic" else report.get("go_started", []))
-        for name in names:
+                 if role == "traffic" else report.get("go_started", []))
+        for name in (set(names) if role == "traffic" else names):
             if name in go_owners:
                 raise ValueError(f"Go 用例跨分片重复执行：{name}")
-            go_owners[name] = mode
+            go_owners[name] = role
         if report.get("node_results"):
             from runner_node import passed_files
             for file, cases in passed_files(report["node_results"]).items():
@@ -185,12 +201,12 @@ def verify_bundle(bundle, expected, delivery_report):
                     name = f"{file}:{case}"
                     if name in node_owners:
                         raise ValueError(f"Node 用例跨分片重复执行：{name}")
-                    node_owners[name] = mode
-    verify_pending_references(dict(reports, delivery=delivery_report), expected["units"])
+                    node_owners[name] = role
 
 
 def verify_pending_references(reports, units):
     """Bind delegated Python and Node coverage to the actual owner reports."""
+    from test_manifest import self_test_cases
     from runner_node import passed_files
     from runner_evidence import require
 
@@ -198,6 +214,9 @@ def verify_pending_references(reports, units):
     require(isinstance(delivery, dict), "缺少 delivery 的编排器自测来源")
     cases = sorted(delivery.get("orchestrator_passed", []))
     require(cases and len(cases) == len(set(cases)), "delivery 编排器自测清单为空或重复")
+    source_cases = sorted(self_test_cases())
+    require(cases == sorted(case.rsplit(".", 1)[-1] for case in source_cases),
+            "delivery 编排器自测未覆盖当前完整清单")
     quick = reports.get("quick")
     require(isinstance(quick, dict), "缺少 quick Node 测试来源")
     files = passed_files(quick.get("node_results", []))
@@ -205,7 +224,7 @@ def verify_pending_references(reports, units):
         if unit["role"] == "delivery":
             continue
         pending = unit["ci"].get("pending", {})
-        require(pending.get("orchestrator_tests") == dict(source="delivery", cases=cases),
+        require(pending.get("orchestrator_tests") == dict(source="delivery", cases=source_cases),
                 f"{unit['key']} 未准确引用本轮 delivery 编排器自测")
         if unit["role"] == "full":
             require(pending.get("node_tests") == dict(source="quick", files=files),
