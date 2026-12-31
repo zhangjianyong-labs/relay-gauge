@@ -119,6 +119,8 @@ CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](t
 
 给 `affected` 或 `delivery` 加 `--report <新 JSON 文件>`，从 `selection.python_tests` 查看计划，从 `stages` 按测试文件名查看 `status` 和 `duration_seconds`。专项加载时提前退出（即使退出码为 0）、无用例或有跳过也算失败。首个失败使入口非零退出；计划中没有对应阶段的专项尚未执行。
 
+`delivery` 最多并行运行 6 个独立专项；其报告阶段时间可以相互重叠，但必须完整位于编排器自测之后，后续阶段只能在全部专项完成后开始。收到中断时会终止并回收正在运行的专项进程组，再结束本轮清理。
+
 ## 浏览器自动验收
 
 `affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 依次运行全部七个场景。只验收评审与确认弹窗时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。

@@ -25,6 +25,10 @@ ROOT = "repos/{owner}/{repo}"
 REQUIRED = ("Security checks", "Quick checks", "Full suite with isolated MySQL",
             "Browser acceptance with isolated MySQL")
 PARALLEL = ("Python delivery", "MySQL / full", "MySQL / traffic", "MySQL / race")
+# 冻结版本的任务集合，不随当前检出版本的测试计划改变。
+FULL_SHARDS = tuple(f"MySQL / full-{index}" for index in range(5))
+RACE_SHARDS = tuple(f"MySQL / race-{index}" for index in range(5))
+MATRIX = ("Python delivery", *FULL_SHARDS, "MySQL / traffic", *RACE_SHARDS)
 
 
 NEXT_STEPS = {
@@ -213,10 +217,10 @@ def attempt_path(run_id, attempt):
     return f"actions/runs/{run_id}/attempts/{attempt}"
 
 
-def run_path(run, repository, branch, commit):
+def run_path(run, repository, branch, commit, *, workflow_path=".github/workflows/ci.yml"):
     if (not positive(run.get("id")) or not positive(run.get("run_attempt"))
             or not isinstance(run.get("repository"), dict) or run["repository"].get("full_name") != repository
-            or run.get("path") != ".github/workflows/ci.yml" or run.get("event") != "push"
+            or run.get("path") != workflow_path or run.get("event") != "push"
             or run.get("head_branch") != branch or run.get("head_sha") != commit):
         raise VerificationError("CI 运行来源、提交或轮次不符")
     return attempt_path(run['id'], run['run_attempt'])
@@ -284,6 +288,14 @@ def workflow_version(commit, api):
         except ValueError:
             raise VerificationError("工作流内容无效") from None
     lines = set(data.splitlines())
+    matrix = (b"    name: MySQL / ${{ matrix.slot }}" in lines,
+              b"      - name: Download MySQL matrix reports" in lines,
+              b"scripts/ci_evidence.py matrix-require" in data,
+              b"scripts/ci_evidence.py matrix-round" in data)
+    if any(matrix):
+        if not all(matrix):
+            raise VerificationError("冻结提交的分片工作流标记不完整")
+        return "matrix"
     if b"scripts/ci_evidence.py" in data or b"--ci-role " in data:
         return "round"
     if {b"  delivery:", b"  mysql:", b"  full:", b"    needs: [security, delivery, mysql]",
@@ -305,34 +317,41 @@ def require_steps(job, *labels, expected="success"):
                 raise VerificationError(f"{job['name']} 必需步骤缺失、重复或状态不符：{label}")
 
 
-def verify_round_steps(required, traffic_status, race_status):
+def verify_round_steps(required, *, matrix):
     summary = required["Full suite with isolated MySQL"]
     upload = "Upload test report"
     require_steps(summary, "Verify same-round evidence",
-                  *(f"Download {role} report" for role in ("delivery", "quick", "accept", "full")))
+                  *(f"Download {role} report" for role in ("delivery", "quick", "accept")),
+                  "Download MySQL matrix reports" if matrix else "Download full report")
     require_steps(required["Security checks"], "Select database traffic and race coverage",
                   "Check all commits pending for main and current files")
     require_steps(required["Python delivery"], upload)
     require_steps(required["Quick checks"], "Test local deployment with mock commands", "Run quick suite", upload)
     require_steps(required["Browser acceptance with isolated MySQL"], "Run browser acceptance suite", upload)
-    require_steps(required["MySQL / full"], "Record matrix identity", upload)
-    for role, status in (("traffic", traffic_status), ("race", race_status)):
-        job = required["MySQL / " + role]
-        require_steps(job, "Record matrix identity")
-        if status is not None:
-            require_steps(job, upload, expected=status)
-            require_steps(summary, f"Download {role} report", expected=status)
-            if role == "traffic":
-                require_steps(job, "Explain traffic exemption", expected="success" if status == "skipped" else "skipped")
 
 
-def verify_parallel_steps(required, *, same_round):
-    for name, expected in (
-            ("Full suite with isolated MySQL", ("Require parallel suites",)),
-            ("Python delivery", ("Verify and run all Python delivery suites",)),
-            ("MySQL / full", ("Run full suite", "Require real MySQL fault coverage"))):
-        require_steps(required[name], *expected)
-    traffic_status = race_status = None
+def verify_mysql_report(job, status, *, matrix):
+    require_steps(job, "Record matrix identity")
+    if matrix:
+        require_steps(job, "Record same-round exemption",
+                      expected="success" if status == "skipped" else "skipped")
+    require_steps(job, "Upload test report", expected="success" if matrix else status)
+
+
+def verify_parallel_steps(required, version):
+    matrix = version == "matrix"
+    same_round = version in ("round", "matrix")
+    summary = required["Full suite with isolated MySQL"]
+    require_steps(summary, "Require parallel suites")
+    require_steps(required["Python delivery"], "Verify and run all Python delivery suites")
+    if same_round:
+        verify_round_steps(required, matrix=matrix)
+    for name in FULL_SHARDS if matrix else ("MySQL / full",):
+        job = required[name]
+        require_steps(job, "Run full suite", "Require real MySQL fault coverage")
+        if same_round:
+            verify_mysql_report(job, "success", matrix=matrix)
+
     traffic = required["MySQL / traffic"]
     if outcome(traffic) == "success":
         prefix = "Check paired database traffic smoke report ("
@@ -340,11 +359,26 @@ def verify_parallel_steps(required, *, same_round):
         if checks not in ([(prefix + "true)", "success")], [(prefix + "false)", "skipped")]):
             raise VerificationError("数据库流量检查缺失、重复或结果与风险范围不符")
         traffic_status = checks[0][1]
-    race = required["MySQL / race"]
-    if outcome(race) == "success":
-        race_status = verify_race_steps(race)
-    if same_round:
-        verify_round_steps(required, traffic_status, race_status)
+        if same_round:
+            verify_mysql_report(traffic, traffic_status, matrix=matrix)
+            require_steps(traffic, "Explain traffic exemption",
+                          expected="success" if traffic_status == "skipped" else "skipped")
+            if not matrix:
+                require_steps(summary, "Download traffic report", expected=traffic_status)
+
+    scopes = set()
+    for name in RACE_SHARDS if matrix else ("MySQL / race",):
+        race = required[name]
+        if outcome(race) != "success":
+            continue
+        scope, status = verify_race_steps(race)
+        scopes.add(scope)
+        if same_round:
+            verify_mysql_report(race, status, matrix=matrix)
+            if not matrix:
+                require_steps(summary, "Download race report", expected=status)
+    if len(scopes) > 1:
+        raise VerificationError("竞态分片风险范围不一致")
 
 
 def verify_race_steps(job):
@@ -357,33 +391,40 @@ def verify_race_steps(job):
                 "Verify race (unknown)": "success"}
     if outcome(runs[0]) != expected.get(checks[0]["name"]):
         raise VerificationError("竞态执行结果与风险范围不符")
-    return outcome(runs[0])
+    return checks[0]["name"], outcome(runs[0])
 
 
-def required_jobs(run, path, api=read_api, *, strict=False):
-    jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
+def select_jobs(run, jobs, names, *, strict, matrix=False):
     seen = set()
     for job in jobs:
-        if strict:
+        if strict or matrix:
             if (not isinstance(job.get("name"), str) or not job["name"].strip()
                     or not positive(job.get("id")) or job["id"] in seen):
                 raise VerificationError("CI 任务名称或 ID 无效，或任务 ID 重复")
             seen.add(job["id"])
+            if matrix and job["name"].startswith("MySQL / ") and job["name"] not in MATRIX:
+                raise VerificationError("存在非预期的 MySQL 分片任务")
         if (job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
                 or not positive(job.get("run_id")) or job["run_id"] != run["id"]
                 or not positive(job.get("run_attempt")) or job["run_attempt"] != run["run_attempt"]):
             raise VerificationError("CI 任务来源、提交或轮次不符")
     required = {}
-    version = workflow_version(run["head_sha"], api)
-    parallel = version in ("parallel", "round")
-    for name in REQUIRED + (PARALLEL if parallel else ()):
+    for name in names:
         matches = [job for job in jobs if job.get("name") == name]
         if len(matches) > 1:
             raise VerificationError(f"{name} 重复")
         required[name] = matches[0] if matches else None
+    return required
+
+
+def required_jobs(run, path, api=read_api, *, strict=False):
+    jobs = pages(f"{ROOT}/{path}/jobs?per_page=100", "jobs", api)
+    version = workflow_version(run["head_sha"], api)
+    extra = {"parallel": PARALLEL, "round": PARALLEL, "matrix": MATRIX}.get(version, ())
+    required = select_jobs(run, jobs, REQUIRED + extra, strict=strict, matrix=version == "matrix")
     full = required["Full suite with isolated MySQL"]
-    if parallel:
-        verify_parallel_steps(required, same_round=version == "round")
+    if extra:
+        verify_parallel_steps(required, version)
     elif version == "traffic":
         require_steps(required["Security checks"], "Select database traffic smoke coverage")
         require_steps(full, "Run full suite")
@@ -416,8 +457,8 @@ def branch_tip(branch, api=read_api):
     return target["commit"]["sha"]
 
 
-def workflow(branch):
-    return f"{ROOT}/actions/workflows/ci.yml/runs?branch={quote(branch, safe='')}&event=push"
+def workflow(branch, filename="ci.yml"):
+    return f"{ROOT}/actions/workflows/{filename}/runs?branch={quote(branch, safe='')}&event=push"
 
 
 def exact_run(runs_url, merge, api=read_api):
@@ -540,7 +581,7 @@ class CIReport:
         snapshot = RunSnapshot(run["id"], run["run_attempt"], run["status"], run["conclusion"])
         transition = snapshot.transition(self.run)
         if transition == "new_attempt":
-            self.jobs = dict.fromkeys(REQUIRED, "unknown")
+            self.jobs = dict.fromkeys(self.jobs, "unknown")
         if transition == "conflict":
             self.reasons.append(f"同轮已完成的 CI 状态或结论变化：{OUTCOMES[self.run.conclusion]} → {OUTCOMES[outcome(run)]}")
             self.jobs = {name: "unknown" if state == "success" else state for name, state in self.jobs.items()}
@@ -678,12 +719,15 @@ def inspect_ci(args, report, api):
     if args.push_repository and repository.lower() != args.push_repository.lower():
         report.reasons.append("推送目标与 GitHub 查询仓库不符")
         return
+    task_pr = None
     if args.ci_only:
         result = AuditResult()
-        report.merge_sha = check_pr(api(f"{ROOT}/pulls/{args.pr}"), args, repository, result)
+        pr = api(f"{ROOT}/pulls/{args.pr}")
+        report.merge_sha = check_pr(pr, args, repository, result)
         if result.blockers:
             report.reasons = result.blockers
             return
+        task_pr = task_source(repository, pr, report)
     if args.authorized != args.local_verified:
         report.reasons.append("合并资格检查须同时确认已有授权与冻结版本的本机验收")
         return
@@ -697,14 +741,9 @@ def inspect_ci(args, report, api):
             if report.pr and report.query_count == 1 and not contains_merge(args.base_sha, args.head_sha, api, strict=True):
                 report.reasons.append("候选提交不包含冻结基线，请先同步并重评验收范围")
                 return
+            pending = inspect_run(repository, report, api, baseline=args.base_ci or args.pre_merge)
         else:
-            tip = branch_tip(args.branch, api)
-            report.contains_merge = None
-            report.contains_merge = tip == report.merge_sha or contains_merge(report.merge_sha, tip, api, strict=True)
-            if not report.contains_merge:
-                report.reasons.append("目标分支不包含合并提交")
-                return
-        pending = inspect_run(repository, report, api, baseline=args.base_ci or args.pre_merge)
+            pending = inspect_merge(repository, report, api, task_pr)
         if pending and args.ci_only:
             report.decision = "merged_pending"
         # PR 基线可未完成，只有另行核实授权与本机验收时才报告允许合并。
@@ -740,21 +779,29 @@ def inspect_ci(args, report, api):
         report.decision = "stop"
 
 
-def read_run(repository, report, api):
+def read_run(repository, report, api, *, task=False):
     commit = report.base_sha or report.merge_sha
-    run = exact_run(workflow(report.branch), commit, api)
+    workflow_path = ".github/workflows/ci.yml"
+    if task:
+        import task_ci
+        workflow_path = task_ci.WORKFLOW
+    run = exact_run(workflow(report.branch, Path(workflow_path).name), commit, api)
     if run is None:
         if report.run.run_id is not None:
             raise VerificationError(f"{report.label} 运行消失")
         return
-    path = run_path(run, repository, report.branch, commit)
+    path = run_path(run, repository, report.branch, commit, workflow_path=workflow_path)
+    if task and (not isinstance(run.get("head_repository"), dict)
+                 or run["head_repository"].get("full_name") != repository):
+        raise VerificationError("任务合并提交 CI 来源仓库不符")
     verified_outcome(run, report.label)
     transition = report.observe(run, f"https://github.com/{repository}/{path}")
     return run, path, transition
 
 
-def inspect_run(repository, report, api, *, baseline=False):
-    current = read_run(repository, report, api)
+def inspect_run(repository, report, api, *, baseline=False, task_pr=None):
+    task = task_pr is not None
+    current = read_run(repository, report, api, task=task)
     if not current:
         report.reasons.append(f"{report.label} 未出现")
         return True
@@ -765,11 +812,15 @@ def inspect_run(repository, report, api, *, baseline=False):
             report.reasons.append(f"{report.label}：{OUTCOMES[outcome(run)]}")
             return True
         failed_run = report.run.conclusion not in (None, "success")
-        jobs = required_jobs(run, path, api.once if failed_run else api, strict=True)
+        get = api.once if failed_run else api
+        if task:
+            jobs = task_merge_jobs(repository, task_pr, run, path, get)
+        else:
+            jobs = required_jobs(run, path, get, strict=True)
         report.jobs = {name: verified_outcome(job, name) if job else "missing" for name, job in jobs.items()}
         failures = [f"{name}：{OUTCOMES[state]}" for name, state in report.jobs.items()
                     if state not in ("success", "missing", "in_progress", "waiting")]
-        current = read_run(repository, report, api.once if failed_run or failures else api)
+        current = read_run(repository, report, api.once if failed_run or failures else api, task=task)
         transition = current[2]
         if transition == "new_attempt":
             if api.deadline is None and run["run_attempt"] != initial_attempt:
@@ -798,6 +849,62 @@ def inspect_run(repository, report, api, *, baseline=False):
         if state != "success":
             report.reasons.append(f"{name}：{OUTCOMES[state]}")
     return report.run.status != "completed" and not failures
+
+
+def task_source(repository, pr, report):
+    """只按已核对的 main PR 来源分流，任务证据缺失时不回退到 ci.yml。"""
+    if report.branch != "main":
+        return None
+    head = pr.get("head")
+    if not isinstance(head, dict) or not isinstance(head.get("ref"), str) or not head["ref"].strip():
+        raise VerificationError("无法核实 main PR 来源分支")
+    if not head["ref"].startswith("task/"):
+        return None
+    if (not re.fullmatch(r"task/[1-9][0-9]*", head["ref"]) or not sha(head.get("sha"))
+            or not isinstance(head.get("repo"), dict) or head["repo"].get("full_name") != repository):
+        raise VerificationError("任务 PR 来源仓库、分支或提交异常")
+    import task_ci
+    report.jobs = dict.fromkeys(task_ci.REQUIRED_JOBS, "unknown")
+    return pr
+
+
+def inspect_merge(repository, report, api, task_pr):
+    tip = branch_tip(report.branch, api)
+    report.contains_merge = None
+    report.contains_merge = tip == report.merge_sha or contains_merge(report.merge_sha, tip, api, strict=True)
+    if not report.contains_merge:
+        report.reasons.append("目标分支不包含合并提交")
+        return False
+    return inspect_run(repository, report, api, task_pr=task_pr)
+
+
+def task_merge_jobs(repository, pr, run, path, api):
+    import task_ci
+    from task_evidence import Identity, verify_attempt
+
+    endpoint = f"{ROOT}/{path}/jobs?per_page=100"
+    jobs = pages(endpoint, "jobs", api)
+    selected = select_jobs(run, jobs, task_ci.REQUIRED_JOBS, strict=True)
+    # 排队及执行中的身份步骤可能尚未产生绑定；此时只观察任务，不据此放行。
+    if outcome(run) != "success" or any(outcome(job) != "success" for job in selected.values()):
+        return selected
+
+    def snapshot(endpoint, *options):
+        # 身份和必需任务必须来自同一份分页快照。
+        if endpoint == f"repos/{repository}/{path}/jobs?per_page=100":
+            return [dict(total_count=len(jobs), jobs=jobs)]
+        return api(endpoint, *options)
+
+    binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=snapshot)
+    if not binding:
+        raise VerificationError("任务合并提交 CI 缺少可信身份绑定")
+    expected = Identity(repository, pr["number"], pr["head"]["ref"], "main", pr["head"]["sha"],
+                        binding["base_sha"], run["head_sha"], "main", "push", task_ci.WORKFLOW,
+                        run["id"], run["run_attempt"])
+    evidence = verify_attempt(expected, task_ci.REQUIRED_JOBS, binding=binding, run=run, jobs=jobs)
+    if evidence.state != "passed":
+        raise VerificationError("任务合并提交身份或同轮任务证据未通过")
+    return selected
 
 
 def ci_only(args):
@@ -1000,7 +1107,19 @@ def audit(args):
             if getattr(args, "supplement_pr", None):
                 check_supplement(args, repository, merge, declared, result)
             else:
-                check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
+                report = CIReport(args.pr, args.branch, merge_sha=merge)
+                task_pr = task_source(repository, pr, report)
+                if task_pr:
+                    pending = inspect_merge(repository, report, CIQuery(None), task_pr)
+                    if report.url:
+                        print(f"CI：{report.url}")
+                    result.blockers.extend(report.reasons)
+                    if pending:
+                        result.pending.append(NEXT_STEPS["merged_pending"])
+                    elif not report.reasons:
+                        print("任务合并提交 CI：成功")
+                else:
+                    check_ci(repository, args.branch, merge, pr.get("merged_at"), result)
         except VerificationError as error:
             result.errors.append(f"CI：{error}")
         try:
