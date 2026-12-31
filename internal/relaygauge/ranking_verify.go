@@ -32,7 +32,7 @@ func verifyDailyCoverage(ctx context.Context, tx *sql.Tx, today time.Time) error
 		return err
 	}
 	defer rows.Close()
-	var unknown, covered, missing int64
+	var unowned, covered, missing int64
 	for rows.Next() {
 		var k priceDay
 		var n int64
@@ -40,8 +40,7 @@ func verifyDailyCoverage(ctx context.Context, tx *sql.Tx, today time.Time) error
 			return err
 		}
 		if k.nodeID == "" {
-			unknown += n
-			continue
+			unowned += n
 		}
 		if counts[k] != n {
 			missing++
@@ -53,7 +52,7 @@ func verifyDailyCoverage(ctx context.Context, tx *sql.Tx, today time.Time) error
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	slog.Info("ranking.coverage", "event", "ranking.coverage", "covered_days", covered, "mismatched_days", missing+int64(len(counts)), "unowned_requests", unknown)
+	slog.Info("ranking.coverage", "event", "ranking.coverage", "covered_days", covered, "mismatched_days", missing+int64(len(counts)), "unowned_requests", unowned)
 	if covered == 0 || missing > 0 || len(counts) > 0 {
 		return errors.New("缺少已归属的历史日样本或日汇总覆盖不完整")
 	}

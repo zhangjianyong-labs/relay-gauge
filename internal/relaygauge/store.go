@@ -193,6 +193,7 @@ type store struct {
 	reviews                  reviewSchedule
 	rankingWake              chan struct{}
 	daily                    dailyRuntime
+	sharedDaily              dailyRuntime
 	proxyWake                chan struct{}
 	detections               detectionActivity
 	pendingTasks             map[int64]runTask

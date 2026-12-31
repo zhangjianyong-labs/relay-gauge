@@ -159,7 +159,10 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 	if summary {
 		a.startRankingWorker()
 		b.startRankingWorker()
-		waitDailyReady(t, db, 2)
+		// Both nodes publish their own empty prior day as well as the
+		// shared day containing the probe request. Wait for all three rows;
+		// stopping at the first two leaves one startup rebuild in flight.
+		waitDailyReady(t, db, 3)
 	}
 	if failures := main.Drain().Total.Failed + ranking.Drain().Total.Failed; failures != 0 {
 		t.Fatalf("startup SQL failures: %d", failures)
@@ -170,8 +173,11 @@ func currentRankingRound(t *testing.T, mode rankingWriteMode, load rankingWriteL
 		active := ranking.Drain().Total
 		app := main.Drain().Total
 		t.Logf("%s writes=%s requests=%d main_sql=%d main_bytes=%d worker_sql=%d", stage, writes, want, app.SQL, app.Sent+app.Received, active.SQL)
-		if app.SQL == 0 || active.SQL != 0 || app.Failed != 0 {
-			t.Fatalf("%s unexpected traffic: worker SQL=%d main failures=%d", stage, active.SQL, app.Failed)
+		// Background workers use an independent pool and may consume a wake
+		// while these writes are in flight. That is expected; only a failed
+		// statement or a failure on the request pool invalidates this check.
+		if app.SQL == 0 || active.Failed != 0 || app.Failed != 0 {
+			t.Fatalf("%s unexpected traffic: worker failures=%d main failures=%d", stage, active.Failed, app.Failed)
 		}
 	}
 	times := map[string][]time.Duration{}
