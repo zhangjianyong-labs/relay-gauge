@@ -2143,7 +2143,8 @@ elif __name__ == "__main__":"""))
         missing = "test_run_tests.Second.test_inherited"
         self.assertIn(missing, report["orchestrator_passed"])
         self.assertEqual(report["orchestrator_started"], report["orchestrator_passed"])
-        self.assertEqual(set(report["python_counts"]), self.github | self.security)
+        self.assertEqual(set(report["python_counts"]),
+                         self.github | self.security | set(test_manifest.RESOURCE_SUITES))
         entry = self.repo / "scripts/test_run_tests.py"
         source = entry.read_text()
         entry.write_text(source.replace("passed=names", "passed=names[:-1]") + "\nif __name__ == '__main__': raise SystemExit(1)\n")

@@ -347,7 +347,11 @@ MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
     "scripts/main_release_gate.py", ".github/workflows/main-source-branch.yml",
 }
 RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
+RESOURCE_SUITES = {
+    "scripts/test_resource_capacity.py": {"scripts/resource_capacity.py"},
+}
 PYTHON_SUITES = {
+    **RESOURCE_SUITES,
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
     "scripts/test_task_ci.py": TASK_CI_INPUTS,
     "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md"},
