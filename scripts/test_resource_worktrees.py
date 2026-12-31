@@ -281,6 +281,106 @@ class WorktreeTests(unittest.TestCase):
         self.assertTrue(self.tree.exists())
         self.assertEqual(cleanup(self.repo, "main", [item])[0]["status"], "removed")
 
+    def released_nested_tree(self):
+        nested = self.tree / "nested"
+        nested.mkdir()
+        self.git("mv", "source", "nested/source", cwd=self.tree)
+        self.git("commit", "-qm", "move source", cwd=self.tree)
+        self.git("merge", "--ff-only", "task/123")
+        self.release()
+        item = self.candidate()
+        return nested, item
+
+    def test_ignored_file_created_in_subdirectory_during_last_usage_check(self):
+        nested, item = self.released_nested_tree()
+        self.assertEqual(item["status"], "eligible")
+        late = nested / "result.ignored"
+        original = self.tree.stat().st_ctime_ns
+        listdir = os.listdir
+        scans = 0
+
+        def resume(path):
+            nonlocal scans
+            if path == "/proc":
+                scans += 1
+                if scans == 2:
+                    late.write_text("unsaved")
+                    self.assertEqual(self.tree.stat().st_ctime_ns, original)
+            return listdir(path)
+
+        with patch("os.listdir", resume):
+            result = cleanup(self.repo, "main", [item])
+        self.assertEqual(result[0]["status"], "retained")
+        self.assertEqual(late.read_text(), "unsaved")
+
+    def test_failure_stops_remaining_removals_in_batch(self):
+        self.release()
+        other = self.root / "second"
+        self.git("worktree", "add", "-qb", "task/456", other)
+        current = next(item for item in preview(other, "main") if item["reason"] == "current")
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=other))
+        marker = admin / "relay-gauge-release.json"
+        marker.write_text(json.dumps(dict(resource_id=current["resource_id"], state="integrated")))
+        marker.chmod(0o600)
+        items = [item for item in preview(self.repo, "main") if item["status"] == "eligible"]
+        self.assertEqual(len(items), 2)
+        run = subprocess.check_output
+        failed = False
+
+        def fail_once(cmd, **kwargs):
+            nonlocal failed
+            if "remove" in cmd and not failed:
+                failed = True
+                raise subprocess.CalledProcessError(1, cmd)
+            return run(cmd, **kwargs)
+
+        with patch("subprocess.check_output", fail_once):
+            result = cleanup(self.repo, "main", items)
+        self.assertEqual([r["status"] for r in result], ["failed", "retained"])
+        self.assertEqual(result[1]["reason"], "previous_failure")
+        self.assertEqual(result[1]["released_bytes"], 0)
+        self.assertTrue(self.tree.is_dir() and other.is_dir())
+
+    def test_late_release_revocation_alone_prevents_removal(self):
+        marker = self.release() / "relay-gauge-release.json"
+        item = self.candidate()
+        self.assertEqual(item["status"], "eligible")
+        listdir = os.listdir
+        scans = 0
+
+        def revoke(path):
+            nonlocal scans
+            if path == "/proc":
+                scans += 1
+                if scans == 2:
+                    marker.unlink()
+            return listdir(path)
+
+        with patch("os.listdir", revoke):
+            result = cleanup(self.repo, "main", [item])
+        self.assertFalse(marker.exists())
+        self.assertEqual(result[0]["status"], "retained")
+        self.assertTrue(self.tree.exists())
+
+    def test_new_ignored_file_after_nested_directory_listing(self):
+        nested, item = self.released_nested_tree()
+        late = nested / "late.ignored"
+        iterdir = Path.iterdir
+        listings = 0
+
+        def resume(directory):
+            nonlocal listings
+            yield from iterdir(directory)
+            if directory == nested:
+                listings += 1
+                if listings == 2:
+                    late.write_text("unsaved")
+
+        with patch.object(Path, "iterdir", resume):
+            result = cleanup(self.repo, "main", [item])
+        self.assertEqual(result[0]["status"], "retained")
+        self.assertEqual(late.read_text(), "unsaved")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,3 +210,21 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(row["status"], "protected")
         with inv.claim(self.repo, old) as target:
             self.assertIsNone(target)
+
+    def test_retiring_marker_does_not_authorize_new_contents_or_another_directory(self):
+        with inv.managed_run(self.repo) as lease:
+            marker = lease.path / inv.OWNER_FILE
+        staged = lease.path.parent / (".retiring-" + "a" * 32)
+        os.link(marker, staged)
+        original, = self.preview()
+        self.assertEqual(original["status"], "eligible")
+        marker.unlink()
+        self.assertEqual(self.preview()[0]["status"], "eligible")
+        with inv.claim(self.repo, original) as held:
+            self.assertIsNone(held)
+        (lease.path / "new").touch()
+        self.assertEqual(self.preview()[0]["status"], "unknown")
+        lease.path.rename(self.repo / "old")
+        lease.path.mkdir(mode=0o700)
+        self.assertEqual(self.preview()[0]["status"], "unknown")
+        self.assertTrue(staged.exists())

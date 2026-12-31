@@ -4267,7 +4267,11 @@ class sync_playwright:
         plan = self.preview()
         self.assertFalse(plan["full"])
         self.assertTrue(plan["framework_tests"])
-        self.assertEqual(plan["python_tests"], [])
+        self.assertEqual(plan["python_tests"], [
+            "scripts/test_resource_dependencies.py",
+            "scripts/test_resource_lifecycle.py",
+            "scripts/test_resource_manager.py",
+        ])
 
     def test_preflight_bootstrap_does_not_disclose_failed_git_input(self):
         result = self.command("affected", "--preflight", "--base", "private-marker")

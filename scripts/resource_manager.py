@@ -17,6 +17,26 @@ import resource_cleanup
 import resource_inventory
 
 
+def _go_paths(env):
+    # 与 Go 的用户配置优先级一致，显式环境覆盖 GOENV。不运行可能下载工具链的命令。
+    config = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    settings = Path(env.get("GOENV") or config / "go/env")
+    options = {}
+    if settings != Path("off") and settings.is_file():
+        for line in settings.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key in ("GOCACHE", "GOPATH", "GOMODCACHE", "GOTMPDIR"):
+                options[key] = value
+    options.update({k: v for k, v in env.items() if v})
+    cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    modules = (options.get("GOPATH") or str(Path.home() / "go")).split(os.pathsep)[0]
+    paths = dict(go_cache=options.get("GOCACHE") or cache / "go-build",
+                 module_cache=options.get("GOMODCACHE") or Path(modules) / "pkg/mod")
+    if options.get("GOTMPDIR"):
+        paths["go_temp"] = options["GOTMPDIR"]
+    return paths
+
+
 def _targets(repo, args, plan, env):
     common = subprocess.check_output(
         ["git", "rev-parse", "--git-common-dir"], cwd=repo, stderr=subprocess.DEVNULL, timeout=5)
@@ -27,12 +47,16 @@ def _targets(repo, args, plan, env):
         paths["report"] = args.report.parent
         refs["report"] = args.report
     if plan["go"]:
-        cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        paths["go_cache"] = refs["build-cache"] = env.get("GOCACHE") or cache / "go-build"
-        modules = (env.get("GOPATH") or str(Path.home() / "go")).split(os.pathsep)[0]
-        paths["module_cache"] = refs["module-cache"] = env.get("GOMODCACHE") or Path(modules) / "pkg/mod"
-        if env.get("GOTMPDIR"):
-            paths["go_temp"] = env["GOTMPDIR"]
+        paths.update(_go_paths(env))
+        refs.update({"build-cache": paths["go_cache"], "module-cache": paths["module_cache"]})
+    if plan["needs_mysql"]:
+        from exec_test_mysql import storage_root
+        try:
+            paths["mysql"], _ = storage_root(args.mode == "disk")
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            # 单独预检仍由原有探针逐项报告缺失的 MySQL 工具和介质。
+            if not args.preflight:
+                paths["mysql"] = None  # 实跑标为未知，回收或延后后重新选取介质。
     if plan["accept"]:
         refs["browser"] = env.get("PLAYWRIGHT_BROWSERS_PATH") or Path.home() / ".cache/ms-playwright"
     return paths, refs
@@ -50,7 +74,7 @@ def local_run(args, plan, env, report):
     heavy = heavy_run(args.mode, report["selection"]) or plan["needs_mysql"] or plan["accept"]
     try:
         paths, refs = _targets(repo, args, plan, env)
-    except (OSError, subprocess.SubprocessError, RuntimeError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         raise RuntimeError("无法核实本机仓库和缓存位置，请检查环境后重试") from None
     snapshot = resource_capacity.probe(heavy=heavy, paths=paths)
     print("资源预检:", json.dumps(snapshot, ensure_ascii=False), file=sys.stderr, flush=True)
@@ -61,8 +85,13 @@ def local_run(args, plan, env, report):
         return
     with ExitStack() as stack:
         if heavy:
+            def targets():
+                if plan["needs_mysql"]:
+                    return _targets(repo, args, plan, env)[0]
+                return paths
+
             budget = resource_admission.admit(repo, args.parallel, lambda: resource_cleanup.sweep(repo),
-                                              paths=paths)
+                                              paths=targets)
             report["parallel"] = args.parallel = stack.enter_context(budget)
         lease = stack.enter_context(resource_cleanup.run_scope(repo, report["run_id"], references=refs))
         args.script_cache = lease

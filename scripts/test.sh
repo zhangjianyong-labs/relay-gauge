@@ -11,6 +11,6 @@ if [[ ${1:-} == resources ]]; then
   exec python3 -I -B scripts/resource_manager.py "$@"
 fi
 if [[ -f requirements.txt && ${GITHUB_ACTIONS:-} != true ]]; then
-  exec python3 -I -B scripts/resource_dependencies.py auto -- python3 -B scripts/run_tests.py "$@"
+  exec python3 -I -S -B scripts/resource_dependencies.py auto -- python3 -B scripts/run_tests.py "$@"
 fi
 exec python3 -B scripts/run_tests.py "$@"

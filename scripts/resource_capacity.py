@@ -133,7 +133,7 @@ def probe(heavy=False, paths=None):
             free = None
         storage["shm"] = dict(free_bytes=free, kind="tmpfs", writable=None)
     for index, (label, directory) in enumerate(paths.items(), 1):
-        name = label if label in ("workspace", "temp", "python_cache", "go_cache", "module_cache", "go_temp", "report", "tmpfs") else f"target_{index}"
+        name = label if label in ("workspace", "temp", "python_cache", "go_cache", "module_cache", "go_temp", "report", "tmpfs", "mysql") else f"target_{index}"
         try:
             target = Path(directory)
             directory = _existing(target, name in ("python_cache", "go_cache", "module_cache"))

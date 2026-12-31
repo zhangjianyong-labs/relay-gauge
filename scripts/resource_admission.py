@@ -70,7 +70,7 @@ def _reserve(repo, limits, minimum, lease, paths):
     with ExitStack() as stack:
         directory = _registry(repo, stack)
         reserved, busy = _reserved(directory)
-        options = {} if paths is None else {"paths": paths}
+        options = {} if paths is None else {"paths": paths() if callable(paths) else paths}
         report = resource_capacity.probe(heavy=True, **options)
         if not report["ok"]:
             return None, report["reason"]

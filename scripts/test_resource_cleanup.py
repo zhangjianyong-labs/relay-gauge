@@ -207,3 +207,117 @@ with run_scope(Path.cwd(), "d" * 32) as lease:
             rc.sweep(self.repo)
             self.assertFalse(idle.exists())
             self.assertTrue(busy.path.exists())
+
+    def test_cleanup_failure_stops_later_writes(self):
+        self.scratch()
+        self.scratch()
+        preview = inv.inventory(self.repo)
+        unlink = os.unlink
+        failed_once = False
+
+        def fail_first(name, **kwargs):
+            nonlocal failed_once
+            if name == "data" and not failed_once:
+                failed_once = True
+                raise PermissionError
+            unlink(name, **kwargs)
+
+        with patch("os.unlink", fail_first):
+            failed, skipped = rc.cleanup(self.repo, preview)
+        self.assertEqual([failed["status"], skipped["status"]], ["failed", "retained"])
+        self.assertEqual(inv.inventory(self.repo), preview)
+
+    def test_changes_during_removal_stop_at_verified_snapshot(self):
+        for change in ("replace", "add", "protect"):
+            with self.subTest(change=change):
+                with inv.managed_run(self.repo) as lease:
+                    first = lease.path / "a"
+                    first.touch()
+                    second = lease.path / "b"
+                    second.touch()
+                preview = [r for r in inv.inventory(self.repo) if r["resource_id"] == lease.resource_id]
+                unlink = os.unlink
+
+                def mutate(name, **kwargs):
+                    unlink(name, **kwargs)
+                    if name == "a":
+                        if change == "replace":
+                            second.rename(self.repo / "old")
+                            second.write_bytes(b"new")
+                        elif change == "add":
+                            (lease.path / "new").touch()
+                        else:
+                            (lease.path.parent / ".keep").touch()
+
+                with patch("os.unlink", mutate):
+                    row, = rc.cleanup(self.repo, preview)
+                self.assertEqual(row["status"], "partial")
+                self.assertTrue(second.exists())
+                if change == "replace":
+                    self.assertEqual(second.read_bytes(), b"new")
+                if change == "add":
+                    self.assertTrue((lease.path / "new").exists())
+                self.assertTrue((lease.path / inv.OWNER_FILE).exists())
+
+    def test_kill_during_marker_retirement_is_retryable(self):
+        code = """
+import os, signal, sys
+from pathlib import Path
+import resource_cleanup as rc
+import resource_inventory as inv
+def interrupt(event, args):
+    if (sys.argv[1] == "linked" and event == "os.remove" and args[0] == inv.OWNER_FILE
+            or sys.argv[1] == "unlinked" and event == "os.rmdir"
+            or sys.argv[1] == "empty" and event == "os.remove" and args[0].startswith(".retiring-")):
+        os.kill(os.getpid(), signal.SIGKILL)
+sys.addaudithook(interrupt)
+rc.sweep(Path.cwd())
+"""
+        for stage in ("linked", "unlinked", "empty"):
+            with self.subTest(stage=stage):
+                with inv.managed_run(self.repo) as lease:
+                    pass
+                result = subprocess.run([sys.executable, "-B", "-c", code, stage], cwd=self.repo,
+                                        env=dict(os.environ, PYTHONPATH=str(Path(rc.__file__).parent)))
+                self.assertEqual(result.returncode, -signal.SIGKILL)
+                before = list(lease.path.parent.rglob("*"))
+                preview = inv.inventory(self.repo)
+                self.assertEqual(list(lease.path.parent.rglob("*")), before)
+                self.assertEqual([r["status"] for r in rc.cleanup(self.repo, preview)], ["removed"])
+                self.assertEqual(list(lease.path.parent.iterdir()), [])
+
+    def test_moved_subdirectory_is_not_cleared_through_open_descriptor(self):
+        path = self.scratch()
+        nested = path / "nested"
+        (nested / "next").touch()
+        saved = self.repo / "saved"
+        unlink = os.unlink
+
+        def move(name, **kwargs):
+            unlink(name, **kwargs)
+            if name == "data":
+                nested.rename(saved)
+                nested.mkdir()
+
+        with patch("os.unlink", move):
+            row, = rc.cleanup(self.repo, inv.inventory(self.repo))
+        self.assertEqual(row["status"], "partial")
+        self.assertTrue((saved / "next").exists())
+        self.assertTrue(nested.exists())
+
+    def test_new_protection_in_ancestor_stops_nested_removal(self):
+        path = self.scratch()
+        nested = path / "nested"
+        (nested / "next").touch()
+        unlink = os.unlink
+
+        def protect(name, **kwargs):
+            unlink(name, **kwargs)
+            if name == "data":
+                (path / "evidence.json").touch()
+
+        with patch("os.unlink", protect):
+            row, = rc.cleanup(self.repo, inv.inventory(self.repo))
+        self.assertEqual(row["status"], "partial")
+        self.assertTrue((nested / "next").exists())
+        self.assertEqual(inv.inventory(self.repo)[0]["status"], "protected")

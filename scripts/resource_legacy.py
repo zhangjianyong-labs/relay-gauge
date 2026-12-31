@@ -8,15 +8,17 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 
 
-_RELEASE = "exclusive-disposable-gocache"
+_RELEASE = {kind: "exclusive-disposable-" + name for kind, name in (
+    ("legacy-go-cache", "gocache"), ("legacy-venv", "venv"), ("legacy-build", "build"))}
 
 
 def _git(repo, *args):
     return subprocess.run(
-        ["git", *args], cwd=repo, capture_output=True, timeout=5, check=True,
-        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        ["git", "--no-replace-objects", *args], cwd=repo, capture_output=True, timeout=5, check=True,
+        env=dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, GIT_NO_LAZY_FETCH="1"),
     ).stdout
 
 
@@ -72,6 +74,8 @@ def _verify_tree(repo, root, cache, record):
     raw = gitfile.read_bytes()
     admin = Path(os.fsdecode(raw.removeprefix(b"gitdir: ").rstrip(b"\n")))
     if (admin.parent != common / "worktrees" or admin.resolve(strict=True) != admin
+            or admin.stat().st_uid != os.getuid()
+            or not all(stat.S_ISREG((admin / name).lstat().st_mode) for name in ("gitdir", "commondir", "index"))
             or raw != b"gitdir: " + os.fsencode(admin) + b"\n"
             or (admin / "gitdir").read_bytes() != os.fsencode(gitfile) + b"\n"
             or (admin / "commondir").read_bytes() != b"../..\n"):
@@ -170,21 +174,95 @@ def _snapshot(fd):
     return total, entries
 
 
+def _venv_layout(path):
+    # 仅识别无依赖、无链接的 copies 引导环境；不执行候选中的任何解释器。
+    exe = Path(sys._base_executable).absolute()
+    version = "python%d.%d" % sys.version_info[:2]
+    cfg = (f"home = {exe.parent}\ninclude-system-site-packages = false\n"
+           "version = %d.%d.%d\n" % sys.version_info[:3])
+    if sys.version_info >= (3, 11):
+        extra = " --without-scm-ignore-files" if sys.version_info >= (3, 13) else ""
+        cfg += (f"executable = {os.path.realpath(sys.executable)}\n"
+                f"command = {sys.executable} -m venv --copies --without-pip{extra} {path}\n")
+    binary = exe.read_bytes()
+    names = {exe.name, "python", "python3", version}
+    if sys.version_info[:2] == (3, 14) and sys.getfilesystemencoding() == "utf-8":
+        names.add("\U0001d70bthon")
+    return {"pyvenv.cfg": cfg.encode(), "bin": dict.fromkeys(names, binary),
+            "include": {}, "lib": {version: {"site-packages": {}}}}
+
+
+def _build_layout(repo, admin):
+    # 只接受扩展运行时资源的平铺暂存目录，逐文件对照关联树 HEAD 的普通 blob。
+    allowed = {"manifest.json", "worker.js", "site.js", "shuai.js", "newapi.js",
+               "nexotoken.js", "authorize.html", "authorize.js", "debug-log.js",
+               "request-control.js", "debug.html", "debug-ui.js", "desktop.js",
+               "desktop.html", "desktop-grant.js"}
+    layout = {}
+    files = _git(repo, f"--git-dir={admin}", "ls-tree", "-z", "HEAD:browser-extension")
+    for entry in filter(None, files.split(b"\0")):
+        meta, name = entry.split(b"\t", 1)
+        name = os.fsdecode(name)
+        if name in allowed:
+            mode, kind, oid = meta.split()
+            if mode != b"100644" or kind != b"blob":
+                raise ValueError
+            layout[name] = _git(repo, "cat-file", "blob", oid.decode())
+    if not {"manifest.json", "worker.js"} <= layout.keys():
+        raise ValueError
+    return layout
+
+
+def _copies(fd, layout):
+    """白名单同时限定完整目录结构和每个文件的可还原字节。"""
+    entries = {}
+    base = os.fstat(fd)
+
+    def visit(directory, expected, prefix):
+        before = os.fstat(directory)
+        if set(os.listdir(directory)) != set(expected):
+            raise ValueError
+        total = before.st_blocks * 512
+        for name, content in sorted(expected.items()):
+            info = _stat(directory, name)
+            if info.st_uid != os.getuid() or info.st_dev != base.st_dev or info.st_mode & 0o022:
+                raise ValueError
+            entries[prefix + name] = _stamp(info)
+            if isinstance(content, dict):
+                with ExitStack() as stack:
+                    sub = _open(stack, directory, name)
+                    if _stamp(os.fstat(sub)) != _stamp(info):
+                        raise ValueError
+                    total += visit(sub, content, prefix + name + "/")
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(content):
+                    raise ValueError
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as stream:
+                    if stream.read(len(content) + 1) != content or _stamp(os.fstat(stream.fileno())) != _stamp(info):
+                        raise ValueError
+                total += info.st_blocks * 512
+        if _stamp(os.fstat(directory)) != _stamp(before):
+            raise ValueError
+        return total
+
+    return visit(fd, layout, ""), entries
+
+
 class _Unverified(Exception):
     pass
 
 
-def _release(stack, admin, cache, fd):
+def _release(stack, admin, cache, fd, name):
     # 独立于缓存和检出内容的人工移交凭据，不由发现/清理过程推断或创建。
     # 仅限原任务确认已停用、不共享、无保留需求，之后不得脱锁复用。
-    # 关联树 Git 管理目录下 0600 文件 exclusive-disposable-gocache：
+    # 关联树 Git 管理目录下 0600 文件 exclusive-disposable-{gocache,venv,build}：
     # 十进制 dev:ino:ctime_ns、空格、缓存目录 basename、换行。
     info = os.fstat(fd)
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise _Unverified
     expected = f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns} ".encode() + os.fsencode(cache.name) + b"\n"
     base = _open(stack, None, admin)
-    name = _RELEASE
     try:
         marker = _stat(base, name)
         if (not stat.S_ISREG(marker.st_mode) or marker.st_nlink != 1
@@ -224,8 +302,10 @@ def _occupied(cache, fd):
         try:
             with (process / "environ").open("rb") as stream:
                 for field in stream.read().split(b"\0"):
-                    if field.startswith(b"GOCACHE=/") and Path(os.fsdecode(field[8:])).resolve() == cache:
-                        return True
+                    if field.startswith((b"GOCACHE=/", b"VIRTUAL_ENV=/", b"GOMODCACHE=/")):
+                        path = Path(os.fsdecode(field.partition(b"=")[2])).resolve()
+                        if path == cache or cache in path.parents or path in cache.parents:
+                            return True
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             pass
         for link in links:
@@ -254,16 +334,26 @@ def _mounted(cache):
 def _configured(cache):
     xdg = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
     paths = [xdg / "go-build", Path.home() / ".cache/go-build"]
-    paths.extend(Path(os.environ[k]) for k in ("GOCACHE", "GOMODCACHE") if os.environ.get(k))
+    paths.extend(Path(os.environ[k]) for k in ("GOCACHE", "GOMODCACHE", "VIRTUAL_ENV") if os.environ.get(k))
+    config = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
+    settings = Path(os.getenv("GOENV") or config / "go/env")
+    if settings != Path("off"):
+        try:
+            with os.fdopen(os.open(settings, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise _Protected
+                for line in stream:
+                    if line.startswith((b"GOCACHE=/", b"GOMODCACHE=/")):
+                        paths.append(Path(os.fsdecode(line.partition(b"=")[2].rstrip(b"\r\n"))))
+        except FileNotFoundError:
+            pass
     return any(path == cache or cache in path.parents or path in cache.parents
                for path in map(Path.resolve, paths))
 
 
 def _inspect(stack, repo, root, cache, linked):
     row = _row(cache, _KINDS[cache.name], "无法核实关联工作树归属")
-    if row["kind"] != "legacy-go-cache":
-        row.update(reason="历史环境或产物无法证明可再生且独占，保留")
-    elif linked is not None:
+    if linked is not None:
         try:
             admin = _verify_tree(repo, root, cache, linked)
             parent = _open(stack, None, cache.parent)
@@ -274,9 +364,15 @@ def _inspect(stack, repo, root, cache, linked):
                 row.update(status="protected", reason="可能是当前或共享缓存")
                 return row, None
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            marker = _release(stack, admin, cache, fd)
+            release = _RELEASE[row["kind"]]
+            marker = _release(stack, admin, cache, fd, release)
             base = _stamp(os.fstat(fd))
-            size, entries = _snapshot(fd)
+            if row["kind"] == "legacy-build":
+                size, entries = _copies(fd, _build_layout(repo, admin))
+            elif row["kind"] == "legacy-venv":
+                size, entries = _copies(fd, _venv_layout(cache))
+            else:
+                size, entries = _snapshot(fd)
             identity = (root, _stamp(root.stat())[:2], _stamp(os.fstat(parent))[:2],
                         admin, linked, marker, base)
             digest = hashlib.sha256()
@@ -289,13 +385,13 @@ def _inspect(stack, repo, root, cache, linked):
                 raise BlockingIOError
             # 全量校验可能耗时；交出持锁 fd 前再次核对路径、授权、Git 和保留条件。
             if (not os.path.samestat(os.fstat(parent), cache.parent.lstat())
-                    or _stamp(cache.lstat()) != base or _mounted(cache)
-                    or _stamp((admin / _RELEASE).lstat()) != marker
+                    or _stamp(cache.lstat()) != base or _mounted(cache) or _configured(cache)
+                    or _stamp((admin / release).lstat()) != marker
                     or _verify_tree(repo, root, cache, linked) != admin
                     or (cache, linked) not in _candidates(repo, root)):
                 raise _Unverified
             row.update(status="eligible", ownership="exclusive", estimated_bytes=size, fingerprint=fingerprint,
-                       reason="关联树已移交独占可删除的 Go 编译缓存，内容已核验")
+                       reason="关联树已移交独占可删除资源，已核验可再生内容")
             return row, (parent, fd, entries)
         except BlockingIOError:
             row.update(status="busy", reason="锁冲突或仍有进程占用")
@@ -304,11 +400,12 @@ def _inspect(stack, repo, root, cache, linked):
         except _Protected:
             row.update(status="protected", reason="工作树锁定、挂载点、保留标记或版本控制内容")
         except _ERRORS:
-            row.update(status="protected", reason="无法核实工作树、链接或 Go 缓存白名单")
+            row.update(status="protected", reason="无法核实工作树、链接或可再生内容白名单")
     return row, None
 
 
 def preview(repo: Path, root: Path) -> list[dict]:
+    """root 必须为本用户私有的绝对路径。只枚举已知名称，不搜索任意子目录。"""
     rows = []
     try:
         for cache, linked in _candidates(repo, root):
@@ -330,37 +427,44 @@ def _result(row, status, reason):
 
 def _remove(row, cache, parent, fd, entries):
     changed = False
-    try:
-        names = sorted(os.listdir(fd))
-        if set(names) != {k for k in entries if "/" not in k}:
+
+    def remove_contents(directory, prefix):
+        nonlocal changed
+        names = sorted(os.listdir(directory))
+        if set(names) != children.get(prefix, set()):
             raise ValueError
         for name in names:
+            info = _stat(directory, name)
+            key = prefix + name
             if (not os.path.samestat(os.fstat(fd), _stat(parent, cache.name))
                     or not os.path.samestat(os.fstat(parent), cache.parent.lstat())
-                    or _stamp(_stat(fd, name)) != entries[name]):
+                    or _stamp(info) != entries[key]):
                 raise ValueError
-            if name in ("README", "trim.txt"):
-                os.unlink(name, dir_fd=fd)
-            else:
+            if stat.S_ISDIR(info.st_mode):
                 with ExitStack() as stack:
-                    sub = _open(stack, fd, name)
-                    if _stamp(os.fstat(sub)) != entries[name]:
+                    sub = _open(stack, directory, name)
+                    if _stamp(os.fstat(sub)) != entries[key]:
                         raise ValueError
-                    for leaf in os.listdir(sub):
-                        if _stamp(_stat(sub, leaf)) != entries[name + "/" + leaf]:
-                            raise ValueError
-                        os.unlink(leaf, dir_fd=sub)
-                        changed = True
-                    if not os.path.samestat(os.fstat(sub), _stat(fd, name)):
+                    remove_contents(sub, key + "/")
+                    if not os.path.samestat(os.fstat(sub), _stat(directory, name)):
                         raise ValueError
-                    os.rmdir(name, dir_fd=fd)
+                    os.rmdir(name, dir_fd=directory)
+            else:
+                os.unlink(name, dir_fd=directory)
             changed = True
+
+    children = {}
+    for key in entries:
+        path, sep, leaf = key.rpartition("/")
+        children.setdefault(path + sep, set()).add(leaf)
+    try:
+        remove_contents(fd, "")
         if not os.path.samestat(os.fstat(fd), _stat(parent, cache.name)):
             raise ValueError
         os.rmdir(cache.name, dir_fd=parent)
     except (OSError, ValueError, KeyError):
         return _result(row, "partial" if changed else "failed", "目录变化或删除失败，需重新核实")
-    return _result(row, "removed", "已移除独占历史编译缓存")
+    return _result(row, "removed", "已移除独占历史资源")
 
 
 def _cleanup_one(repo, root, item):
@@ -385,4 +489,20 @@ def _cleanup_one(repo, root, item):
 
 def cleanup(repo: Path, root: Path, items) -> list[dict]:
     """只执行仍与完整预览条目匹配的操作，永不把传入的条目作为路径。"""
-    return [_cleanup_one(repo, root, item) for item in items]
+    results = []
+    stopped = False
+    for item in items:
+        if stopped:
+            row = _row(root, "legacy-scope", "")
+            if isinstance(item, dict):
+                key = item.get("resource_id")
+                if isinstance(key, str) and re.fullmatch("[0-9a-f]{32}", key):
+                    row["resource_id"] = key
+                if isinstance(item.get("kind"), str) and item["kind"] in _RELEASE:
+                    row["kind"] = item["kind"]
+            result = _result(row, "retained", "之前的删除未完成，已停止后续操作")
+        else:
+            result = _cleanup_one(repo, root, item)
+            stopped = result["status"] in ("failed", "partial")
+        results.append(result)
+    return results

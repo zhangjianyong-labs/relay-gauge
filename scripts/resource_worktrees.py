@@ -160,8 +160,9 @@ def _snapshot(root, head):
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             return None
         expected[root / os.fsdecode(path)] = (mode, oid)
-    device = root.stat().st_dev
-    stamps = []
+    root_info = root.lstat()
+    device = root_info.st_dev
+    stamps = [(root, device, root_info.st_ino, root_info.st_ctime_ns)]
     size = 0
     pending = [root]
     while pending:
@@ -186,7 +187,14 @@ def _snapshot(root, head):
                 size += info.st_blocks * 512
             else:
                 raise ValueError()
-    return None if expected else (size, _id(head, stamps))
+    if expected:
+        return None
+    # 先枚举的子目录在读取其余文件时仍可能变化；从叶到根复核，不只看根目录。
+    for path, dev, inode, changed in reversed(stamps):
+        info = path.lstat()
+        if (info.st_dev, info.st_ino, info.st_ctime_ns) != (dev, inode, changed):
+            return None
+    return size, _id(head, stamps)
 
 
 def _revision(root, admin, ref, oid, stamp):
@@ -310,18 +318,19 @@ def _remove(repo, base, item):
             continue
         try:
             admin = _admin(_common(repo), root)
-            # 长时间内容核对后再次确认占用与授权。目录锁仲裁同仓库的清理者。
             head = _git(root, "rev-parse", "--verify", "HEAD")
-            snapshot = _snapshot(root, head.strip().decode())
-            if snapshot is None:
-                return result
             if _usage(root, admin) != "idle" or not _admin_safe(admin):
                 return dict(result, reason="usage_or_admin_changed")
             if _git(root, "rev-parse", "--verify", "HEAD") != head:
                 return result
-            _, stamp = snapshot
             ref = "refs/heads/" + base.removeprefix("refs/heads/")
             oid = _git(repo, "show-ref", "--verify", "--hash", ref).strip()
+            # 占用与引用查询期间子目录可能新增忽略文件，不能复用之前的内容快照。
+            # 最后核对完整内容，再通过 revision 确认授权仍有效。
+            snapshot = _snapshot(root, head.strip().decode())
+            if snapshot is None:
+                return result
+            _, stamp = snapshot
             if item["revision"] != _revision(root, admin, ref, oid, stamp):
                 return result
         except _ERRORS:
@@ -345,9 +354,16 @@ def cleanup(repo, base, items):
         directory = os.open(_common(repo), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         results = []
+        stopped = False
         for item in items:
+            if stopped:
+                results.append(dict(resource_id=item["resource_id"], status="retained",
+                                    reason="previous_failure", estimated_bytes=item["estimated_bytes"],
+                                    released_bytes=0))
+                continue
             try:
                 results.append(_remove(repo, base, item))
+                stopped = results[-1]["status"] == "failed"
             except _ERRORS:
                 results.append(dict(resource_id=item["resource_id"], status="retained",
                                     reason="unverified", estimated_bytes=item["estimated_bytes"], released_bytes=0))

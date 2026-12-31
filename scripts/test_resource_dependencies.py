@@ -9,7 +9,7 @@ import unittest
 import venv
 
 
-ENTRY = [sys.executable, "-I", "-B", str(Path(__file__).with_name("resource_dependencies.py").resolve())]
+ENTRY = [sys.executable, "-I", "-S", "-B", str(Path(__file__).with_name("resource_dependencies.py").resolve())]
 
 
 class SharedDependencies(unittest.TestCase):
@@ -157,3 +157,71 @@ with tempfile.TemporaryDirectory() as run:
         result = self.command("auto", "--", sys.executable, "-c", "print('preview')")
         self.assertEqual(result.stdout.strip(), "preview")
         self.assert_rejected()
+
+    def test_auto_without_install_discards_foreign_venv_and_private_browser(self):
+        foreign = self.root / "second/.venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(foreign)
+        self.env.update(VIRTUAL_ENV=str(foreign), PYTHONPATH=str(foreign / "packages"),
+                        PLAYWRIGHT_BROWSERS_PATH=str(foreign / "browser"),
+                        PATH=str(foreign / "bin") + os.pathsep + os.defpath)
+        probe = """import os, sys
+assert sys.prefix == sys.base_prefix
+assert not any(os.environ.get(k) for k in ('VIRTUAL_ENV', 'PYTHONPATH', 'PLAYWRIGHT_BROWSERS_PATH'))
+assert 'second' not in os.environ['PATH']
+print('system')
+"""
+        for activated in (True, False):
+            if not activated:
+                self.env.pop("VIRTUAL_ENV")
+            result = self.command("auto", "--", "python3", "-c", probe)
+            self.assertEqual(result.stdout.strip(), "system")
+        local = self.repo / ".venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(local)
+        self.env.update(VIRTUAL_ENV=str(local), PYTHONPATH=str(self.repo / "helpers"),
+                        PLAYWRIGHT_BROWSERS_PATH=str(local / "browser"),
+                        PATH=str(local / "bin") + os.pathsep + self.env["PATH"])
+        result = self.command("auto", "--", "python3", "-c", """import os, sys
+assert sys.prefix == os.environ["VIRTUAL_ENV"]
+assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == sys.prefix + "/browser"
+assert os.environ["PYTHONPATH"].endswith("/helpers")
+assert 'second' not in os.environ['PATH']
+print('local')
+""")
+        self.assertEqual(result.stdout.strip(), "local")
+
+    def test_damaged_managed_browser_blocks_only_selected_browser_probe(self):
+        self.prepare()
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        (scripts / "resource_dependencies.py").symlink_to(ENTRY[-1])
+        (scripts / "run_tests.py").write_text("""import sys
+from resource_dependencies import validate_browser
+if sys.argv[1] == 'accept':
+    validate_browser()
+print('ran')
+""")
+        command = ("auto", "--", "python3", "-B", "scripts/run_tests.py")
+        result = self.command(*command, "accept")
+        self.assertEqual(result.stdout.strip(), "ran")
+        self.browsers.rename(self.root / "broken")
+        for args in (("affected", "--dry-run"), ("quick",), ("verify-report",)):
+            result = self.command(*command, *args)
+            self.assertEqual(result.stdout.strip(), "ran")
+        result = self.command(*command, "accept")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("ran", result.stdout)
+        self.assert_rejected()
+
+    def test_worktree_alias_does_not_make_foreign_venv_local(self):
+        outside = self.root / "other/.venv"
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(outside)
+        alias = self.repo / ".venv"
+        alias.symlink_to(outside)
+        self.env.update(PATH=str(alias / "bin") + os.pathsep + os.defpath, VIRTUAL_ENV=str(alias),
+                        PYTHONPATH=str(alias), PLAYWRIGHT_BROWSERS_PATH=str(alias / "browser"))
+        result = self.command("auto", "--", "python3", "-c", """import sys, os
+assert sys.prefix == sys.base_prefix
+assert not any(k in os.environ for k in ('VIRTUAL_ENV', 'PYTHONPATH', 'PLAYWRIGHT_BROWSERS_PATH'))
+print('system')
+""")
+        self.assertEqual(result.stdout.strip(), "system")

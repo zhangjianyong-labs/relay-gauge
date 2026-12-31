@@ -31,6 +31,10 @@ class Lease:
     resource_id: str
     run_id: str
     task_id: str
+    snapshot: dict = None
+    retiring: str = None
+    marker: os.stat_result = None
+    marker_only: bool = False
 
 
 def _opaque(value):
@@ -129,16 +133,52 @@ def managed_run(repo=Path("."), task_id=None, run_id=None, kind="scratch", *, re
         yield Lease(path / name, fd, parent, name, run, task)
 
 
-def _owner(fd, parent, project, name):
+def _pending(parent, names):
+    """旧版使用随机暂存名；只作候选索引，_owner 仍须验证全部绑定。"""
+    pending = {}
+    for name in names:
+        if not re.fullmatch(r"\.retiring-[0-9a-f]{32}", name):
+            continue
+        try:
+            with ExitStack() as stack:
+                fd = _open(stack, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, parent)
+                _private(fd)
+                if not stat.S_ISREG(os.fstat(fd).st_mode) or _mount(fd) != _mount(parent):
+                    continue
+                key = _resource_id(json.loads(os.read(fd, 2049)))
+                pending[key] = name if key not in pending else None
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+    return pending
+
+
+def _owner(fd, parent, project, name, retiring, marker_only):
     _private(fd)
     with ExitStack() as stack:
-        marker = _open(stack, OWNER_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, fd)
+        marker = _open(stack, retiring or OWNER_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       parent if retiring else fd)
         _private(marker)
         info = os.fstat(marker)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2048:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2048 or _mount(marker) != _mount(fd):
+            raise ValueError
+        links = 1
+        if retiring and not marker_only:
+            # 仅恢复清空后的两个中断点：同一登记文件的双链接，或仅剩暂存链接。
+            names = os.listdir(fd)
+            if names:
+                if names != [OWNER_FILE] or not os.path.samestat(
+                        info, os.stat(OWNER_FILE, dir_fd=fd, follow_symlinks=False)):
+                    raise ValueError
+                links = 2
+        if info.st_nlink != links:
             raise ValueError
         record = json.loads(os.read(marker, 2049))
-        if (record["binding"] != [project, _identity(parent), _identity(fd), _identity(marker)]
+        binding = record["binding"]
+        if not isinstance(binding, list) or len(binding) != 4:
+            raise ValueError
+        if (binding[:2] != [project, _identity(parent)] or binding[3] != _identity(marker)
+                or (not marker_only and binding[2] != _identity(fd))
+                or (marker_only and not os.path.samestat(info, os.fstat(fd)))
                 or _resource_id(record) != name or record["kind"] not in KINDS
                 or not all(IDENTIFIER.fullmatch(record[key]) for key in ("task_id", "run_id"))):
             raise ValueError
@@ -147,7 +187,7 @@ def _owner(fd, parent, project, name):
                 or not all(IDENTIFIER.fullmatch(value) for value in refs.values())):
             raise ValueError
         return dict(resource_id=name, task_id=record["task_id"], run_id=record["run_id"],
-                    kind=record["kind"], references=refs)
+                    kind=record["kind"], references=refs), info
 
 
 def _unknown(name):
@@ -163,11 +203,14 @@ class _Protected(Exception):
 RETAIN = re.compile(r"(^|[._-])(keep|retain|protected|evidence|formal|reports?|backup|user[._-]?data|git)([._-]|$)", re.I)
 
 
-def _snapshot(fd):
+def _snapshot(fd, snapshot, marker, retiring):
     mount = _mount(fd)
     digest = hashlib.sha256()
 
-    def visit(directory, info):
+    if retiring:
+        digest.update(os.fsencode(retiring) + _stamp(marker))
+
+    def visit(directory, info, entries):
         total = info.st_blocks * 512
         for name in sorted(os.listdir(directory)):
             if RETAIN.search(name):
@@ -175,15 +218,21 @@ def _snapshot(fd):
             child = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if child.st_dev != info.st_dev or child.st_uid != os.getuid():
                 raise ValueError
+            if directory == fd and name == OWNER_FILE and _stamp(child) != _stamp(marker):
+                raise ValueError
             digest.update(os.fsencode(name) + b"\0")
             digest.update(_stamp(child))
+            children = {} if entries is not None and stat.S_ISDIR(child.st_mode) else None
+            if entries is not None:
+                entries[name] = (child, children)
             if stat.S_ISDIR(child.st_mode):
                 with ExitStack() as stack:
                     nested = _open(stack, name, DIRECTORY, directory)
                     if _mount(nested) != mount:
                         raise ValueError
-                    total += visit(nested, child)
-            elif stat.S_ISREG(child.st_mode) and child.st_nlink == 1:
+                    total += visit(nested, child, children)
+            elif stat.S_ISREG(child.st_mode) and (
+                    child.st_nlink == 1 or directory == fd and name == OWNER_FILE and retiring):
                 with ExitStack() as stack:
                     file_fd = _open(stack, name, os.O_PATH | os.O_NOFOLLOW, directory)
                     if _mount(file_fd) != mount or _stamp(os.fstat(file_fd)) != _stamp(child):
@@ -197,7 +246,10 @@ def _snapshot(fd):
 
     info = os.fstat(fd)
     digest.update(_stamp(info))
-    return visit(fd, info), digest.hexdigest()
+    size = visit(fd, info, snapshot)
+    if retiring and marker.st_nlink == 1:
+        size += marker.st_blocks * 512
+    return size, digest.hexdigest()
 
 
 def _stamp(info):
@@ -234,14 +286,26 @@ def _occupied(path, fd):
     return False
 
 
-def _inspect(stack, root, name):
+def _inspect(stack, root, name, pending, snapshot=None):
     path, parent, project = root
     if not IDENTIFIER.fullmatch(name):
         raise ValueError
-    fd = _open(stack, name, DIRECTORY, parent)
+    retiring = pending.get(name)
+    marker_only = False
+    try:
+        fd = _open(stack, name, DIRECTORY, parent)
+    except FileNotFoundError:
+        # 目录已移除时只授权回收与资源编号、项目和自身 inode 绑定的暂存文件。
+        if retiring != ".retiring-" + name:
+            raise
+        fd = _open(stack, retiring, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, parent)
+        marker_only = True
     if _mount(fd) != _mount(parent):
         raise ValueError
-    row = _owner(fd, parent, project, name)
+    row, marker = _owner(fd, parent, project, name, retiring, marker_only)
+    target_path = path / (retiring if marker_only else name)
+    if marker_only:
+        row["kind"] = "registration"
     row.update(ownership="exclusive", estimated_bytes=None)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -249,34 +313,41 @@ def _inspect(stack, root, name):
         row.update(status="busy", reason="独占租约仍在使用")
     else:
         try:
-            if _occupied(path / name, fd):
+            if _occupied(target_path, fd):
                 row.update(status="busy", reason="仍有进程占用运行目录或文件")
             else:
-                size, fingerprint = _snapshot(fd)
+                if marker_only:
+                    size = marker.st_blocks * 512
+                    fingerprint = hashlib.sha256(b"marker-only" + _stamp(marker)).hexdigest()
+                else:
+                    size, fingerprint = _snapshot(fd, snapshot, marker, retiring)
                 try:
                     os.stat(".keep", dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
                     row.update(status="eligible", estimated_bytes=size, fingerprint=fingerprint,
-                               reason="受管可再生目录，已取得独占租约且未发现占用")
+                               reason=("中断遗留登记已核验，仅移除暂存文件" if marker_only else
+                                       "受管可再生目录，已取得独占租约且未发现占用"))
                 else:
                     raise _Protected
         except _Protected:
             row.update(status="protected", reason="包含保留标记、证据或受保护内容")
         except (OSError, ValueError, RecursionError):
             row.update(status="unknown", reason="目录变化、链接或内容无法安全核实")
-    return row, Lease(path / name, fd, parent, name, row["run_id"], row["task_id"])
+    return row, Lease(target_path, fd, parent, name, row["run_id"], row["task_id"],
+                      snapshot, retiring, marker, marker_only)
 
 
 @contextmanager
 def claim(repo, item):
-    """仅在原预览仍完全匹配时交出持锁目录；绝不使用输入中的路径。"""
+    """仅在原预览仍完全匹配时交出持锁目录或遗留登记；绝不使用输入中的路径。"""
     with ExitStack() as stack:
         target = None
         if isinstance(item, dict) and item.get("status") == "eligible":
             try:
                 root = _root(stack, repo)
                 if root:
-                    row, lease = _inspect(stack, root, item["resource_id"])
+                    pending = _pending(root[1], os.listdir(root[1]))
+                    row, lease = _inspect(stack, root, item["resource_id"], pending, {})
                     if row == item:
                         target = lease
             except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
@@ -292,13 +363,19 @@ def inventory(repo=Path(".")):
             root = _root(stack, repo)
             if not root:
                 return []
-            names = sorted(set(os.listdir(root[1])) - {".keep"})
+            names = set(os.listdir(root[1])) - {".keep"}
+            pending = _pending(root[1], names)
+            for key, staged in pending.items():
+                if staged and (key in names or staged == ".retiring-" + key):
+                    names.discard(staged)
+                    names.add(key)
+            names = sorted(names)
         except (OSError, ValueError, subprocess.SubprocessError):
             return [_unknown(ROOT)]
         for name in names:
             with ExitStack() as entry:
                 try:
-                    row, _ = _inspect(entry, root, name)
+                    row, _ = _inspect(entry, root, name, pending)
                 except (OSError, ValueError, TypeError, KeyError, RecursionError):
                     row = _unknown(name)
                 rows.append(row)

@@ -348,7 +348,7 @@ MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
 }
 RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
 RESOURCE_ENTRY = {
-    "scripts/test.sh", "scripts/run_tests.py", "scripts/resource_manager.py", "scripts/resource_inventory.py",
+    "scripts/test.sh", "scripts/run_tests.py", "scripts/resource_manager.py", "scripts/runner_preflight.py", "scripts/resource_inventory.py",
     "scripts/resource_cleanup.py", "scripts/resource_capacity.py", "scripts/resource_admission.py",
     "scripts/resource_legacy.py", "scripts/resource_worktrees.py", "scripts/resource_dependencies.py",
 }
@@ -361,7 +361,7 @@ RESOURCE_SUITES = {
     "scripts/test_resource_cleanup.py": {"scripts/resource_cleanup.py", "scripts/resource_inventory.py"},
     "scripts/test_resource_capacity.py": {"scripts/resource_capacity.py"},
     "scripts/test_resource_inventory.py": {"scripts/resource_inventory.py"},
-    "scripts/test_resource_dependencies.py": {"scripts/resource_dependencies.py"},
+    "scripts/test_resource_dependencies.py": {"scripts/resource_dependencies.py", "scripts/runner_preflight.py"},
 }
 PYTHON_SUITES = {
     **RESOURCE_SUITES,

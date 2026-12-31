@@ -261,3 +261,119 @@ class LegacyTests(unittest.TestCase):
         with index.open("ab") as stream:
             stream.write(b"private")
         self.assertNotEqual(self.preview()[0]["status"], "eligible")
+
+    def test_go_environment_file_also_protects_shared_cache(self):
+        settings = self.home / ".config/go/env"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(f"GOCACHE={self.cache}\n")
+        self.assertEqual(self.preview()[0]["status"], "protected")
+
+    def handoff(self, directory, kind):
+        marker = self.release.with_name("exclusive-disposable-" + kind)
+        info = directory.stat()
+        marker.write_text(f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns} {directory.name}\n")
+        marker.chmod(0o600)
+
+    def item(self, kind):
+        row, = [r for r in self.preview() if r["kind"] == "legacy-" + kind]
+        return row
+
+    def make_venv(self):
+        import venv
+
+        path = self.tree / ".venv"
+        path.mkdir(0o700)
+        builder = venv.EnvBuilder(symlinks=False, with_pip=False)
+        context = builder.ensure_directories(str(path))
+        builder.create_configuration(context)
+        builder.setup_python(context)
+        for child in path.rglob("*"):
+            if child.is_symlink():
+                child.unlink()
+            else:
+                child.chmod(0o700 if child.is_dir() or os.access(child, os.X_OK) else 0o600)
+        return path
+
+    def test_copied_venv_requires_handoff_and_exact_interpreter(self):
+        directory = self.make_venv()
+        self.assertNotEqual(self.item("venv")["status"], "eligible")
+        self.handoff(directory, "venv")
+        row = self.item("venv")
+        self.assertEqual(row["status"], "eligible")
+        with patch.dict(os.environ, VIRTUAL_ENV=str(directory)):
+            self.assertNotEqual(self.item("venv")["status"], "eligible")
+        binary = directory / "bin/python"
+        original = binary.read_bytes()
+        binary.write_bytes(b"valuable")
+        self.assertNotEqual(self.item("venv")["status"], "eligible")
+        self.assertEqual(legacy.cleanup(self.repo, self.root, [row])[0]["status"], "retained")
+        binary.write_bytes(original)
+        (directory / "lib/user-data").touch()
+        self.assertNotEqual(self.item("venv")["status"], "eligible")
+        (directory / "lib/user-data").unlink()
+        self.assertEqual(legacy.cleanup(self.repo, self.root, [self.item("venv")])[0]["status"], "removed")
+        self.assertFalse(directory.exists())
+
+    def make_build(self):
+        src = self.tree / "browser-extension"
+        src.mkdir()
+        build = self.tree / "build"
+        build.mkdir(0o700)
+        for name in ("manifest.json", "worker.js"):
+            data = b"{}" if name == "manifest.json" else b"void 0;"
+            (src / name).write_bytes(data)
+            (build / name).write_bytes(data)
+            (build / name).chmod(0o600)
+        self.git("-C", str(self.tree), "add", "browser-extension")
+        self.git("-C", str(self.tree), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "-qm", "assets")
+        return build
+
+    def test_extension_staging_requires_handoff_and_exact_committed_assets(self):
+        build = self.make_build()
+        self.assertNotEqual(self.item("build")["status"], "eligible")
+        self.handoff(build, "build")
+        row = self.item("build")
+        self.assertEqual(row["status"], "eligible")
+        (build / "worker.js").write_bytes(b"work in progress")
+        self.assertNotEqual(self.item("build")["status"], "eligible")
+        self.assertEqual(legacy.cleanup(self.repo, self.root, [row])[0]["status"], "retained")
+        (build / "worker.js").write_bytes(b"void 0;")
+        (build / "report.json").touch()
+        self.handoff(build, "build")
+        self.assertNotEqual(self.item("build")["status"], "eligible")
+        (build / "report.json").unlink()
+        self.handoff(build, "build")
+        self.assertEqual(legacy.cleanup(self.repo, self.root, [self.item("build")])[0]["status"], "removed")
+        self.assertFalse(build.exists())
+        self.assertTrue((self.tree / "browser-extension/worker.js").exists())
+
+    def test_partial_stops_all_later_writes(self):
+        build = self.make_build()
+        self.handoff(build, "build")
+        items = [self.item("go-cache"), self.item("build")]
+        original = os.rmdir
+
+        def stop_once(name, **kwargs):
+            if name == "ab":
+                raise PermissionError
+            return original(name, **kwargs)
+
+        with patch("os.rmdir", side_effect=stop_once):
+            results = legacy.cleanup(self.repo, self.root, items)
+        self.assertEqual([r["status"] for r in results], ["partial", "retained"])
+        self.assertEqual(results[1]["actual_bytes"], 0)
+        self.assertTrue((build / "worker.js").exists())
+
+    def test_gocache_subdirectory_held_by_restarted_process_blocks_apply(self):
+        rows = self.preview()
+        with subprocess.Popen([sys.executable, "-B", "-c", "print(1, flush=True); input()"],
+                              env=dict(os.environ, GOCACHE=str(self.data.parent)),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"1\n")
+                self.assertEqual(self.preview()[0]["status"], "busy")
+                self.assertEqual(legacy.cleanup(self.repo, self.root, rows)[0]["status"], "retained")
+            finally:
+                child.communicate(b"\n")
+        self.assertTrue(self.data.exists())

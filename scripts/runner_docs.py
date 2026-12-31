@@ -31,7 +31,7 @@ docs/group-ranking-performance.md docs/history-pages.md docs/issue-check.md docs
 docs/model-fingerprint-acceptance.md docs/model-fingerprint-design.md docs/mysql-test-environment.md
 docs/new-api-channels.md docs/pelican-acceptance.md docs/ranking-marker-compatibility.md
 docs/relay-stations.md docs/request-billing-acceptance.md docs/request-billing.md
-docs/shared-database-rehearsal.md docs/test-environment.md docs/test-framework.md docs/test-upstream.md
+docs/resource-management.md docs/shared-database-rehearsal.md docs/test-environment.md docs/test-framework.md docs/test-upstream.md
 """.split())
 
 
