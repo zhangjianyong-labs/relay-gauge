@@ -210,7 +210,7 @@ def heavy_run(mode, selection):
 FULL_RUNNER_PATHS = frozenset({
     "scripts/mysql_repeat.py", "scripts/test_mysql_repeat.py",
     "scripts/runner_coordination.py", "scripts/test_runner_coordination.py",
-    "scripts/ci_go.py", "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
+    "scripts/ci_go.py", "scripts/ci_delivery.py", "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/runner_docs.py",
     "scripts/runner_preflight.py", "scripts/runner_node.py",
     "scripts/run_python_suite.py",
     "testdata/db_traffic_views_test.go",
@@ -243,11 +243,14 @@ FRAMEWORK_CASES = {
                     "DeliverySelectionTests.test_ci_delivery_checks_each_start_and_pass_not_just_required_subset",
                     "ExecutionPolicyTests.test_ci_required_method_belongs_to_its_module_and_class",
                     "ExecutionPolicyTests.test_ci_self_test_results_distinguish_imported_and_inherited_tests"),
-    "runner_node": ("DeliverySelectionTests.test_ci_node_reports_complete_paths_for_shared_test_bodies",
+    "runner_node": ("ExecutionPolicyTests.test_ci_quick_waits_for_both_suites_and_propagates_failure",
+                  "ExecutionPolicyTests.test_ci_quick_cancels_blocked_node_when_go_fails",
+                    "DeliverySelectionTests.test_ci_node_reports_complete_paths_for_shared_test_bodies",
                     "DeliverySelectionTests.test_ci_node_checks_current_names_without_running_declarations",
                     "DeliverySelectionTests.test_ci_node_empty_rows_cannot_hide_context_registration",
                     "DeliverySelectionTests.test_ci_node_registration_must_be_unambiguous",
                     "DeliverySelectionTests.test_ci_node_rejects_incomplete_or_inconsistent_tap",
+                    "DeliverySelectionTests.test_ci_node_failure_reaps_concurrent_file",
                     "DeliverySelectionTests.test_ci_node_early_exit_preserves_only_safe_diagnostics",
                     "DeliverySelectionTests.test_ci_node_cancelled_child_and_unfinished_parent_are_not_passes",
                     "DeliverySelectionTests.test_ci_round_full_needs_direct_quick_node_results"),
@@ -282,6 +285,7 @@ FRAMEWORK_CASES = {
     "db_traffic": ("TrafficTests.test_ci_traffic_requires_the_declaring_class_for_each_protocol",
                    "TrafficTests.test_report_binds_billing_contract_to_each_build",
                    "TrafficTests.test_report_requires_consistent_stages_and_self_tests",
+                   "TrafficViewTests.test_ci_smoke_isolates_each_pair_and_verifies_every_cleanup",
                    "TrafficViewTests.test_page_window_must_use_the_shared_fixture"),
     "db_traffic_reads": ("ReadTrafficTests.test_reads_verify_complete_raw_evidence",),
     "db_traffic_pools": ("PoolTrafficTests.test_pools_recompute_report_and_bind_each_execution",),
@@ -293,7 +297,10 @@ FRAMEWORK_CASES = {
                       "DeliverySelectionTests.test_quick_rejects_unexpected_skips_and_impossible_passes",
                       "AffectedSelectionTests.test_manifest_owns_route_billing_relay_and_shared_packages",
                       "AffectedSelectionTests.test_traffic_scope_covers_cumulative_changes_and_comparison_errors"),
-    "run_tests": ("AffectedSelectionTests.test_affected_race_covers_background_and_mysql_lock_behavior",
+    "run_tests": ("ExecutionPolicyTests.test_ci_quick_waits_for_both_suites_and_propagates_failure",
+                  "ExecutionPolicyTests.test_ci_quick_cancels_blocked_node_when_go_fails",
+                  "TrafficTests.test_submillisecond_cleanup_survives_traffic_verification",
+                  "AffectedSelectionTests.test_affected_race_covers_background_and_mysql_lock_behavior",
                   "AffectedSelectionTests.test_agent_tools_select_only_their_registered_suites",
                   "AffectedSelectionTests.test_embedded_catalog_selects_responses_with_or_without_generator",
                   "DeliverySelectionTests.test_affected_mixed_go_preserves_filters_in_execution_and_verification",
@@ -350,13 +357,14 @@ GITLEAKS_SUITES = {
 }
 EVIDENCE_INPUTS = GITHUB_INPUTS | {"scripts/task_evidence.py", "scripts/delivery_check.py"}
 TASK_CI_INPUTS = EVIDENCE_INPUTS | {
-    "scripts/task_ci.py", ".github/workflows/task-ci.yml",
+    "scripts/task_ci.py", ".github/workflows/task-ci.yml", ".github/actions/python-delivery/action.yml",
 }
 INTEGRATION_CI_INPUTS = TASK_CI_INPUTS | {
     "scripts/integration_ci.py", "scripts/reg_push.py", ".github/workflows/integration-ci.yml",
 }
 MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
     "scripts/main_release_gate.py", "scripts/check_pr_body.py", ".github/workflows/main-source-branch.yml",
+    "scripts/test_manifest.py",
 }
 RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
 RESOURCE_ENTRY = {
@@ -393,9 +401,15 @@ PYTHON_SUITES = {
     "scripts/test_pr_overlap.py": GITHUB_INPUTS | {
         "scripts/pr_overlap.py", "scripts/preflight_check.py", "scripts/security_hooks.py", "scripts/delivery_check.py",
     },
+    "scripts/test_ci_delivery.py": INTEGRATION_CI_INPUTS | {
+        ".github/workflows/ci.yml", "scripts/ci_delivery.py", "scripts/run_python_suite.py",
+        "scripts/test_manifest.py", "scripts/ci_evidence.py", "scripts/runner_evidence.py", "scripts/run_tests.py"},
+    "scripts/test_ci_timing.py": INTEGRATION_CI_INPUTS | MAIN_RELEASE_INPUTS | {
+        "scripts/ci_timing.py", "scripts/check_task_pr.py", "scripts/test_manifest.py", ".github/workflows/ci.yml"},
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
-    "scripts/test_task_ci.py": TASK_CI_INPUTS,
-    "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md"},
+    "scripts/test_task_ci.py": TASK_CI_INPUTS | {
+        "scripts/ci_quick.py", ".github/workflows/ci.yml", ".github/workflows/integration-ci.yml"},
+    "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md", ".github/actions/browser/action.yml"},
     "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
     "scripts/test_task_pr.py": MAIN_RELEASE_INPUTS | {
         "scripts/check_task_pr.py", "scripts/test_main_release_gate.py", "scripts/runner_evidence.py",
@@ -412,6 +426,7 @@ PYTHON_SUITES = {
     "scripts/test_issue_check.py": GITHUB_INPUTS,
     "scripts/test_delivery_check.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
         "scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml",
+        ".github/actions/python-delivery/action.yml",
     },
     "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
     "scripts/test_delivery_batch.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
@@ -495,6 +510,7 @@ def self_test_cases():
 
 # job、统一入口模式、Go 并行度。mysql 另核对实际矩阵行。
 CI_SHARD_COUNT = 5
+DELIVERY_SHARD_COUNT = 12
 
 
 CI_ROLES = {
@@ -511,8 +527,11 @@ def ci_plan(role, executor=None):
     if role in ("full", "race"):
         if executor is not None and (type(executor) is not int or executor not in range(CI_SHARD_COUNT)):
             raise ValueError(f"full/race executor must be shard 0–{CI_SHARD_COUNT - 1}")
+    elif role == "delivery":
+        if executor is not None and (type(executor) is not int or executor not in range(DELIVERY_SHARD_COUNT)):
+            raise ValueError("delivery 分片编号无效")
     elif executor is not None:
-        raise ValueError("only full and race have deterministic task shards")
+        raise ValueError("该角色不支持分片")
     job, mode, parallel = CI_ROLES[role]
     pending = {}
     if role != "delivery":

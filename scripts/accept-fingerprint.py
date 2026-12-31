@@ -3,6 +3,7 @@ import os
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from time import monotonic
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -11,6 +12,13 @@ STATION = '指纹闭环验收'
 PRIMARY = '首选组'
 BACKUP = '备用组'
 MODEL = 'gpt-4o'
+
+
+started = monotonic()
+
+
+def timing(step):
+    print(f'指纹验收累计 {monotonic() - started:.2f}s · {step}')
 
 
 def fits(page):
@@ -65,10 +73,20 @@ def submit_batch(page, button):
     expect(page.locator('#fp-history-title')).to_have_text(f'批次进度 · {batch_id}')
 
 
+def wait_for_result(page, selector, text):
+    # Scoring finishes asynchronously. Observe the next rendered result
+    # without increasing the polling interval as a long assertion would.
+    page.wait_for_function("""([selector, text]) =>
+        document.querySelector(selector)?.textContent.includes(text)""",
+        arg=[selector, text], timeout=45000)
+    expect(page.locator(selector)).to_contain_text(text)
+    timing("评分完成")
+
+
 def submit_one(page, outcome):
     check_plan(page)
     submit_batch(page, '#fp-submit')
-    expect(page.locator('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
+    wait_for_result(page, '#fp-progress', '已结束 1 / 1 轮 · 失败 0 轮')
     row = page.locator('#fp-runs .fp-run')
     expect(row).to_have_count(1)
     expect(row).to_contain_text(outcome)
@@ -102,7 +120,7 @@ def check_work(page, target, work, cycle):
     expect(choices).to_have_count(cycle)
     start.click()
     expect(choices).to_have_count(cycle + 1)
-    expect(choices.last).to_contain_text('首位 mimo-v2.6-pro', timeout=45000)
+    wait_for_result(page, '#preview-fingerprint-history button:last-of-type', '首位 mimo-v2.6-pro')
     result = find('#preview-fingerprint-result')
     expect(result).to_contain_text('本轮结论：不匹配 · 已采纳')
     expect(result).to_contain_text('当时避让中')
@@ -288,6 +306,7 @@ def check_flow(page, target, work_id):
         check_recovery(page, cycle, key)
         relay(page, key, 'fixture-first')
         check_trace(page, origin, cycle)
+        timing("跨入口追溯")
         runs = history(page, target)
         assert len(runs) == 4 * (cycle + 1)
         current = runs[:4][::-1]
@@ -380,6 +399,7 @@ with sync_playwright() as pw:
         '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
     ])
     page = login(browser, os.environ['RELAYGAUGE_TEST_PORT'])
+    timing("工作台登录")
     find = page.locator
     expect(find('#fp-library')).to_contain_text('收录 89 个模型')
     find('#fp-search').fill('独立指纹验收')
@@ -400,7 +420,7 @@ with sync_playwright() as pw:
     fits(page)
     page.set_viewport_size({'width': 390, 'height': 800})
     page.reload()
-    expect(find('#fp-progress')).to_contain_text('已结束 2 / 2 轮 · 失败 1 轮', timeout=45000)
+    wait_for_result(page, '#fp-progress', '已结束 2 / 2 轮 · 失败 1 轮')
     expect(find('#fp-runs .fp-run')).to_have_count(2)
     fits(page)
     find('#fp-batch-actions button').filter(has_text='仅重测失败目标').click()
@@ -408,7 +428,7 @@ with sync_playwright() as pw:
     expect(find('#fp-plan')).to_contain_text('目录组')
     expect(find('#fp-cost')).to_contain_text('最多 3 次')
     submit_batch(page, '#fp-submit')
-    expect(find('#fp-progress')).to_contain_text('已结束 1 / 1 轮 · 失败 0 轮', timeout=45000)
+    wait_for_result(page, '#fp-progress', '已结束 1 / 1 轮 · 失败 0 轮')
     page.set_viewport_size({'width': 320, 'height': 800})
     expect(find('#fp-runs .fp-run-score').get_by_text('未收录', exact=True)).to_be_visible()
     find('#fp-runs').get_by_text('本轮明细', exact=True).click()
@@ -434,6 +454,7 @@ with sync_playwright() as pw:
     target, work_id = prepare_reviewed_work(peer)
     check_judgment(page, work_id)
     check_switches(page, work_id)
+    timing("独立批次及开关")
     # Reopening a page does not publish the first node's policy to the relay node.
     synced = peer.request.post('/api/workbench/sync-config', data={}, max_redirects=0)
     assert synced.ok, f'中转节点同步指纹策略失败：HTTP {synced.status}'
@@ -455,6 +476,7 @@ with sync_playwright() as pw:
     check_judgment(page, work_id)
     assert len(page.request.get('/api/model-fingerprint/history').json()['runs']) == 11
     chromium_version = browser.version
+    timing("策略复核")
     browser.close()
     print('独立模型指纹：工作台真实接口、模拟上游、费用确认、刷新进度、仅重测失败、窄屏及开关不回放通过')
 

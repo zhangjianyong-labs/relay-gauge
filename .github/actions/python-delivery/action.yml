@@ -1,0 +1,17 @@
+name: Python delivery shard
+description: Run and upload one verified shard from the current checkout
+runs:
+  using: composite
+  steps:
+    - name: Run assigned Python cases
+      shell: bash
+      run: |
+        ./scripts/install-security-hooks.sh --tool-only
+        export PATH="$HOME/.local/bin:$PATH"
+        ./scripts/test.sh delivery --ci-role delivery --report "$RUNNER_TEMP/delivery-${CI_EXECUTOR}.json"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: relaygauge-python-${{ env.CI_EXECUTOR }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/delivery-${{ env.CI_EXECUTOR }}.json
+        if-no-files-found: error
+        retention-days: 14

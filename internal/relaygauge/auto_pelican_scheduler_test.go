@@ -35,6 +35,7 @@ func TestAutoPelicanGeneratesHistoryAndNotificationMySQL(t *testing.T) {
 		{name: "manual", retries: 2, failures: 1, wantCalls: 1, wantStatus: "error", manual: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			parallelDatabaseTest(t)
 			s, _ := openRelayTestStore(t)
 			var calls atomic.Int32
 			started := make(chan struct{}, 1)

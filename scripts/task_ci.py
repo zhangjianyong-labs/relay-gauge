@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delivery_check import attempt_path, pages, positive
@@ -18,6 +17,16 @@ from task_evidence import Identity, READ_ERRORS
 
 WORKFLOW = ".github/workflows/task-ci.yml"
 REQUIRED_JOBS = ("Task identity", "Task security", "Task delivery", "Task regression")
+
+
+def candidate_jobs():
+    """可信发布策略独立要求完整矩阵，不能只凭四项汇总结论放行。"""
+    from test_manifest import CI_SHARD_COUNT, DELIVERY_SHARD_COUNT
+
+    keys = ["quick", "accept", "traffic"]
+    keys.extend(f"{role}-{index}" for role in ("full", "race") for index in range(CI_SHARD_COUNT))
+    return (REQUIRED_JOBS + tuple(f"Python delivery shard ({index})" for index in range(DELIVERY_SHARD_COUNT))
+            + tuple(f"Task regression shard ({key})" for key in keys))
 
 
 def marker(identity):
@@ -107,48 +116,64 @@ def current_identity():
     return result
 
 
-def plan(identity):
+def selection_for(identity):
     from run_tests import selected_files
     from runner_evidence import Snapshot
-    from test_manifest import FULL_RUNNER_PATHS, race_scope, traffic_scope
 
     source = Snapshot(identity.candidate_sha)
     paths = source.changes(identity.base_sha)
-    selection = selected_files(paths, source, identity.base_sha)
-    # Always retain the quick regression lane, but only expand to the full
-    # database suite when the cumulative changed scope or framework paths need
-    # it. This preserves task-level risk selection instead of making every
-    # documentation-only candidate pay for three isolated MySQL jobs.
+    return paths, selected_files(paths, source, identity.base_sha)
+
+
+def candidate_context(identity):
+    return dict(repository=identity.repository, workflow=identity.workflow, ref=os.environ["GITHUB_REF"],
+                sha=identity.candidate_sha, actions_run_id=str(identity.run_id), attempt=str(identity.run_attempt))
+
+
+def plan(identity, *, matrix_only=False, key_only=None):
+    from test_manifest import CI_ROLES, CI_SHARD_COUNT, FULL_RUNNER_PATHS, ci_plan, race_scope, traffic_scope
+
+    paths, selection = selection_for(identity)
+    # 草稿的精确选测单独运行。正式候选和范围不明的变更都走完整回归。
+    complete = identity.event != "push" or bool(selection["gaps"] or selection["full"])
+    broad = complete or selection["accept"] or FULL_RUNNER_PATHS.intersection(paths) or WORKFLOW in paths
     roles = ["quick"]
-    broad = (selection["gaps"] or selection["full"] or selection["accept"]
-             or FULL_RUNNER_PATHS.intersection(paths) or WORKFLOW in paths)
     if broad or selection["needs_mysql"]:
         roles.append("full")
     if broad:
         roles.append("accept")
-    if traffic_scope(identity.base_sha) != "false" or WORKFLOW in paths:
+    if complete or traffic_scope(identity.base_sha) != "false" or WORKFLOW in paths:
         roles.append("traffic")
-    if race_scope(identity.base_sha) != "exempt":
+    if complete or race_scope(identity.base_sha) != "exempt":
         roles.append("race")
-    from test_manifest import CI_ROLES, ci_plan
-    from test_manifest import CI_SHARD_COUNT
-    ctx = dict(repository=identity.repository, workflow=identity.workflow,
-               ref=os.environ["GITHUB_REF"], sha=identity.candidate_sha,
-               actions_run_id=str(identity.run_id), attempt=str(identity.run_attempt))
+    if complete:
+        selection["deploy_local"] = "deploy/test-deploy-local.sh"
+    ctx = candidate_context(identity)
     units = []
     for role in roles:
+        inventory = None
         executors = range(CI_SHARD_COUNT) if role in ("full", "race") else (None,)
         for executor in executors:
             job, mode, _ = CI_ROLES[role]
             key = f"{role}-{executor}" if executor is not None else role
-            units.append(dict(key=key, role=role, executor=executor, job=job, mode=mode,
-                              suite=job == "mysql", ci=dict(**ctx, **ci_plan(role, executor=executor))))
+            if key_only is not None and key != key_only:
+                continue
+            unit = dict(key=key, role=role, executor=executor, job=job, mode=mode, suite=job == "mysql")
+            if not matrix_only:
+                if inventory is None:
+                    inventory = ci_plan(role)
+                if executor is None:
+                    unit["ci"] = dict(**ctx, **inventory)
+                else:
+                    from ci_go import partition
+                    unit["ci"] = dict(**ctx, **partition(inventory, executor))
+            units.append(unit)
     return dict(identity=asdict(identity), selection=selection,
                 roles=[unit["key"] for unit in units], units=units)
 
 
 def deployment_script(expected, key):
-    # 模拟部署归 quick 唯一执行，不为纯部署变更启动浏览器和数据库全量回归。
+    # 模拟部署只归 quick。
     return expected["selection"].get("deploy_local") if key == "quick" else None
 
 
@@ -175,6 +200,8 @@ def verify_bundle(bundle, expected, delivery_report):
             evidence.verify_mysql(report)
             verify_traffic_source_tests(report, delivery_report)
             evidence.verify_traffic(report, smoke=True)
+    runs = [report["run_id"] for report in reports.values()] + delivery_report["shard_run_ids"]
+    evidence.require(len(runs) == len(set(runs)), "任务分片执行标识重复")
     verify_unique_role_tests(reports, expected["units"])
     verify_pending_references(dict(reports, delivery=delivery_report), expected["units"])
 
@@ -187,8 +214,7 @@ def verify_traffic_source_tests(report, delivery_report):
     passed = delivery_report.get("orchestrator_passed")
     require(isinstance(passed, list) and passed and len(passed) == len(set(passed)),
             "delivery 编排器自测结果缺失或重复")
-    required = {case.rsplit(".", 1)[-1]
-                for case in check_db_traffic.required_ci_tests(report["traffic"])}
+    required = set(check_db_traffic.required_ci_tests(report["traffic"]))
     require(required.issubset(passed), "delivery 编排器自测未覆盖流量来源检查")
 
 
@@ -225,7 +251,7 @@ def verify_pending_references(reports, units):
     cases = sorted(delivery.get("orchestrator_passed", []))
     require(cases and len(cases) == len(set(cases)), "delivery 编排器自测清单为空或重复")
     source_cases = sorted(self_test_cases())
-    require(cases == sorted(case.rsplit(".", 1)[-1] for case in source_cases),
+    require(cases == source_cases,
             "delivery 编排器自测未覆盖当前完整清单")
     quick = reports.get("quick")
     require(isinstance(quick, dict), "缺少 quick Node 测试来源")
@@ -291,10 +317,12 @@ def execute(expected, path, key=None):
         env["CI_EXECUTOR"] = str(unit["executor"])
     script = deployment_script(expected, key)
     if script:
-        result = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
-        if result.returncode or "本机部署回归通过" not in result.stdout.splitlines():
-            raise ValueError("任务模拟部署失败或缺少完成凭证")
-    subprocess.run(command, env=env, check=True)
+        from ci_quick import DEPLOY_SCRIPT, run_with_deployment
+        if script != DEPLOY_SCRIPT:
+            raise ValueError("任务模拟部署脚本不符")
+        run_with_deployment(command, env)
+    else:
+        subprocess.run(command, env=env, check=True)
     raw = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
     if not isinstance(raw, dict) or {"task_identity", "task_deploy_local"}.intersection(raw):
         raise ValueError("任务分片报告结构不符")
@@ -303,58 +331,37 @@ def execute(expected, path, key=None):
     path.write_text(json.dumps(dict(task_identity=expected["identity"], **raw), sort_keys=True))
 
 
-def execute_delivery(identity, path):
-    from runner_evidence import unique_fields
-    subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("run_tests.py")), "delivery",
-                    "--report", str(path), "--formal"], check=True)
-    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
-    if not isinstance(raw, dict) or "task_identity" in raw:
-        raise ValueError("任务交付报告结构不符")
-    path.write_text(json.dumps(dict(task_identity=asdict(identity), **raw), sort_keys=True))
-
-
 def verify_delivery(bundle, identity):
-    import runner_evidence as evidence
-    from run_tests import selected_files
-    report = bundle.copy()
-    if not evidence.same(report.pop("task_identity"), asdict(identity)):
-        raise ValueError("任务交付报告身份不符")
-    if (report.get("mode") != "delivery" or report.get("commit") != identity.candidate_sha
-            or report.get("status") != "pass" or report.get("worktree") != "clean"
-            or report.get("optional_inputs")):
-        raise ValueError("任务交付报告范围不符")
-    evidence.verify(report, selected_files)
-    return report
+    import ci_delivery
+    return ci_delivery.verify(bundle, dict(candidate_context(identity), task_identity=asdict(identity)))
+
+
+def schedule(identity, draft):
+    if draft and identity.event == "pull_request":
+        _, selected = selection_for(identity)
+        if not selected["gaps"] and not selected["full"]:
+            print("route=affected")
+            for flag in ("go", "node", "accept"):
+                print(f"{flag}={str(bool(selected[flag])).lower()}")
+            return
+    print("route=matrix")
+    print("units=" + json.dumps(plan(identity, matrix_only=True)["units"], separators=(",", ":")))
 
 
 def main():
-    from runner_evidence import unique_fields
-
     identity = current_identity()
-    if os.environ["GITHUB_JOB"] == "delivery":
-        expected = dict(identity=asdict(identity), modes=["delivery"])
-    elif os.environ["GITHUB_JOB"] in ("regression-plan", "regression-shard", "regression-summary"):
-        expected = plan(identity)
-    else:
-        raise ValueError
+    job = os.environ["GITHUB_JOB"]
     action, *args = sys.argv[1:]
-    if action == "plan":
-        print(json.dumps(expected))
-        return
-    if action == "run":
-        path = Path(args[0])
-        if os.environ["GITHUB_JOB"] == "delivery":
-            execute_delivery(identity, path)
-        else:
-            role, = args[1:]
-            execute(expected, path, role)
-    elif action == "verify":
-        if os.environ["GITHUB_JOB"] == "regression-summary":
-            verify_shards(expected, Path(args[0]), Path(args[1]))
-        elif os.environ["GITHUB_JOB"] == "delivery":
-            verify_delivery(json.loads(Path(args[0]).read_bytes(), object_pairs_hook=unique_fields), identity)
-        else:
-            verify_bundle(json.loads(Path(args[0]).read_bytes(), object_pairs_hook=unique_fields), expected)
+    if job == "security" and action == "schedule":
+        schedule(identity, os.environ.get("DRAFT") == "true")
+    elif job == "regression-shard" and action == "run":
+        path, key = args
+        execute(plan(identity, key_only=key), Path(path), key)
+    elif job == "regression-summary" and action == "verify":
+        root, delivery = args
+        verify_shards(plan(identity), Path(root), Path(delivery))
+    elif action == "plan" and job in ("regression-shard", "regression-summary"):
+        print(json.dumps(plan(identity)))
     else:
         raise ValueError
 

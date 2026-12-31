@@ -1,7 +1,9 @@
 """工单与交付检查共用的隔离 gh 模拟环境。"""
 
 import json
+import os
 from pathlib import Path
+from shlex import quote
 import subprocess
 import sys
 import tempfile
@@ -11,15 +13,16 @@ import unittest
 FAKE_GH = r'''
 import fcntl
 import json
-from pathlib import Path
+import os
 import sys
 import re
 
 args = sys.argv[1:]
 prefix = ["api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
 # prepare_gh 预建日志以启用记录；只读预检不创建日志文件。
-log_path = Path(__file__).with_name("requests")
-log = log_path.open("a") if log_path.exists() else None
+folder = os.path.dirname(__file__)
+log_path = os.path.join(folder, "requests")
+log = open(log_path, "a") if os.path.exists(log_path) else None
 if log is not None:
     fcntl.flock(log, fcntl.LOCK_EX)
 
@@ -27,15 +30,25 @@ def record(method, target):
     if log is not None:
         print(method, target, file=log)
 
-fixtures = Path(__file__).with_name("fixtures.json")
-data = json.loads(fixtures.read_text())
+fixtures = os.path.join(folder, "fixtures.json")
+with open(fixtures) as stream:
+    data = json.load(stream)
+
+def save():
+    with open(fixtures, "w") as stream:
+        stream.write(json.dumps(data))
+
+def unexpected():
+    with open(os.path.join(folder, "unexpected"), "a"):
+        pass
+    sys.exit(1)
 
 def next_response(response):
     if isinstance(response, dict) and "sequence" in response:
         sequence = response["sequence"]
         if len(sequence) > 1:
             response = sequence.pop(0)
-            fixtures.write_text(json.dumps(data))
+            save()
             return response
         return sequence[0]
     return response
@@ -52,7 +65,7 @@ if args == ["api", "graphql", "--input", "-"]:
                 data[key].update(change)
             else:
                 data[key] = change
-        fixtures.write_text(json.dumps(data))
+        save()
 elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent"]
       and "writes" in data):
     method, path = args[2:4]
@@ -65,7 +78,7 @@ elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent
     step = 'comment' if comment else 'checklist' if 'body' in payload else 'close'
     assert method == ('POST' if comment else 'PATCH')
     record(method, step)
-    with Path(__file__).with_name('write-order').open('a') as order:
+    with open(os.path.join(folder, "write-order"), "a") as order:
         print(step, number, file=order)
     outcome = next_response(data['writes'][step])
     if outcome in ('lost', 'ok'):
@@ -93,7 +106,7 @@ elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent
                     for item in page:
                         if item['number'] == int(number) and item['repository_url'] == issue['repository_url']:
                             item.update(issue)
-        fixtures.write_text(json.dumps(data))
+        save()
     if outcome == 'ok':
         sys.exit(0)
     if outcome == 'denied':
@@ -104,14 +117,12 @@ elif args[:5] == prefix and len(args) >= 6:
     endpoint = re.sub(r'&page=\d+$', '', target)
     options = ["--include"] if "per_page=100" in endpoint else []
     if args[6:] != options:
-        Path(__file__).with_name("unexpected").touch()
-        sys.exit(1)
+        unexpected()
     record("GET", target)
 else:
     endpoint = None
 if endpoint != 'graphql' and endpoint not in data:
-    Path(__file__).with_name("unexpected").touch()
-    sys.exit(1)
+    unexpected()
 
 def graph_response(request):
     # 使用与 REST 相同的合成工单。仅生成批量读取用到的查询字段。
@@ -221,13 +232,54 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 '''
 
 
+def fixed_reads(root, data):
+    """静态 REST 成功响应只序列化一次。会写入夹具的场景全程走原来的进程锁。"""
+    if "writes" in data or "graph_changes" in data:
+        return str(root)
+    routes = []
+    for endpoint, response in data.items():
+        if not endpoint.startswith("repos/") or "&page=" in endpoint:
+            continue
+        paged = "per_page=100" in endpoint
+        if paged:
+            if not isinstance(response, list) or len(response) != 1:
+                continue
+            response = response[0]
+        if not isinstance(response, (dict, list)) or "sequence" in response:
+            continue
+        key = f"7:{endpoint}:--include" if paged else f"6:{endpoint}:"
+        body = ("HTTP/2.0 200 OK\n\n" if paged else "") + json.dumps(response)
+        routes.append(f"    {quote(key)}) body={quote(body)} ;;")
+    if not routes:
+        return str(root)
+    tools = root / "fixed-reads"
+    tools.mkdir(exist_ok=True)
+    gh = tools / "gh"
+    gh.write_text(r'''#!/bin/sh
+set -e
+if [ "$1" = api ] && [ "$2" = -X ] && [ "$3" = GET ] && [ "$4" = -H ] &&
+   [ "$5" = "Accept: application/vnd.github.full+json" ]; then
+  case "$#:$6:$7" in
+''' + "\n".join(routes) + r'''
+    *) exec "$HOME/gh" "$@" ;;
+  esac
+  printf 'GET %s\n' "$6" >> "$HOME/requests"
+  printf '%s\n' "$body"
+else
+  exec "$HOME/gh" "$@"
+fi
+''')
+    gh.chmod(0o700)
+    return os.pathsep.join((str(tools), str(root)))
+
+
 class GitHubFixture(unittest.TestCase):
     def setUp(self):
         workspace = tempfile.TemporaryDirectory()
         self.addCleanup(workspace.cleanup)
         self.root = Path(workspace.name)
         gh = self.root / "gh"
-        gh.write_text(f"#!{sys.executable} -I\n" + FAKE_GH)
+        gh.write_text(f"#!{sys.executable} -IS\n" + FAKE_GH)
         gh.chmod(0o700)
 
     def requests(self):
@@ -237,7 +289,7 @@ class GitHubFixture(unittest.TestCase):
         (self.root / "requests").write_text("")
         (self.root / "write-order").write_text("")
         (self.root / "fixtures.json").write_text(json.dumps(data))
-        return {"HOME": str(self.root), "PATH": str(self.root)}
+        return {"HOME": str(self.root), "PATH": fixed_reads(self.root, data)}
 
     def run_check(self, expected, env, script, *args, controlled_time=False, timeout=10):
         clock = ["-c", CONTROLLED_TIME] if controlled_time else []

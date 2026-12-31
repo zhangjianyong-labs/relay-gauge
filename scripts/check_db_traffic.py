@@ -143,7 +143,8 @@ def required_tests(traffic):
 
 def required_ci_tests(traffic):
     return {('test_db_traffic_views.TrafficViewTests.' if method in VIEW_TESTS else 'test_run_tests.TrafficTests.')
-            + method for method in required_tests(traffic)}
+            + method for method in required_tests(traffic)} | {
+        'test_db_traffic_views.TrafficViewTests.test_ci_smoke_isolates_each_pair_and_verifies_every_cleanup'}
 
 
 def verify_replay_stages(report):
@@ -210,6 +211,17 @@ def verify_replay(report, smoke, *, views=False):
     verify_manifest(traffic, report['parallel'], views)
     verify_replay_stages(report)
     verify_batches(traffic, report['mysql_storage'], smoke)
+    if 'ci' in report:
+        instances = traffic.get('extra_instances')
+        pairs = list(db_traffic.schedule(True))[2::2]
+        if (not smoke or views or not isinstance(instances, list) or len(instances) != len(pairs)):
+            raise ValueError('缺少独占短窗实例')
+        for instance, (scenario, pair, _) in zip(instances, pairs):
+            if (not isinstance(instance, dict) or instance.get('mysql_storage') not in ('tmpfs', '磁盘')
+                    or not db_traffic.same_record(instance, dict(scenario=scenario, pair=pair,
+                        mysql_storage=instance['mysql_storage'], mysql_identity='pass', mysql_inventory='pass',
+                        cleanup='pass'))):
+                raise ValueError('短窗实例身份、清单或清理未核实')
     verify_runs(traffic, report['go_runs'])
     checked = dict(traffic, errors=[])
     verdict = db_traffic.evaluate(checked)

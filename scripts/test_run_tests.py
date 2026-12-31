@@ -285,7 +285,7 @@ class TrafficTests(unittest.TestCase):
                     raise window
                 yield event('output', 'DB_TRAFFIC ' + json.dumps(window) + '\n')
             yield event('output', 'test_phase drop_database 1000\n')
-            yield event('output', 'test_phase drop_user 1000\n')
+            yield event('output', 'test_phase drop_user 480\n')
             yield event('pass')
 
         def launch(command, **options):
@@ -309,6 +309,14 @@ class TrafficTests(unittest.TestCase):
             with run_tests.measured_stage(report, 'orchestrator'):
                 run_tests.execute(args, None, {}, report)
         return report
+
+    def test_submillisecond_cleanup_survives_traffic_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = self.replay(directory, self.sample_report()['traffic']['windows'])
+        self.assertTrue(report['go_runs'])
+        for entry in report['go_runs']:
+            self.assertEqual(entry['phases']['drop_user'], 0.00048)
+            run_tests.evidence.verify_database_phases(entry)
 
     def test_no_billing_resume_preserves_contract_for_discarded_and_retained_attempts(self):
         windows = self.sample_report(no_billing='AB')['traffic']['windows']
@@ -660,10 +668,10 @@ class TrafficTests(unittest.TestCase):
             target = Path(test_manifest.TRAFFIC_PACKAGE).resolve() / 'db_traffic_views_test.go'
             self.assertEqual(Path(files[str(target)]).read_bytes(), Path(db_traffic.VIEW_SOURCE).read_bytes())
 
-    def test_race_shard_hash_uses_overlay_execution_package(self):
+    def test_race_shard_uses_overlay_execution_package(self):
         fixture = 'TestTrafficPageEvidence'
-        plan = dict(mode='race', role='race', executor=ci_go.full_shard(
-            f'{test_manifest.TRAFFIC_GO_PACKAGE}/{fixture}'))
+        name = f'{test_manifest.TRAFFIC_GO_PACKAGE}/{fixture}'
+        plan = dict(mode='race', role='race', executor=ci_go.shard_owners("race", [name])[name])
         with (patch.object(ci_go, 'compile_scope', return_value={test_manifest.TRAFFIC_GO_PACKAGE: 'pass'}),
               patch.object(ci_go, 'Snapshot'),
               patch.object(ci_go, 'go_declarations', return_value=[(db_traffic.VIEW_SOURCE, fixture)])):
@@ -1056,6 +1064,27 @@ time.sleep(5)
                 run_tests.temporary_mysql(self.env, False):
             self.assertEqual(self.env["RELAYGAUGE_TEST_MYSQL_STORAGE"], "磁盘")
 
+    def test_interrupted_go_cleanup_removes_readonly_fixture_without_following_links(self):
+        work = self.root / "work"
+        package = work / "fixture"
+        package.mkdir(parents=True)
+        (package / "file").touch()
+        outside = self.root / "external"
+        outside.mkdir()
+        (outside / "keep").touch()
+        (package / "link").symlink_to(outside)
+        outside.chmod(0o500)
+        package.chmod(0o500)
+        try:
+            run_tests.remove_mysql_directory(work)
+            self.assertFalse(work.exists())
+            self.assertTrue((outside / "keep").is_file())
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+        finally:
+            outside.chmod(0o700)
+            if package.exists():
+                package.chmod(0o700)
+
     def test_tmpfs_failed_cleanup_prevents_disk_start(self):
         with patch.object(run_tests, "storage_root", side_effect=[(self.root, "tmpfs"), (self.root, "磁盘")]), \
                 patch.object(run_tests, "initialize_mysql", side_effect=[False, True]), \
@@ -1223,6 +1252,134 @@ class TestOwnershipTests(unittest.TestCase):
         self.assertEqual(test_manifest.test_owner("TestRelaySyncManagementConcurrencyMySQL"),
                          test_manifest.test_owner("TestNodeConfigConcurrentFieldsMySQL"))
 
+    def test_mysql_shards_balance_slow_cases_and_rebuild_the_same_inventory(self):
+        package = test_manifest.TRAFFIC_PACKAGE
+        heavy = ["TestGenerationFingerprintRelayParityMySQL", "TestNodeConfigMySQL",
+                 "TestFingerprintReviewAdmissionMySQL"]
+        names = heavy + [f"TestFixture{i}MySQL" for i in range(80)]
+        def groups(items):
+            plan = dict(role="full", executor=None, test_filters={package: items})
+            return [set(ci_go.partition(plan, i)["test_filters"][package])
+                    for i in range(test_manifest.CI_SHARD_COUNT)]
+
+        shards = groups(names)
+        self.assertEqual(groups(names[::-1]), shards)
+        self.assertCountEqual([name for shard in shards for name in shard], names)
+        self.assertTrue(all(len(shard.intersection(heavy)) <= 1 for shard in shards))
+        self.assertLess(len(shards[0]), max(map(len, shards[1:])))
+        with patch.object(run_tests.evidence, "go_declarations",
+                          return_value=[("internal/relaygauge/sample_test.go", name) for name in names]):
+            for index, shard in enumerate(shards):
+                expected = run_tests.evidence.expected_go("full", None, None, ci=True, executor=index)
+                self.assertEqual(expected, {test_manifest.TRAFFIC_GO_PACKAGE + "/" + name for name in shard})
+
+    def test_full_instance_groups_require_exact_commands_tests_and_cleanup(self):
+        names = ["TestSharedWorkspaceLoginProcessesMySQL", "TestNodeConfigMySQL",
+                 "TestNexoTokenRestrictedSyncMySQL"] + [f"TestFixture{i}MySQL" for i in range(60)]
+        package = test_manifest.TRAFFIC_GO_PACKAGE
+        ci = dict(role="full", mode="full", parallel=4, executor=1, go_packages={package: "pass"},
+                  test_filters={test_manifest.TRAFFIC_PACKAGE: names})
+        groups = ci_go.instance_groups(ci)
+        self.assertEqual(len(groups), 3)
+        self.assertCountEqual(sum(groups, []), names)
+        self.assertTrue(all(len(set(names[:3]).intersection(group)) == 1 for group in groups))
+        self.assertFalse(ci_go.instance_groups(dict(ci, executor=None)))
+        self.assertFalse(ci_go.instance_groups(dict(ci, role="quick")))
+        self.assertFalse(ci_go.instance_groups(dict(ci, test_filters={test_manifest.TRAFFIC_PACKAGE: names[:2]})))
+        def stage(name, start, finish):
+            return dict(name=name, started_at=f"2026-01-01T00:00:{start:02d}.000Z",
+                        finished_at=f"2026-01-01T00:00:{finish:02d}.000Z", duration_seconds=finish - start,
+                        status="pass")
+
+        parts = []
+        for index, group in enumerate(groups):
+            started = [package + "/" + name for name in group]
+            phases = dict(create_database=1, drop_database=1, drop_user=1)
+            tests = {key: dict(status="pass", seconds=3, phases=phases) for key in started}
+            part = dict(go_commands=[ci_go.instance_command(ci, index, group)], go_packages=ci["go_packages"],
+                        go_cached=[], go_parallel=4, go_exit=0, go_seconds=3, shuffle_seeds={},
+                        go_started=started, tests=tests, phases=dict.fromkeys(phases, len(group)),
+                        create_table_seconds=1)
+            if index:
+                part.update(mysql_storage="tmpfs", mysql_identity="pass", mysql_inventory="pass", cleanup="pass",
+                            stages=[stage("mysql_lifecycle", 1, 8), stage("mysql_startup", 1, 3),
+                                    stage("mysql_cleanup", 6, 8)])
+            parts.append(part)
+        report = dict(mode="full", parallel=4, optional_inputs=[], shuffle=False, mysql_storage="tmpfs",
+                      preflight={"mysql_storage": {"storage": "tmpfs"}}, mysql_partitions=parts, stages=[stage("go_tests", 0, 9)])
+        report.update(ci_go.merge_instances(parts))
+        expected = set(report["go_started"])
+        ci_go.verify_execution(report, ci, expected)
+        for target, key, wrong in ((parts[1], "mysql_inventory", "fail"), (parts[1], "cleanup", "unverified"),
+                                   (parts[1], "mysql_identity", "unverified"), (parts[2], "go_cached", [package]),
+                                   (parts[0], "cleanup", "pass"), (parts[1], "stages", []),
+                                   (parts[1]["stages"][2], "status", "fail"),
+                                   (parts[2]["stages"][0], "finished_at", "2026-01-01T00:00:10.000Z"),
+                                   (parts[1], "go_commands", parts[0]["go_commands"]),
+                                   (parts[0], "go_exit", 1), (parts[2], "go_started", parts[1]["go_started"]),
+                                   (report, "tests", parts[0]["tests"]), (report, "mysql_partitions", parts[1:])):
+            with self.subTest(key=key), patch.dict(target, {key: wrong}), self.assertRaises(run_tests.evidence.Rejected):
+                ci_go.verify_execution(report, ci, expected)
+
+    def test_full_instance_failure_waits_for_cleanup_and_cancels_active_commands(self):
+        groups = [["TestAMySQL"], ["TestBMySQL"], ["TestCMySQL"]]
+        ci = dict(mode="full", role="full", parallel=4)
+        ready = threading.Barrier(len(groups), timeout=5)
+        cleaned = set()
+        killed = threading.Event()
+
+        @contextmanager
+        def database(mode, env, part):
+            self.assertNotIn("PELICAN_TEST_MYSQL_SOCKET", env)
+            self.assertNotIn("TMPDIR", env)
+            self.assertEqual(env["RELAYGAUGE_TEST_TIMINGS"], "1")
+            env["name"] = id(part)
+            try:
+                yield
+            finally:
+                cleaned.add(env["name"])
+
+        def execute(command, args, env, selection, part, *, processes):
+            if part is not report["mysql_partitions"][2]:
+                process = processes.start(["go"])
+            ready.wait()
+            if part is report["mysql_partitions"][2]:
+                raise RuntimeError("last group failed")
+            self.assertTrue(killed.wait(5))
+            processes.unregister(process)
+            with self.assertRaises(RuntimeError):
+                processes.start(["go"])
+
+        env = dict(PELICAN_TEST_MYSQL_SOCKET="fixture", TMPDIR="fixture")
+        report = dict(ci=ci)
+        with patch.object(subprocess, "Popen", side_effect=lambda *_: unittest.mock.Mock(pid=100, poll=lambda: None)) as start, \
+                patch.object(run_tests, "mysql") as mysql, patch.object(run_tests, "database", database), \
+                patch.object(run_tests, "execute_go", execute), \
+                patch.object(os, "killpg", side_effect=lambda *_: killed.set()) as kill:
+            with self.assertRaisesRegex(RuntimeError, "last group failed"):
+                run_tests.run_full_instances(None, env, report, groups)
+        self.assertEqual(kill.call_count, 2)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual([call.args[1] for call in mysql.call_args_list], ["SET GLOBAL innodb_log_writer_threads=OFF"] * 3)
+        self.assertEqual(env, dict(PELICAN_TEST_MYSQL_SOCKET="fixture", TMPDIR="fixture"))
+        self.assertEqual(cleaned, {id(part) for part in report["mysql_partitions"][1:]})
+        self.assertNotIn("go_exit", report)
+        # 主实例回收成功也不能覆盖被中断的附加实例缺失的清理凭证。
+        with patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                patch.object(run_tests, "snapshot", return_value="baseline"), \
+                self.assertRaisesRegex(RuntimeError, "failed group"), run_tests.database("full", {}, report):
+            raise RuntimeError("failed group")
+        self.assertEqual(report["cleanup"], "unverified")
+
+    def test_full_instances_resource_fallback(self):
+        gib = 1024**3
+        for cpus, memory, free, want in ((4, 4, 3, True), (2, 4, 3, False), (4, 3, 3, False), (4, 4, 2, False)):
+            with patch.object(os, "sched_getaffinity", return_value=set(range(cpus))), \
+                    patch.object(run_tests.runner_preflight, "available_memory", return_value=memory * gib), \
+                    patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=free * gib)):
+                self.assertEqual(run_tests.can_split_mysql("/tmp"), want)
+
     def test_ci_go_command_runs_only_its_owned_cases(self):
         base = ["go", "test", "-json", "-trimpath", "-timeout=40m", "-parallel=4", "-count=1"]
         for role, expected in (("full", ["TestPersistedMySQL"]), ("race", ["TestConcurrentMySQL"])):
@@ -1301,6 +1458,63 @@ class StageTimingTests(unittest.TestCase):
 
 
 class ExecutionPolicyTests(unittest.TestCase):
+    def test_checkpoint_reads_git_identity_together_and_rejects_ambiguous_fields(self):
+        evidence = run_tests.evidence
+        commit, tree = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            header = f"{Path.cwd()}\n{directory}\n{commit}"
+            with patch.object(evidence, "git", side_effect=[header, tree, "", "H file\0"]) as git:
+                self.assertEqual(evidence.revision(), dict(commit=commit, tree=tree, worktree="clean"))
+                self.assertIn("--verify", git.call_args_list[0].args)
+                self.assertIn(commit + "^{tree}", git.call_args_list[1].args)
+            for invalid in [header + "\nextra", header[:-1], header.replace(directory, "relative"),
+                            header.replace(str(Path.cwd()), "other")]:
+                with patch.object(evidence, "git", return_value=invalid) as git:
+                    self.assertEqual(evidence.revision()["worktree"], "unknown")
+                    self.assertEqual(git.call_count, 1)
+
+    def test_ci_quick_waits_for_both_suites_and_propagates_failure(self):
+        for failure in ("node", "go", None):
+            with self.subTest(failure=failure):
+                barrier = threading.Barrier(2, timeout=5)
+                report = dict(ci={"pending": {"orchestrator_tests": {}}})
+
+                def check(name):
+                    barrier.wait()
+                    if failure == name:
+                        raise RuntimeError(name)
+
+                with patch.object(run_tests, "run_node", side_effect=lambda *args: check("node")), \
+                     patch.object(run_tests, "run_go", side_effect=lambda *args: check("go")), \
+                     self.assertRaisesRegex(RuntimeError, failure) if failure else nullcontext():
+                    run_tests.execute(SimpleNamespace(mode="quick"), None, {}, report)
+                self.assertEqual([(stage["name"], stage["status"]) for stage in report["stages"]],
+                                 [(name + "_tests", "fail" if name == failure else "pass") for name in ("node", "go")])
+                self.assertEqual(report["process_cleanup"], "pass")
+
+    def test_ci_quick_cancels_blocked_node_when_go_fails(self):
+        report = dict(ci={}, commit="a" * 40)
+        ready = threading.Event()
+        original = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            proc = original([sys.executable, "-c", "import time; time.sleep(15)"], **kwargs)
+            ready.set()
+            return proc
+
+        def fail_go(*args):
+            self.assertTrue(ready.wait(3))
+            raise RuntimeError("go failed")
+
+        with (patch.object(run_tests.evidence, "Snapshot"), patch.object(run_tests.runner_node, "declarations"),
+              patch.object(run_tests.subprocess, "Popen", side_effect=launch),
+              patch.object(run_tests, "run_go", side_effect=fail_go), self.assertRaisesRegex(RuntimeError, "go failed")):
+            start = time.monotonic()
+            run_tests.run_ci_quick(SimpleNamespace(mode="quick"), ["fixture.cjs"], {}, report)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(report["process_cleanup"], "pass")
+        self.assertEqual(report["node"], "fail")
+
     def test_scale_benchmark_metrics_are_emitted_only_by_the_opt_in_case(self):
         line = "    ranking_bench_test.go:199: ranking_perf fixed_snapshot_live_details_before=100_after=10\n"
         self.assertTrue(run_tests.ranking_scale_log("TestGroupRankingsScaleMySQL", line))
@@ -1488,8 +1702,10 @@ Path(sys.argv[2]).touch()
             with self.subTest(mode=mode, path=path), patch.object(run_tests, "run_framework_tests"), \
                     patch.object(run_tests, "database") as database, patch.object(run_tests, "local_upstream"), \
                     patch.object(run_tests, "run_go"), patch.object(run_tests, "check_changed_scripts"), \
-                    patch.object(run_tests, "captured", return_value=SimpleNamespace(returncode=0, stdout=tap)):
+                    patch.object(run_tests, "captured", return_value=SimpleNamespace(returncode=0, stdout=tap)) as node, \
+                    patch.object(subprocess, "Popen", side_effect=AssertionError("故障调度自测不能启动真实子进程")):
                 run_tests.execute(SimpleNamespace(mode=mode), selection, {}, {})
+                self.assertEqual(node.called, "node_tests" in run_tests.evidence.stages(mode, selection))
                 self.assertEqual("mysql_fault_tests" in run_tests.evidence.stages(mode, selection), expected)
                 self.assertEqual(database.call_args.kwargs["fault_tests"], expected)
 
@@ -1510,6 +1726,52 @@ Path(sys.argv[2]).touch()
         self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
         self.assertEqual(report["mysql_faults"], ["initialize", "running"])
         self.assertIn(("mysql_fault_tests", "fail"), [(stage["name"], stage["status"]) for stage in report["stages"]])
+
+    def test_ci_faults_overlap_and_join_before_go_even_on_failure(self):
+        phases = ["initialize", "running", "guard"]
+        for fail in (False, True):
+            report = {"ci": {"role": "full", "executor": 0}}
+            gate = threading.Barrier(len(phases), timeout=3)
+            finished = set()
+
+            def checker(phase, storage):
+                gate.wait()
+                if fail and phase == "initialize":
+                    raise subprocess.CalledProcessError(25, ["checker"])
+                finished.add(phase)
+                return self.receipt(phase)
+
+            with self.subTest(fail=fail), patch("os.getuid", return_value=1000), patch("builtins.print"), \
+                    patch.object(run_tests, "temporary_mysql", return_value=nullcontext(("data", 123))), \
+                    patch.object(run_tests.runner_preflight, "available_memory", return_value=4 * 1024**3), \
+                    patch.object(run_tests.shutil, "disk_usage", return_value=SimpleNamespace(free=3 * 1024**3)), \
+                    patch.object(run_tests, "snapshot", return_value="baseline") as inventory, \
+                    patch.object(run_tests, "run_mysql_fault", side_effect=checker):
+                with self.assertRaises(subprocess.CalledProcessError) if fail else nullcontext():
+                    with run_tests.database("full", {"RELAYGAUGE_TEST_MYSQL_STORAGE": "磁盘"}, report, fault_tests=True):
+                        self.assertFalse(fail)
+                        self.assertEqual(finished, set(phases))
+                self.assertEqual(finished, set(phases[1:] if fail else phases))
+                self.assertEqual(inventory.call_count, 4 if fail else 5)
+                if fail:
+                    self.assertEqual(report["cleanup"], "unverified")
+                    self.assertEqual(report["mysql_fault_failure"]["code"], "RECOVERY_TIMEOUT")
+                else:
+                    self.assertEqual(report["mysql_faults"], phases)
+                    self.assertEqual(report["cleanup"], "pass")
+
+    def test_ci_faults_run_serially_with_limited_memory_or_storage(self):
+        for memory, free in [(3, 5), (5, 2)]:
+            report = {"ci": {"role": "full", "executor": 0}, "mysql_storage": "磁盘"}
+            with self.subTest(memory=memory, free=free), \
+                    patch.object(run_tests.runner_preflight, "available_memory", return_value=memory * 1024**3), \
+                    patch.object(run_tests.shutil, "disk_usage", return_value=SimpleNamespace(free=free * 1024**3)), \
+                    patch.object(run_tests, "ThreadPoolExecutor", side_effect=AssertionError("资源不足时不能并行")), \
+                    patch.object(run_tests, "snapshot", return_value="baseline") as inventory, \
+                    patch.object(run_tests, "run_mysql_fault", side_effect=lambda phase, storage: self.receipt(phase)):
+                run_tests.run_mysql_faults(report, {}, "data", 123, "baseline")
+                self.assertEqual(report["mysql_faults"], ["initialize", "running", "guard"])
+                self.assertEqual(inventory.call_count, 3)
 
     def test_successful_empty_framework_suite_is_rejected(self):
         run = subprocess.run
@@ -1539,6 +1801,10 @@ runpy.run_path(sys.argv[0], init_globals=dict(First=First, Second=Second), run_n
                                 text=True, capture_output=True)
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(json.loads(failed.stdout), dict(started=names, passed=[]))
+        duplicate = subprocess.run([sys.executable, "-B", __file__, "--ci-results", "First", "First"],
+                                   text=True, capture_output=True)
+        self.assertNotEqual(duplicate.returncode, 0)
+        self.assertIn("重复用例", duplicate.stderr)
         plan = test_manifest.ci_plan("accept")
         self.assertTrue(set(expected) <= set(plan["pending"]["orchestrator_tests"]["cases"]))
 
@@ -1580,6 +1846,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
                     ".codex/hooks/test_session_start.py", "scripts/test_agent_skills.py"}
     overlap = "scripts/test_pr_overlap.py"
     task_suites = {
+        "scripts/test_ci_delivery.py", "scripts/test_ci_timing.py",
         "scripts/test_task_evidence.py",
         "scripts/test_task_ci.py",
         "scripts/test_integration_ci.py",
@@ -1602,7 +1869,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
         self.env = {key: value for key, value in os.environ.items()
-                    if key != "TASK_BINDING"
+                    if key not in ("TASK_BINDING", "CI_EXECUTOR")
                     and not key.startswith(("GIT_", "RELAYGAUGE_", "PELICAN_", "MYSQL_"))}
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q")
@@ -1613,7 +1880,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         self.env["PATH"] = str(self.tools)
         scripts = self.repo / "scripts"
         scripts.mkdir()
-        for name in ("test.sh", "run_tests.py", "ci_go.py", "ci_evidence.py", "test_manifest.py", "check_mysql_faults.py",
+        for name in ("test.sh", "run_tests.py", "ci_go.py", "ci_evidence.py", "ci_delivery.py", "test_manifest.py", "check_mysql_faults.py",
                      "exec_test_mysql.py", "db_traffic_pools.py", "test_db_traffic_pools.py",
                      "db_traffic_reads.py", "test_db_traffic_reads.py",
                      "db_traffic.py", "check_db_traffic.py", "test_db_traffic_views.py",
@@ -1908,6 +2175,9 @@ elif __name__ == "__main__":"""))
         traffic = TrafficTests().sample_report()["traffic"]
         commit = report["commit"]
         traffic.update(paired_versions=True, commits=dict.fromkeys("AB", commit), storage=report["mysql_storage"])
+        traffic['extra_instances'] = [dict(scenario=name, pair=pair, mysql_storage=report["mysql_storage"],
+                                           mysql_identity="pass", mysql_inventory="pass", cleanup="pass")
+                                      for name, pair, _ in list(db_traffic.schedule(True))[2::2]]
         report.update(baseline=commit, traffic=traffic, go_runs=[])
         report["preflight"]["baseline"] = dict(report["preflight"]["git"], commit=commit)
         common = {key: report.pop(key) for key in ("go_packages", "go_parallel", "go_seconds", "go_exit",
@@ -2056,6 +2326,10 @@ elif __name__ == "__main__":"""))
         """Exercise the legacy matrix aggregator without adding another slow suite case."""
         ctx = dict(repository="example/project", workflow=".github/workflows/ci.yml", ref="refs/heads/reg",
                    sha=reports["full"]["commit"], actions_run_id="81", attempt="2")
+        delivery = dict(reports["delivery"], shard_run_ids=[reports["delivery"]["run_id"]])
+        verifier = patch("ci_delivery.verify", return_value=delivery)
+        verifier.start()
+        self.addCleanup(verifier.stop)
         root = self.tools / "legacy-evidence"
         root.mkdir(exist_ok=True)
         artifacts = {"delivery": "31", "quick": "32", "accept": "33"}
@@ -2291,6 +2565,33 @@ ok 1 - parent
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(report["node"], "fail")
                 self.assertIn("web/fixture.test.cjs", result.stdout)
+
+    def test_ci_node_failure_reaps_concurrent_file(self):
+        self.go_fixture([dict(Action="run", Test="TestFirst"), dict(Action="pass", Test="TestFirst"),
+                         dict(Action="pass")])
+        self.ci_tests()
+        fixture = self.repo / "web/fixture.test.cjs"
+        shutil.copyfile(fixture, fixture.with_name("second.test.cjs"))
+        self.tool("node", """case "$1:$3" in
+--test:--help) ;;
+--test:web/fixture.test.cjs) exec python3 -c '
+import pathlib, time
+peer = pathlib.Path(".git/second.pid")
+for _ in range(300):
+    if peer.exists() and peer.read_text().strip().isdigit():
+        raise SystemExit(7)
+    time.sleep(0.01)
+raise SystemExit(8)' ;;
+--test:web/second.test.cjs) echo "$$" > .git/second.pid; exec python3 -c 'import time; time.sleep(30)' ;;
+*) echo v24.0.0;; esac""")
+        self.ci_environment("quick", self.commit())
+        result, report = self.reported("quick", "--ci-role", "quick")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report["node"], "fail")
+        self.assertEqual(report["node_results"][0]["exit"], 7)
+        self.assertEqual(report["process_cleanup"], "pass")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.repo / ".git/second.pid").read_text()), 0)
 
     def test_ci_node_early_exit_preserves_only_safe_diagnostics(self):
         result, report = self.node_quick('test("first", () => {});', """echo 'SyntaxError: private-marker' >&2; exit 7""")
@@ -4427,7 +4728,9 @@ class sync_playwright:
         commit = self.commit()
         plan = self.preview()
         self.assertFalse(plan["full"] or plan["accept"])
-        self.assertEqual(plan["python_tests"], ["scripts/test_feature_map.py", "scripts/test_task_pr.py"])
+        self.assertEqual(plan["python_tests"], ["scripts/test_ci_delivery.py", "scripts/test_ci_timing.py",
+                                                "scripts/test_feature_map.py", "scripts/test_main_release_gate.py",
+                                                "scripts/test_task_pr.py"])
         self.assertIn("DeliverySelectionTests.test_ordinary_affected_runs_selected_check_without_framework",
                       plan["framework_tests"])
         # 这两次入口还会在多层临时仓库内启动真实选测，单独留出嵌套自测的开销。
@@ -4709,13 +5012,24 @@ class AffectedSelectionTests(unittest.TestCase):
                 git('add', '.')
                 git('commit', '-qm', 'change')
 
+            # 每种输出都经真实 CLI 核对一次。后续同类变更仍逐次对临时库做 Git 比较。
+            checked = set()
+
+            def check(kind, expected, compare):
+                if (kind, expected) not in checked:
+                    result = command(sys.executable, '-I', test_manifest.__file__, f'--{kind}-scope')
+                    self.assertEqual(result, f'{kind}={expected}')
+                    checked.add((kind, expected))
+                    return
+                isolated = dict(env, GIT_DIR=str(root / '.git'), GIT_WORK_TREE=str(root))
+                with patch.dict(os.environ, isolated, clear=True), patch.object(sys, 'path', sys.path.copy()):
+                    self.assertEqual(compare(), expected)
+
             def scope(expected):
-                result = command(sys.executable, '-I', test_manifest.__file__, '--traffic-scope')
-                self.assertEqual(result, 'traffic=' + expected)
+                check('traffic', expected, test_manifest.traffic_scope)
 
             def race(expected):
-                self.assertEqual(command(sys.executable, '-I', test_manifest.__file__, '--race-scope'),
-                                 'race=' + expected)
+                check('race', expected, test_manifest.race_scope)
 
             git('init', '-q')
             git('commit', '-qm', 'base', '--allow-empty')
@@ -4922,6 +5236,9 @@ class AffectedSelectionTests(unittest.TestCase):
                     expected.add("scripts/test_feature_map.py")
                 if path in {"scripts/runner_evidence.py", "scripts/run_tests.py", "scripts/test_manifest.py"}:
                     expected.add("scripts/test_task_pr.py")
+                expected.update(suite for suite in ("scripts/test_ci_delivery.py", "scripts/test_ci_timing.py",
+                                                     "scripts/test_main_release_gate.py")
+                                if path in test_manifest.PYTHON_SUITES[suite])
                 self.assertEqual(set(selected["python_tests"]), expected)
 
 
@@ -4940,18 +5257,43 @@ class CoverageResult(unittest.TextTestResult):
         super().addSuccess(test)
 
 
-if __name__ == "__main__":
-    ci_results = sys.argv[1:2] == ["--ci-results"]
-    if ci_results:
-        del sys.argv[1]
+def run_batch(cases):
     runner = unittest.TextTestRunner(verbosity=2, resultclass=CoverageResult)
     with redirect_stdout(sys.stderr):
-        result = unittest.main(testRunner=runner, exit=False).result
-    if ci_results:
-        json.dump(dict(started=result.started, passed=result.passed), sys.stdout)
+        result = unittest.main(argv=[__file__, *cases], testRunner=runner, exit=False).result
     if result.skipped:
-        sys.exit("编排器自测不允许跳过")
-    if not result.wasSuccessful():
-        sys.exit(1)
-    if not ci_results:
-        json.dump([name.rsplit(".", 1)[-1] for name in result.passed], sys.stdout)
+        print("编排器自测不允许跳过", file=sys.stderr)
+    return dict(started=result.started, passed=result.passed), result.wasSuccessful() and not result.skipped
+
+
+def parallel_ci_results(cases, workers):
+    """Linux CI 入口尚未启动线程，fork 复用已加载的模块，同时隔离全局 mock 和信号。"""
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    from ci_delivery import framework_cost
+
+    merged = dict(started=[], passed=[])
+    passed = True
+    with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("fork")) as pool:
+        # 优先安排反复启动命令行的用例。逐项领取，避免慢用例集中在同一批。
+        ordered = sorted(cases, key=framework_cost, reverse=True)
+        for result, success in pool.map(run_batch, ([case] for case in ordered)):
+            passed &= success
+            for key in merged:
+                merged[key].extend(result[key])
+    return merged, passed
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--ci-results"]:
+        cases = sys.argv[2:] or [name.split(".", 1)[1] for name in test_manifest.self_test_cases()]
+        if len(set(cases)) != len(cases):
+            sys.exit("编排器自测收到重复用例")
+        workers = min(2, len(os.sched_getaffinity(0)), len(cases))
+        result, passed = parallel_ci_results(cases, workers) if workers > 1 else run_batch(cases)
+        json.dump(result, sys.stdout)
+    else:
+        result, passed = run_batch(sys.argv[1:])
+        if passed:
+            json.dump([name.rsplit(".", 1)[-1] for name in result["passed"]], sys.stdout)
+    sys.exit(0 if passed else 1)

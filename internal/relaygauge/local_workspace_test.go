@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	randv2 "math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,8 +32,27 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 	selected := func(name string) bool {
 		return mode == "accept" && slices.Contains(scenarios, name)
 	}
-	if mode != "accept" || selected("workspace") || selected("review") || selected("desktop") || selected("route") || selected("fingerprint") {
-		checkLocalWorkspace(t, mode, selected)
+	common := selected("workspace") || selected("review") || selected("desktop") || selected("route")
+	if common && selected("fingerprint") {
+		// Keep the database-writing fixtures together. Fingerprinting owns a
+		// separate workbench and must finish before QualityOverride replaces
+		// the same process-wide mock transport. Publish markers in plan order.
+		var primary, fingerprint strings.Builder
+		t.Run("Workbenches", func(t *testing.T) {
+			t.Run("Primary", func(t *testing.T) {
+				parallelDatabaseTest(t)
+				checkLocalWorkspace(t, mode, func(name string) bool {
+					return name != "fingerprint" && selected(name)
+				}, &primary)
+			})
+			t.Run("Fingerprint", func(t *testing.T) {
+				parallelDatabaseTest(t)
+				checkLocalWorkspace(t, mode, func(name string) bool { return name == "fingerprint" }, &fingerprint)
+			})
+		})
+		fmt.Print(primary.String(), fingerprint.String())
+	} else if mode != "accept" || common || selected("fingerprint") {
+		checkLocalWorkspace(t, mode, selected, os.Stdout)
 	}
 	if selected("quality-override") {
 		t.Run("QualityOverride", checkQualityOverrideBrowser)
@@ -41,7 +62,7 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 	}
 }
 
-func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) {
+func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool, output io.Writer) {
 	db := newTestDatabase(t)
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -55,9 +76,11 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) 
 			t.Fatal("需要本次启动的本地模拟上游")
 		}
 		proxy = []string{"HTTP_PROXY=" + upstream.String(), "HTTPS_PROXY=" + upstream.String(), "NO_PROXY="}
-		dir = filepath.Join(filepath.Dir(cfg.Socket), "workspace")
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
+		if !selected("fingerprint") {
+			dir = filepath.Join(filepath.Dir(cfg.Socket), "workspace")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	password := rand.Text()
@@ -102,10 +125,8 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) 
 		cmd.Dir = "../.."
 		cmd.Env = append(workbenchEnvironment(), "RELAYGAUGE_TEST_WORKSPACE="+dir,
 			"RELAYGAUGE_TEST_PORT="+strings.TrimPrefix(bench.baseURL, "http://127.0.0.1:"))
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("%s: %v", script, err)
-		}
+		cmd.Stdout = output
+		runBrowserCommand(t, cmd, script)
 	}
 	if selected("workspace") {
 		const seed = "seed-codex-overview-fixture.py"
@@ -142,6 +163,22 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool) 
 	}
 	if selected("fingerprint") {
 		checkLocalFingerprintBatch(t, db, key, cfg.Target, bench, run)
+	}
+}
+
+// A parallel child's stderr could otherwise be attributed to a passing
+// sibling and lost. Only surface script line numbers, never browser state.
+func runBrowserCommand(t *testing.T, cmd *exec.Cmd, script string) {
+	t.Helper()
+	var diagnostics strings.Builder
+	cmd.Stderr = &diagnostics
+	if err := cmd.Run(); err != nil {
+		frames := regexp.MustCompile(`/` + regexp.QuoteMeta(script) + `", line ([0-9]+)`)
+		var lines []string
+		for _, match := range frames.FindAllStringSubmatch(diagnostics.String(), -1) {
+			lines = append(lines, match[1])
+		}
+		t.Fatalf("%s: %v, lines %v", script, err, lines)
 	}
 }
 

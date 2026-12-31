@@ -18,14 +18,12 @@ class RepeatScenarios:
     def repeat_tools(self, *scenarios):
         self.mysql_tools()
         (self.repo / 'internal/relaygauge').mkdir(parents=True)
-        program = self.tools / 'go'
-        program.write_text(f'#!{sys.executable}\n' + '''
-import os, sys
-from pathlib import Path
+        self.python_tool('go', '''
 args = sys.argv[1:]
 if args == ['version']:
     print('go version go1.25.7 linux/amd64')
 elif args[:3] == ['test', '-c', '-o'] and args[4:] == ['./internal/relaygauge']:
+    from pathlib import Path
     Path(__file__).with_name('compiled').touch(exist_ok=False)
     if Path(__file__).with_name('slow_build').exists():
         import subprocess
@@ -41,16 +39,18 @@ else:
         self.env['FIXTURE'] = str(self.tools)
         (self.tools / 'scenarios').write_text(json.dumps(scenarios))
         self.python_tool('mysqld', '''
-import signal, socket
 if '--version' in sys.argv:
     print('mysqld  Ver 8.4.0')
     sys.exit()
 if '--initialize-insecure' in sys.argv:
     sys.exit()
+from pathlib import Path
+root = Path(os.environ['FIXTURE'])
 root.joinpath('instance').write_text(os.environ['TMPDIR'])
 if (root/'slow_start').exists():
     import time
-    time.sleep(4)
+    time.sleep(6)
+import socket
 server = socket.socket(socket.AF_UNIX)
 server.bind(os.environ['PELICAN_TEST_MYSQL_SOCKET'])
 server.listen()
@@ -58,10 +58,12 @@ while True:
     server.accept()[0].close()
 ''')
         self.python_tool('mysql', '''
-import socket
 if '--version' in sys.argv:
     print('mysql  Ver 8.4.0')
     sys.exit()
+import socket
+from pathlib import Path
+root = Path(os.environ['FIXTURE'])
 query = sys.stdin.read()
 if '@@hostname' in query:
     if (root/'offline').exists():
@@ -83,13 +85,15 @@ elif 'mysql.user' in query:
         print('fixture')
 ''')
         self.python_tool('binary', '''
-import json
 name = 'TestFixtureMySQL'
 pattern = '^' + name + '$'
 if sys.argv[1] == '-test.list':
     if sys.argv[2] == pattern:
         print(name)
     sys.exit()
+import json
+from pathlib import Path
+root = Path(os.environ['FIXTURE'])
 assert sys.argv[sys.argv.index('-test.run') + 1] == pattern
 assert os.environ['RELAYGAUGE_TEST_TIMINGS'] == '1'
 assert os.environ['TMPDIR'] == root.joinpath('instance').read_text()
@@ -169,9 +173,9 @@ sys.exit(int(scenario == 'fail'))
         self.commit()
 
     def python_tool(self, name, body):
+        # 探测版本、列举用例和模拟初始化都在短时限内，按需加载标准库。
         path = self.tools / name
-        path.write_text(f'#!{sys.executable}\nimport os, sys\nfrom pathlib import Path\n'
-                        'root = Path(os.environ["FIXTURE"])\n' + body)
+        path.write_text(f'#!{sys.executable} -IS\nimport os, sys\n' + body)
         path.chmod(0o700)
 
     def test_mysql_repeat_keeps_separate_process_and_cleanup_evidence(self):
@@ -348,14 +352,18 @@ def observe(events, event):
     def test_mysql_repeat_startup_counts_against_batch_budget(self):
         self.repeat_tools('pass')
         (self.tools / 'slow_start').touch()
-        started = time.monotonic()
-        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--batch-timeout', '1')
+        # 编译、列名与初始化都占用整批时限。并发 CI 下须确实到达模拟启动阻塞点。
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--batch-timeout', '2')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(report['diagnostic']['stop_reason'], 'batch_timeout')
         self.assertEqual(report['diagnostic']['not_run'], 1)
         self.assertFalse((self.tools / 'runs').exists())
+        self.assertTrue((self.tools / 'instance').is_file())
         self.assertFalse(Path((self.tools / 'instance').read_text()).exists())
-        self.assertLess(time.monotonic() - started, 4)
+        self.assertTrue(report['diagnostic']['instance_removed'])
+        self.assertEqual(report['cleanup'], 'pass')
+        startup, = [stage for stage in report['stages'] if stage['name'] == 'mysql_startup']
+        self.assertLess(startup['duration_seconds'], 4)
 
     def test_mysql_repeat_batch_deadline_during_guard_handoff(self):
         self.repeat_tools('pass')
@@ -363,9 +371,9 @@ def observe(events, event):
         guard.write_text(guard.read_text().replace('            os.write(1, f"{server.pid}', '''
             if '--initialize-insecure' not in sys.argv:
                 Path(os.environ['FIXTURE'], 'handoff').write_text(str(server.pid))
-                time.sleep(1.3)
+                time.sleep(2.3)
             os.write(1, f"{server.pid}'''))
-        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--batch-timeout', '1')
+        result, report = self.reported('mysql-repeat', 'TestFixtureMySQL', '--batch-timeout', '2')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(report['diagnostic']['stop_reason'], 'batch_timeout')
         self.assertFalse(Path('/proc', (self.tools / 'handoff').read_text()).exists())

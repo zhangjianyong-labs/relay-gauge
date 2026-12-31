@@ -45,6 +45,11 @@ def check_source_job(get, identity, source):
     run, attempt = source
     url = f"repos/{identity.repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
     jobs = pages(url, "jobs", get)
+    verify_source_jobs(identity, source, jobs)
+
+
+def verify_source_jobs(identity, source, jobs):
+    run, attempt = source
     require(len(jobs) == 1, "来源门禁任务数量不符")
     job = jobs[0]
     require(all(positive(job.get(key)) for key in ("id", "run_id", "run_attempt"))

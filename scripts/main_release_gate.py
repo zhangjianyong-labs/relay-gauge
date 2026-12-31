@@ -31,6 +31,17 @@ def bounded_reader(get, deadline):
     return read
 
 
+def poll_delay(elapsed):
+    # 首个 30 秒内避免一次长等待跨过预算，超出后退避以控制 API 请求量。
+    if elapsed < 30:
+        return 2
+    if elapsed < 34:
+        return 4
+    if elapsed < 42:
+        return 8
+    return 15
+
+
 def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=9 * 60):
     pr = event["pull_request"]
     require(pr["head"]["repo"]["full_name"] == repository and pr["head"]["ref"] == "reg",
@@ -74,7 +85,7 @@ def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=9 * 60):
                     "reg 候选 CI 状态无法核实")
         remaining = deadline - time.monotonic()
         require(remaining > 0, "等待 reg 候选 CI 超时")
-        sleep(min(30, remaining))
+        sleep(min(poll_delay(timeout - remaining), remaining))
 
 
 def same_pr_run(run, number, repository, head_ref, head_sha, base_sha, *, event="pull_request"):
@@ -127,6 +138,12 @@ def latest_task_run(get, repository, number, pr, candidate):
     require(latest.get("path") == task_ci.WORKFLOW and latest["head_sha"] in (head["sha"], candidate)
             and same_pr_run(latest, number, repository, head["ref"], head["sha"], base["sha"]),
             "最新任务 CI 工作流、PR 或合并候选不符")
+    # 同一 head 和 base 转为待审后，等待新的正式候选，禁止回退到旧成功轮次。
+    title = latest.get("display_title") or ""
+    if re.fullmatch(r"Task CI pull_request [0-9a-f]{40} candidate", title):
+        require(title == f"Task CI pull_request {candidate} candidate", "任务 CI 合并候选不符")
+    else:
+        return None
     return latest
 
 
@@ -140,6 +157,7 @@ def confirm_task(get, pr, identity):
 def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 * 60, once=False, history=None):
     """等待并核对该 PR 当前 head/base 的最新 workflow run 与最新 attempt。"""
     pr = event["pull_request"]
+    require(pr.get("draft") is False, "草稿 PR 不能作为正式合并候选")
     number, head, base = event["number"], pr["head"], pr["base"]
     require(head["repo"]["full_name"] == repository and base["repo"]["full_name"] == repository
             and re.fullmatch(r"task/[1-9][0-9]*", head["ref"])
@@ -151,7 +169,7 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
 
     def current_candidate():
         current = get(f"{root}/pulls/{number}")
-        require(current.get("number") == number and current.get("state") == "open"
+        require(current.get("number") == number and current.get("state") == "open" and current.get("draft") is False
                 and current["head"]["ref"] == head["ref"] and current["head"]["sha"] == head["sha"]
                 and current["base"]["ref"] == "main" and current["base"]["sha"] == base["sha"]
                 and current["head"]["repo"]["full_name"] == current["base"]["repo"]["full_name"] == repository,
@@ -178,7 +196,8 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                 jobs = pages(f"{path}/jobs?per_page=100", "jobs", get)
                 identity = Identity(repository, number, head["ref"], "main", head["sha"], base["sha"],
                                     candidate, "task", "pull_request", task_ci.WORKFLOW, run_id, attempt)
-                result = verify_attempt(identity, task_ci.REQUIRED_JOBS, binding=task_ci.binding_from_jobs(jobs),
+                require(run.get("display_title") == latest["display_title"], "任务 CI 轮次与候选标记不符")
+                result = verify_attempt(identity, task_ci.candidate_jobs(), binding=task_ci.binding_from_jobs(jobs),
                                         run=run, jobs=jobs)
                 require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过")
                 require(current_candidate() == candidate, "复查时任务合并候选已变化")
@@ -190,7 +209,7 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
             raise Pending("任务 CI 尚未出现" if latest is None else "任务 CI 排队或运行中")
         remaining = deadline - time.monotonic()
         require(remaining > 0, "等待当前任务 CI 超时")
-        sleep(min(30, remaining))
+        sleep(min(poll_delay(timeout - remaining), remaining))
         require(current_candidate() == candidate, "等待期间任务合并候选已变化")
 
 

@@ -194,6 +194,23 @@ class DeliveryTests(DeliveryBase):
         return self.independent(expected, "--pre-merge", "--pr", "325", "--head-sha", HEAD,
                                 "--base-sha", MERGE, "--json", *options)
 
+    def test_fixed_gh_reads_match_mutable_fixture_and_preserve_fault_sequences(self):
+        prefix = ["api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
+        self.data[ROOT]["quoted"] = "it's a literal $(false)"
+        self.data[EXACT] = {"sequence": ["network", self.data[EXACT]]}
+        env = self.prepare_gh(self.data)
+        for endpoint, options in ((ROOT, []), (JOBS, ["--include"])):
+            original = self.root / "gh"
+            original.chmod(0o600)
+            fast = subprocess.check_output(["gh", *prefix, endpoint, *options], env=env)
+            original.chmod(0o700)
+            regular = subprocess.check_output([self.root / "gh", *prefix, endpoint, *options], env=env)
+            self.assertEqual(fast, regular)
+        args = ["gh", *prefix, EXACT, "--include"]
+        self.assertNotEqual(subprocess.run(args, capture_output=True, env=env).returncode, 0)
+        self.assertIn(b"HTTP/2.0 200 OK", subprocess.check_output(args, env=env))
+        self.assertEqual(self.requests(), ["GET " + target for target in (ROOT, ROOT, JOBS, JOBS, EXACT, EXACT)])
+
     def test_batch_pr_info_does_not_require_independent_gate_options(self):
         with patch.object(batch, "read_api", return_value=self.pr):
             self.assertEqual(batch.pr_info(325, REPO), (self.pr, MERGE))
@@ -696,11 +713,18 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
             self.assertIn("uses: actions/setup-go@", steps)
             self.assertIn("go-version: '1.25.7'", steps)
         self.assertIn('scripts/ci_evidence.py matrix-round "$RUNNER_TEMP/evidence"', downloads)
-        self.assertEqual(workflow.count("uses: actions/download-artifact"), 4)
+        self.assertEqual(workflow.count("uses: actions/download-artifact"), 5)
+        delivery_shard = (SCRIPT.parents[1] / ".github/actions/python-delivery/action.yml").read_text()
         self.assertEqual(workflow.count("if-no-files-found: error"), 4)
+        self.assertIn("if-no-files-found: error", delivery_shard)
+        self.assertIn("uses: ./.github/actions/python-delivery", workflow)
         attempt = "-${{ github.run_id }}-${{ github.run_attempt }}"
         for role in ("delivery", "quick", "accept"):
-            self.assertIn(f'--ci-role {role} --report "$RUNNER_TEMP/relaygauge-{role}.json"', workflow)
+            if role == "delivery":
+                self.assertIn('ci_delivery.py collect "$RUNNER_TEMP/parts" "$RUNNER_TEMP/relaygauge-delivery.json"', workflow)
+                self.assertIn('delivery --ci-role delivery --report "$RUNNER_TEMP/delivery-${CI_EXECUTOR}.json"', delivery_shard)
+            else:
+                self.assertIn(f'--ci-role {role} --report "$RUNNER_TEMP/relaygauge-{role}.json"', workflow)
             self.assertIn("name: relaygauge-" + role + attempt, workflow)
             job = "browser_accept" if role == "accept" else role
             expression = "${{ needs." + job + ".outputs.artifact }}"

@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -63,7 +64,9 @@ func waitNexo(t *testing.T, s *relayService) (accessView, []relaySyncResult) {
 func TestNexoTokenImportMySQL(t *testing.T) {
 	var creates, reveals, lists, models atomic.Int32
 	var name string
+	var sqlDB *sql.DB
 	mockNexo(t, func(r *http.Request) (int, string) {
+		advanceMockImportTime(t, sqlDB, r)
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/auth/verify":
 			if strings.HasSuffix(r.Header.Get("Authorization"), "other") {
@@ -161,7 +164,9 @@ func TestNexoTokenImportMySQL(t *testing.T) {
 func TestNexoTokenRestrictedSyncMySQL(t *testing.T) {
 	var denied, expired atomic.Bool
 	var models atomic.Int32
+	var sqlDB *sql.DB
 	mockNexo(t, func(r *http.Request) (int, string) {
+		advanceMockImportTime(t, sqlDB, r)
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/auth/verify":
 			if expired.Load() {
@@ -193,7 +198,7 @@ func TestNexoTokenRestrictedSyncMySQL(t *testing.T) {
 		}
 		return 0, ""
 	})
-	db, _ := openRelayTestStore(t)
+	db, sqlDB := openRelayTestStore(t)
 	s := newRelayService(db)
 	ctx := t.Context()
 	in := accessRequest{Provider: "nexotoken", Token: "nexo_pat_fixture"}

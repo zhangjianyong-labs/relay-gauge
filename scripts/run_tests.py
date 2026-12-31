@@ -1,10 +1,10 @@
-"""RelayGauge 本机测试。所有需要数据库的模式均独占一个临时 MySQL 进程。"""
+"""RelayGauge 测试入口。数据库测试只使用本轮独占的私有临时 MySQL 实例。"""
 
 from datetime import datetime, timezone
 import http.client
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager, suppress
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -445,7 +445,15 @@ def initialize_mysql(instance, args, env, storage):
 
 
 def remove_mysql_directory(work):
-    shutil.rmtree(work)
+    try:
+        shutil.rmtree(work)
+    except PermissionError:
+        # Go 被中断时没有机会恢复只读指纹包的权限。只操作本次私有树内的目录句柄。
+        for _, _, _, fd in os.fwalk(work, follow_symlinks=False):
+            mode = os.fstat(fd).st_mode
+            if not mode & 0o200:
+                os.fchmod(fd, (mode & 0o777) | 0o700)
+        shutil.rmtree(work)
     if os.path.lexists(work):
         raise RuntimeError("临时 MySQL 目录残留")
 
@@ -540,6 +548,44 @@ def run_mysql_fault(phase, storage):
         return receipt
 
 
+def run_mysql_faults(report, env, data, pid, before):
+    phases = ("initialize", "running", "guard")
+    storage = report["mysql_storage"]
+    report.update(mysql_faults=[], mysql_fault_evidence=[], mysql_fault_cleanup="unverified")
+    ci = report.get("ci", {})
+    parallel = (ci.get("role") == "full" and ci.get("executor") == 0
+                and runner_preflight.available_memory() >= (len(phases) + 1) * 1024**3
+                and shutil.disk_usage(data).free >= len(phases) * 1024**3)
+
+    def check(phase):
+        started = time.monotonic()
+        try:
+            receipt = run_mysql_fault(phase, storage)
+        except subprocess.CalledProcessError as error:
+            return None, error, round((time.monotonic() - started) * 1000)
+        if snapshot(env, data, pid) != before:
+            raise RuntimeError("故障注入影响了并行实例")
+        return receipt, None, None
+
+    with ExitStack() as stack:
+        if parallel:
+            # 各收割器仍是独立进程。线程继承中断屏蔽，失败也先等全部收割器退出。
+            stack.enter_context(defer_interrupts())
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=len(phases)))
+            futures = [pool.submit(check, phase) for phase in phases]
+            results = (future.result() for future in futures)
+        else:
+            results = map(check, phases)
+        for phase, (receipt, error, elapsed) in zip(phases, results):
+            if error is not None:
+                report["mysql_fault_failure"] = dict(
+                    phase=phase, code=FaultCode.from_exit(error.returncode).name, elapsed_ms=elapsed)
+                raise error
+            report["mysql_fault_evidence"].append(receipt)
+            report["mysql_faults"].append(receipt["phase"])
+    report["mysql_fault_cleanup"] = "pass"
+
+
 @contextmanager
 def database(mode, env, report, fault_tests=False, *, deadline=None):
     if mode == "quick":
@@ -574,23 +620,7 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
             try:
                 if fault_tests:
                     with measured_stage(report, "mysql_fault_tests"):
-                        report["mysql_faults"] = []
-                        report["mysql_fault_evidence"] = []
-                        for phase in ("initialize", "running", "guard"):
-                            report["mysql_fault_cleanup"] = "unverified"
-                            started = time.monotonic()
-                            try:
-                                receipt = run_mysql_fault(phase, report["mysql_storage"])
-                            except subprocess.CalledProcessError as error:
-                                code = FaultCode.from_exit(error.returncode)
-                                report['mysql_fault_failure'] = dict(
-                                    phase=phase, code=code.name, elapsed_ms=round((time.monotonic() - started) * 1000))
-                                raise
-                            report["mysql_fault_cleanup"] = "pass"
-                            if snapshot(env, data, pid) != before:
-                                raise RuntimeError("故障注入影响了并行实例")
-                            report["mysql_fault_evidence"].append(receipt)
-                            report["mysql_faults"].append(receipt["phase"])
+                        run_mysql_faults(report, env, data, pid, before)
                 yield inventory
             except (Exception, KeyboardInterrupt) as error:
                 # Finish verification and instance teardown even on a test failure.
@@ -616,6 +646,8 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
                 else:
                     instances.close()
     report["cleanup"] = report.get("mysql_fault_cleanup", "pass")
+    if any(part.get("cleanup") != "pass" for part in report.get("mysql_partitions", [])[1:]):
+        report["cleanup"] = "unverified"
     if failure is not None:
         raise failure
 
@@ -690,11 +722,81 @@ def unexpected_skips(tests, mode="full", inputs=()):
             and (not evidence.expected_skip(name, mode, inputs) or result.get("reason") == "unexpected_skip")]
 
 
+def can_split_mysql(root):
+    return (len(os.sched_getaffinity(0)) >= 4 and runner_preflight.available_memory() >= 4 * 1024**3
+            and shutil.disk_usage(root).free >= 3 * 1024**3)
+
+
+class GoProcesses:
+    """在主线程接到中断时，取消已启动和尚在等待实例就绪的 Go 命令。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.active = set()
+
+    def start(self, command, **kwargs):
+        with self.lock:
+            if self.cancelled:
+                raise RuntimeError("分片已中断")
+            process = subprocess.Popen(command, **kwargs)
+            self.active.add(process)
+            return process
+
+    def unregister(self, process):
+        with self.lock:
+            self.active.discard(process)
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            for process in self.active:
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+
+
+def run_full_instances(args, env, report, groups):
+    import ci_go
+
+    processes = GoProcesses()
+    started = time.monotonic()
+    parts = report["mysql_partitions"] = [{} for _ in groups]
+
+    def run(index, names):
+        part = parts[index]
+        command = ci_go.instance_command(report["ci"], index, names)
+        # 首组使用外层已完成身份核验的主实例。额外实例各自启动、复核和清理。
+        child_env = test_environment(env, "full") if index else env.copy()
+        if index:
+            child_env.pop("TMPDIR", None)
+            child_env["RELAYGAUGE_TEST_TIMINGS"] = "1"
+        with (database("full", child_env, part) if index else nullcontext()):
+            # 这些实例每个仅服务一个低并发 Go 进程。保留 redo 和原刷盘策略。
+            mysql(child_env, "SET GLOBAL innodb_log_writer_threads=OFF")
+            execute_go(command, args, child_env, None, part, processes=processes)
+
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        try:
+            futures = [pool.submit(run, i, group) for i, group in enumerate(groups)]
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            with defer_interrupts():
+                processes.cancel()
+                pool.shutdown(wait=True, cancel_futures=True)
+            raise
+    report.update(ci_go.merge_instances(parts), go_seconds=round(time.monotonic() - started, 3))
+
+
 def run_go(args, env, selection, report):
     if args.mode != "quick":
         env["RELAYGAUGE_TEST_TIMINGS"] = "1"
     if "ci" in report and args.mode in ("quick", "full"):
         import ci_go
+        groups = ci_go.instance_groups(report["ci"])
+        if groups and can_split_mysql(env["TMPDIR"]):
+            return run_full_instances(args, env, report, groups)
         commands = ci_go.commands(report["ci"])
         execute_go(commands[0], args, env, selection, report, remaining=commands[1:])
         return
@@ -753,7 +855,7 @@ def go_events(proc, sampling):
         yield event
 
 
-def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
+def go_command_events(commands, args, env, report, compiled_test, compiled_cwd, processes):
     diagnostic = args.mode == "mysql-repeat"
     for command in commands:
         if not compiled_test:
@@ -764,9 +866,10 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
         if args.mode == "affected" and command[-1] not in (TRAFFIC_PACKAGE, "./..."):
             child_env = env.copy()
             child_env.pop("RELAYGAUGE_TEST_SESSION", None)
-        proc = subprocess.Popen(command, env=child_env, stdout=subprocess.PIPE, text=True, start_new_session=True,
-                                stderr=subprocess.DEVNULL if diagnostic else None,
-                                cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
+        start = processes.start if processes is not None else subprocess.Popen
+        proc = start(command, env=child_env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                     stderr=subprocess.DEVNULL if diagnostic else None,
+                     cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
         try:
             if "go_commands" in report:
                 report["go_commands"].append(command)
@@ -784,6 +887,8 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
             if not status and ran_test and expected_seed and not seed_seen:
                 raise RuntimeError("Go 进程未回显指定的洗牌种子")
         finally:
+            if processes is not None:
+                processes.unregister(proc)
             if diagnostic and proc.returncode is None:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -807,11 +912,12 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd):
             break
 
 
-def execute_go(command, args, env, selection, report, *, remaining=(), compiled_test=None, compiled_cwd=None):
+def execute_go(command, args, env, selection, report, *, remaining=(), compiled_test=None, compiled_cwd=None,
+               processes=None):
     tests, phases, logs = {}, Counter(), defaultdict(list)
     diagnostic = args.mode == "mysql-repeat"
     report.update(shuffle_seeds={}, go_packages={}, go_started=[])
-    if "ci" in report and args.mode in ("quick", "full"):
+    if processes is not None or ("ci" in report and args.mode in ("quick", "full")):
         report.update(go_commands=[], go_cached=[])
     parallel = [int(arg.split("=")[1]) for arg in command if str(arg).startswith(("-parallel=", "-test.parallel="))]
     if len(parallel) == 1:
@@ -821,7 +927,7 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
     started = time.monotonic()
     measure_ddl = args.mode not in ("quick", "disk") and not (args.mode == "affected" and selection and not selection["needs_mysql"])
     ddl_before = create_table_seconds(env) if measure_ddl else 0
-    events = go_command_events([command, *remaining], args, env, report, compiled_test, compiled_cwd)
+    events = go_command_events([command, *remaining], args, env, report, compiled_test, compiled_cwd, processes)
     try:
         for event in events:
             if diagnostic:
@@ -834,7 +940,7 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
             if action == "run" and test and "/" not in test:
                 report["go_started"].append(name)
             if not test and action in ("pass", "fail", "skip"):
-                if "ci" in report and package in report["go_packages"]:
+                if ("ci" in report or processes is not None) and package in report["go_packages"]:
                     raise RuntimeError("Go 包重复结束，无法核实结果")
                 report["go_packages"][package] = action
             if action == "build-fail" and "go_commands" in report:
@@ -895,8 +1001,7 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
     finally:
         events.close()
         report.update(tests=tests,
-                      phases={phase: value / 1e6 if diagnostic else round(value / 1e6, 3)
-                              for phase, value in phases.items()})
+                      phases={phase: value / 1e6 for phase, value in phases.items()})
     status = report["go_exit"]
     elapsed = round(time.monotonic() - started, 3)
     seconds = report['phases']
@@ -1087,7 +1192,12 @@ def select_tests(args, report):
     if args.mode in ("affected", "delivery"):
         verify_python_suites()
     if args.mode == "delivery":
-        selection = {"python_tests": sorted(PYTHON_SUITES)}
+        executor = report.get("ci", {}).get("executor")
+        if executor is not None:
+            import ci_delivery
+            selection = ci_delivery.selection(executor)
+        else:
+            selection = {"python_tests": sorted(PYTHON_SUITES)}
     if args.mode == "affected":
         try:
             report["base"] = evidence.resolve(args.base or "HEAD")
@@ -1235,28 +1345,89 @@ def captured(command, env, *, stderr=None):
         return result
 
 
-def run_node(files, env, report):
+def record_node_result(path, node, report, expected):
+    summary = re.findall(r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)
+    totals = {key: int(value) for key, value in summary}
+    names = re.findall(r"^\s*ok \d+ - (.+)$", node.stdout, re.MULTILINE)
+    cases = sum(name not in (path, './' + path, os.path.abspath(path)) for name in names)
+    report["node_counts"].update(totals)
+    item = dict(file=path, exit=node.returncode, counts=totals, cases=cases)
+    report["node_results"].append(item)
+    if expected is not None:
+        runner_node.collect(item, node.stdout, node.stderr, expected)
+    if len(summary) != 6 or not evidence.node_passed(item):
+        raise RuntimeError(f"Node 失败、空跑、跳过或缺少完整结果：{path}")
+
+
+def run_node(files, env, report, cancelled=None):
     counts = Counter()
     report.update(node="fail", node_files=files, node_results=[], node_counts=counts)
-    source = evidence.Snapshot(report["commit"]) if "ci" in report else None
-    for path in files:
-        if source:
-            expected = runner_node.declarations(path, source)
-        with child_scope(report):
-            node = captured(["node", "--test", "--test-reporter=tap", path], env,
-                            stderr=subprocess.PIPE if "ci" in report else subprocess.DEVNULL)
-        summary = re.findall(r"^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$", node.stdout, re.MULTILINE)
-        totals = {key: int(value) for key, value in summary}
-        names = re.findall(r"^\s*ok \d+ - (.+)$", node.stdout, re.MULTILINE)
-        cases = sum(name not in (path, './' + path, os.path.abspath(path)) for name in names)
-        counts.update(totals)
-        report["node_results"].append(dict(file=path, exit=node.returncode, counts=totals, cases=cases))
-        if source:
-            runner_node.collect(report["node_results"][-1], node.stdout, node.stderr.decode(errors="replace"), expected)
-        if len(summary) != 6 or not evidence.node_passed(report["node_results"][-1]):
-            raise RuntimeError(f"Node 失败、空跑、跳过或缺少完整结果：{path}")
+    if "ci" in report:
+        run_ci_node(files, env, report, cancelled)
+    else:
+        for path in files:
+            with child_scope(report):
+                node = captured(["node", "--test", "--test-reporter=tap", path], env, stderr=subprocess.DEVNULL)
+            record_node_result(path, node, report, None)
     report["node"] = "pass"
     print(f"Node 通过 {counts['pass']} 项，覆盖 {len(files)} 个文件", flush=True)
+
+
+def run_ci_node(files, env, report, cancelled=None):
+    source = evidence.Snapshot(report["commit"])
+    # 每个文件仍有独立进程和 TAP 流。按清单顺序核验，失败时先终止同批进程再回收后代。
+    width = 4
+    for offset in range(0, len(files), width):
+        # CI Quick 在主线程统一回收两组进程，工作线程不改变进程级 subreaper。
+        with ExitStack() as batch:
+            jobs = []
+            for path in files[offset:offset + width]:
+                expected = runner_node.declarations(path, source)
+                output = batch.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+                errors = batch.enter_context(tempfile.TemporaryFile())
+                command = ["node", "--test", "--test-reporter=tap", path]
+                process = batch.enter_context(subprocess.Popen(command, env=env, stdout=output, stderr=errors,
+                                                                start_new_session=True))
+                batch.callback(process.kill)
+                jobs.append((path, process, output, errors, expected))
+            for path, process, output, errors, expected in jobs:
+                while True:
+                    try:
+                        process.wait(timeout=0.1 if cancelled is not None else None)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancelled is not None and cancelled.is_set():
+                            raise RuntimeError("Quick 已中断，停止 Node 测试")
+                output.seek(0)
+                errors.seek(0)
+                stderr = errors.read().decode(errors="replace")
+                node = subprocess.CompletedProcess(process.args, process.returncode, output.read(), stderr)
+                record_node_result(path, node, report, expected)
+
+
+def run_ci_quick(args, files, env, report):
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def node():
+        try:
+            with measured_stage(report, "node_tests"):
+                started.set()
+                run_node(files, env, report, cancelled)
+        finally:
+            started.set()  # 版本检查点失败时也要唤醒主线程。
+
+    with database("quick", env, report), child_scope(report), ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(node)
+        try:
+            started.wait()
+            if pending.done():
+                pending.result()
+            with measured_stage(report, "go_tests"):
+                run_go(args, env, None, report)
+            pending.result()
+        finally:
+            cancelled.set()
 
 
 def execute(args, selection, env, report):
@@ -1275,7 +1446,7 @@ def execute(args, selection, env, report):
             report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
     stages = evidence.stages(args.mode, selection, ci=report.get("ci"))
-    if "orchestrator_tests" in stages:
+    if "orchestrator_tests" in stages and not (args.mode == "delivery" and "python_cases" in selection):
         with measured_stage(report, "orchestrator_tests"), child_scope(report):
             if "ci" in report:
                 run_framework_tests(ci_report=report)
@@ -1312,10 +1483,13 @@ def execute(args, selection, env, report):
             report['orchestrator_count'] = len(report['orchestrator_passed'])
         frozen = db_traffic.freeze(report['baseline'], args.smoke)
 
-        def invoke(binary, environment, test, *, cwd=None):
-            evidence.checkpoint(report, "traffic_run")
+        checkpoint_lock = threading.Lock()
+
+        def invoke(binary, environment, test, *, cwd=None, target=report):
+            with checkpoint_lock:
+                evidence.checkpoint(report, "traffic_run")
             entry = dict(build=binary.name, test=test)
-            report.setdefault('go_runs', []).append(entry)
+            target.setdefault('go_runs', []).append(entry)
             command = ['go', 'tool', 'test2json', '-t', '-p', TRAFFIC_GO_PACKAGE,
                        binary, '-test.v=test2json', '-test.run', f'^{test}$',
                        '-test.timeout=2h' if (args.reads or args.pools) and not args.smoke else '-test.timeout=12m',
@@ -1326,9 +1500,27 @@ def execute(args, selection, env, report):
 
         @contextmanager
         def traffic_database():
-            with database(args.mode, env, report):
-                with measured_stage(report, 'db_traffic'), child_scope(report):
-                    yield
+            # Each concurrent pair starts from the environment before the first
+            # database populated its own socket, account and temporary directory.
+            source = env.copy()
+
+            @contextmanager
+            def pair_database(instance):
+                private = env if instance is report else source.copy()
+                with database(args.mode, private, instance):
+                    if instance is report:
+                        with measured_stage(report, 'db_traffic'):
+                            yield private
+                    else:
+                        yield private
+
+            if experiment is db_traffic and db_traffic.parallel_smoke(args, report):
+                with child_scope(report):
+                    yield pair_database
+            else:
+                with database(args.mode, env, report):
+                    with measured_stage(report, 'db_traffic'), child_scope(report):
+                        yield None
 
         if args.pools:
             import db_traffic_pools as experiment
@@ -1343,13 +1535,17 @@ def execute(args, selection, env, report):
         with measured_stage(report, "frontend_static"):
             report["frontend_static"] = runner_frontend.check_static(selection["frontend_static"])
     if "node_tests" in stages:
-        with measured_stage(report, "node_tests"):
-            if args.mode == "affected" and selection and not selection.get("node_all"):
-                files = sorted(selection.get("node_files", ()))
-            else:
-                files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
-            if not files:
+        if args.mode == "affected" and selection and not selection.get("node_all"):
+            files = sorted(selection.get("node_files", ()))
+        else:
+            files = [str(file) for root in ("web", "browser-extension") for file in sorted(Path(root).glob("*.test.cjs"))]
+        if not files:
+            if args.mode == "affected":
                 raise RuntimeError("affected 选中了 Node 测试但没有可运行的测试文件")
+            raise RuntimeError("没有可运行的 Node 测试文件")
+        if args.mode == "quick" and "ci" in report:
+            return run_ci_quick(args, files, env, report)
+        with measured_stage(report, "node_tests"):
             run_node(files, env, report)
     if plan["go"]:
         db_mode = args.mode if plan["needs_mysql"] else "quick"
@@ -1396,11 +1592,18 @@ DELIVERY_PYTHON_WORKERS = 6
 
 def run_delivery_python_suites(suites, env, report):
     """Run independent Python delivery suites concurrently and retain their evidence."""
+    selection = report.get("selection") or {}
+    assigned = selection.get("python_cases")
+    if report.get("ci", {}).get("executor") is not None and (
+            not assigned or sorted(assigned) != suites or not all(assigned.values()) or not selection["framework_tests"]):
+        raise RuntimeError("delivery 专项分片缺少用例清单")
+    framework = "orchestrator_tests"
+    stages = [framework, *suites] if assigned is not None else suites
     processes = set()
     process_lock = threading.Lock()
     cancelled = threading.Event()
 
-    def run(suite):
+    def run(suite, cases):
         started_at = timestamp()
         started = time.monotonic()
         try:
@@ -1410,9 +1613,12 @@ def run_delivery_python_suites(suites, env, report):
                         return dict(suite=suite, started_at=started_at, started=started,
                                     finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
                                     status="interrupted")
-                    process = subprocess.Popen(
-                        [sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite],
-                        env=env, stdout=output, start_new_session=True)
+                    if suite == framework:
+                        command = [sys.executable, "-B", "scripts/test_run_tests.py", "--ci-results",
+                                   *(name.split(".", 1)[1] for name in cases)]
+                    else:
+                        command = [sys.executable, "-I", "-B", "scripts/run_python_suite.py", suite, *cases]
+                    process = subprocess.Popen(command, env=env, stdout=output, start_new_session=True)
                     processes.add(process)
                 try:
                     returncode = process.wait()
@@ -1421,24 +1627,42 @@ def run_delivery_python_suites(suites, env, report):
                 finally:
                     with process_lock:
                         processes.discard(process)
-            count = re.search(r"^suite_passed=([1-9]\d*)\n\Z", stdout, re.MULTILINE)
+            record = None
+            if assigned is not None and returncode == 0:
+                import ci_delivery
+                record = ci_delivery.read_result(stdout, cases, framework=suite == framework)
+                count = len(cases)
+            else:
+                match = re.search(r"^suite_passed=([1-9]\d*)\n\Z", stdout, re.MULTILINE)
+                count = int(match[1]) if match else None
             status = "pass" if returncode == 0 and count else "fail"
             return dict(suite=suite, started_at=started_at, started=started,
                         finished_at=timestamp(), finished=time.monotonic(), output=stdout,
-                        count=int(count[1]) if status == "pass" else None, status=status)
+                        count=count, status=status, record=record)
         except Exception:
             return dict(suite=suite, started_at=started_at, started=started,
                         finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
                         status="fail")
 
     with child_scope(report):
-        pool = ThreadPoolExecutor(max_workers=min(DELIVERY_PYTHON_WORKERS, max(1, len(suites))))
+        workers = DELIVERY_PYTHON_WORKERS
+        if assigned is not None:
+            # 分片内编排器还有独立进程池，给它预留 CPU，避免嵌套 CLI 超时。
+            workers = min(workers, max(2, len(os.sched_getaffinity(0)) - 1))
+        pool = ThreadPoolExecutor(max_workers=min(workers, max(1, len(stages))))
         try:
-            futures = []
-            for suite in suites:
+            futures = {stage: [] for stage in stages}
+            for suite in stages:
                 evidence.checkpoint(report, suite)
-                futures.append(pool.submit(run, suite))
-            results = [future.result() for future in futures]
+                if suite == framework:
+                    futures[suite].append(pool.submit(run, suite, selection["framework_tests"]))
+                elif assigned is None:
+                    futures[suite].append(pool.submit(run, suite, []))
+            if assigned is not None:
+                from ci_delivery import execution_batches
+                for suite, cases in execution_batches(assigned):
+                    futures[suite].append(pool.submit(run, suite, cases))
+            results = {suite: [future.result() for future in batch] for suite, batch in futures.items()}
         except BaseException:
             cancelled.set()
             with process_lock:
@@ -1458,16 +1682,26 @@ def run_delivery_python_suites(suites, env, report):
             pool.shutdown(wait=True)
 
     failures = []
-    for item in results:
-        print(f"运行 Python 专项 {item['suite']}", flush=True)
-        print(item["output"], end="")
+    for suite, batch in results.items():
+        print(f"运行 Python 专项 {suite}", flush=True)
+        for item in batch:
+            print(item["output"], end="")
+        first = min(batch, key=lambda item: item["started"])
+        last = max(batch, key=lambda item: item["finished"])
+        passed = all(item["status"] == "pass" for item in batch)
         report.setdefault("stages", []).append(dict(
-            name=item["suite"], started_at=item["started_at"], finished_at=item["finished_at"],
-            status=item["status"], duration_seconds=round(item["finished"] - item["started"], 3)))
-        if item["status"] == "pass":
-            report.setdefault("python_counts", {})[item["suite"]] = item["count"]
+            name=suite, started_at=first["started_at"], finished_at=last["finished_at"],
+            status="pass" if passed else "fail", duration_seconds=round(last["finished"] - first["started"], 3)))
+        if passed and suite == framework:
+            record = first["record"]
+            report.update(orchestrator_started=record["started"], orchestrator_passed=record["passed"])
+        elif passed:
+            report.setdefault("python_counts", {})[suite] = sum(item["count"] for item in batch)
+            if assigned is not None:
+                report.setdefault("python_results", {})[suite] = {
+                    key: [name for item in batch for name in item["record"][key]] for key in ("started", "passed")}
         else:
-            failures.append(item["suite"])
+            failures.append(suite)
     if failures:
         raise RuntimeError("Python 专项失败或缺少完成凭证：" + ", ".join(failures))
 

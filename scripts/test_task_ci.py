@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -106,6 +107,22 @@ class WorkflowTests(unittest.TestCase):
 
     def test_task_workflow_is_read_only_and_isolates_pr_updates(self):
         text = (ROOT / WORKFLOW).read_text()
+        # The scan walks the entire range. Each task worker needs the
+        # candidate and both direct parents to verify the frozen identity.
+        before, workers = text.split("\n  delivery:\n", 1)
+        self.assertIn("fetch-depth: 0", before.split("\n  security:\n", 1)[1])
+        delivery, rest = workers.split("\n  affected:\n", 1)
+        affected, regression = rest.split("\n  regression-shard:\n", 1)
+        # Formal documentation checks also scan the complete commit range.
+        self.assertIn("fetch-depth: 0", affected)
+        for group in (delivery, regression):
+            self.assertEqual(group.count("uses: actions/checkout@"), 2)
+            self.assertEqual(group.count("fetch-depth: 2"), 2)
+        for file in ("ci.yml", "integration-ci.yml"):
+            workflow = (ROOT / ".github/workflows" / file).read_text()
+            self.assertIn("fetch-depth: 0", workflow.split("\n  security:\n", 1)[1].split("\n  delivery:\n", 1)[0])
+            for job in ("delivery", "delivery-shard"):
+                self.assertNotIn("fetch-depth: 0", workflow.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0])
         self.assertIn("  pull_request:\n    branches: [main]", text)
         self.assertIn("  merge_group:\n    types: [checks_requested]", text)
         self.assertIn("  push:\n    branches: [main]", text)
@@ -129,7 +146,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", workflow)
         self.assertNotIn(": write", workflow)
         scan_step = security.split("      - name: Scan candidate history with trusted base rules\n", 1)[1]
-        workflow_script = textwrap.dedent(scan_step.split("        run: |\n", 1)[1])
+        workflow_script = textwrap.dedent(scan_step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0])
 
         for candidate_has_marker in (False, True):
             with self.subTest(candidate_has_marker=candidate_has_marker), tempfile.TemporaryDirectory() as folder:
@@ -224,12 +241,14 @@ class WorkflowTests(unittest.TestCase):
                 delivery_check.inspect_ci(args, rejected, delivery_check.CIQuery(None))
             self.assertEqual(rejected.decision, "stop")
 
-    def freeze(self, queue=False, *, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD)):
+    def freeze(self, queue=False, *, push=False, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD)):
         # 在只有合成事件和只读 gh 替身的空目录中执行 Actions 入口。
         text = (ROOT / WORKFLOW).read_text()
         script = textwrap.dedent(text.split("id: freeze", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0])
         pull = dict(number=42, state="open", head=dict(ref=head_ref, sha=HEAD, repo=dict(full_name=repository)),
                     base=dict(ref="main", sha=BASE, repo=dict(full_name=PR.repository)))
+        if push:
+            pull.update(state="closed", merged_at="2026-01-01T00:00:00Z", merge_commit_sha=CANDIDATE)
         group = dict(head_ref="refs/heads/" + QUEUE, base_ref="refs/heads/main",
                      head_sha=CANDIDATE, base_sha=BASE)
         event = dict(merge_group=group) if queue else dict(number=42, pull_request=pull)
@@ -240,18 +259,26 @@ class WorkflowTests(unittest.TestCase):
             gh = root / "gh"
             gh.write_text(f"#!{sys.executable} -I\nimport sys,json\n"
                           f"data = {{'repos/example/project/pulls/42': {pull!r}, "
+                          f"'repos/example/project/commits/{CANDIDATE}/pulls': [{pull!r}], "
                           f"'repos/example/project/git/commits/{CANDIDATE}': {commit!r}}}\n"
+                          "if '/git/commits/' in sys.argv[2]: open('commit-read', 'x').close()\n"
                           "assert sys.argv[1] == 'api'\nprint(json.dumps(data[sys.argv[2]]))\n")
             gh.chmod(0o700)
             env = dict(PATH=folder, GITHUB_REPOSITORY=PR.repository, GITHUB_SHA=CANDIDATE,
                        GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="2", GITHUB_OUTPUT="outputs",
-                       GITHUB_EVENT_PATH="event", GITHUB_EVENT_NAME="merge_group" if queue else "pull_request",
-                       GITHUB_REF=group["head_ref"] if queue else "refs/pull/42/merge")
+                       GITHUB_EVENT_PATH="event",
+                       GITHUB_EVENT_NAME="push" if push else "merge_group" if queue else "pull_request",
+                       GITHUB_REF="refs/heads/main" if push else group["head_ref"] if queue else "refs/pull/42/merge")
             (root / "python3").symlink_to(sys.executable)
             result = subprocess.run(["/bin/bash", "-e", "-c", script], cwd=root, env=env, capture_output=True, timeout=5)
             if result.returncode:
                 return None
             return dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+
+    def test_main_freezes_first_parent_from_one_verified_commit_read(self):
+        self.assertEqual(self.freeze(push=True, parents=[BASE])["binding"], MARKER)
+        self.assertIsNone(self.freeze(push=True, parents=[]))
+        self.assertEqual(self.freeze(push=True, repository="fork/project"), {"eligible": "false"})
 
     def test_pr_and_queue_candidates_are_bound_without_rejecting_grouped_queue_commits(self):
         for queue in (False, True):
@@ -269,7 +296,8 @@ class ScopeTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name) / "repo"
+        self.root.mkdir()
         self.env = dict(PATH=os.environ["PATH"], HOME=directory.name, GIT_CONFIG_NOSYSTEM="1",
                         GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.org",
                         GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.org")
@@ -327,7 +355,7 @@ class ScopeTests(unittest.TestCase):
         self.prepare({"internal/relaygauge/store.go": "package relaygauge",
                       "web/probe-budget.js": "", "web/probe-budget.test.cjs":
                       'const { test } = require("node:test");\ntest("fixture", () => {});\n'})
-        self.env["GITHUB_JOB"] = "regression-plan"
+        self.env["GITHUB_JOB"] = "regression-summary"
         plan = json.loads(self.cli("plan"))
         self.assertEqual(plan["identity"], asdict(self.identity))
         self.assertEqual(plan["roles"], ["quick", *(f"full-{index}" for index in range(5)), "accept", "traffic",
@@ -368,6 +396,19 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(plan["selection"]["needs_mysql"])
         self.assertIn("./internal/relaygauge", plan["selection"]["go_packages"])
 
+    def test_filters_ignore_testdata_and_testmain_but_mount_the_race_overlay(self):
+        self.prepare({
+            "testdata/unmounted_test.go": "package example\nfunc TestUncompiledMySQL(t *testing.T) {}\n",
+            "internal/relaygauge/main_test.go": 'package relaygauge\nimport "testing"\nfunc TestMain(m *testing.M) {}\n',
+            "testdata/db_traffic_views_test.go": "package relaygauge\nfunc TestTrafficPageEvidence(t *testing.T) {}\n",
+        })
+        units = json.loads(self.cli("plan"))["units"]
+        cases = [(unit["role"], package, name) for unit in units
+                 for package, names in unit["ci"].get("test_filters", {}).items() for name in names]
+        self.assertFalse(any(name in ("TestMain", "TestUncompiledMySQL") for _, _, name in cases))
+        self.assertEqual([case for case in cases if case[2] == "TestTrafficPageEvidence"],
+                         [("race", "./internal/relaygauge", "TestTrafficPageEvidence")])
+
     def test_database_only_change_runs_all_full_shards_and_disconnect_once(self):
         self.prepare({"internal/relaygauge/db_traffic_test.go":
                       'package relaygauge\nimport "testing"\nfunc TestDBTrafficDisconnectMySQL(t *testing.T) {}\n'
@@ -375,7 +416,7 @@ class ScopeTests(unittest.TestCase):
         plan = json.loads(self.cli("plan"))
         self.assertTrue(plan["selection"]["needs_mysql"])
         self.assertFalse(plan["selection"]["gaps"])
-        self.assertNotIn("accept", plan["roles"])
+        self.assertIn("accept", plan["roles"])
         self.assertIn("traffic", plan["roles"])
         full = [unit for unit in plan["units"] if unit["role"] == "full"]
         self.assertEqual([unit["executor"] for unit in full], list(range(5)))
@@ -388,11 +429,13 @@ class ScopeTests(unittest.TestCase):
         self.prepare({script: 'echo 本机部署回归通过\n'})
         plan = json.loads(self.cli("plan"))
         self.assertEqual([key for key in plan["roles"] if task_ci.deployment_script(plan, key)], ["quick"])
-        self.assertFalse(any(key.startswith("full-") or key == "accept" for key in plan["roles"]))
+        self.assertIn("full-0", plan["roles"])
         path = self.root / "result.json"
         run = subprocess.run
+        simultaneous = threading.Barrier(2, timeout=5)
 
         def invoke(command, **kwargs):
+            simultaneous.wait()
             if command[0] == "bash":
                 self.assertEqual(command, ["bash", script])
                 return run(command, cwd=self.root, **kwargs)
@@ -411,9 +454,43 @@ class ScopeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "模拟部署"):
                     task_ci.execute(plan, path, "quick")
 
-    def test_docs_stay_light_but_cannot_reuse_another_attempt_or_checkout(self):
+    def test_shared_quick_publishes_deployment_proof_only_after_both_succeed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            quick = root / "scripts/test.sh"
+            deploy = root / "deploy/test-deploy-local.sh"
+            proof = root / "output"
+            for script in (quick, deploy):
+                script.parent.mkdir()
+            for code, body, success in [(0, "echo 本机部署回归通过", True), (1, "echo 本机部署回归通过", False),
+                                        (0, "exit 0", False), (0, "echo 本机部署回归通过; exit 1", False)]:
+                quick.write_text("#!/bin/sh\n" + f"exit {code}\n")
+                quick.chmod(0o700)
+                deploy.write_text(body)
+                proof.write_text("")
+                run = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/ci_quick.py", "./scripts/test.sh",
+                                      "quick", "--ci-role", "quick", "--report", root / "report.json"],
+                                     cwd=root, capture_output=True, env=dict(os.environ, GITHUB_OUTPUT=str(proof)))
+                self.assertEqual(run.returncode == 0, success)
+                self.assertEqual(proof.read_text(), "deploy=success\n" if success else "")
+        for name in ("ci", "integration-ci"):
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            self.assertIn("scripts/ci_quick.py ./scripts/test.sh quick --ci-role quick", workflow)
+            self.assertIn("steps.tests.outputs.deploy", workflow)
+            self.assertNotIn("run: bash deploy/test-deploy-local.sh", workflow)
+
+    def test_only_drafts_can_select_docs_and_cannot_reuse_another_attempt_or_checkout(self):
         self.prepare({"README.md": "new\n"})
-        self.assertEqual(json.loads(self.cli("plan"))["roles"], ["quick"])
+        plan = json.loads(self.cli("plan"))
+        self.assertEqual(len(plan["roles"]), 13)
+        self.env.update(GITHUB_JOB="security", DRAFT="true")
+        self.assertEqual(self.cli("schedule").splitlines(), ["route=affected", "go=false", "node=false", "accept=false"])
+        for value in ("false", ""):
+            self.env["DRAFT"] = value
+            route, matrix = self.cli("schedule").splitlines()
+            self.assertEqual(route, "route=matrix")
+            self.assertEqual([unit["key"] for unit in json.loads(matrix.split("=", 1)[1])], plan["roles"])
+        self.env["GITHUB_JOB"] = "regression-shard"
         for field, value in (("GITHUB_RUN_ATTEMPT", "3"), ("GITHUB_SHA", HEAD),
                              ("GITHUB_REF", "refs/pull/43/merge"), ("GITHUB_WORKFLOW_REF", "unknown")):
             old = self.env[field]
@@ -425,18 +502,20 @@ class ScopeTests(unittest.TestCase):
 
     def test_unknown_scope_keeps_full_database_and_browser_checks(self):
         self.prepare({"unknown.input": "data"})
+        self.env.update(GITHUB_JOB="security", DRAFT="true")
+        self.assertTrue(self.cli("schedule").startswith("route=matrix\n"))
+        self.env["GITHUB_JOB"] = "regression-shard"
         self.assertEqual(json.loads(self.cli("plan"))["roles"],
-                         ["quick", *(f"full-{index}" for index in range(5)), "accept",
+                         ["quick", *(f"full-{index}" for index in range(5)), "accept", "traffic",
                           *(f"race-{index}" for index in range(5))])
 
     def test_shard_pending_references_must_match_actual_delivery_and_quick_reports(self):
         from task_ci import verify_pending_references
 
-        cases = ["test_a", "test_b"]
         case_ids = ["test_module.Test.test_a", "test_module.Test.test_b"]
         files = {"web/a.test.cjs": [["a test"]]}
         reports = {
-            "delivery": {"orchestrator_passed": cases},
+            "delivery": {"orchestrator_passed": case_ids},
             "quick": {"node_results": [{"file": "web/a.test.cjs", "outcomes": [
                 {"path": ["a test"], "status": "pass"}]}]},
         }
@@ -462,7 +541,7 @@ class ScopeTests(unittest.TestCase):
         report = {"traffic": {"synthetic": True}}
         with patch("check_db_traffic.required_ci_tests", return_value={"test_case.Required.test_required_traffic_case"}):
             task_ci.verify_traffic_source_tests(
-                report, {"orchestrator_passed": ["test_required_traffic_case", "other_case"]})
+                report, {"orchestrator_passed": ["test_case.Required.test_required_traffic_case", "other_case"]})
             with self.assertRaises(Rejected):
                 task_ci.verify_traffic_source_tests(report, {"orchestrator_passed": ["test_other_case"]})
 
@@ -494,8 +573,13 @@ class ScopeTests(unittest.TestCase):
 
     def test_delivery_has_a_fixed_plan_independent_of_changed_paths(self):
         self.prepare({"README.md": "docs\n"})
-        self.env["GITHUB_JOB"] = "delivery"
-        self.assertEqual(json.loads(self.cli("plan"))["modes"], ["delivery"])
+        import ci_delivery
+        with patch.dict(os.environ, self.env), patch.object(ci_delivery, "verify") as verify:
+            task_ci.verify_delivery({"shards": []}, self.identity)
+            ctx = verify.call_args.args[1]
+            self.assertEqual(ctx["task_identity"], asdict(self.identity))
+            self.assertEqual(ctx["attempt"], "2")
+            self.assertEqual(ctx["sha"], self.identity.candidate_sha)
         self.env["GITHUB_JOB"] = "other"
         self.cli("plan", code=1)
 
@@ -507,24 +591,25 @@ class JobTests(unittest.TestCase):
             self.assertEqual(workflow.count("    name: " + name + "\n"), 1)
         self.assertIn('"$trusted_root/scripts/check_sensitive.py" range "$BASE_SHA" "$GITHUB_SHA"', workflow)
         self.assertIn("steps.freeze.outputs.binding }}\n        run:", workflow)
-        for role in ("delivery",):
-            section = workflow.split(f"\n  {role}:\n")[1]
-            self.assertIn(f"relaygauge-{role}-", section)
-            self.assertIn(f'task_ci.py run "$RUNNER_TEMP/{role}.json"', section)
-            self.assertIn(f'task_ci.py verify "$RUNNER_TEMP/{role}.json"', section)
+        self.assertIn("needs: [identity, delivery-shard]", workflow)
+        self.assertIn('ci_delivery.py collect "$RUNNER_TEMP/parts" "$RUNNER_TEMP/delivery.json"', workflow)
+        self.assertIn("ready_for_review, converted_to_draft", workflow)
+        self.assertIn("name: Task affected", workflow)
+        self.assertIn("verify-report --mode affected", workflow)
+        self.assertIn("github.event.pull_request.draft", workflow)
         self.assertIn("name: Task regression\n", workflow)
         self.assertIn("name: Task regression shard (${{ matrix.key }})", workflow)
-        plan_job = workflow.split("  regression-plan:\n", 1)[1].split("  regression-shard:\n", 1)[0]
-        self.assertIn("actions/setup-go@v6", plan_job)
-        self.assertIn("go-version: '1.25.7'", plan_job)
-        self.assertIn("[.units[] | {key, role, executor, job, mode, suite}]", plan_job)
-        self.assertIn("matrix.role == 'quick' || matrix.role == 'full' || matrix.role == 'accept'", workflow)
+        security = workflow.split("  security:\n", 1)[1].split("  delivery:\n", 1)[0]
+        self.assertIn("scripts/task_ci.py schedule", security)
+        self.assertNotIn("actions/setup-go", security)
+        self.assertEqual(workflow.count("if: needs.security.outputs.route == 'matrix'"), 2)
+        self.assertIn("uses: actions/setup-node@v6\n        if: matrix.role == 'quick' || matrix.role == 'full'\n", workflow)
         self.assertIn("matrix.role == 'full' || matrix.role == 'traffic' || matrix.role == 'race' || matrix.role == 'accept'", workflow)
         self.assertIn("timeout-minutes: 10", workflow.split("  regression-shard:", 1)[1].split("  regression-summary:", 1)[0])
         self.assertIn("timeout-minutes: 5", workflow.split("  regression-summary:", 1)[1])
-        self.assertIn("matrix:\n        include: ${{ fromJSON(needs.regression-plan.outputs.units) }}", workflow)
+        self.assertIn("matrix:\n        include: ${{ fromJSON(needs.security.outputs.units) }}", workflow)
         summary = workflow.split("  regression-summary:\n", 1)[1]
-        self.assertIn("needs: [identity, delivery, regression-plan, regression-shard]", summary)
+        self.assertIn("needs: [identity, security, delivery, regression-shard]", summary)
         self.assertIn("DELIVERY_RESULT: ${{ needs.delivery.result }}", summary)
         self.assertIn("relaygauge-delivery-${{ needs.identity.outputs.pr }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}", summary)
         self.assertIn("scripts/task_ci.py verify \"$RUNNER_TEMP/regression-shards\" \"$RUNNER_TEMP/task-delivery/delivery.json\"", workflow)

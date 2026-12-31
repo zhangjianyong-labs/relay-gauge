@@ -261,11 +261,27 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("local cancellation returned %d: %s", response.Code, response.Body.String())
 	}
+	// archiveQueuedFingerprints commits the terminal status before its deferred
+	// release removes the queued run from the workbench's in-memory snapshot.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		owner.queueMu.Lock()
+		_, pending := owner.fingerprintPending[queuedID]
+		owner.queueMu.Unlock()
+		if !pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("canceled queued run was not released")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	var active struct {
 		Fingerprints []fingerprintRunView `json:"fingerprints"`
 	}
 	response = callWeb(handler, httptest.NewRequest(http.MethodGet, "/api/workbench/detections", nil), cookie)
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &active) != nil || len(active.Fingerprints) != 1 || !active.Fingerprints[0].CancelRequested || active.Fingerprints[0].StartedAt == nil {
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &active) != nil || len(active.Fingerprints) != 1 ||
+		active.Fingerprints[0].ID != id || !active.Fingerprints[0].CancelRequested || active.Fingerprints[0].StartedAt == nil {
 		t.Fatal("local cancellation not visible")
 	}
 	select {

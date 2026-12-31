@@ -1,5 +1,6 @@
 """任务、集成与 reg 推送工作流的同轮证据；不访问网络。"""
 
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import runner_evidence as evidence
 import runner_node
 import check_db_traffic
 from check_mysql_faults import require_ci_cases
-from test_manifest import CI_ROLES, CI_SHARD_COUNT, ci_plan, race_scope, traffic_scope
+from test_manifest import CI_ROLES, CI_SHARD_COUNT, DELIVERY_SHARD_COUNT, ci_plan, race_scope, traffic_scope
 from runner_evidence import require
 
 
@@ -30,7 +31,7 @@ def context(job):
         workflow_ref = f"{repository}/{workflow}@{ref}"
         valid_source = (identity.repository == repository and identity.workflow == workflow
                         and identity.event == event and identity.candidate_sha == env.get("GITHUB_SHA"))
-        actual_job = env.get("GITHUB_JOB") in ("regression-shard", "delivery")
+        actual_job = env.get("GITHUB_JOB") == (job if job in ("delivery", "delivery-shard") else "regression-shard")
     elif event == "push":
         ref = "refs/heads/reg"
         workflow = ".github/workflows/ci.yml"
@@ -58,8 +59,11 @@ def context(job):
             or not re.fullmatch("[a-f0-9]{40}", sha) or evidence.resolve("HEAD") != sha
             or evidence.revision()["worktree"] != "clean"):
         raise RuntimeError("无法核实 CI 任务、版本或轮次")
-    return dict(repository=repository, workflow=workflow, ref=ref, sha=sha,
-                actions_run_id=run, attempt=attempt)
+    ctx = dict(repository=repository, workflow=workflow, ref=ref, sha=sha,
+               actions_run_id=run, attempt=attempt)
+    if task and job in ("delivery", "delivery-shard"):
+        ctx["task_identity"] = asdict(identity)
+    return ctx
 
 
 def begin(args):
@@ -67,7 +71,8 @@ def begin(args):
     job, mode, parallel = CI_ROLES[role]
     executor = os.environ.get("CI_EXECUTOR") or None
     if executor is not None:
-        if role not in ("full", "race") or executor not in {str(index) for index in range(CI_SHARD_COUNT)}:
+        count = DELIVERY_SHARD_COUNT if role == "delivery" else CI_SHARD_COUNT
+        if role not in ("full", "race", "delivery") or executor not in {str(index) for index in range(count)}:
             raise RuntimeError("CI 执行分片不符")
         executor = int(executor)
     if (args.mode != mode or args.parallel != parallel or not args.report or args.formal or args.preflight
@@ -76,6 +81,9 @@ def begin(args):
             or (job == "mysql" and os.environ.get("CI_MATRIX_SUITE") != role)
             or (role == "traffic" and not (args.smoke and args.baseline == "HEAD"))):
         raise RuntimeError("CI 分工与执行参数不符")
+    if role == "delivery" and executor is not None:
+        import ci_delivery
+        return dict(**context("delivery-shard"), **ci_delivery.plan(executor))
     return dict(**context(job), **ci_plan(role, executor=executor))
 
 
@@ -86,6 +94,8 @@ def stamp(ctx, task):
 
 def scope(ctx, base):
     require(re.fullmatch("[0-9a-f]{40}", base), "Security 比较提交无效")
+    if ctx["workflow"] == ".github/workflows/integration-ci.yml":
+        return dict(base=base, traffic="true", race="required", stamp=stamp(ctx, "security"))
     return dict(base=base, traffic=traffic_scope(base), race=race_scope(base), stamp=stamp(ctx, "security"))
 
 
@@ -130,9 +140,14 @@ def expected_artifacts(ctx, needs):
     return artifacts
 
 
-def verify_shard(ctx, role, report, executor=None):
+def verify_shard(ctx, role, report, executor=None, *, inventory=None):
     try:
-        expected = dict(**ctx, **ci_plan(role, executor=executor))
+        if inventory is None:
+            plan = ci_plan(role, executor=executor)
+        else:
+            from ci_go import partition
+            plan = partition(inventory, executor)
+        expected = dict(**ctx, **plan)
         evidence.verify(report, None, ci=expected)
         if role == "full" and executor not in (None, 0):
             require(not {"mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"}.intersection(report),
@@ -191,7 +206,11 @@ def verify_matrix_round(ctx, needs, root):
             report = json.loads(path.read_bytes(), object_pairs_hook=evidence.unique_fields)
         except (OSError, ValueError):
             raise evidence.Rejected(f"{role} 制品无法读取或字段重复") from None
-        verify_shard(ctx, role, report)
+        if role == "delivery":
+            import ci_delivery
+            report = ci_delivery.verify(report, ctx)
+        else:
+            verify_shard(ctx, role, report)
         actual[role] = report
 
     expected_matrix = {f"{role}-{index}" for role in ("full", "race") for index in range(CI_SHARD_COUNT)}
@@ -203,6 +222,7 @@ def verify_matrix_round(ctx, needs, root):
                         for item in expected_matrix}
     require({path.name for path in matrix_root.iterdir()} == expected_folders,
             "MySQL 分片制品缺失、额外或 run/attempt 不符")
+    inventories = {}
     for key in sorted(expected_matrix):
         if key == "traffic":
             role, raw_executor, executor = "traffic", "", None
@@ -222,18 +242,21 @@ def verify_matrix_round(ctx, needs, root):
             expected_stamp = stamp(ctx, f"mysql:{role}:{raw_executor}")
             require(report == expected_stamp + ":skipped:success", f"{key} 免测步骤、来源或轮次不符")
             continue
-        verify_shard(ctx, role, report, executor)
+        if executor is not None and role not in inventories:
+            inventories[role] = ci_plan(role)
+        verify_shard(ctx, role, report, executor, inventory=inventories.get(role))
         actual[key] = report
 
     require({item.name for item in root.iterdir()} == {*artifacts.values(), "mysql"},
             "存在额外或缺失的同轮制品")
-    require(len({r["run_id"] for r in actual.values()}) == len(actual), "分片执行标识重复")
+    runs = [r["run_id"] for key, r in actual.items() if key != "delivery"] + actual["delivery"]["shard_run_ids"]
+    require(len(set(runs)) == len(runs), "分片执行标识重复")
     verify_unique_go_runs(actual)
     for role in ("full", "race"):
         shard_reports = [actual[key] for key in sorted(actual) if key.startswith(role + "-")]
         if not shard_reports:
             continue
-        expected = ci_plan(role)["test_filters"]
+        expected = inventories[role]["test_filters"]
         observed = {}
         for report in shard_reports:
             for package, names in report["ci"]["test_filters"].items():
@@ -247,6 +270,9 @@ def verify_matrix_round(ctx, needs, root):
         require_ci_cases(cases, check_db_traffic.required_ci_tests(actual["traffic"]["traffic"]))
     lines = []
     for key, report in actual.items():
+        if key == "delivery":
+            lines.append(f"delivery 已逐项核验 {len(report['shard_run_ids'])} 片，专项 {sum(report['python_counts'].values())} 项")
+            continue
         lines.append(f"{key} 实跑（报告 {report['run_id']}）：" + "、".join(report["planned_stages"]))
         for group, ref in report["ci"]["pending"].items():
             if group == "node_tests":

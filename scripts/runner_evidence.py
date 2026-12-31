@@ -56,11 +56,14 @@ def revision():
     try:
         if any(name in os.environ for name in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")):
             raise RuntimeError("Git 工作区已重定向")
-        if Path(git("rev-parse", "--show-toplevel")) != Path.cwd():
-            raise RuntimeError("非本仓库")
-        commit = resolve("HEAD")
+        # 每个检查点都重新读取，合并同一次 rev-parse 支持的三项查询。
+        identity = git("rev-parse", "--show-toplevel", "--absolute-git-dir",
+                       "--verify", "--end-of-options", "HEAD^{commit}").split("\n")
+        if (len(identity) != 3 or Path(identity[0]) != Path.cwd() or not Path(identity[1]).is_absolute()
+                or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", identity[2])):
+            raise RuntimeError("无法核实当前工作树身份")
+        directory, commit = Path(identity[1]), identity[2]
         tree = resolve(commit, "tree")
-        directory = Path(git("rev-parse", "--absolute-git-dir"))
         changes = git("status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
         if any(entry.startswith("u ") for entry in changes.split("\0")):
             state = "conflict"
@@ -205,11 +208,13 @@ def verify_stages(report, selection, source, ci=None):
     parallel_delivery_group = False
     parallel_delivery_end = None
     parallel_delivery_python = set(selection.get("python_tests", [])) if mode == "delivery" and selection else set()
+    if mode == "delivery" and ci and ci.get("executor") is not None:
+        parallel_delivery_python.add("orchestrator_tests")
     for stage in report["stages"]:
         first, last = span(stage, "duration_seconds")
         parallel_python = stage["name"] in parallel_delivery_python
         if parallel_python:
-            ordered_start = start <= first and (parallel_delivery_group or delivery_previous_end <= first)
+            ordered_start = start <= first and delivery_previous_end <= first
             parallel_delivery_end = max(parallel_delivery_end or last, last)
         elif parallel_delivery_group:
             ordered_start = start <= first and parallel_delivery_end <= first
@@ -245,7 +250,13 @@ def verify_stages(report, selection, source, ci=None):
         try:
             if ci:
                 require("orchestrator_count" not in report, "CI 编排器自测只接受逐项结果")
-                verify_ci_self_tests(report, self_test_cases())
+                if mode == "delivery" and ci.get("executor") is not None:
+                    import ci_delivery
+                    ci_delivery.check_cases(report["orchestrator_started"], report["orchestrator_passed"],
+                                            selection["framework_tests"])
+                    ci_delivery.check_python(report, selection)
+                else:
+                    verify_ci_self_tests(report, self_test_cases())
             else:
                 verify_self_tests(report["orchestrator_passed"], (selection or {}).get("framework_tests"))
         except RuntimeError as error:
@@ -356,12 +367,11 @@ def expected_go(mode, selection, source, *, historical=False, ci=False, executor
             continue
         pattern = filters.get("./" + str(directory), patterns[0] if patterns else "")
         if not pattern or re.search(pattern, test):
-            name = f"relaygauge/{directory}/{test}"
-            if mode in ("full", "race") and executor is not None:
-                import ci_go
-                if ci_go.full_shard(name) != executor:
-                    continue
-            names.add(name)
+            names.add(f"relaygauge/{directory}/{test}")
+    if mode in ("full", "race") and executor is not None:
+        import ci_go
+        owners = ci_go.shard_owners(mode, names)
+        return {name for name, owner in owners.items() if owner == executor}
     return names
 
 
@@ -559,6 +569,7 @@ def browser_passed(report, selection, *, historical=False):
 
 def verify_execution(report, selection, source, *, historical=False, ci=None):
     mode = report["mode"]
+    require("mysql_partitions" not in report or (ci and mode == "full"), "额外的数据库实例分组")
     scope = runner_preflight.scope(mode, selection)
     if mode == "db-traffic":
         verify_traffic(report, smoke=ci is not None)
@@ -748,7 +759,11 @@ def verify(report, select, *, historical=False, ci=None):
         require(isinstance(names, list) and len(names) == 1 and names[0] in BROWSER_SCENARIOS, "单场景选测不符")
         selection = single_browser(names[0])
     elif report["mode"] == "delivery":
-        selection = dict(python_tests=sorted(PYTHON_SUITES))
+        if ci and ci.get("executor") is not None:
+            import ci_delivery
+            selection = ci_delivery.selection(ci["executor"])
+        else:
+            selection = dict(python_tests=sorted(PYTHON_SUITES))
     require(same(report["selection"], selection), "选测与提交差异不符")
     coordination = report["coordination"]
     require(report["process_cleanup"] == "pass", "子进程清理未确认")

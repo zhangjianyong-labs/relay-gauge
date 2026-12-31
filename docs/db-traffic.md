@@ -34,6 +34,7 @@ python3 -I scripts/check_db_traffic.py "$OUT/comparison.json" --markdown "$OUT/c
 ```
 
 - 默认是当前构建的 A/A 自对照，两组使用同一工作量契约，不声称有优化。短窗仅作流程检查，预热 2 秒、采样 5 秒，不给达标结论。
+- 仅 CI 的 `--smoke --baseline HEAD --ci-role traffic` 将归档与检出目录的双构建和各个 MySQL 初始化并行。两版在各自的实例上并行完成三项校准，六项全部通过后再采样。空闲、工作台、中转各一对，混合两对，最多五对同时执行。每对独占临时 MySQL，内部仍按 AB 或 BA 串行运行，每窗新进程、新库、新账号。启动前按每个实例 1 GiB 可用内存确定并发数，最多五个，低于 2 GiB 时报错。按原排程合并各对的执行与补采记录，`traffic.extra_instances` 逐对记录附加实例的存储、身份、库和账号清单复核及清理结果。任一实例核验失败都阻断通过。本机短窗、长窗和断点恢复仍串行执行。
 - `--smoke` 的 `workspace` 和 `mixed` 工作台读取会显式发送 `Cache-Control: no-cache`，避免短预热填满节点本地只读缓存后采样阶段没有主池 SQL；正式长窗保持正常缓存行为。该设置只保证短窗计量能观察到读取，不改变业务契约。
 - [正式证据](test-environment.md#正式验收与只读核验)需显式 `--formal`，不能与 `--smoke` 或 `--resume` 合用。跨版本报告用 `verify-report --mode db-traffic --report "$OUT/comparison.json" --commit "$TARGET" --baseline "$BASELINE_COMMIT"` 核对原提交、基线、校准与窗口执行和判定。正式验收要求同一批次从头完成、版本与执行记录一致，不可判定或未达标不能通过。续跑仍可用 `check_db_traffic.py` 核对跨批次回放证据，但不能代替正式验收。
 - `./scripts/test.sh db-traffic --baseline "$BASELINE_COMMIT" --preflight` 只核对依赖、本地提交及窗口夹具，不创建数据库、编译或回放。实际执行也先预检，按本轮解析出的提交构建；预检不保证基线能编译或产生可判定的流量数据。

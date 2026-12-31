@@ -1,0 +1,26 @@
+name: Prepare Chromium
+description: Restore pinned browser downloads and check the actual Chromium channel
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/ms-playwright
+          ~/.cache/pip
+        key: browser-ubuntu24-${{ runner.arch }}-${{ hashFiles('requirements.txt') }}
+    - shell: bash
+      run: |
+        set -euo pipefail
+        venv="$RUNNER_TEMP/relaygauge-venv"
+        python3 -m venv --without-pip "$venv"
+        python3 -m pip --python "$venv/bin/python" install -r requirements.txt
+        echo "$venv/bin" >> "$GITHUB_PATH"
+        if ! "$venv/bin/python" - <<'PY'
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            p.chromium.launch(channel="chromium", headless=True).close()
+        PY
+        then
+          "$venv/bin/python" -m playwright install --with-deps --no-shell chromium
+        fi
