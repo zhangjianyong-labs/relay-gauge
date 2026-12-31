@@ -24,16 +24,21 @@ def commit(value):
 
 
 def parse_manifest(body):
-    """正文唯一的 integration 围栏，tasks 按合并顺序排列。"""
+    """唯一的 integration 围栏：纯基线同步或按合并顺序排列的任务清单。"""
     reason = "组合清单缺失、重复或格式无效"
     require(isinstance(body, str), reason)
     body = body.replace("\r\n", "\n")
     blocks = re.findall(r"(?ms)^```integration[ \t]*\n(.*?)^```[ \t]*$", body)
-    require(len(blocks) == 1 and body.count("```integration") == 1, reason)
+    # 只解析标准围栏，但计数时也包含缩进、加长和波浪号围栏。
+    markers = re.findall(r"(?:```|~~~)[ \t]*integration", body)
+    require(len(blocks) == 1 and len(markers) == 1, reason)
     batch = json.loads(blocks[0], object_pairs_hook=unique_fields)
-    require(isinstance(batch, dict) and set(batch) in (
-                {"main", "purpose", "tasks"}, {"main", "purpose", "tasks", "bootstrap"})
-            and commit(batch["main"]) and isinstance(batch["purpose"], str) and batch["purpose"].strip()
+    require(isinstance(batch, dict) and commit(batch.get("main"))
+            and isinstance(batch.get("purpose"), str) and batch["purpose"].strip(), reason)
+    if "sync" in batch:
+        require(set(batch) == {"main", "purpose", "sync"} and batch["sync"] is True, reason)
+        return batch
+    require(set(batch) in ({"main", "purpose", "tasks"}, {"main", "purpose", "tasks", "bootstrap"})
             and isinstance(batch["tasks"], list) and batch["tasks"]
             and ("bootstrap" not in batch or isinstance(batch["bootstrap"], bool)), reason)
     for task in batch["tasks"]:
@@ -96,7 +101,7 @@ def tree_blob(tree, path):
     return None
 
 
-def verify_history(main, reg, head, candidate, tasks):
+def verify_history(main, reg, head, candidate, tasks, *, sync=False):
     """从 PR 合成提交倒推清单，并约束冲突解决只触及 Git 报告的冲突路径。"""
     def parents(oid):
         return git("show", "-s", "--format=%P", oid).split()
@@ -107,7 +112,7 @@ def verify_history(main, reg, head, candidate, tasks):
         if not conflicts:
             require(actual == expected, "合并树与声明的输入不符")
             return
-        require(allow_conflicts, "GitHub 合并候选必须无冲突")
+        require(allow_conflicts, "基线同步和 GitHub 合并候选必须无冲突")
 
         changed = set(run_git_bytes(b"diff", b"--no-ext-diff", b"--no-renames",
                                     b"--name-only", b"-z", expected.encode("ascii"),
@@ -129,11 +134,22 @@ def verify_history(main, reg, head, candidate, tasks):
                 require(resolved is None or not marker.search(resolved), "合并冲突尚未完整解决")
 
     require(all(commit(oid) for oid in (main, reg, head, candidate)), "提交格式无效")
-    require(git("merge-base", main, reg) == main, "请先将 reg 更新至最新 main")
+    common = git("merge-base", main, reg)
+    if sync:
+        require(common != main and not tasks, "基线同步只允许引入缺少的 main")
+        if head == main:
+            require(common == reg, "分叉时必须先将当前 main 合入 reg 基线上的同步分支")
+        else:
+            require(parents(head) == [reg, main], "基线同步父提交不符")
+            verify_tree(head, reg, main, allow_conflicts=False)
+    else:
+        require(common == main, "请先将 reg 更新至最新 main")
     require(parents(candidate) == [reg, head], "集成合并候选父提交不符")
     # GitHub 的 PR 候选是当前 reg 与集成分支头提交的精确合并。
     # reg 可以保留历史集成改动，因此候选树不要求等于集成分支本身。
     verify_tree(candidate, reg, head, allow_conflicts=False)
+    if sync:
+        return
     cursor = head
     # 冲突解决发生在 integration head 上时，它会先合入当前 reg，随后
     # GitHub 生成 [reg, head] 的 PR candidate。剥离这一层 reg merge 后，
@@ -218,14 +234,18 @@ def verify(event, candidate, *, repository, policy, get=read_api):
             and original["body"] == pr["body"], "集成 PR 已变化或不符合来源要求")
     batch = parse_manifest(pr["body"])
     main = batch["main"]
-    verify_history(main, reg, head, candidate, batch["tasks"])
+    tasks = batch.get("tasks", [])
+    sync = batch.get("sync", False)
+    if sync:
+        require(os.environ.get("RELAYGAUGE_POLICY_SOURCE") == "main", "基线同步必须显式使用 main 策略")
+        require(original.get("merge_commit_sha") in (None, candidate), "同步事件与当前合并候选不符")
+    verify_history(main, reg, head, candidate, tasks, sync=sync)
     bootstrap = batch.get("bootstrap", False)
     if bootstrap:
         require(os.environ.get("RELAYGAUGE_POLICY_SOURCE") == "candidate-bootstrap"
-                and len(batch["tasks"]) == 1
-                and bootstrap_head_matches(head, reg, batch["tasks"][0]["head"]),
+                and len(tasks) == 1 and bootstrap_head_matches(head, reg, tasks[0]["head"]),
                 "引导集成清单必须由候选策略单任务启动")
-    for task in batch["tasks"]:
+    for task in tasks:
         check_task(repository, main, task, policy, get, bootstrap=bootstrap)
     for name, oid in (("reg", reg), ("main", main)):
         tip = get(f"{root}/branches/{name}")
