@@ -34,7 +34,7 @@ import runner_preflight
 from check_mysql_faults import FaultCode, verify_receipt, verify_self_tests, verify_ci_self_tests
 from exec_test_mysql import INTERRUPTS, SHUTDOWN, child_scope, defer_interrupts, pidfd_call, storage_root
 from test_manifest import (CI_ROLES, BROWSER_SCENARIOS, CATALOG_FILTER, COMMAND_PREFLIGHT, COMMAND_SMOKE, DATABASE_TESTS_WITHOUT_SUFFIX,
-                           ENDPOINT_FILTER, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
+                           ENDPOINT_FILTER, FEATURE_MAP_DOCUMENTS, GO_CONSUMERS, STORE_CASES, TRAFFIC_FILTER,
                            PYTHON_SUITES, TEST_DOMAINS, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, TRAFFIC_VIEWS, TRAFFIC_WINDOW,
                            browser_scenarios, self_test_cases, classify_go_path, framework_cases, go_command, go_packages, single_browser,
                            verify_python_suites)
@@ -1060,6 +1060,11 @@ def selected_files(paths, source=None, base=None):
     selection = affected_selection(paths, source)
     scheduled = any(selection.get(key) for key in (
         "go", "node", "tooling", "python_tests", "deploy_local", "framework_tests", "frontend_static"))
+    if scheduled and FEATURE_MAP_DOCUMENTS.intersection(paths):
+        suite = "scripts/test_feature_map.py"
+        if suite not in selection["python_tests"]:
+            selection["python_tests"] = sorted([*selection["python_tests"], suite])
+            selection["reasons"].append(f"功能地图引用的文档与其他输入同时变更 → Python 专项 {suite}")
     if not scheduled and runner_docs.eligible(evidence.git, paths, base, source.commit if source else None):
         selection["gaps"].clear()
         selection["documentation_only"] = True

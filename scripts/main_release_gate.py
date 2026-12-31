@@ -10,13 +10,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 import task_ci
 import delivery_check
 from delivery_check import pages, positive, sha
-from issue_check import read_api
+from issue_check import NetworkError, RequestDenied, read_api
+from check_pr_body import Blocked, check_remote, require
 from task_evidence import Identity, READ_ERRORS, verify_attempt
 
 
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
+class Pending(Exception):
+    """单次只读查询尚无终态。"""
 
 
 def bounded_reader(get, deadline):
@@ -77,8 +77,8 @@ def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=9 * 60):
         sleep(min(30, remaining))
 
 
-def same_pr_run(run, number, repository, head_ref, head_sha, base_sha):
-    if (not isinstance(run, dict) or run.get("event") != "pull_request"
+def same_pr_run(run, number, repository, head_ref, head_sha, base_sha, *, event="pull_request"):
+    if (not isinstance(run, dict) or run.get("event") != event
             or run.get("head_branch") != head_ref or run.get("repository", {}).get("full_name") != repository
             or run.get("head_repository", {}).get("full_name") != repository):
         return False
@@ -93,7 +93,51 @@ def same_pr_run(run, number, repository, head_ref, head_sha, base_sha):
             and sha(run.get("head_sha")))
 
 
-def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 * 60):
+class RunHistory:
+    """一次检查内只接受单调前进的运行和轮次，即使中途退出单次查询。"""
+
+    def __init__(self):
+        self.latest = {}
+
+    def observe(self, name, run):
+        previous = self.latest.get(name)
+        if run is None:
+            require(previous is None, f"{name}运行消失")
+            return
+        pair = run["id"], run["run_attempt"]
+        require(previous is None or pair >= previous, f"{name}运行或轮次倒退")
+        self.latest[name] = pair
+
+
+def latest_task_run(get, repository, number, pr, candidate):
+    head, base = pr["head"], pr["base"]
+    workflow = os.path.basename(task_ci.WORKFLOW)
+    endpoint = (f"repos/{repository}/actions/workflows/{workflow}/runs?"
+                f"branch={head['ref']}&event=pull_request&per_page=100")
+    rows = pages(endpoint, "workflow_runs", get)
+    # 平台有时不返回 pull_requests。当前 head 或候选的更新记录身份不明时，不能退回旧成功。
+    matches = [row for row in rows if row.get("head_sha") in (head["sha"], candidate)
+               or same_pr_run(row, number, repository, head["ref"], head["sha"], base["sha"])]
+    if not matches:
+        return None
+    require(all(positive(row.get("id")) and positive(row.get("run_attempt")) for row in matches),
+            "任务 CI 运行身份无效")
+    latest = max(matches, key=lambda row: row["id"])
+    require(sum(row["id"] == latest["id"] for row in matches) == 1, "任务 CI 最新运行重复")
+    require(latest.get("path") == task_ci.WORKFLOW and latest["head_sha"] in (head["sha"], candidate)
+            and same_pr_run(latest, number, repository, head["ref"], head["sha"], base["sha"]),
+            "最新任务 CI 工作流、PR 或合并候选不符")
+    return latest
+
+
+def confirm_task(get, pr, identity):
+    final = latest_task_run(get, identity.repository, identity.pr, pr, identity.candidate_sha)
+    require(final is not None and (final["id"], final["run_attempt"]) == (identity.run_id, identity.run_attempt)
+            and delivery_check.verified_outcome(final, "任务 CI") == "success",
+            "复查时任务 CI 运行、轮次或结论已变化")
+
+
+def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 * 60, once=False, history=None):
     """等待并核对该 PR 当前 head/base 的最新 workflow run 与最新 attempt。"""
     pr = event["pull_request"]
     number, head, base = event["number"], pr["head"], pr["base"]
@@ -103,8 +147,7 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
     root = f"repos/{repository}"
     deadline = time.monotonic() + timeout
     get = bounded_reader(get, deadline)
-    workflow = os.path.basename(task_ci.WORKFLOW)
-    endpoint = f"{root}/actions/workflows/{workflow}/runs?branch={head['ref']}&event=pull_request&per_page=100"
+    history = history or RunHistory()
 
     def current_candidate():
         current = get(f"{root}/pulls/{number}")
@@ -113,36 +156,21 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                 and current["base"]["ref"] == "main" and current["base"]["sha"] == base["sha"]
                 and current["head"]["repo"]["full_name"] == current["base"]["repo"]["full_name"] == repository,
                 "等待期间任务 PR 或 main 基线已变化")
+        check_remote(current, repository)
+        require(current["body"] == pr["body"], "等待期间任务 PR 正文已变化")
         candidate = current.get("merge_commit_sha")
         require(sha(candidate) and candidate not in ("0" * 40, head["sha"], base["sha"])
                 and current.get("mergeable") is not False, "当前任务合并候选无法核实")
         return candidate
 
-    def latest_run():
-        runs = pages(endpoint, "workflow_runs", get)
-        matches = [run for run in runs if same_pr_run(run, number, repository, head["ref"], head["sha"], base["sha"])]
-        if not matches:
-            return None
-        require(all(positive(row.get("id")) and positive(row.get("run_attempt")) for row in matches),
-                "任务 CI 运行身份无效")
-        latest_id = max(row["id"] for row in matches)
-        latest_rows = [row for row in matches if row["id"] == latest_id]
-        require(len(latest_rows) == 1, "任务 CI 最新运行重复")
-        latest = latest_rows[0]
-        require(latest.get("path") == task_ci.WORKFLOW and latest["head_sha"] in (head["sha"], candidate),
-                "任务 CI 工作流或合并候选不符")
-        return latest
-
     # 预期合成提交由平台 PR 独立给出，不能从待核验的 job 标记反推。
     candidate = current_candidate()
     require(pr.get("merge_commit_sha") in (None, candidate), "任务事件与当前合并候选不符")
-    previous = None
     while True:
-        latest = latest_run()
+        latest = latest_task_run(get, repository, number, pr, candidate)
+        history.observe("任务 CI", latest)
         if latest is not None:
             run_id, attempt = latest["id"], latest["run_attempt"]
-            require(previous is None or (run_id, attempt) >= previous, "任务 CI 运行或轮次倒退")
-            previous = (run_id, attempt)
             state = delivery_check.verified_outcome(latest, "任务 CI")
             if state == "success":
                 path = f"{root}/actions/runs/{run_id}/attempts/{attempt}"
@@ -154,22 +182,19 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                                         run=run, jobs=jobs)
                 require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过")
                 require(current_candidate() == candidate, "复查时任务合并候选已变化")
-                final = latest_run()
-                require(final is not None and (final["id"], final["run_attempt"]) == previous
-                        and delivery_check.verified_outcome(final, "任务 CI") == "success",
-                        "复查时任务 CI 运行、轮次或结论已变化")
+                confirm_task(get, pr, identity)
                 require(time.monotonic() < deadline, "等待当前任务 CI 超时")
-                return
+                return identity
             require(state in ("waiting", "in_progress"), "当前任务候选的同轮 required jobs 未全部通过")
-        else:
-            require(previous is None, "任务 CI 运行消失")
+        if once:
+            raise Pending("任务 CI 尚未出现" if latest is None else "任务 CI 排队或运行中")
         remaining = deadline - time.monotonic()
         require(remaining > 0, "等待当前任务 CI 超时")
         sleep(min(30, remaining))
         require(current_candidate() == candidate, "等待期间任务合并候选已变化")
 
 
-def verify(event, phase, repository, *, get=read_api):
+def verify(event, phase, repository, *, get=read_api, output=None):
     require(isinstance(event, dict) and event.get("repository", {}).get("full_name") == repository
             and positive(event.get("number")) and isinstance(event.get("pull_request"), dict), "PR 事件无法核实")
     require(phase in ("shadow", "dual", "task", "task-only"), "发布阶段配置无效")
@@ -179,18 +204,26 @@ def verify(event, phase, repository, *, get=read_api):
         verify_reg(event, repository, get)
     else:
         require(phase != "shadow", "影子阶段尚未开放任务 PR 发布")
-        verify_task(event, repository, get=get)
+        identity = verify_task(event, repository, get=get)
+        if output:
+            with open(output, "a", encoding="utf-8") as stream:
+                print("binding=" + task_ci.marker(identity), file=stream)
     return "passed"
 
 
 def main():
     event = json.loads(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8").read())
-    verify(event, os.environ.get("RELAYGAUGE_RELEASE_PHASE", ""), os.environ["GITHUB_REPOSITORY"])
+    verify(event, os.environ.get("RELAYGAUGE_RELEASE_PHASE", ""), os.environ["GITHUB_REPOSITORY"],
+           output=os.environ.get("GITHUB_OUTPUT"))
     print("main release source and evidence verified")
 
 
 if __name__ == "__main__":
     try:
         main()
+    except Blocked as error:
+        sys.exit(str(error))
+    except (NetworkError, RequestDenied):
+        sys.exit("GitHub 请求失败，请核对网络、权限与限流状态")
     except READ_ERRORS + (KeyError, AttributeError, IndexError, TypeError, RecursionError):
         sys.exit("main 发布来源或同轮任务证据无法核实；拒绝放行。")

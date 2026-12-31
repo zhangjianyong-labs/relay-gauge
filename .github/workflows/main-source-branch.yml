@@ -31,8 +31,12 @@ jobs:
           persist-credentials: false
 
       - name: Verify release phase and source-specific evidence
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
           RELAYGAUGE_RELEASE_PHASE: ${{ vars.RELAYGAUGE_RELEASE_PHASE || 'shadow' }}
         run: |
           python3 -I -B scripts/main_release_gate.py
+      - name: Verified ${{ steps.source.outputs.binding }}
+        if: steps.source.outputs.binding != ''
+        run: echo "Task evidence verified"

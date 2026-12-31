@@ -6,18 +6,42 @@
 
 先查仓库变量 `RELAYGAUGE_RELEASE_PHASE` 和[迁移条件](test-framework.md#持续集成)。新任务按 `task/<工单号>` → `main` 独立发布。工具默认目标仍为 `reg`，检查任务时显式指定 `--branch main`，不要套用组合基线或批量发布计划。
 
-1. 冻结当前主线和任务头，核对 PR 中的工单声明、本机正式报告、同轮任务 CI、可信来源门禁和合入授权。基线或候选改变即重验。
+1. 冻结当前主线和任务头，核对 PR 中的工单声明、本机验证结果和适用的正式报告、同轮任务 CI、可信来源门禁和合入授权。基线或候选改变即重验。
 2. 合入后执行 `python3 -I scripts/delivery_check.py --ci-only --pr <任务PR号> --branch main`。只有身份检查成功而其他任务跳过时暂停；核实实际 SHA 唯一对应该 PR 后完整重跑，不拼接轮次。
 3. 需要部署时，从干净且已核实的主线用[现有部署脚本](deployment.md#本机部署确认)部署指定 SHA，核对运行版本、健康检查和安全回滚副本。失败、回滚或无法确认版本均保留阻塞；不改写主线。仅文档等无需部署的变更须说明原因。
 4. 按[联合检查](#prci-与交付联合检查)执行关单前后复核。分多次交付时各自保留 PR、提交、运行与轮次，整合复核另记覆盖关系，不把组合作为单任务的通过依据。
 
 由 `task start` 创建的任务，整组关单后从树外用[任务收尾命令](resource-management.md#任务工作树自动收尾)一次完成联合复核和本地回收。单独运行 `delivery_check.py` 仍然只读。关单后 `--branch main --json` 联合检查通过且任务分支编号在声明范围内时，结果附带 `task`，包含仓库、父单、PR、任务分支、头提交和合并提交。收尾命令自行执行检查，不读取用户传入的报告。
 
+### 生成和复核任务 PR 正文
+
+在仓库根目录用 Bash 运行。先核实当前 `main` 和任务头的完整 SHA，分别记为 `BASE` 和 `TARGET`。把 `OUT` 设为仓库外私有目录，用编辑器在其中的 `notes.md` 写明变更、验证命令及结果、未覆盖项和风险。不要重复写工单声明或使用自动关单指令。下例由 `task/42` 交付，额外关联的工单用另一个 `--issue` 追加。
+
+```bash
+inputs=(--issue 42 --base-sha "$BASE" --head-sha "$TARGET")
+evidence=(--targeted)
+# 需要正式验收时，改用已生成的本轮报告
+# evidence=(--report "$OUT/affected.json")
+python3 -I -B scripts/check_pr_body.py "${inputs[@]}" "${evidence[@]}" \
+  --notes "$OUT/notes.md" --output "$OUT/pr.md"
+```
+
+`--targeted` 保留[普通 PR 的定向验证](test-framework.md#推荐执行分工)，需人工复核说明。选择 `--report` 时脚本按 `verify-report` 的规则重算选测和版本，列出实际浏览器场景和缺口数，不接受开发报告。两种模式都会检查本地分支、祖先关系、独立的 `Refs #编号` 行和敏感信息，拒绝覆盖已有文件。用 `--body-file "$OUT/pr.md"` 替换 `--notes` 和 `--output` 及其值可离线复核成稿。
+
+核实授权和内容后，用 `gh pr create --base main --body-file "$OUT/pr.md"` 提交正文，避免 Shell 展开 Markdown 中的命令。进度更新用评论，确需修改正文时复查变更并等待新来源门禁。把 `PR` 设为实际 PR 编号，合并前运行只读检查。
+
+```bash
+python3 -I -B scripts/check_task_pr.py "${inputs[@]}" "${evidence[@]}" \
+  --body-file "$OUT/pr.md" --pr "$PR" --wait --timeout 900
+```
+
+脚本回读正文和渲染后的声明，核实候选、最新任务 CI、来源门禁记录的任务轮次、主线顶端和平台合并状态。默认只看一次，`--wait` 等待候选和 CI，远端查询和等待共用 900 秒默认预算。仅退出码 0 表示这次快照通过。缺少凭证、身份不明、轮次倒退或发生冲突时停止，排查后重验。新凭证随[可信来源门禁](test-framework.md#持续集成)进入主线后才可用，引入它的 PR 仍按原基线人工核验，脚本不会把旧门禁成功当成新凭证。脚本不发布、不合并、不授予权限。合并时仍要核对授权和冻结版本，合并后另查实际提交。
+
 ## 发布前检查
 
 `to-spec` 父规格用 `## Testing Decisions`，`to-tickets` 子单用 `## Acceptance criteria`，中文可统一用 `## 验收标准`。章节下每行写一条 `- [ ] 可验证的结果`，不缩进、不预勾。测试依据和编号用户故事放在其他章节。正文避免代码围栏、隐藏或嵌套清单，以便批量交付逐行勾选。
 
-发布前对每份准备传给 `--body-file` 的 UTF-8 正文运行 `python3 -I scripts/issue_check.py --draft "$DRAFT"`。离线模式只报数量或格式问题，成功退出 `0`，读取或格式异常退出 `2`。发布后仍按 GitHub 实际渲染核对。
+发布工单前，对每份准备传给 `--body-file` 的 UTF-8 工单正文运行 `python3 -I scripts/issue_check.py --draft "$DRAFT"`。离线模式只报数量或格式问题，成功退出 `0`，读取或格式异常退出 `2`。发布后仍按 GitHub 实际渲染核对。
 
 ## 运行
 

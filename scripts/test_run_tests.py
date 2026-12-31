@@ -1581,6 +1581,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         "scripts/test_task_ci.py",
         "scripts/test_integration_ci.py",
         "scripts/test_main_release_gate.py",
+        "scripts/test_task_pr.py",
         "scripts/test_release_source.py",
     }
     # 发布来源校验只依赖 release_source.py 和部署入口；它不是 GitHub
@@ -1639,9 +1640,9 @@ class Example(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True).strip()
 
-    def command(self, *args):
+    def command(self, *args, timeout=20):
         return subprocess.run(["./scripts/test.sh", *args], cwd=self.repo, env=self.env, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
 
     def ci_environment(self, job, commit):
         self.env.update(GITHUB_ACTIONS="true", GITHUB_JOB=job, GITHUB_EVENT_NAME="push",
@@ -2146,7 +2147,7 @@ elif __name__ == "__main__":"""))
         self.assertIn(missing, report["orchestrator_passed"])
         self.assertEqual(report["orchestrator_started"], report["orchestrator_passed"])
         self.assertEqual(set(report["python_counts"]),
-                         self.github | self.security | set(test_manifest.RESOURCE_SUITES))
+                         self.github | self.security | set(test_manifest.RESOURCE_SUITES) | {"scripts/test_feature_map.py"})
         entry = self.repo / "scripts/test_run_tests.py"
         source = entry.read_text()
         entry.write_text(source.replace("passed=names", "passed=names[:-1]") + "\nif __name__ == '__main__': raise SystemExit(1)\n")
@@ -2743,6 +2744,54 @@ if __name__ == "__main__": raise SystemExit(1)
         self.assertNotIn("orchestrator_passed", report)
         self.assertEqual(report["planned_stages"], ["orchestrator", "preflight", "documentation_only"])
         self.assertIn("documentation_only", self.verify(report, commit, "--mode", "affected", "--base", self.base))
+
+    def test_task_pr_body_uses_verified_report_without_evaluating_notes(self):
+        self.git("branch", "-m", "task/42")
+        for name in ("check_pr_body.py", "check-sensitive.sh", "delivery_check.py", "issue_check.py", "delivery_stats.py"):
+            shutil.copy2(Path("scripts") / name, self.repo / "scripts" / name)
+        self.docs_base()
+        (self.repo / "README.md").write_text("# Example\n")
+        commit = self.commit()
+        result, _ = self.reported("affected", "--base", self.base, "--formal")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        notes, output = self.tools / "notes", self.tools / "body"
+        notes.write_text("验证 `echo example` 和 $(echo example) 的保留情况。\n")
+        command = [sys.executable, "-I", "-B", "scripts/check_pr_body.py", "--issue", "42",
+                   "--head-sha", commit, "--base-sha", self.base, "--report", self.tools / "report.json"]
+
+        def check(code, *args):
+            result = subprocess.run([*command, *args], cwd=self.repo, env=self.env, capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, code, result.stderr)
+
+        check(0, "--notes", notes, "--output", output)
+        original = output.read_text()
+        self.assertTrue(original.endswith(notes.read_text()))
+        self.assertIn("仅文档", original)
+        check(1, "--notes", notes, "--output", output)
+        check(0, "--body-file", output)
+        output.write_text(original.replace(commit, ""))
+        check(1, "--body-file", output)
+        command[-2:] = ["--targeted"]
+        check(1, "--body-file", output)
+        check(0, "--notes", notes, "--output", self.tools / "targeted")
+        check(0, "--body-file", self.tools / "targeted")
+
+    def test_map_links_guard_plain_document_changes(self):
+        self.docs_base()
+        path = self.repo / "docs/agents/feature-map.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("[指南](../../README.md#example)\n")
+        (self.repo / "README.md").write_text("# Example\n")
+        self.base = self.commit()
+        (self.repo / "README.md").write_text("# Renamed\n")
+        self.assertTrue(self.preview().get("documentation_only"))
+        result = self.command("affected", "--base", self.base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("feature-map.md 的本地标题锚点不存在", result.stdout)
+        for path in ("web/login.css", "docs/test-framework.md", "web/index.html"):
+            mixed = run_tests.selected_files(["docs/relay-stations.md", path])
+            self.assertEqual(mixed["python_tests"].count("scripts/test_feature_map.py"), 1)
 
     def test_documentation_reuse_requires_valid_unchanged_scanner_rules(self):
         self.docs_base()
@@ -3916,10 +3965,10 @@ class Extra(unittest.TestCase):
         tool.write_text(f"#!/bin/sh\necho {version}\n")
         tool.chmod(0o700)
 
-    def reported(self, *args):
+    def reported(self, *args, timeout=20):
         report = self.tools / "report.json"
         report.unlink(missing_ok=True)
-        result = self.command(*args, "--report", report)
+        result = self.command(*args, "--report", report, timeout=timeout)
         self.assertTrue(report.is_file(), result.stdout)
         return result, json.loads(report.read_text())
 
@@ -4308,7 +4357,7 @@ class sync_playwright:
         for source in ("scripts/check_sensitive.py", ".gitleaks.toml", "scripts/reviewed-lines.json"):
             (self.repo / source).write_text("\n")
         plan = self.preview()
-        self.assert_sample_selection(plan, self.security)
+        self.assert_sample_selection(plan, self.security | {"scripts/test_task_pr.py"})
         for version in (None, "8.30.0"):
             if version:
                 self.gitleaks(version)
@@ -4328,17 +4377,19 @@ class sync_playwright:
             stream.write("\n")
         commit = self.commit()
         plan = self.preview()
-        self.assertFalse(plan["full"] or plan["accept"] or plan["python_tests"])
+        self.assertFalse(plan["full"] or plan["accept"])
+        self.assertEqual(plan["python_tests"], ["scripts/test_feature_map.py", "scripts/test_task_pr.py"])
         self.assertIn("DeliverySelectionTests.test_ordinary_affected_runs_selected_check_without_framework",
                       plan["framework_tests"])
-        result, report = self.reported("affected", "--base", self.base, "--formal")
+        # 这两次入口还会在多层临时仓库内启动真实选测，单独留出嵌套自测的开销。
+        result, report = self.reported("affected", "--base", self.base, "--formal", timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(report["orchestrator_passed"], [case.split(".")[-1] for case in plan["framework_tests"]])
         self.verify(report, commit)
         self.verify(dict(report, orchestrator_passed=report["orchestrator_passed"][1:]), commit, code=1)
         with manifest.open("a") as stream:
             stream.write('PYTHON_SUITES["scripts/test_issue_check.py"] = set()\n')
-        result, report = self.reported("affected", "--base", self.base)
+        result, report = self.reported("affected", "--base", self.base, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("test_shared_github_changes_explain_all_suites_once", result.stdout)
         self.assertEqual(report["status"], "fail")
@@ -4350,6 +4401,11 @@ class AffectedSelectionTests(unittest.TestCase):
 
     def test_ci_evidence_suites_have_explicit_source_and_shared_dependencies(self):
         inputs = {
+            "feature_map": ("scripts/check_feature_map.py", "web/index.html", "docs/agents/feature-map.md",
+                            "scripts/test_manifest.py", "scripts/accept-browser.py", "scripts/accept-review.py",
+                            "internal/relaygauge/local_workspace_test.go"),
+            "task_pr": ("scripts/check_pr_body.py", "scripts/check_task_pr.py", "scripts/main_release_gate.py",
+                        ".github/workflows/main-source-branch.yml", "scripts/task_ci.py"),
             "task_evidence": (
                 "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
                 "scripts/gh_fixture.py", "scripts/delivery_stats.py",
@@ -4643,7 +4699,8 @@ class AffectedSelectionTests(unittest.TestCase):
                 selected = self.select(path)
                 self.assertTrue(selected["accept"])
                 self.assertEqual(selected["browser_scenarios"], [scenario])
-                self.assertFalse(selected["python_tests"])
+                self.assertEqual(selected["python_tests"],
+                                 ["scripts/test_feature_map.py"] if path == "web/model-fingerprint.js" else [])
                 self.assertTrue(any(path in reason and scenario in reason for reason in selected["reasons"]))
                 self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
         for auth in ("browser-extension/authorize.html", "browser-extension/authorize.js"):
@@ -4772,6 +4829,10 @@ class AffectedSelectionTests(unittest.TestCase):
                 self.assertFalse(selected["full"] or selected["go"] or selected["node"] or selected["accept"])
                 self.assertFalse(selected["needs_mysql"])
                 expected = {name for name, deps in test_manifest.RESOURCE_SUITES.items() if path in deps}
+                if path in {"scripts/runner_docs.py", "scripts/test_manifest.py"}:
+                    expected.add("scripts/test_feature_map.py")
+                if path in {"scripts/runner_evidence.py", "scripts/run_tests.py", "scripts/test_manifest.py"}:
+                    expected.add("scripts/test_task_pr.py")
                 self.assertEqual(set(selected["python_tests"]), expected)
 
 

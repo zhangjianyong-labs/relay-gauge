@@ -108,7 +108,11 @@ def check_documents(git, paths, commit):
             raise RuntimeError(f"{path} 格式无效，请核对正文、行尾空白、换行和代码围栏")
         return headings, links
 
-    for path in sorted(files & DOCUMENTS):
+    # 功能地图作为入链来源，目标文档改标题时也检查，保留普通文档的完整轻量路径。
+    sources = DOCUMENTS | {"docs/agents/feature-map.md"}
+    for path in sorted(files & sources):
+        if not commit and path not in DOCUMENTS and not plain_file(path):
+            raise RuntimeError("功能地图不是普通文件")
         for href in parse(path)[1]:
             if re.match(r"(?:https?://|mailto:|//)", href, re.I):
                 continue

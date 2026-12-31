@@ -229,6 +229,7 @@ SELECTOR_SMOKE = {
     "AffectedSelectionTests.test_framework_paths_select_only_targeted_self_tests",
 }
 FRAMEWORK_CASES = {
+    "check_pr_body": ("DeliverySelectionTests.test_task_pr_body_uses_verified_report_without_evaluating_notes",),
     "ci_go": ("DeliverySelectionTests.test_ci_go_requires_every_compiled_package",
               "DeliverySelectionTests.test_ci_go_assigns_each_case_to_one_ci_role",
               "DeliverySelectionTests.test_ci_go_rejects_incomplete_or_conflicting_evidence",
@@ -254,6 +255,7 @@ FRAMEWORK_CASES = {
                         "AffectedSelectionTests.test_browser_coverage_and_full_package_are_not_lost"),
     "runner_legacy": ("DeliverySelectionTests.test_historical_verification_preserves_legacy_scope_and_original_report",),
     "runner_docs": ("DeliverySelectionTests.test_documentation_only_formal",
+                    "DeliverySelectionTests.test_map_links_guard_plain_document_changes",
                     "DeliverySelectionTests.test_documentation_only_requires_complete_plain_file_diff"),
     "runner_preflight": ("DeliverySelectionTests.test_documentation_reuse_requires_valid_unchanged_scanner_rules",
                          "DeliverySelectionTests.test_reuse_binds_go_settings_and_rejects_active_workspaces",
@@ -271,7 +273,8 @@ FRAMEWORK_CASES = {
                             "CoordinationTests.test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools"),
     "run_python_suite": ("DeliverySelectionTests.test_affected_and_ci_reject_skipped_cases",
                          "DeliverySelectionTests.test_affected_and_ci_reject_clean_exit_during_suite_loading"),
-    "mysql_repeat": ("DeliverySelectionTests.test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",),
+    "mysql_repeat": ("DeliverySelectionTests.test_mysql_repeat_keeps_separate_process_and_cleanup_evidence",
+                     "DeliverySelectionTests.test_mysql_repeat_interrupt_keeps_completed_samples"),
     "mysql_lifecycle": ("ExecutionPolicyTests.test_ci_required_method_belongs_to_its_module_and_class",
                         "MySQLLifecycleTests.test_guard_interruption_reaps_server",
                         "MySQLLifecycleTests.test_unconfirmed_exit_preserves_directory"),
@@ -298,7 +301,7 @@ FRAMEWORK_CASES = {
 
 def framework_cases(path):
     if path not in FULL_RUNNER_PATHS and not (path.startswith("scripts/runner_") and path.endswith(".py")):
-        return set()
+        return set(FRAMEWORK_CASES["check_pr_body"]) if path == "scripts/check_pr_body.py" else set()
     stem = Path(path).stem
     if stem not in FRAMEWORK_CASES:
         stem = stem.removeprefix("test_")
@@ -344,7 +347,7 @@ INTEGRATION_CI_INPUTS = TASK_CI_INPUTS | {
     "scripts/integration_ci.py", "scripts/reg_push.py", ".github/workflows/integration-ci.yml",
 }
 MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
-    "scripts/main_release_gate.py", ".github/workflows/main-source-branch.yml",
+    "scripts/main_release_gate.py", "scripts/check_pr_body.py", ".github/workflows/main-source-branch.yml",
 }
 RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
 RESOURCE_ENTRY = {
@@ -367,12 +370,28 @@ RESOURCE_SUITES = {
     "scripts/test_resource_inventory.py": {"scripts/resource_inventory.py"},
     "scripts/test_resource_dependencies.py": {"scripts/resource_dependencies.py", "scripts/runner_preflight.py"},
 }
+# 普通文档单独变更时由 runner_docs 检查地图入链，混合变更时追加地图专项。
+FEATURE_MAP_DOCUMENTS = {
+    "docs/browser-extension-import-acceptance.md", "docs/codex-cli.md", "docs/relay-stations.md",
+    "docs/test-environment.md", "docs/test-upstream.md",
+}
 PYTHON_SUITES = {
     **RESOURCE_SUITES,
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
     "scripts/test_task_ci.py": TASK_CI_INPUTS,
     "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md"},
     "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
+    "scripts/test_task_pr.py": MAIN_RELEASE_INPUTS | {
+        "scripts/check_task_pr.py", "scripts/test_main_release_gate.py", "scripts/runner_evidence.py",
+        "scripts/run_tests.py", "scripts/test_manifest.py", "scripts/check-sensitive.sh", "scripts/check_sensitive.py"},
+    "scripts/test_feature_map.py": {
+        "scripts/check_feature_map.py", "scripts/runner_docs.py", "scripts/runner_frontend.py",
+        "scripts/test_manifest.py", "docs/agents/feature-map.md", "web/index.html",
+        "scripts/accept-browser.py", "scripts/accept-fingerprint.py", "scripts/accept-quality-override.py",
+        "scripts/accept-review.py", "internal/relaygauge/local_workspace_test.go",
+        "internal/relaygauge/quality_closure_test.go", "internal/relaygauge/workbench_test.go",
+        "web/app.js", "web/detection.js", "web/model-fingerprint.js", "web/browser_relay_ui.test.cjs",
+        "web/codex_routes_ui.test.cjs", "web/generation_ui.test.cjs"},
     "scripts/test_release_source.py": RELEASE_SOURCE_INPUTS,
     "scripts/test_issue_check.py": GITHUB_INPUTS,
     "scripts/test_delivery_check.py": DELIVERY_INPUTS | {"scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml"},
