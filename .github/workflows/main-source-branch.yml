@@ -43,3 +43,6 @@ jobs:
       - name: Verified ${{ steps.source.outputs.binding }}
         if: steps.source.outputs.binding != ''
         run: echo "Task evidence verified"
+      - name: Wait expired ${{ steps.source.outputs.timeout }}
+        if: failure() && steps.source.outputs.timeout != ''
+        run: echo "Task CI still pending at the wait deadline"

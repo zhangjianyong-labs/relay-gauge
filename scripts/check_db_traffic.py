@@ -113,10 +113,10 @@ def verify_stages(report):
     verify_replay_stages(report)
 
 
-def verify_source_tests(report):
+def verify_source_tests(report, *, historical=False):
     passed = report.get('orchestrator_passed')
     try:
-        verify_self_tests(passed)
+        verify_self_tests(passed, historical=historical)
     except RuntimeError as error:
         raise ValueError('编排器自测不完整') from error
     if (type(report.get('orchestrator_count')) is not int or report['orchestrator_count'] != len(passed)
@@ -201,8 +201,8 @@ def verify_go_runs(runs):
             raise ValueError('Go 实测证据不完整')
 
 
-def verify_report(report, smoke=False, *, views=False):
-    verify_source_tests(report)
+def verify_report(report, smoke=False, *, views=False, historical=False):
+    verify_source_tests(report, historical=historical)
     verify_replay(report, smoke, views=views)
 
 

@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db_traffic_routes as frozen
@@ -202,7 +203,7 @@ def identity(arm):
     import db_traffic_527_common as common
     target = adapter(arm)
     fixture = db.digest_files(frozen.FIXTURE)
-    require(fixture == 'ef694fdb3ae54a8933232f2955885732adb702a4182c587b14c9fba839ece33e', '冻结夹具不符')
+    require(fixture == '4808f99c36c71e8983d34e4c6f6487e46e77c8fa13f86941797dfdfac9d68d4f', '冻结夹具不符')
     shared = [__file__, common.__file__, common.SHARED, *sorted(db.FULL_RUNNER_PATHS)]
     return dict(contract='527-v1', base=target.BASE, workload=target.WORKLOAD, fixture=fixture,
                 instrument=db.digest_files(shared), adapter=db.digest_files(target.FILES))
@@ -243,6 +244,7 @@ def validate(report):
             and report['long'] is p['Long'] and report['scale'] == 'main' and db.same_record(p, w['Plan']),
             '版本、测点或场景不符')
     check_revision(report)
+    frozen.check_timing(report)
     points = ['before_selection', 'after_acquire', 'mysql_lifecycle', 'mysql_startup', 'mysql_cleanup', 'final']
     require(report['formal'] is True and report['head'] == report['commit'] and report['worktree'] == 'clean'
             and all(re.fullmatch('[0-9a-f]{40}', report[k]) for k in ('commit', 'tree'))
@@ -285,14 +287,15 @@ def verify(report):
     return report['summary']
 
 
-def collect(arm, scene, path):
+def collect(arm, scene, path, wait_seconds=None):
     parent = path.parent.resolve(strict=True)
     require(not parent.is_relative_to(Path.cwd()) and not parent.stat().st_mode & 0o077, '需要仓库外已有私有目录')
     p = plan(scene)
     env = runner.test_environment(os.environ, 'db-traffic')
     env.update(GOPROXY='off', GOSUMDB='off', GOTOOLCHAIN='local', GOWORK='off', GOMAXPROCS='2',
                RELAYGAUGE_TEST_INTERPOLATE='1', ROUTE_PLAN=json.dumps(p))
-    slot = argparse.Namespace(mode='db-traffic', preflight=False, parallel_verification=False, wait_seconds=0)
+    slot = frozen.sampling_slot(wait_seconds)
+    started = time.monotonic()
     report = dict(arm=arm, scenario=scene, scale='main', long=p['Long'], status='fail',
                   mode=slot.mode, run_id=secrets.token_hex(16), started_at=runner.timestamp(), gomaxprocs=2,
                   selection=None, formal=True, checkpoints=[], evidence=dict(reasons=[]), cleanup='not_started')
@@ -310,16 +313,16 @@ def collect(arm, scene, path):
                     report['calibrated'] = True
                     frozen.invoke(binary, package, env, 'TestRouteTrafficMySQL', report)
             runner.evidence.checkpoint(report, 'final')
-            report['ended_at'] = runner.timestamp()
+            frozen.finish_timing(report, started)
             report['summary'] = validate(report)
             report['status'] = 'pass'
         except (Exception, KeyboardInterrupt) as exc:
             report['failure'] = str(exc) if isinstance(exc, RouteFailure) else type(exc).__name__
-            if report.get('coordination', {}).get('status') == 'busy':
-                raise RouteFailure('重型名额已占用，保留本次记录，换新路径再试') from None
+            if report.get('coordination', {}).get('status') in ('busy', 'timeout', 'changed'):
+                raise RouteFailure(str(exc)) from None
             raise
         finally:
-            report.setdefault('ended_at', runner.timestamp())
+            frozen.finish_timing(report, started)
             report['checksum'] = db.checksum(report)
             json.dump(report, out, indent=2)
     return report['summary']
@@ -332,13 +335,14 @@ def main():
     mode.add_argument('--verify', type=Path, help='离线重算 #527 原件')
     parser.add_argument('--arm', choices=('A', 'B'), help='采样默认 A')
     parser.add_argument('--report', type=Path, help='仓库外私有目录中的新文件')
+    runner_coordination.add_wait_option(parser)
     args = parser.parse_args()
     if args.verify:
-        require(not args.report and not args.arm, '复核不能指定采样参数')
+        require(args.wait_seconds is None and not args.report and not args.arm, '复核不能指定采样参数')
         summary = verify(json.loads(args.verify.read_text()))
     else:
         require(args.report, '需要 --report')
-        summary = collect(args.arm or 'A', args.scenario, args.report)
+        summary = collect(args.arm or 'A', args.scenario, args.report, args.wait_seconds)
     print('单窗通过', {k: summary[k] for k in ('R', 'T', 'sql', 'terminal', 'rounds')})
 
 
@@ -346,7 +350,7 @@ if __name__ == '__main__':
     try:
         main()
     except KeyboardInterrupt:
-        sys.exit('已中断，须复核清理')
+        sys.exit(130)
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError,
             OSError, subprocess.SubprocessError, RuntimeError) as exc:
         sys.exit(str(exc) if isinstance(exc, RouteFailure) else '测量或报告不完整：' + type(exc).__name__)

@@ -1062,8 +1062,14 @@ def verify_cli_smoke(events):
 def cli_smoke(argv):
     parser = evidence.SafeParser(prog="./scripts/test.sh cli-smoke", allow_abbrev=False,
                                  description="使用 RELAYGAUGE_TEST_CODEX 窄测离线开关、模拟请求及进程回收，不作正式验收。")
-    parser.parse_args(argv)
-    run_cli_smoke(os.environ.get("RELAYGAUGE_TEST_CODEX", ""), {})
+    parser.set_defaults(mode="cli-smoke", preflight=False, parallel_verification=False)
+    runner_coordination.add_wait_option(parser)
+    args = parser.parse_args(argv)
+    report = dict(mode=args.mode, selection=None, formal=False, checkpoints=[], cleanup="not_started",
+                  evidence=dict(reasons=[]), run_id=secrets.token_hex(16), started_at=timestamp())
+    evidence.checkpoint(report, "before_selection")
+    with runner_coordination.coordinate(args, report, select_tests):
+        run_cli_smoke(os.environ.get("RELAYGAUGE_TEST_CODEX", ""), report)
     print("CLI 离线开关、模拟请求与进程回收通过，不替代 full")
 
 
@@ -1113,7 +1119,7 @@ def parse_args(argv=None):
     parser.add_argument("--formal", action="store_true", help="正式验收，要求干净版本和正式报告")
     parser.add_argument("--reuse-report", type=Path, help="仅正式 affected，核验并复用已有报告，失败时不自动重跑")
     parser.add_argument("--no-new-risk", action="store_true", help="确认已复核无新增风险，仅与 --reuse-report 合用")
-    parser.add_argument("--wait-seconds", type=int, help="重型回归冲突时限时等待，默认立即失败")
+    runner_coordination.add_wait_option(parser)
     parser.add_argument("--parallel-verification", action="store_true", help="仅用于并发隔离与清理验证，必须记录报告")
     parser.add_argument("--base", help="affected 模式的 Git 比较基线，默认 HEAD")
     action = parser.add_mutually_exclusive_group()
@@ -1122,8 +1128,6 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.scenario and args.mode != "accept":
         parser.error("--scenario 只适用于 accept")
-    if args.wait_seconds is not None and not 1 <= args.wait_seconds <= 86400:
-        parser.error("--wait-seconds 应为 1 至 86400 秒")
     if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
         parser.error("并行验证需要 --report，不能用于正式验收、预检或预览")
     if (args.reads or args.pools) and (args.mode != "db-traffic" or args.formal or args.baseline is not None
@@ -1324,6 +1328,8 @@ def main():
                   f"目标 {timing['target_seconds']}s，偏差 {timing['delta_seconds']:+.3f}s")
             if timing["delta_seconds"] > 0:
                 print("验证超出耗时目标，请结合阶段耗时排查，执行结果单独判定。")
+        elif "wait_seconds" in report.get("coordination", {}):
+            print(f"  等待 {timing['wait_seconds']:.3f}s，执行 {timing['execution_seconds']:.3f}s")
         if args.report:
             with args.report.open("x") as stream:
                 json.dump(report, stream, indent=2, sort_keys=True)

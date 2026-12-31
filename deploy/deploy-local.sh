@@ -37,7 +37,7 @@ esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 if [[ $release_main == true ]]; then
-  python3 -I scripts/release_source.py "$PWD" "$release_sha" || exit 1
+  python3 -I -B scripts/release_source.py "$PWD" "$release_sha" >/dev/null || exit 1
 fi
 source deploy/load-config.sh
 require_deploy_vars RELAYGAUGE_LOCAL_TUNNEL_SERVICE RELAYGAUGE_LOCAL_PORT
@@ -615,6 +615,11 @@ elif ! previous=$(load_safe_previous && printf '%s' "$previous"); then
   echo '[本机] 警告：未找到安全回滚版本。' >&2
   echo '[本机] 如果新版本启动失败，将无法自动回滚。' >&2
   confirm_deploy '是否继续部署？'
+fi
+if [[ $release_main == true ]]; then
+  # 构建和交互确认期间可能切换版本。在启用自动回滚前阻断，不重复网络读取。
+  python3 -I -B scripts/release_source.py --check-local "$PWD" "$release_sha" || exit 1
+  printf '%s\n' "$release_sha"
 fi
 verify_stop_target
 rollback_on_exit=$current_was_healthy

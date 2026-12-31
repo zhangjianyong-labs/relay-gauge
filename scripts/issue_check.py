@@ -23,6 +23,14 @@ class RequestDenied(VerificationError):
     """请求被拒，禁止重试或继续写入。"""
 
 
+class RateLimited(RequestDenied):
+    """明确的限流信号，优先于同时出现的超时诊断。"""
+
+
+class ReadCommandError(VerificationError):
+    """命令不可执行或没有可识别的瞬时故障。"""
+
+
 class NetworkError(VerificationError):
     """可暂时重试的网络错误，不保留 gh 的原始诊断。"""
 
@@ -67,10 +75,12 @@ BACKOFF = (0.25, 0.5)
 
 def rejected(diagnostic):
     return re.search(rb"http(?:/[\d.]+)? 4\d\d\b|rate[ _-]?limit|forbidden|unauthorized|permission|bad credentials|"
-                     rb"not accessible|requires authentication", diagnostic, re.I)
+                     rb"not accessible|requires authentication|authentication failed|returned error: 4\d\d\b",
+                     diagnostic, re.I)
 
 
-def _request(command, *, deadline, backoff, page=False, objects=None, payload=None):
+def retry_read(read, *, deadline, backoff):
+    """仅供只读网络命令使用，同一查询的各页共享截止时间和退避迭代器。"""
     retry = False
     while True:
         # 联合检查会汇总多项核验错误；拒绝或耗尽预算后，后续检查不得再发请求。
@@ -80,21 +90,30 @@ def _request(command, *, deadline, backoff, page=False, objects=None, payload=No
         if remaining <= 0:
             break
         try:
-            with stats.request(page=page, retry=retry, objects=objects):
-                return subprocess.run(command, input=payload, capture_output=True, check=True, timeout=remaining).stdout
+            result = read(remaining, retry)
+            if time.monotonic() >= deadline:
+                break
+            return result
         except subprocess.TimeoutExpired:
             pass
         except subprocess.CalledProcessError as error:
-            diagnostic = error.stderr.lower()
+            diagnostic = (error.stderr or b"").lower()
+            # gh --include 可能只在 stdout 的首行给出拒绝状态，正文不参与诊断。
+            status = re.match(rb"HTTP/[\d.]+ (4\d\d)\b", error.stdout or b"", re.I)
+            if status:
+                diagnostic = b"http " + status[1] + b"\n" + diagnostic
             if rejected(diagnostic):
                 stats.stopped.set()
+                if re.search(rb"(?:http(?:/[\d.]+)?|returned error:) 429\b|rate[ _-]?limit", diagnostic):
+                    raise RateLimited("GitHub 请求被限流，请检查限流状态") from None
                 raise RequestDenied("GitHub 请求被拒绝，请检查权限和限流状态") from None
-            if not re.search(rb"timeout|timed out|connection (reset|refused)|temporary failure|"
-                             rb"\beof\b|stream error|broken pipe|network is unreachable|http (502|503|504)\b",
-                             diagnostic):
-                raise VerificationError("GitHub 查询失败，请检查 gh、网络和读取权限") from None
+            if error.returncode < 0 or not re.search(
+                    rb"\btimeout\b|timed out|connection (reset|refused)|temporary failure|"
+                    rb"\beof\b|stream error|broken pipe|network is unreachable|"
+                    rb"(?:http(?:/[\d.]+)?|returned error:) (502|503|504)\b", diagnostic):
+                raise ReadCommandError("GitHub 查询失败，请检查网络和读取权限") from None
         except OSError:
-            raise VerificationError("无法执行 gh，请检查安装和权限") from None
+            raise ReadCommandError("无法执行查询命令，请检查安装和权限") from None
         delay = next(backoff, None)
         if delay is None or deadline - time.monotonic() <= delay:
             break
@@ -102,6 +121,15 @@ def _request(command, *, deadline, backoff, page=False, objects=None, payload=No
         retry = True
     stats.stopped.set()
     raise NetworkError("GitHub 网络异常，重试次数或时间预算耗尽，无法核实")
+
+
+def _request(command, *, deadline, backoff, page=False, objects=None, payload=None, cwd=None):
+    def read(remaining, retry):
+        with stats.request(page=page, retry=retry, objects=objects):
+            return subprocess.run(command, cwd=cwd, input=payload, capture_output=True,
+                                  check=True, timeout=remaining).stdout
+
+    return retry_read(read, deadline=deadline, backoff=backoff)
 
 
 def _decode(body):
@@ -129,34 +157,66 @@ def read_graphql(query, variables, *, objects, timeout=60, page=False, backoff=N
     return result["data"]
 
 
-def read_api(endpoint, *options, timeout=60, retries=2):
+def _page_links(headers, current):
+    # 只有完整解析各个 Link 才能确认末页。GitHub 可将多种关系放在同一行。
+    relations = {}
+    for value in re.findall(rb"(?im)^link:[ \t]*(.*)$", headers):
+        for part in re.split(rb",\s*(?=<)", value):
+            link = re.fullmatch(rb'<([^<>\s]+)>\s*;\s*rel\s*=\s*(?:"([a-z ]+)"|([a-z]+))\s*', part, re.I)
+            if not link:
+                raise VerificationError("GitHub 分页链接格式异常")
+            pages = re.findall(rb"[?&]page=([^&]*)", link[1])
+            names = (link[2] or link[3]).lower().split()
+            if not names or len(pages) != 1 or not re.fullmatch(rb"[1-9]\d*", pages[0]):
+                raise VerificationError("GitHub 分页链接缺少有效关系或页码")
+            try:
+                page = int(pages[0])
+            except ValueError:
+                raise VerificationError("GitHub 分页页码异常") from None
+            for name in names:
+                if name not in (b"next", b"last", b"prev", b"first") or name in relations:
+                    raise VerificationError("GitHub 分页链接关系异常")
+                relations[name] = page
+    for name, page in ((b"first", 1), (b"prev", current - 1), (b"next", current + 1)):
+        if name in relations and relations[name] != page:
+            raise VerificationError("GitHub 分页不连续")
+    return relations
+
+
+def read_api(endpoint, *options, timeout=60, retries=2, cwd=None):
     deadline = time.monotonic() + min(60, timeout)
     backoff = iter(BACKOFF[:max(0, retries)])
     command = ["gh", "api", "-X", "GET", "-H", "Accept: application/vnd.github.full+json"]
     if not options:
-        return _decode(_request([*command, endpoint], deadline=deadline, backoff=backoff))
+        return _decode(_request([*command, endpoint], deadline=deadline, backoff=backoff, cwd=cwd))
     if options != ("--paginate", "--slurp"):
         raise VerificationError("未知的只读查询参数")
     # 一次只取一页，失败只重试本页。绝不把响应里的 URL 直接交给 gh。
     pages = []
+    last = None
     target = endpoint
     while True:
-        raw = _request([*command, target, "--include"], deadline=deadline, backoff=backoff, page=True)
+        raw = _request([*command, target, "--include"], deadline=deadline, backoff=backoff, page=True, cwd=cwd)
         headers, split, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
         if not split or not re.match(rb"HTTP/\S+ 200\b", headers):
             raise VerificationError("GitHub 分页响应头异常")
         pages.append(_decode(body))
-        links = re.findall(rb"(?im)^link: *(.*)$", headers)
-        if not any(b'rel="next"' in link for link in links):
+        links = _page_links(headers, len(pages))
+        if b"last" in links:
+            if last is not None and links[b"last"] != last:
+                raise VerificationError("GitHub 分页总数变化")
+            last = links[b"last"]
+        if b"next" not in links:
+            if last is not None and len(pages) != last:
+                raise VerificationError("GitHub 分页缺少下一页")
             return pages
-        next_page = len(pages) + 1
-        if not re.search(rb'[?&]page=' + str(next_page).encode() + rb'(?:&[^>]*)?>;\s*rel="next"', b','.join(links)):
-            raise VerificationError("GitHub 分页不连续")
-        target = f"{endpoint}&page={next_page}"
+        if last is not None and len(pages) >= last:
+            raise VerificationError("GitHub 分页超出末页")
+        target = f"{endpoint}&page={len(pages) + 1}"
 
 
-def list_rows(endpoint, label):
-    result = read_api(endpoint, "--paginate", "--slurp")
+def list_rows(endpoint, label, *, cwd=None):
+    result = read_api(endpoint, "--paginate", "--slurp", cwd=cwd)
     if (not isinstance(result, list) or not result
             or any(not isinstance(page, list) or (not page and len(result) > 1) for page in result)):
         raise VerificationError(f"{label} 分页格式异常")

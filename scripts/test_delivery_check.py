@@ -944,8 +944,10 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.data[exact] = {"sequence": [active, active, runs(self.run_info)]}
         self.jobs[0].update(started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:07Z")
         self.jobs[-1].update(started_at="2026-01-01T00:00:10Z", completed_at="2026-01-01T00:00:54Z")
-        shard = dict(self.jobs[0], id=5, name="Task regression shard (race-2)", completed_at="2026-01-01T00:10:01Z")
-        boundary = dict(shard, id=6, name="Python delivery shard (1)", completed_at="2026-01-01T00:10:00Z")
+        shard = dict(self.jobs[0], id=5, name="Task regression shard (race-2)",
+                     url=f"https://api.github.com/repos/{REPO}/actions/jobs/5", completed_at="2026-01-01T00:10:01Z")
+        boundary = dict(shard, id=6, name="Python delivery shard (1)",
+                        url=f"https://api.github.com/repos/{REPO}/actions/jobs/6", completed_at="2026-01-01T00:10:00Z")
         partial = [*self.jobs[:-1], dict(shard, status="in_progress", conclusion=None)]
         self.data[JOBS] = {"sequence": [[dict(total_count=4, jobs=partial)]] * 2 +
                            [[dict(total_count=6, jobs=self.jobs), dict(total_count=6, jobs=[shard, boundary])]]}
@@ -1488,6 +1490,159 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         for hidden in (f"<blockquote>{original}</blockquote>", f"<pre>{original}</pre>", f"<!--{original}-->"):
             record["body_html"] = hidden
             self.assertIn("#322 缺少可信交付记录", self.check(1))
+
+    def offline(self, expected, *options):
+        report = self.run_check(expected, self.prepare_gh({}), SCRIPT, *options)
+        self.assertEqual([], self.requests())
+        return report
+
+    def test_comment_template_is_offline_and_has_no_decision(self):
+        template = self.offline(0, "--comment-template")
+        self.assertEqual(["改动摘要：", "提交证据：", "验证对象：", "历史异常及处理结果：", "最终验收结论："],
+                         template.splitlines())
+        self.offline(2, "--comment-template", "320", "325", "--phase", "before")
+
+    def draft(self, expected, text, *options):
+        path = self.root / "private-comment.md"
+        path.write_text(text, encoding="utf-8")
+        return self.offline(expected, "--comment-draft", path, *options)
+
+    def test_comment_draft_needs_each_field_and_distinct_test_evidence(self):
+        template = self.offline(0, "--comment-template")
+        empty = self.draft(1, template)
+        lines = []
+        values = ("更新组合筛选", f"https://github.com/{REPO}/commit/{MERGE}", "隔离回归测试通过", "无", "通过")
+        for number, (label, value) in enumerate(zip(template.splitlines(), values), 1):
+            self.assertIn(f"第 {number} 行 {label}", empty)
+            lines.append(label + value)
+        draft = "\n".join(lines)
+        self.assertIn("未核验远端", self.draft(0, draft))
+        for line, value in enumerate(("  ", MERGE[:8], "private-预计通过", "  ", "可能通过")):
+            with self.subTest(line=line):
+                invalid = draft.replace(lines[line], template.splitlines()[line] + value)
+                report = self.draft(1, invalid)
+                self.assertIn(f"第 {line + 1} 行 {template.splitlines()[line]}", report)
+                self.draft(1, draft.replace(lines[line], ""))
+                self.draft(1, draft + "\n" + lines[line])
+        self.offline(2, "--comment-draft", self.root / "private-missing")
+        self.offline(2, "--comment-draft", self.root / "private-comment.md", "--ci-only", "--pr", "325")
+
+    def test_comment_context_keeps_current_failures_in_any_field(self):
+        history = "来源检查首轮等待超时，第二轮通过。"
+        body = ("改动摘要：自动排除未通过组合。\n"
+                f"提交证据：https://github.com/{REPO}/commit/{MERGE}\n"
+                "验证对象：隔离回归测试通过，覆盖排除未通过组合。\n"
+                f"历史异常及处理结果：{history}\n最终验收结论：通过")
+        self.draft(0, body)
+        for reason in ("待填写", "处理结果未知", "未见处理结果"):
+            self.assertIn("第 4 行 历史异常及处理结果", self.draft(1, body.replace(history, reason)))
+        self.assertIn("第 7 行", self.draft(1, body + "\n\nprivate-field：7/8"))
+        self.assertIn("第 6 行", self.draft(1, body + "\n其他：https://github.com/another/project/commit/" + HEAD))
+        for note in ("当前仍在等待", "测试部分通过", "失败未解决", "撤销此前结论", "原证据冲突",
+                     "来源检查首轮等待超时", "当前来源检查超时", "实测 3/5 通过", "任务 CI 未通过",
+                     "排除未通过组合，但验收未通过", "来源检查首轮等待超时，第二轮通过率 0%"):
+            with self.subTest(note=note):
+                report = self.draft(1, body + "\nprivate-field：" + note)
+                self.assertIn("第 6 行", report)
+                self.assertIn("第 4 行 历史异常及处理结果：", self.draft(1, body.replace(history, history + note)))
+
+    def test_offline_legacy_record_preserves_verification_manual_and_link_rules(self):
+        link = f"https://github.com/{REPO}/commit/{MERGE}"
+        text = f"改动：排除未通过组合。\n合并提交：{link}\n历史：来源检查首轮等待超时，第二轮通过。\n验证：HTTP 400/422 测试通过。"
+        self.draft(0, text)
+        self.draft(0, text.replace("HTTP 400/422 测试通过。", "证据失效反例测试通过。"))
+        self.draft(0, text.replace("HTTP 400/422 测试通过。", "测试通过（5/5 项）。"))
+        for note in ("验证：通过", "验证：回归未通过", "验证：如果测试通过", "验证：测试通过 3/5",
+                     "验证：测试通过？", "验证：HTTP 400/422 测试通过，实际仅 7/8 通过。"):
+            with self.subTest(note=note):
+                self.assertIn("第 4 行 验证", self.draft(1, text.rsplit("\n", 1)[0] + "\n" + note))
+        self.assertIn("提交证据", self.draft(1, text.replace(MERGE, MERGE[:8])))
+        self.assertIn("改动摘要", self.draft(1, text.split("\n", 1)[1]))
+        self.assertIn("人工验收", self.draft(1, text, "--manual-required"))
+        self.assertIn("人工验收", self.draft(1, text + "\n人工验收：private-input"))
+        self.draft(0, text + "\n人工验收：已通过，逐条核对。", "--manual-required")
+        self.assertIn("人工验收：", self.offline(0, "--comment-template", "--manual-required"))
+
+    def test_manual_result_must_be_a_current_independent_statement(self):
+        link = f"https://github.com/{REPO}/commit/{MERGE}"
+        text = (f"改动摘要：调整组合筛选。\n提交证据： {link}\n验证对象：隔离回归测试通过。\n"
+                "历史异常及处理结果：无\n最终验收结论：通过\n")
+        self.child["body_html"] += "<p>需人工验收</p>"
+        for note in ("如果人工验收已通过，则关单。", "历史：首轮人工验收已通过。"):
+            with self.subTest(note=note, draft=True):
+                self.assertIn("人工验收未确认", self.draft(1, text + note, "--manual-required"))
+            with self.subTest(note=note, draft=False):
+                html = (text + note).replace(link, f'<a href="{link}">链接</a>').replace("\n", "<br>\n")
+                self.comments[322].update(body=text + note, body_html=f"<p>{html}</p>")
+                self.assertIn("#322 人工验收未确认", self.check(1, "before", "--closing", "322"))
+        self.draft(0, text + "人工验收：不适用：纯脚本。", "--manual-required")
+
+    def test_remote_comment_must_still_render_match_commit_and_survive_corrections(self):
+        link = f"https://github.com/{REPO}/commit/{MERGE}"
+        text = (f"改动摘要：排除未通过组合。\n提交证据： {link}\n验证对象：隔离回归测试通过。\n"
+                "历史异常及处理结果：来源检查首轮等待超时，第二轮通过。\n最终验收结论：通过")
+        self.draft(0, text)
+        html = "<p>" + text.replace(link, f'<a href="{link}">链接</a>').replace("\n", "<br>\n") + "</p>"
+        record = self.comments[322]
+        record.update(body=text, body_html=html)
+        self.assertIn("关单前检查通过", self.check(0, "before", "--closing", "322"))
+        for missing in (None, 42):
+            with self.subTest(missing=missing):
+                record["body"] = missing
+                self.assertIn("#322 评论原文与渲染不符", self.check(1, "before", "--closing", "322"))
+        record["body"] = text
+        for changed in (html.replace("隔离回归测试通过。", "<code>隔离回归测试通过。</code>"),
+                        html.replace(MERGE, "c" * 40), html.replace("结论：通过", "结论："),
+                        html.replace(MERGE, "c" * 40) + f'<p>其他参考：<a href="{link}">链接</a></p>',
+                        html.replace("排除未通过组合", "调整组合筛选"),
+                        html.replace("第二轮通过", "第二轮部分通过"),
+                        html.replace("排除未通过组合", "排除未通过组合，当前仍在等待")):
+            with self.subTest(html=changed):
+                record["body_html"] = changed
+                self.assertIn("#322 评论原文与渲染不符", self.check(1, "before", "--closing", "322"))
+        # 即使原文与实际渲染一致，也不能让其他正确的参考链接替代主证据。
+        for label in ("其他参考", "其他提交证据", "<em>其他</em>提交证据"):
+            with self.subTest(label=label):
+                visible = re.sub("<[^>]+>", "", label)
+                record["body"] = text.replace(MERGE, "c" * 40) + "\n" + visible + "： " + link
+                record["body_html"] = html.replace(MERGE, "c" * 40) + f'<p>{label}： <a href="{link}">链接</a></p>'
+                self.assertIn("#322 缺少本次交付的永久提交链接", self.check(1, "before", "--closing", "322"))
+        record["body"] = text
+        record["body_html"] = html
+        self.child["body_html"] += "<p>需人工验收</p>"
+        self.assertIn("#322 人工验收未确认", self.check(1, "after"))
+        record["body_html"] += "<p>人工验收已通过，已逐项执行。</p>"
+        record["body"] += "\n人工验收已通过，已逐项执行。"
+        self.assertIn("关单后复核通过", self.check(0, "after"))
+        self.child["comments"] = 2
+        later = dict(record, id=999, body="更正：原结论已撤销。", body_html="<p>更正：原结论已撤销。</p>")
+        self.data[ROOT + "/issues/322/comments?per_page=100"] = [[record, later]]
+        self.assertIn("#322 交付后有否定", self.check(1, "after"))
+
+        correction = "更正：无法排除未通过组合测试的情况。"
+        later.update(body=correction, body_html=f"<p>{correction}</p>")
+        with self.subTest(draft=True):
+            self.assertIn("第 6 行", self.draft(1, text + "\n" + correction))
+        with self.subTest(draft=False):
+            self.assertIn("#322 交付后有否定", self.check(1, "after"))
+
+        later.update(body="最终验收结论：暂缓。", body_html="<p>最终验收结论：暂缓。</p>")
+        self.assertIn("#322 缺少本次交付的永久提交链接", self.check(1, "after"))
+
+    def test_comment_cannot_hide_failed_checks_or_supply_conflicting_evidence(self):
+        url = f"https://github.com/{REPO}/commit/{MERGE}"
+        original = f"改动：排除未通过组合。\n合并提交：{url}\n验证：隔离测试通过。"
+        for alteration in ("\n记录：证据与实际不符", "\n其他：仍在排队", "\n更正：当前未决", "\n结论：不通过",
+                           "\n备注：未能解决", "\n结果：验证尚未完成", "\n提交证据：" + url.replace(REPO, "other/project")):
+            with self.subTest(alteration=alteration):
+                self.draft(1, original + alteration)
+        for hidden in ("    验证：测试通过", "> 验证：测试通过", "~~验证：测试通过~~", "<!-- 验证：测试通过。 -->",
+                       "~~~\n验证：测试通过\n~~~", "\x60验证：测试通过。\x60", "验证：预期：测试通过。"):
+            with self.subTest(hidden=hidden):
+                self.draft(1, original.replace("验证：隔离测试通过。", hidden))
+        self.draft(1, original.replace("隔离测试通过。", "来源检查首轮等待超时，第二轮通过。"))
+        self.draft(1, original.replace("隔离测试通过。", "人工验收已通过。"))
+        self.draft(1, original.replace(url, "private-prefix-" + url))
 
     def test_change_summary_is_not_a_verification_result(self):
         record = self.comments[322]

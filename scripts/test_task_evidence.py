@@ -88,6 +88,8 @@ class EvidenceTests(GitHubFixture):
             with self.subTest(required=required):
                 self.assertEqual(self.check(required=required).state, "unverified")
         for jobs in ([], [first], [first, second, dict(first, id=3)], [first, dict(second, id=1)],
+                     [first, dict(second, url="https://api.github.com/repos/other/project/actions/jobs/2")],
+                     [first, dict(second, url="https://api.github.com/repos/example/project/actions/jobs/3")],
                      [first, dict(second, run_id=102)], [first, dict(second, run_attempt=1)],
                      [first, dict(second, run_attempt=2.0)], [first, dict(second, head_sha=MERGE)],
                      [first, dict(second, head_branch="main")], [first, None], None):

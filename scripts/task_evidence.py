@@ -58,7 +58,7 @@ class Evidence:
     job_states: tuple[tuple[str, str], ...] = ()
 
 
-def _matches_side(side, ref, commit, repository):
+def matches_side(side, ref, commit, repository):
     if not isinstance(side, dict) or side.get("ref") != ref or side.get("sha") != commit:
         return False
     # Actions 的简版 PR 仓库对象通常只有 id、url 和 name，没有 full_name。
@@ -70,17 +70,23 @@ def _matches_side(side, ref, commit, repository):
             and ("full_name" not in repo or repo["full_name"] == repository["full_name"]))
 
 
+def matches_repositories(run, repository):
+    for key in ("repository", "head_repository"):
+        repo = run.get(key)
+        if not isinstance(repo, dict) or repo.get("full_name") != repository:
+            return False
+        if "id" in repo and (not positive(repo["id"]) or repo["id"] != run["repository"].get("id")):
+            return False
+    return True
+
+
 def _matches_run(identity, run):
     if (not isinstance(run, dict) or not positive(run.get("id")) or run["id"] != identity.run_id
             or not positive(run.get("run_attempt")) or run["run_attempt"] != identity.run_attempt
             or run.get("path") != identity.workflow or run.get("event") != identity.event):
         return False
-    for key in ("repository", "head_repository"):
-        repo = run.get(key)
-        if not isinstance(repo, dict) or repo.get("full_name") != identity.repository:
-            return False
-        if "id" in repo and (not positive(repo["id"]) or repo["id"] != run["repository"].get("id")):
-            return False
+    if not matches_repositories(run, identity.repository):
+        return False
     branch = run.get("head_branch")
     if identity.event == "push":
         return branch == identity.base_ref and run.get("head_sha") == identity.candidate_sha
@@ -95,8 +101,8 @@ def _matches_run(identity, run):
     if not isinstance(pr, dict) or not positive(pr.get("number")) or pr["number"] != identity.pr:
         return False
     # REST 可以报告任务 head，而 GITHUB_SHA 是合成提交；两者均不能代替独立绑定。
-    return (_matches_side(pr.get("head"), identity.head_ref, identity.head_sha, run["head_repository"])
-            and _matches_side(pr.get("base"), identity.base_ref, identity.base_sha, run["repository"])
+    return (matches_side(pr.get("head"), identity.head_ref, identity.head_sha, run["head_repository"])
+            and matches_side(pr.get("base"), identity.base_ref, identity.base_sha, run["repository"])
             and branch == identity.head_ref
             and run.get("head_sha") in (identity.head_sha, identity.candidate_sha))
 
@@ -110,6 +116,7 @@ def _required_jobs(identity, required, run, jobs):
     seen = set()
     for job in jobs:
         if (not isinstance(job, dict) or not positive(job.get("id")) or job["id"] in seen
+                or ("url" in job and job["url"] != f"https://api.github.com/repos/{identity.repository}/actions/jobs/{job['id']}")
                 or not positive(job.get("run_id")) or job["run_id"] != identity.run_id
                 or not positive(job.get("run_attempt")) or job["run_attempt"] != identity.run_attempt
                 or job.get("head_sha") != run.get("head_sha")

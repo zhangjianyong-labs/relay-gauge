@@ -19,7 +19,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from check_mysql_faults import REQUIRED_SELF_TESTS
+from check_mysql_faults import LEGACY_SELF_TESTS, REQUIRED_SELF_TESTS
 import check_db_traffic
 from test_runner_coordination import CoordinationTests
 from test_db_traffic_views import TrafficViewTests
@@ -1854,12 +1854,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
         "scripts/test_task_pr.py",
         "scripts/test_release_source.py",
     }
-    # 发布来源校验只依赖 release_source.py 和部署入口；它不是 GitHub
-    # 交付证据链的共享依赖。保留在 task_suites 中用于 delivery 全量
-    # 覆盖，但不把它错误地归入 issue_check.py 等共享输入的选测结果。
     release_source = {"scripts/test_release_source.py"}
-    shared_github = ({"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, overlap}
-                     | task_suites - release_source)
     github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, overlap} | task_suites
     security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
@@ -1906,6 +1901,8 @@ class Example(unittest.TestCase):
 ''')
         self.git("add", ".")
         self.base = self.git("write-tree")
+        # 普通编译和并行测试也参与实验隔离，必须有可复核的 HEAD。保留树对象基线覆盖非法正式参数。
+        self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "base")
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, env=self.env, text=True).strip()
@@ -2952,6 +2949,9 @@ if __name__ == "__main__": raise SystemExit(1)
                                           for name in ("workspace", "route")]
         for key in ("policy_version", "actual_dependencies", "timing", "environment_digest"):
             del report[key]
+        for key in ("heavy", "experiments"):
+            del report["coordination"][key]
+        report["orchestrator_passed"] = sorted(LEGACY_SELF_TESTS)
         report.update(mode="affected", base=base, format_version=1, selection=dict(
             paths=self.git("diff", "--name-only", base, "HEAD").splitlines(),
             accept=True, full=True, go=True, go_packages=["./..."], go_regex=[], go_test_files=[],
@@ -3207,10 +3207,10 @@ if __name__ == "__main__": raise SystemExit(1)
         source.write_text("pass\n")
         self.git("add", "scripts")
         source.write_text("")  # 工作区与基线相同，但暂存区有代码改动。
-        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
         doc.unlink()
         source.rename(doc)
-        self.assertTrue(self.shared_github <= set(self.preview()["python_tests"]))
+        self.assertTrue(self.github <= set(self.preview()["python_tests"]))
 
     def test_documentation_only_never_overrides_registered_inputs_or_hidden_head_changes(self):
         with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
@@ -3453,7 +3453,7 @@ echo fixture > "$TMPDIR/artifact"
             else:
                 with patch.dict(os.environ, self.env, clear=True), patch.object(run_tests, "CLI_SMOKE_TIMEOUT", 1):
                     with self.assertRaisesRegex(RuntimeError, "超时"):
-                        run_tests.cli_smoke([])
+                        run_tests.run_cli_smoke(self.env["RELAYGAUGE_TEST_CODEX"], {})
             self.assertFalse(Path(marker.read_text().strip()).exists())
             marker.unlink()
 
@@ -3817,6 +3817,7 @@ printf"""))
         self.assertNotIn("private-marker", json.dumps(large))
         report = self.mysql_report(extra=("TestAstraCLI", "TestGroupRankingsWriteGateMySQL"))
         report.update(optional_inputs=large["optional_inputs"], ranking_rows=large["ranking_rows"])
+        report["coordination"].update(experiments=["ranking-scale"], cpu_pressure_us=None)
         report['mysql_environment'] = large['mysql_environment']
         report["preflight"]["codex"] = large["preflight"]["codex"]
         self.verify(report, "HEAD", code=1)
@@ -3895,7 +3896,7 @@ printf'''))
         phases = dict(create_database=0.01, drop_database=0.02, drop_user=0.01)
         report.update(mode="full", cleanup="pass", mysql_storage="磁盘", mysql_identity="pass", mysql_inventory="pass",
                       mysql_environment=dict(timezone='UTC', default_binding='prepared'),
-                      coordination=dict(status="acquired", parallel_verification=False, wait_seconds=0,
+                      coordination=dict(status="acquired", heavy=True, experiments=[], parallel_verification=False, wait_seconds=0,
                                         previous_cleanup_unverified=False),
                       phases=phases, create_table_seconds=0.0, mysql_faults=["initialize", "running", "guard"],
                       mysql_fault_cleanup="pass")
@@ -3915,6 +3916,7 @@ printf'''))
         points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
         report["checkpoints"] = [dict(report["checkpoints"][0], point=point) for point in points]
         report["actual_dependencies"]["mysql"] = "mysql_startup" in names
+        report["timing"] = run_tests.evidence.timing(report)
 
     def test_verify_requires_mysql_identity_inventory_faults_and_cleanup(self):
         report = self.mysql_report()
@@ -3928,7 +3930,9 @@ printf'''))
     def test_formal_requires_normal_heavy_coordination(self):
         report = self.mysql_report()
         self.verify(report, "HEAD")
-        for change in (dict(status="not_required"), dict(parallel_verification=True), dict(wait_seconds=-1)):
+        self.verify(dict(report, orchestrator_passed=sorted(LEGACY_SELF_TESTS)), "HEAD", code=1)
+        for change in (dict(status="not_required"), dict(parallel_verification=True), dict(wait_seconds=-1),
+                       dict(experiments=["ranking-scale"]), dict(heavy=False)):
             self.verify(dict(report, coordination=dict(report["coordination"], **change)), "HEAD", code=1)
         del report["coordination"]
         self.verify(report, "HEAD", code=2)
@@ -3983,7 +3987,7 @@ printf'''))
         scenarios[1]["version"] = "120.0.0.0"
         self.verify(report, "HEAD", code=1)
         report.update(selection=dict(browser_scenarios=["workspace"], python_tests=[]),
-                      coordination=dict(status="not_required", parallel_verification=False))
+                      coordination=dict(report["coordination"], heavy=False))
         report["browser"]["scenarios"] = scenarios[:1]
         del report["orchestrator_passed"]
         report["planned_stages"].remove("orchestrator_tests")
@@ -4005,6 +4009,7 @@ printf'''))
         del report["preflight"]["node"]
         report.update(mode="db-traffic", go_runs=[], traffic=dict(smoke=False, windows=[], errors=[], discarded=[],
                                                               paired_versions=False, verdict="同版基线"))
+        report["coordination"].update(experiments=["db-traffic"], cpu_pressure_us=0)
         self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "db_traffic", "mysql_cleanup"])
         self.verify(report, "HEAD", code=1)
 
@@ -4018,6 +4023,7 @@ printf'''))
                        storage=report["mysql_storage"])
         report.update(mode="db-traffic", go_runs=[], traffic=traffic, orchestrator_passed=sample["orchestrator_passed"],
                       orchestrator_count=sample["orchestrator_count"])
+        report["coordination"].update(experiments=["db-traffic"], cpu_pressure_us=0)
         self.record_stages(report, ["mysql_lifecycle", "mysql_startup", "db_traffic", "mysql_cleanup"])
 
         def run(name):
@@ -4146,15 +4152,15 @@ printf'''))
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
             (self.repo / source).unlink()
         plan = self.preview()
-        self.assert_sample_selection(plan, self.shared_github)
+        self.assert_sample_selection(plan, self.github)
         for source in ("scripts/gh_fixture.py", "scripts/issue_check.py"):
-            for suite in self.shared_github:
+            for suite in self.github:
                 self.assertTrue(any(source in reason and suite in reason for reason in plan["reasons"]))
 
     def test_rename_keeps_old_dependency_and_test_shared_by_repair(self):
         self.git("mv", "scripts/issue_check.py", "moved.py")
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
-        self.assert_sample_selection(self.preview(), self.shared_github | {
+        self.assert_sample_selection(self.preview(), self.github | {
             "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
 
     def test_mixed_selector_keeps_required_go_and_node_checks(self):
@@ -4294,11 +4300,10 @@ class Extra(unittest.TestCase):
             self.assertIn(extra, result.stdout)
         with (self.repo / "scripts/test_manifest.py").open("a") as manifest:
             manifest.write(f'\nPYTHON_SUITES["{extra}"] = {{"scripts/gh_fixture.py"}}\n')
-        self.git("add", "scripts")
-        self.base = self.git("write-tree")
+        self.base = self.commit()
         (self.repo / "scripts/gh_fixture.py").write_text("pass\n")
         plan = self.preview()
-        self.assertTrue(self.shared_github | {extra} <= set(plan["python_tests"]))
+        self.assertTrue(self.github | {extra} <= set(plan["python_tests"]))
         for args in (("affected", "--base", self.base), ("delivery",)):
             self.gitleaks("8.30.1")
             result = self.command(*args)
@@ -4790,7 +4795,10 @@ class AffectedSelectionTests(unittest.TestCase):
             "feature_map": ("scripts/check_feature_map.py", "web/index.html", "docs/agents/feature-map.md",
                             "scripts/test_manifest.py", "scripts/accept-browser.py", "scripts/accept-review.py",
                             "internal/relaygauge/local_workspace_test.go"),
-            "task_pr": ("scripts/check_pr_body.py", "scripts/check_task_pr.py", "scripts/main_release_gate.py",
+            "release_source": ("scripts/release_source.py", "scripts/reg_push.py", "scripts/issue_check.py",
+                               "scripts/gh_fixture.py", "scripts/delivery_stats.py"),
+            "task_pr": ("scripts/retry_source_gate.py", "scripts/reg_push.py",
+                        "scripts/check_pr_body.py", "scripts/check_task_pr.py", "scripts/main_release_gate.py",
                         ".github/workflows/main-source-branch.yml", "scripts/task_ci.py"),
             "pr_overlap": (
                 "scripts/pr_overlap.py", "scripts/preflight_check.py", "scripts/security_hooks.py",
@@ -4990,6 +4998,9 @@ class AffectedSelectionTests(unittest.TestCase):
     def test_traffic_runner_requires_traffic_self_tests_and_opt_in_windows(self):
         for path in ('scripts/db_traffic.py', 'scripts/db_traffic_reads.py', 'scripts/db_traffic_pools.py', db_traffic.VIEW_SOURCE):
             self.assertTrue(any('Traffic' in case for case in self.select(path)['framework_tests']))
+        for path in ('scripts/db_traffic_routes.py', 'scripts/db_traffic_527.py', 'testdata/db_traffic_527_check.py'):
+            self.assertIn('CoordinationTests.test_standalone_sampling_wait_and_read_only_verification',
+                          self.select(path)['framework_tests'])
         for name in (test_manifest.TRAFFIC_WINDOW, test_manifest.TRAFFIC_READS, test_manifest.TRAFFIC_POOLS):
             self.assertEqual(test_manifest.OPTIONAL_TESTS[name], 'benchmark')
         self.assertTrue(set(test_manifest.TRAFFIC_CALIBRATIONS).isdisjoint(test_manifest.OPTIONAL_TESTS))

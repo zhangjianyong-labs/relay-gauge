@@ -136,7 +136,10 @@ def report(scene):
                 commit=head, tree=tree, worktree='clean', formal=True, calibrated=True, run_id='a'*32,
                 gomaxprocs=2, mysql_storage='tmpfs', mysql_identity='pass', mysql_inventory='pass', cleanup='pass',
                 status='pass', started_at=iso(START-200000), ended_at=iso(START+1000*p['Seconds']+1000),
-                coordination=dict(status='acquired', parallel_verification=False, previous_cleanup_unverified=False), process_cleanup='pass',
+                mode='db-traffic', seconds=p['Seconds']+201, process_cleanup='pass',
+                timing=dict(wait_seconds=1, execution_seconds=p['Seconds']+200, target_seconds=None, delta_seconds=None),
+                coordination=dict(status='acquired', heavy=True, experiments=['db-traffic'], wait_seconds=1, cpu_pressure_us=None,
+                                  parallel_verification=False, previous_cleanup_unverified=False),
                 checkpoints=[dict(commit=head, tree=tree, worktree='clean', policy='enforce', point=k) for k in
                              ['before_selection', 'after_acquire', 'mysql_lifecycle', 'mysql_startup',
                               'mysql_cleanup', 'final']])
@@ -290,12 +293,27 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             replay.verify(r)
 
+    def test_execution_covers_warmup_and_window(self):
+        sample = report('relay')
+        for wait in (801, 200, 80.952):
+            sample['coordination']['wait_seconds'] = wait
+            sample['timing'] = replay.runner.evidence.timing(sample)
+            with self.assertRaisesRegex(ValueError, '预热和测量'):
+                replay.validate(sample)
+        sample['coordination']['wait_seconds'] = 80.951
+        sample['timing'] = replay.runner.evidence.timing(sample)
+        replay.validate(sample)
+
     def test_no_shortcuts_in_formal_receipts(self):
         for change in (
             lambda r: r.update(ended_at=iso(START)),
             lambda r: r.update(run_id=''),
             lambda r: r['checkpoints'][2].update(worktree='dirty'),
             lambda r: r['coordination'].update(previous_cleanup_unverified=True),
+            lambda r: r['coordination'].update(experiments=[]),
+            lambda r: r['coordination'].update(cpu_pressure_us=-1),
+            lambda r: r['timing'].update(wait_seconds=0),
+            lambda r: r.update(fixture='ef694fdb3ae54a8933232f2955885732adb702a4182c587b14c9fba839ece33e'),
             lambda r: r['window'].update(AdvancedAt=START),
             lambda r: r['window']['Scans'][0][1].update(Next=START+5000000),
         ):

@@ -18,7 +18,7 @@ from task_evidence import READ_ERRORS
 WORKFLOW = ".github/workflows/main-source-branch.yml"
 
 
-def source_run(get, repository, args, history):
+def source_runs(get, repository, args, history, validate=None):
     branch = f"task/{args.issue[0]}"
     url = (f"repos/{repository}/actions/workflows/main-source-branch.yml/runs?"
            f"branch={branch}&event=pull_request_target&head_sha={args.head_sha}&per_page=100")
@@ -34,6 +34,13 @@ def source_run(get, repository, args, history):
             and gate.same_pr_run(latest, args.pr, repository, branch, args.head_sha,
                                  args.base_sha, event="pull_request_target"), "最新来源门禁与当前任务不符")
     history.observe("来源门禁", latest)
+    if validate:
+        validate(latest, rows)
+    return latest, rows
+
+
+def source_run(get, repository, args, history, validate=None):
+    latest, _ = source_runs(get, repository, args, history, validate)
     state = verified_outcome(latest, "来源门禁")
     if state in ("waiting", "in_progress"):
         raise gate.Pending("来源门禁排队或运行中")
@@ -41,14 +48,14 @@ def source_run(get, repository, args, history):
     return latest["id"], latest["run_attempt"]
 
 
-def check_source_job(get, identity, source):
+def source_job(get, identity, source):
     run, attempt = source
     url = f"repos/{identity.repository}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"
     jobs = pages(url, "jobs", get)
-    verify_source_jobs(identity, source, jobs)
+    return source_job_record(identity, source, jobs)
 
 
-def verify_source_jobs(identity, source, jobs):
+def source_job_record(identity, source, jobs):
     run, attempt = source
     require(len(jobs) == 1, "来源门禁任务数量不符")
     job = jobs[0]
@@ -56,57 +63,82 @@ def verify_source_jobs(identity, source, jobs):
             and job.get("url") == f"https://api.github.com/repos/{identity.repository}/actions/jobs/{job['id']}"
             and job["name"] == "PR source branch is reg" and job["run_id"] == run
             and job["run_attempt"] == attempt and job["head_sha"] == identity.head_sha
-            and job["head_branch"] == identity.head_ref and verified_outcome(job, "门禁任务") == "success",
-            "来源门禁任务或轮次不符")
+            and job["head_branch"] == identity.head_ref, "来源门禁任务或轮次不符")
+    return job
+
+
+def check_source_job(get, identity, source):
+    verify_success(identity, source_job(get, identity, source))
+
+
+def verify_source_jobs(identity, source, jobs):
+    verify_success(identity, source_job_record(identity, source, jobs))
+
+
+def verify_success(identity, job):
+    require(verified_outcome(job, "门禁任务") == "success", "来源门禁任务未通过")
+    for step in job["steps"]:
+        state = verified_outcome(step, "来源步骤")
+        require(state == "skipped" or (state == "success" and not step["name"].startswith("Wait expired")),
+                "来源门禁成功结论与步骤状态冲突")
     markers = [step for step in job["steps"] if step["name"].startswith("Verified task-v1 ")]
     require(len(markers) == 1 and markers[0]["name"] == "Verified " + task_ci.marker(identity)
             and verified_outcome(markers[0], "门禁凭证") == "success",
             "来源门禁缺少当前任务轮次凭证，请核对可信主线版本和最近一次门禁")
 
 
+def current_pr(get, repository, args, body, candidate, history):
+    pr = get(f"repos/{repository}/pulls/{args.pr}")
+    require(pr["number"] == args.pr and pr["state"] == "open" and pr["draft"] is False
+            and pr["merged"] is False and pr["merged_at"] is None
+            and pr["head"]["ref"] == f"task/{args.issue[0]}" and pr["base"]["ref"] == "main"
+            and pr["head"]["sha"] == args.head_sha and pr["base"]["sha"] == args.base_sha
+            and pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"] == repository,
+            "PR 状态、任务或基线已变化，请重新核实")
+    history.observe_repositories(pr["head"]["repo"], pr["base"]["repo"])
+    require(pr["body"].replace("\r\n", "\n").rstrip("\n") == body.rstrip("\n")
+            and check_remote(pr, repository) == set(args.issue), "远端正文或渲染后的工单范围与本地不一致")
+    require(pr["mergeable"] is not False, "候选存在合并冲突")
+    if candidate:
+        require(candidate == pr["merge_commit_sha"], "合并候选已变化，请重新核实")
+    if pr["mergeable"] is None and not candidate:
+        raise gate.Pending("平台正在计算候选")
+    require(pr["mergeable"] is True and sha(pr["merge_commit_sha"]), "无法确认合并候选")
+    return pr
+
+
+def verify_final(get, repository, args, body, pr, identity, source, history, deadline, *, validate_sources=None):
+    check_source_job(get, identity, source)
+    require(source_run(get, repository, args, history, validate_sources) == source, "来源门禁轮次已变化")
+    require(branch_tip("main", get) == args.base_sha, "主线已前移，请重新核实基线")
+    candidate = identity.candidate_sha
+    current = current_pr(get, repository, args, body, candidate, history)
+    require(current["mergeable_state"] == "clean", "平台尚未确认可合并，请检查保护规则及审批")
+    gate.confirm_task(get, pr, identity, history)
+    require(time.monotonic() < deadline, "核实任务 PR 超时")
+    print(f"核验通过，候选 {candidate}，任务 CI {identity.run_id}/{identity.run_attempt}，"
+          f"来源门禁 {source[0]}/{source[1]}。合并授权另行核实")
+    return 0
+
+
 def check(args, body, *, get=read_api, sleep=time.sleep):
     deadline = time.monotonic() + args.timeout
     get = gate.bounded_reader(get, deadline)
-    repository = get(ROOT)["full_name"]
+    root = get(ROOT)
+    repository = root["full_name"]
     require(re.fullmatch(r"[A-Za-z0-9-]+/(?!\.\.?$)[A-Za-z0-9_.-]+", repository), "无法核实目标仓库")
-    endpoint = f"repos/{repository}/pulls/{args.pr}"
     candidate = previous = None
     history = gate.RunHistory()
-
-    def current():
-        pr = get(endpoint)
-        require(pr["number"] == args.pr and pr["state"] == "open" and pr["draft"] is False
-                and pr["merged"] is False and pr["merged_at"] is None
-                and pr["head"]["ref"] == f"task/{args.issue[0]}" and pr["base"]["ref"] == "main"
-                and pr["head"]["sha"] == args.head_sha and pr["base"]["sha"] == args.base_sha
-                and pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"] == repository,
-                "PR 状态、任务或基线已变化，请重新核实")
-        require(pr["body"].replace("\r\n", "\n").rstrip("\n") == body.rstrip("\n")
-                and check_remote(pr, repository) == set(args.issue), "远端正文或渲染后的工单范围与本地不一致")
-        require(pr["mergeable"] is not False, "候选存在合并冲突")
-        if candidate:
-            require(candidate == pr["merge_commit_sha"], "合并候选已变化，请重新核实")
-        if pr["mergeable"] is None and not candidate:
-            raise gate.Pending("平台正在计算候选")
-        require(pr["mergeable"] is True and sha(pr["merge_commit_sha"]), "无法确认合并候选")
-        return pr
+    history.observe_repositories(root)
 
     while True:
         try:
-            pr = current()
+            pr = current_pr(get, repository, args, body, candidate, history)
             candidate = pr["merge_commit_sha"]
             identity = gate.verify_task(dict(number=args.pr, pull_request=pr), repository,
                                         get=get, once=True, history=history)
             source = source_run(get, repository, args, history)
-            check_source_job(get, identity, source)
-            require(source_run(get, repository, args, history) == source, "来源门禁轮次已变化")
-            require(branch_tip("main", get) == args.base_sha, "主线已前移，请重新核实基线")
-            require(current()["mergeable_state"] == "clean", "平台尚未确认可合并，请检查保护规则及审批")
-            gate.confirm_task(get, pr, identity)
-            require(time.monotonic() < deadline, "核实任务 PR 超时")
-            print(f"核验通过，候选 {candidate}，任务 CI {identity.run_id}/{identity.run_attempt}，"
-                  f"来源门禁 {source[0]}/{source[1]}。合并授权另行核实")
-            return 0
+            return verify_final(get, repository, args, body, pr, identity, source, history, deadline)
         except gate.Pending as pending:
             if str(pending) != previous:
                 previous = str(pending)
