@@ -124,7 +124,7 @@ func newReadBenchmarkWithPolicy(t *testing.T, size int, policy connectionPolicy)
 	}
 	t.Cleanup(func() { b.ranking.Close() })
 	for _, node := range []string{"node-a", "node-b"} {
-		build := &store{db: db, rankingDB: b.ranking, target: target, nodeID: node, ctx: t.Context()}
+		build := &store{db: db, rankingDB: b.ranking, target: target, nodeID: node, cipher: setup.cipher, ctx: t.Context()}
 		if err := build.catchUpDays(t.Context()); err != nil {
 			t.Fatal(err)
 		}

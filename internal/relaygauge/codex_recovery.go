@@ -97,6 +97,7 @@ func (s *store) recoverCodexBatch(ctx context.Context, conn *sql.Conn) (int64, e
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	signalBackground(s.rankingWake)
 
 	return n, nil
 }

@@ -133,6 +133,7 @@ RACE_TESTS = frozenset({
     "TestFeishuSharedDeliveryMySQL", "TestGroupGenerationConcurrencyMySQL", "TestHistoryDetailConcurrentMySQL",
     "TestGenerationModelFingerprintSchedulingSharedMySQL", "TestGenerationModelFingerprintCancellationSharedMySQL",
     "TestNodeConfigConcurrentFieldsMySQL", "TestProxySpeedConcurrencyLimit",
+    "TestGroupRankingsDailyUnownedCatchupConcurrentMySQL",
     "TestGroupRankingsBackfillLockOrderMySQL",
     "TestGroupRankingsConcurrentBackfillMySQL", "TestRelayConnectionLockIsPerConnection",
     "TestRelayStationChecksDuringTransactionMySQL", "TestSharedRelayManagementStationWaitsAndReusesKeyMySQL",

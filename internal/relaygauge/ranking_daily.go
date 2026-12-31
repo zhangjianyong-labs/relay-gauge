@@ -26,7 +26,13 @@ type dailyRuntime struct {
 	closedThrough time.Time
 	writers       map[time.Time]*dailyWriters
 	pending       map[time.Time][]string
-	builds        map[time.Time]*dailyBuild
+	builds        map[dailyBuildKey]*dailyBuild
+	openCountDay  time.Time
+	openCount     int
+}
+type dailyBuildKey struct {
+	node string
+	day  time.Time
 }
 type dailyWriters struct {
 	count int
@@ -67,6 +73,28 @@ func (d *dailyRuntime) register(start time.Time) (bool, func()) {
 	}
 }
 
+// Wake the ranking worker only after a material batch of current-day writes.
+// Open-day reads remain exact from live details between these batches, so an
+// ordinary request does not add a database read or a background poll.
+func (d *dailyRuntime) noteOpenTerminal(start time.Time) bool {
+	day := beijingDay(start)
+	if !day.Equal(beijingDay(time.Now())) {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.openCountDay.Equal(day) {
+		d.openCountDay = day
+		d.openCount = 0
+	}
+	d.openCount++
+	if d.openCount < dailyOpenRefreshRows {
+		return false
+	}
+	d.openCount %= dailyOpenRefreshRows
+	return true
+}
+
 func (d *dailyRuntime) uncertain(start time.Time, id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -102,12 +130,72 @@ func (s *store) rebuildDay(ctx context.Context, day time.Time, force bool) error
 	if s.nodeID == "" || !day.Before(beijingDay(time.Now())) {
 		return validationError("只能汇总本节点已结束的北京时间日期。")
 	}
-	return s.daily.build(ctx, day, func() error { return s.computeDay(ctx, day, force) })
+	return s.rebuildNodeDay(ctx, s.nodeID, day, force)
 }
 
-func (d *dailyRuntime) build(ctx context.Context, day time.Time, compute func() error) error {
+// Daily summaries for a closed owner/day are shared database history, not
+// runtime state. Every node may repair them without changing the request's
+// stored owner or synchronizing another node's live state.
+func (s *store) rebuildNodeDay(ctx context.Context, nodeID string, day time.Time, force bool) error {
+	if !day.Before(beijingDay(time.Now())) {
+		return validationError("只能汇总已结束的北京时间日期。")
+	}
+	lock, err := s.namedLock(ctx, "daily-owner-day", nodeID+"/"+dayName(day), true)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	daily := &s.sharedDaily
+	if nodeID != "" && nodeID == s.nodeID {
+		daily = &s.daily
+	}
+	return daily.build(ctx, nodeID, day, true, func() error { return s.computeNodeDay(ctx, nodeID, day, force) })
+}
+
+const dailyOpenRefreshRows = 500
+
+func (s *store) rebuildOpenNodeDay(ctx context.Context, nodeID string, day time.Time) error {
+	if !day.Equal(beijingDay(time.Now())) {
+		return validationError("只能汇总当前北京时间日期的未封账前缀。")
+	}
+	lock, err := s.namedLock(ctx, "daily-owner-day", nodeID+"/"+dayName(day), true)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	daily := &s.sharedDaily
+	if nodeID != "" && nodeID == s.nodeID {
+		daily = &s.daily
+	}
+	var covered time.Time
+	var complete bool
+	var revision, published, cursorRevision int64
+	err = lock.conn.QueryRowContext(ctx, `SELECT s.complete,s.revision,s.published_revision,c.revision,c.covered_before
+ FROM codex_daily_state s JOIN codex_daily_coverage c USING(node_id,start_day)
+ WHERE s.node_id=? AND s.start_day=?`, nodeID, dayName(day)).Scan(&complete, &revision, &published, &cursorRevision, &covered)
+	if err == nil && complete && revision == published && cursorRevision == published {
+		var pending int64
+		if err := lock.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM codex_relay_requests r`+dailyOwnerJoin+`
+ WHERE `+dailyOwner+`=? AND r.started_at>=? AND r.started_at<? AND `+codexTerminalSQL,
+			nodeID, covered, day.Add(24*time.Hour)).Scan(&pending); err != nil {
+			return err
+		}
+		if pending < dailyOpenRefreshRows {
+			return nil
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return daily.build(ctx, nodeID, day, false, func() error {
+		through := time.Now().UTC().Add(-storeTimeout).Truncate(time.Microsecond)
+		return s.computeDailyNodeDay(ctx, nodeID, day, true, through)
+	})
+}
+
+func (d *dailyRuntime) build(ctx context.Context, nodeID string, day time.Time, closeWrites bool, compute func() error) error {
+	key := dailyBuildKey{node: nodeID, day: day}
 	d.mu.Lock()
-	if b := d.builds[day]; b != nil {
+	if b := d.builds[key]; b != nil {
 		d.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -117,18 +205,18 @@ func (d *dailyRuntime) build(ctx context.Context, day time.Time, compute func() 
 		}
 	}
 	if d.builds == nil {
-		d.builds = make(map[time.Time]*dailyBuild)
+		d.builds = make(map[dailyBuildKey]*dailyBuild)
 	}
 	b := &dailyBuild{done: make(chan struct{})}
-	d.builds[day] = b
-	if day.After(d.closedThrough) {
+	d.builds[key] = b
+	if closeWrites && day.After(d.closedThrough) {
 		d.closedThrough = day
 	}
 	writers := d.writers[day]
 	d.mu.Unlock()
 	defer func() {
 		d.mu.Lock()
-		delete(d.builds, day)
+		delete(d.builds, key)
 		close(b.done)
 		d.mu.Unlock()
 	}()
@@ -152,7 +240,32 @@ const dailyStatsDDL = `CREATE TABLE IF NOT EXISTS codex_daily_stats(
  PRIMARY KEY(node_id,start_day,part), KEY by_date(start_day,node_id)
 ) ENGINE=InnoDB`
 
+// Open-day summaries cover only requests that started before covered_before.
+// The independent cursor keeps this partial boundary out of the existing
+// request and summary schemas and is published with the same state revision.
+const dailyCoverageDDL = `CREATE TABLE IF NOT EXISTS codex_daily_coverage(
+ node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+ start_day DATE NOT NULL, covered_before DATETIME(6) NOT NULL, revision BIGINT NOT NULL,
+ PRIMARY KEY(node_id,start_day)
+) ENGINE=InnoDB`
+
+const dailyScanDDL = `CREATE TABLE IF NOT EXISTS codex_daily_scan_state(
+ id TINYINT NOT NULL PRIMARY KEY, complete BOOLEAN NOT NULL DEFAULT FALSE
+) ENGINE=InnoDB`
+
 func (s *store) computeDay(parent context.Context, day time.Time, force bool) error {
+	return s.computeNodeDay(parent, s.nodeID, day, force)
+}
+
+func (s *store) computeNodeDay(parent context.Context, nodeID string, day time.Time, force bool) error {
+	return s.computeDailyNodeDay(parent, nodeID, day, force, time.Time{})
+}
+
+func (s *store) computeDailyNodeDay(parent context.Context, nodeID string, day time.Time, force bool, coveredBefore time.Time) error {
+	daily := &s.sharedDaily
+	if nodeID != "" && nodeID == s.nodeID {
+		daily = &s.daily
+	}
 	ctx, cancel := context.WithTimeout(dbtraffic.Ranking.Context(parent), storeTimeout)
 	defer cancel()
 	db := s.rankingDB
@@ -173,10 +286,10 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 			return err
 		}
 	}
-	if err := s.daily.settle(ctx, conn, day); err != nil {
+	if err := daily.settle(ctx, conn, day); err != nil {
 		return err
 	}
-	id, date := s.nodeID, dayName(day)
+	id, date := nodeID, dayName(day)
 	// Commit the incomplete marker separately. Crashes or failed publications
 	// leave a recoverable day, never a mixture of new and old parts.
 	_, err = conn.ExecContext(ctx, `INSERT INTO codex_daily_state(node_id,start_day) VALUES(?,?)
@@ -195,7 +308,11 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 	if err = read.QueryRowContext(ctx, "SELECT revision,complete FROM codex_daily_state WHERE node_id=? AND start_day=?", id, date).Scan(&revision, &complete); err != nil || complete {
 		return err
 	}
-	parts, err := aggregateDaily(ctx, read, dailyRange{node: id, from: day, to: day.Add(24 * time.Hour), pricing: true}, false)
+	to := day.Add(24 * time.Hour)
+	if !coveredBefore.IsZero() {
+		to = coveredBefore
+	}
+	parts, err := aggregateDaily(ctx, read, dailyRange{node: id, unowned: id == "", from: day, to: to, pricing: true}, false)
 	if err != nil {
 		return err
 	}
@@ -250,6 +367,14 @@ func (s *store) computeDay(parent context.Context, day time.Time, force bool) er
 			return err
 		}
 		values = values[n:]
+	}
+	if coveredBefore.IsZero() {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM codex_daily_coverage WHERE node_id=? AND start_day=?", id, date); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, `INSERT INTO codex_daily_coverage(node_id,start_day,covered_before,revision)
+ VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE covered_before=VALUES(covered_before),revision=VALUES(revision)`, id, date, coveredBefore, revision); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

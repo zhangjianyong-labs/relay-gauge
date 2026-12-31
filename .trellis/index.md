@@ -37,3 +37,4 @@
 - .trellis/research/sub2api-request-cost.md — 核对 Sub2API 请求编号、用户逐笔用量接口及已取消的浏览器授权查账方案。
 - .trellis/research/github-existing-projects.md — 对照 GitHub 现有项目对中转站导入、检测、路由、倍率和 Codex 接入的覆盖情况。
 - .trellis/research/go-native-proxy-library-evaluation.md — 判断首期 Go 原生代理协议方案、HTTP transport 适配与依赖许可证边界。
+- .trellis/research/poteto-agent-workflow.md — 对照 Lauren Tan（@poteto）的 pstack 工作流，评估 Agent 验证技能、配置和本项目流程的可迁移做法。
