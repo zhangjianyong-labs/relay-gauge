@@ -120,9 +120,12 @@ def plan(identity):
     # it. This preserves task-level risk selection instead of making every
     # documentation-only candidate pay for three isolated MySQL jobs.
     roles = ["quick"]
-    if (selection["gaps"] or selection["full"] or selection["accept"]
-            or FULL_RUNNER_PATHS.intersection(paths) or WORKFLOW in paths):
-        roles.extend(("full", "accept"))
+    broad = (selection["gaps"] or selection["full"] or selection["accept"]
+             or FULL_RUNNER_PATHS.intersection(paths) or WORKFLOW in paths)
+    if broad or selection["needs_mysql"]:
+        roles.append("full")
+    if broad:
+        roles.append("accept")
     if traffic_scope(identity.base_sha) != "false" or WORKFLOW in paths:
         roles.append("traffic")
     if race_scope(identity.base_sha) != "exempt":
@@ -144,6 +147,11 @@ def plan(identity):
                 roles=[unit["key"] for unit in units], units=units)
 
 
+def deployment_script(expected, key):
+    # 模拟部署归 quick 唯一执行，不为纯部署变更启动浏览器和数据库全量回归。
+    return expected["selection"].get("deploy_local") if key == "quick" else None
+
+
 def verify_bundle(bundle, expected, delivery_report):
     import check_db_traffic
     import runner_evidence as evidence
@@ -155,6 +163,8 @@ def verify_bundle(bundle, expected, delivery_report):
         report = entry.copy()
         if not evidence.same(report.pop("task_identity"), expected["identity"]):
             raise ValueError("分项报告与本轮任务身份不符")
+        if report.pop("task_deploy_local", None) != deployment_script(expected, key):
+            raise ValueError("任务模拟部署执行凭证缺失或归属不符")
         unit = next(item for item in expected["units"] if item["key"] == key)
         if (report["mode"] != unit["mode"] or report["commit"] != expected["identity"]["candidate_sha"]
                 or report["status"] != "pass" or report["worktree"] != "clean" or report["optional_inputs"]
@@ -279,10 +289,17 @@ def execute(expected, path, key=None):
         env["CI_MATRIX_SUITE"] = role
     if unit["executor"] is not None:
         env["CI_EXECUTOR"] = str(unit["executor"])
+    script = deployment_script(expected, key)
+    if script:
+        result = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+        if result.returncode or "本机部署回归通过" not in result.stdout.splitlines():
+            raise ValueError("任务模拟部署失败或缺少完成凭证")
     subprocess.run(command, env=env, check=True)
     raw = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
-    if not isinstance(raw, dict) or "task_identity" in raw:
+    if not isinstance(raw, dict) or {"task_identity", "task_deploy_local"}.intersection(raw):
         raise ValueError("任务分片报告结构不符")
+    if script:
+        raw["task_deploy_local"] = script
     path.write_text(json.dumps(dict(task_identity=expected["identity"], **raw), sort_keys=True))
 
 

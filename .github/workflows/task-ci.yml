@@ -153,6 +153,7 @@ jobs:
             scripts/check_sensitive.py scripts/install-security-hooks.sh \
             .gitleaks.toml scripts/reviewed-lines.json | tar -xf - -C "$trusted_root"
           bash "$trusted_root/scripts/install-security-hooks.sh" --tool-only
+          export PATH="$HOME/.local/bin:$PATH"
           git_dir=$(git rev-parse --absolute-git-dir)
           GIT_DIR="$git_dir" GIT_WORK_TREE="$GITHUB_WORKSPACE" \
             python3 -I -B "$trusted_root/scripts/check_sensitive.py" range "$BASE_SHA" "$GITHUB_SHA"
@@ -162,7 +163,7 @@ jobs:
     needs: [identity, security]
     if: needs.identity.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     env:
       TASK_BINDING: ${{ needs.identity.outputs.binding }}
     steps:

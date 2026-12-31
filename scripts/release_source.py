@@ -1,5 +1,6 @@
 """验证本机部署只能来自指定 main 合并提交的干净工作树。"""
 
+import json
 import re
 import subprocess
 import sys
@@ -10,6 +11,29 @@ def git(root, *args):
     return subprocess.check_output(
         ["git", "-C", str(root), "--no-pager", *args],
         text=True, stderr=subprocess.DEVNULL, timeout=10).strip()
+
+
+def merged_release(root, expected):
+    """按 GitHub 实际合并记录确认来源，不能将侧分支祖先当作发布版本。"""
+    def read(*arguments):
+        return json.loads(subprocess.check_output(
+            ["gh", *arguments], cwd=root, stderr=subprocess.DEVNULL, timeout=30))
+
+    try:
+        repository = read("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
+        if not isinstance(repository, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
+            return False
+        pages = read("api", "--paginate", "--slurp",
+                     f"repos/{repository}/commits/{expected}/pulls?per_page=100")
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            return False
+        matches = [row for page in pages for row in page if row.get("merged_at")
+                   and row["merge_commit_sha"] == expected and row["base"]["ref"] == "main"
+                   and row["base"]["repo"]["full_name"] == row["head"]["repo"]["full_name"] == repository
+                   and re.fullmatch(r"reg|task/[1-9][0-9]*", row["head"]["ref"])]
+        return len(matches) == 1
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, AttributeError, TypeError):
+        return False
 
 
 def verify(root, expected):
@@ -39,6 +63,8 @@ def verify(root, expected):
             timeout=10)
     except (OSError, subprocess.SubprocessError):
         raise ValueError("无法确认指定 SHA 属于远端 main 发布历史") from None
+    if not merged_release(root, expected):
+        raise ValueError("无法确认指定 SHA 是唯一的 main PR 合并提交")
     return expected
 
 

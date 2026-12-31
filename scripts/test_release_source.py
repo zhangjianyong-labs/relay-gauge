@@ -1,4 +1,7 @@
+import json
+import shutil
 import subprocess
+from unittest.mock import patch
 import tempfile
 from pathlib import Path
 import unittest
@@ -24,11 +27,30 @@ class ReleaseSourceTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+        shutil.rmtree(self.remote, ignore_errors=True)
 
     def test_only_clean_main_at_exact_sha_is_accepted(self):
-        self.assertEqual(release_source.verify(self.root, self.sha), self.sha)
+        with patch.object(release_source, "merged_release", return_value=True):
+            self.assertEqual(release_source.verify(self.root, self.sha), self.sha)
         subprocess.run(["git", "-C", str(self.root), "checkout", "-qb", "reg"], check=True)
         with self.assertRaisesRegex(ValueError, "main"):
+            release_source.verify(self.root, self.sha)
+
+    def test_release_must_be_an_actual_same_repository_main_merge(self):
+        repo = dict(full_name="example/project")
+        row = dict(merged_at="2026-01-01T00:00:00Z", merge_commit_sha=self.sha,
+                   head=dict(ref="task/42", repo=repo), base=dict(ref="main", repo=repo))
+        for rows, accepted in (([row], True), ([dict(row, head=dict(ref="reg", repo=repo))], True),
+                               ([], False), ([row, row], False), ([dict(row, merged_at=None)], False),
+                               ([dict(row, merge_commit_sha="a"*40)], False),
+                               ([dict(row, head=dict(ref="reg", repo=dict(full_name="other/repo")))], False),
+                               ([dict(row, base=dict(ref="reg", repo=repo))], False)):
+            with patch.object(subprocess, "check_output", side_effect=[
+                    json.dumps(dict(nameWithOwner=repo["full_name"])), json.dumps([rows])]) as api:
+                self.assertEqual(release_source.merged_release(self.root, self.sha), accepted)
+                self.assertIn(f"repos/example/project/commits/{self.sha}/pulls?per_page=100", api.call_args.args[0])
+        with patch.object(release_source, "merged_release", return_value=False), self.assertRaisesRegex(
+                ValueError, "main PR"):
             release_source.verify(self.root, self.sha)
 
     def test_dirty_or_different_commit_is_rejected(self):
@@ -58,7 +80,8 @@ class ReleaseSourceTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "远端后续提交"], check=True)
         subprocess.run(["git", "-C", str(self.root), "push", "-q", "origin", "main:main"], check=True)
         subprocess.run(["git", "-C", str(self.root), "reset", "-q", "--hard", self.sha], check=True)
-        self.assertEqual(release_source.verify(self.root, self.sha), self.sha)
+        with patch.object(release_source, "merged_release", return_value=True):
+            self.assertEqual(release_source.verify(self.root, self.sha), self.sha)
 
 
 if __name__ == "__main__":

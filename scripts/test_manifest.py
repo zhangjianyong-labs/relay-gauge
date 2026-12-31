@@ -151,7 +151,8 @@ def test_owner(name):
         return "accept"
     if name.startswith("TestTrafficPage"):
         return "race"
-    if name.startswith("TestDBTraffic"):
+    # 只转交流量入口实际调度的校准和采样用例；其余 MySQL 回归仍由 full 实跑。
+    if name in TRAFFIC_CALIBRATIONS or name in (TRAFFIC_WINDOW, TRAFFIC_VIEWS, TRAFFIC_POOLS, TRAFFIC_READS):
         return "traffic"
     if name in RACE_TESTS:
         return "race"

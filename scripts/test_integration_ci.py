@@ -354,7 +354,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("fail-fast: false", workflow)
         for job in ("delivery", "quick", "mysql", "browser_accept"):
             self.assertRegex(workflow, rf"(?m)^  {job}:\n")
-        self.assertIn("suite: [full, traffic, race]", workflow)
+        legacy = (root / ".github/workflows/ci.yml").read_text()
+        def matrix(text):
+            return text.split("      matrix:\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertEqual(matrix(workflow), matrix(legacy))
+        for role in ("full", "race"):
+            for index in range(test_manifest.CI_SHARD_COUNT):
+                self.assertIn(f"slot: {role}-{index}\n", matrix(workflow))
+        for text in (workflow, legacy):
+            self.assertIn("      CI_EXECUTOR: ${{ matrix.executor }}", text)
+            self.assertIn("      CI_SLOT: ${{ matrix.slot }}", text)
+            self.assertIn("scripts/ci_evidence.py matrix-require", text)
+            self.assertIn("scripts/ci_evidence.py matrix-round", text)
+            self.assertIn("pattern: relaygauge-mysql-*-${{ github.run_id }}-${{ github.run_attempt }}\n", text)
+            self.assertIn("merge-multiple: false", text)
+            self.assertNotIn("matrix.executor ||", text)
+        for name in ("task-ci.yml", "main-source-branch.yml"):
+            other = (root / ".github/workflows" / name).read_text()
+            self.assertTrue(all(int(v) <= 10 for v in re.findall(r"timeout-minutes: (\d+)", other)))
         self.assertIn("command -v mysql", workflow)
         self.assertIn("command -v mysqld", workflow)
         self.assertNotIn("apt-get", workflow)
@@ -365,6 +382,7 @@ class WorkflowTests(unittest.TestCase):
     def test_phase_and_round_rules_for_reg_pr(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/integration-ci.yml").read_text()
         gate = workflow.split("  gate:\n", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("    if: ${{ always() }}\n", workflow.split("  gate:\n", 1)[1])
         for phase, ref, failed, allowed in (
                 ("shadow", "feature/a", "", False),
                 ("dual", "task/1", "", False),
@@ -388,7 +406,10 @@ class WorkflowTests(unittest.TestCase):
                       "vars.RELAYGAUGE_RELEASE_PHASE", "actions: read", "pull-requests: read",
                       "RELAYGAUGE_POLICY_ROOT: ${{ github.workspace }}/policy",
                       "if: ${{ always() && startsWith(github.head_ref, 'integration/') }}",
-                      "./scripts/check-sensitive.sh range", "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
+                      'git archive --format=tar "$BASE_SHA"',
+                      '"$trusted_root/scripts/check_sensitive.py" range "$BASE_SHA" "$GITHUB_SHA"',
+                      '"$trusted_root/scripts/check_sensitive.py" snapshot "$snapshot"',
+                      "$GITHUB_WORKSPACE/policy/scripts/integration_ci.py",
                       "Select the trusted integration verifier", "candidate-bootstrap",
                       "./scripts/test.sh delivery --ci-role delivery",
                       "./scripts/test.sh quick --ci-role quick",

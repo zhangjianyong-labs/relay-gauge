@@ -1991,6 +1991,16 @@ elif __name__ == "__main__":"""))
             verify(False, "full")
 
     def test_ci_round_binds_each_artifact_and_each_reference_to_this_attempt(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        timeouts = [int(line.split("timeout-minutes:", 1)[1].strip())
+                    for line in workflow.splitlines() if "timeout-minutes:" in line]
+        self.assertTrue(timeouts and all(1 <= value <= 10 for value in timeouts), timeouts)
+        mysql_job = workflow.split("  mysql:\n", 1)[1].split("\n  full:\n", 1)[0]
+        self.assertNotIn("apt-get", mysql_job)
+        for role in ("full", "race"):
+            for executor in range(test_manifest.CI_SHARD_COUNT):
+                self.assertIn(f"slot: {role}-{executor}", mysql_job)
+
         needs, reports = self.ci_reports()
         artifacts = dict(self.QUICK_ARTIFACTS, race=15, traffic=16)
 
@@ -2002,6 +2012,7 @@ elif __name__ == "__main__":"""))
             return result.stdout
 
         summary = verify(True, "已核验")
+        self.exercise_matrix_evidence(needs, reports)
         for role in ("quick", "accept", "full", "traffic", "race"):
             self.assertIn(role + " → delivery", summary)
         self.assertIn("test_run_tests.Second.test_inherited", summary)
@@ -2028,6 +2039,93 @@ elif __name__ == "__main__":"""))
                              ("full", dict(process_cleanup="unverified")), ("accept", dict(mysql_identity="fail"))):
             with self.subTest(role=role), patch.dict(reports[role], change):
                 verify(False, role)
+
+    def exercise_matrix_evidence(self, needs, reports):
+        """Exercise the legacy matrix aggregator without adding another slow suite case."""
+        ctx = dict(repository="example/project", workflow=".github/workflows/ci.yml", ref="refs/heads/reg",
+                   sha=reports["full"]["commit"], actions_run_id="81", attempt="2")
+        root = self.tools / "legacy-evidence"
+        root.mkdir(exist_ok=True)
+        artifacts = {"delivery": "31", "quick": "32", "accept": "33"}
+        for role, artifact in artifacts.items():
+            folder = root / str(artifact)
+            folder.mkdir()
+            (folder / f"relaygauge-{role}.json").write_text(json.dumps(reports[role]))
+        matrix = root / "mysql"
+        matrix.mkdir()
+        keys = {f"full-{i}" for i in range(test_manifest.CI_SHARD_COUNT)}
+        keys |= {f"race-{i}" for i in range(test_manifest.CI_SHARD_COUNT)}
+        keys.add("traffic")
+        base_plan = ci_evidence.ci_plan
+
+        def plan(role, executor=None):
+            if role not in ("full", "race"):
+                return base_plan(role, executor=executor)
+            names = [f"Test{role.title()}{index}" for index in range(10)]
+            selected = names if executor is None else [name for index, name in enumerate(names)
+                                                       if index % test_manifest.CI_SHARD_COUNT == executor]
+            return {"test_filters": {"relaygauge/internal/relaygauge": selected}}
+
+        for offset, key in enumerate(sorted(keys), 40):
+            if key == "traffic":
+                role, executor, suffix = "traffic", None, ""
+            else:
+                role, raw = key.rsplit("-", 1)
+                executor, suffix = int(raw), f"-{raw}"
+            report = deepcopy(reports[role])
+            report["run_id"] = f"{offset:032x}"
+            report["ci"]["executor"] = executor
+            if role in ("full", "race"):
+                names = plan(role, executor)["test_filters"]["relaygauge/internal/relaygauge"]
+                report["ci"]["test_filters"] = {"relaygauge/internal/relaygauge": names}
+                started = [run_tests.evidence.GO_PREFIX + name for name in names]
+                report["go_started"] = started
+                report["tests"] = {name: dict(status="pass", seconds=1, phases=report["phases"])
+                                   for name in started}
+                if role == "race":
+                    report["race_started"] = started
+            artifact = matrix / f"relaygauge-mysql-{key}-81-2"
+            artifact.mkdir()
+            (artifact / f"relaygauge-{role}{suffix}.json").write_text(json.dumps(report))
+
+        with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, needs["security"]["outputs"])), \
+                patch.object(ci_evidence, "ci_plan", side_effect=plan), \
+                patch.object(ci_evidence, "verify_shard") as checked:
+            summary = ci_evidence.verify_matrix_round(ctx, needs, root)
+        self.assertIn("full-0 实跑", summary)
+        self.assertIn("race-4 实跑", summary)
+        executors = {call.args[3] for call in checked.call_args_list
+                     if len(call.args) > 3 and call.args[1] in ("full", "race")}
+        self.assertEqual(executors, set(range(test_manifest.CI_SHARD_COUNT)))
+
+        # Matrix job outputs are intentionally absent from the trust path.
+        with patch.dict(needs["mysql"]["outputs"], full_artifact="random", race_artifact="random"):
+            with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, needs["security"]["outputs"])), \
+                    patch.object(ci_evidence, "ci_plan", side_effect=plan), \
+                    patch.object(ci_evidence, "verify_shard"):
+                ci_evidence.verify_matrix_round(ctx, needs, root)
+        with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, dict(
+                needs["security"]["outputs"], traffic="false", race="exempt"))), \
+                patch.object(ci_evidence, "ci_plan", side_effect=plan), patch.object(ci_evidence, "verify_shard"):
+            for key in sorted(keys):
+                if key.startswith("full-"):
+                    continue
+                path = matrix / f"relaygauge-mysql-{key}-81-2" / f"relaygauge-{key}.json"
+                role, _, raw = key.partition("-")
+                receipt = ci_evidence.stamp(ctx, f"mysql:{role}:{raw}") + ":skipped:success"
+                path.write_text(json.dumps(receipt))
+            ci_evidence.verify_matrix_round(ctx, needs, root)
+            for invalid in (receipt.replace(":81:2:", ":81:1:"), receipt.replace("skipped", "success"),
+                            receipt.replace("success", "failure")):
+                path.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(run_tests.evidence.Rejected, "免测步骤"):
+                    ci_evidence.verify_matrix_round(ctx, needs, root)
+        shutil.rmtree(matrix / "relaygauge-mysql-full-4-81-2")
+        with patch.object(ci_evidence, "single_artifacts", return_value=(artifacts, needs["security"]["outputs"])), \
+                patch.object(ci_evidence, "ci_plan", side_effect=plan), \
+                patch.object(ci_evidence, "verify_shard"):
+            with self.assertRaisesRegex(run_tests.evidence.Rejected, "缺失|不符"):
+                ci_evidence.verify_matrix_round(ctx, needs, root)
 
     def test_ci_delivery_checks_each_start_and_pass_not_just_required_subset(self):
         self.ci_tests()

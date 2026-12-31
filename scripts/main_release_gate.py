@@ -19,14 +19,29 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=4 * 60 * 60):
+def bounded_reader(get, deadline):
+    """轮询、最后复查和 API 自身的重试共用同一个截止时间。"""
+    def read(endpoint, *options):
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "等待发布证据超时")
+        if get is read_api:
+            return get(endpoint, *options, timeout=remaining)
+        return get(endpoint, *options)
+
+    return read
+
+
+def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=9 * 60):
     pr = event["pull_request"]
     require(pr["head"]["repo"]["full_name"] == repository and pr["head"]["ref"] == "reg",
             "兼容路径仅接受同仓库 reg 来源")
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     root = f"repos/{repository}"
     deadline = time.monotonic() + timeout
-    while True:
+    get = bounded_reader(get, deadline)
+    runs_url = f"{root}/actions/workflows/ci.yml/runs?branch=reg&event=push"
+
+    def check_source():
         current = get(f"{root}/pulls/{event['number']}")
         require(current.get("state") == "open" and current["base"]["ref"] == "main"
                 and current["base"]["sha"] == base and current["head"]["ref"] == "reg"
@@ -36,7 +51,9 @@ def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=4 * 60 * 60)
         require(delivery_check.branch_tip("reg", get) == head, "reg 已变化，请更新并重新核验发布候选")
         require(delivery_check.contains_merge(base, head, get, strict=True),
                 "reg 尚未包含当前 main 基线")
-        runs_url = f"{root}/actions/workflows/ci.yml/runs?branch=reg&event=push"
+
+    while True:
+        check_source()
         run = delivery_check.exact_run(runs_url, head, get)
         if run is not None:
             path = delivery_check.run_path(run, repository, "reg", head)
@@ -46,6 +63,12 @@ def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=4 * 60 * 60)
             if run.get("status") == "completed":
                 require(run.get("conclusion") == "success" and set(states.values()) == {"success"},
                         "reg 候选的旧路径 CI 或 required jobs 未全部通过")
+                check_source()
+                final = delivery_check.exact_run(runs_url, head, get)
+                require(final is not None and delivery_check.run_path(final, repository, "reg", head) == path
+                        and final.get("status") == "completed" and final.get("conclusion") == "success",
+                        "复查时 reg CI 运行、轮次或结论已变化")
+                require(time.monotonic() < deadline, "等待 reg 候选 CI 超时")
                 return
             require(run.get("status") in ("queued", "in_progress", "waiting", "pending", "requested"),
                     "reg 候选 CI 状态无法核实")
@@ -70,7 +93,7 @@ def same_pr_run(run, number, repository, head_ref, head_sha, base_sha):
             and sha(run.get("head_sha")))
 
 
-def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=4 * 60 * 60):
+def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 * 60):
     """等待并核对该 PR 当前 head/base 的最新 workflow run 与最新 attempt。"""
     pr = event["pull_request"]
     number, head, base = event["number"], pr["head"], pr["base"]
@@ -79,40 +102,71 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=4 
             and base["ref"] == "main", "任务 PR 来源或目标无效")
     root = f"repos/{repository}"
     deadline = time.monotonic() + timeout
-    endpoint = f"{root}/actions/workflows/{task_ci.WORKFLOW}/runs?branch={head['ref']}&event=pull_request&per_page=100"
-    while True:
+    get = bounded_reader(get, deadline)
+    workflow = os.path.basename(task_ci.WORKFLOW)
+    endpoint = f"{root}/actions/workflows/{workflow}/runs?branch={head['ref']}&event=pull_request&per_page=100"
+
+    def current_candidate():
         current = get(f"{root}/pulls/{number}")
-        require(current.get("state") == "open" and current["head"]["ref"] == head["ref"]
-                and current["head"]["sha"] == head["sha"] and current["base"]["ref"] == "main"
-                and current["base"]["sha"] == base["sha"]
+        require(current.get("number") == number and current.get("state") == "open"
+                and current["head"]["ref"] == head["ref"] and current["head"]["sha"] == head["sha"]
+                and current["base"]["ref"] == "main" and current["base"]["sha"] == base["sha"]
                 and current["head"]["repo"]["full_name"] == current["base"]["repo"]["full_name"] == repository,
                 "等待期间任务 PR 或 main 基线已变化")
+        candidate = current.get("merge_commit_sha")
+        require(sha(candidate) and candidate not in ("0" * 40, head["sha"], base["sha"])
+                and current.get("mergeable") is not False, "当前任务合并候选无法核实")
+        return candidate
+
+    def latest_run():
         runs = pages(endpoint, "workflow_runs", get)
         matches = [run for run in runs if same_pr_run(run, number, repository, head["ref"], head["sha"], base["sha"])]
-        if matches:
-            require(all(positive(row.get("id")) and positive(row.get("run_attempt")) for row in matches),
-                    "任务 CI 运行身份无效")
-            latest_id = max(row["id"] for row in matches)
-            latest_rows = [row for row in matches if row["id"] == latest_id]
-            require(len(latest_rows) == 1, "任务 CI 最新运行重复")
-            latest = latest_rows[0]
-            run_id, attempt = latest_id, latest["run_attempt"]
-            run = get(f"{root}/actions/runs/{run_id}/attempts/{attempt}")
-            jobs = pages(f"{root}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", "jobs", get)
-            binding = task_ci.binding_from_jobs(jobs)
-            identity = Identity(repository, number, head["ref"], "main", head["sha"], base["sha"],
-                                binding["candidate_sha"] if binding else "", "task", "pull_request",
-                                task_ci.WORKFLOW, run_id, attempt)
-            result = verify_attempt(identity, task_ci.REQUIRED_JOBS, binding=binding, run=run, jobs=jobs)
-            if result.state == "passed":
+        if not matches:
+            return None
+        require(all(positive(row.get("id")) and positive(row.get("run_attempt")) for row in matches),
+                "任务 CI 运行身份无效")
+        latest_id = max(row["id"] for row in matches)
+        latest_rows = [row for row in matches if row["id"] == latest_id]
+        require(len(latest_rows) == 1, "任务 CI 最新运行重复")
+        latest = latest_rows[0]
+        require(latest.get("path") == task_ci.WORKFLOW and latest["head_sha"] in (head["sha"], candidate),
+                "任务 CI 工作流或合并候选不符")
+        return latest
+
+    # 预期合成提交由平台 PR 独立给出，不能从待核验的 job 标记反推。
+    candidate = current_candidate()
+    require(pr.get("merge_commit_sha") in (None, candidate), "任务事件与当前合并候选不符")
+    previous = None
+    while True:
+        latest = latest_run()
+        if latest is not None:
+            run_id, attempt = latest["id"], latest["run_attempt"]
+            require(previous is None or (run_id, attempt) >= previous, "任务 CI 运行或轮次倒退")
+            previous = (run_id, attempt)
+            state = delivery_check.verified_outcome(latest, "任务 CI")
+            if state == "success":
+                path = f"{root}/actions/runs/{run_id}/attempts/{attempt}"
+                run = get(path)
+                jobs = pages(f"{path}/jobs?per_page=100", "jobs", get)
+                identity = Identity(repository, number, head["ref"], "main", head["sha"], base["sha"],
+                                    candidate, "task", "pull_request", task_ci.WORKFLOW, run_id, attempt)
+                result = verify_attempt(identity, task_ci.REQUIRED_JOBS, binding=task_ci.binding_from_jobs(jobs),
+                                        run=run, jobs=jobs)
+                require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过")
+                require(current_candidate() == candidate, "复查时任务合并候选已变化")
+                final = latest_run()
+                require(final is not None and (final["id"], final["run_attempt"]) == previous
+                        and delivery_check.verified_outcome(final, "任务 CI") == "success",
+                        "复查时任务 CI 运行、轮次或结论已变化")
+                require(time.monotonic() < deadline, "等待当前任务 CI 超时")
                 return
-            if run.get("status") == "completed":
-                raise ValueError("当前任务候选的同轮 required jobs 未全部通过")
-            require(run.get("status") in ("queued", "in_progress", "waiting", "pending", "requested"),
-                    "任务 CI 状态无法核实")
+            require(state in ("waiting", "in_progress"), "当前任务候选的同轮 required jobs 未全部通过")
+        else:
+            require(previous is None, "任务 CI 运行消失")
         remaining = deadline - time.monotonic()
         require(remaining > 0, "等待当前任务 CI 超时")
         sleep(min(30, remaining))
+        require(current_candidate() == candidate, "等待期间任务合并候选已变化")
 
 
 def verify(event, phase, repository, *, get=read_api):

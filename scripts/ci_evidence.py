@@ -1,4 +1,4 @@
-"""只在 reg 推送工作流内使用的同轮证据；不访问网络。"""
+"""任务、集成与 reg 推送工作流的同轮证据；不访问网络。"""
 
 import json
 import os
@@ -130,10 +130,13 @@ def expected_artifacts(ctx, needs):
     return artifacts
 
 
-def verify_shard(ctx, role, report):
+def verify_shard(ctx, role, report, executor=None):
     try:
-        expected = dict(**ctx, **ci_plan(role))
+        expected = dict(**ctx, **ci_plan(role, executor=executor))
         evidence.verify(report, None, ci=expected)
+        if role == "full" and executor not in (None, 0):
+            require(not {"mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"}.intersection(report),
+                    "非首片重复声明故障注入证据")
     except evidence.Rejected as error:
         raise evidence.Rejected(f"{role}: {error}") from None
     except evidence.INVALID:
@@ -147,10 +150,119 @@ def verify_unique_go_runs(actual):
             names = [evidence.GO_PREFIX + entry["test"] for entry in report.get("go_runs", [])]
         else:
             names = report.get("go_started", [])
-        for name in names:
-            require(name not in owners or owners[name] == role,
+        for name in set(names) if role == "traffic" else names:
+            require(name not in owners,
                     f"Go 用例重复执行：{name}（{owners.get(name)} 与 {role}）")
             owners.setdefault(name, role)
+
+
+def single_artifacts(ctx, needs):
+    """只取单一 job 的 artifact id；不读取任何 matrix job output。"""
+    for job in ("security", "delivery", "quick", "browser_accept", "mysql"):
+        require(needs.get(job, {}).get("result") == "success", f"{job} 本轮未成功")
+    security = needs["security"]["outputs"]
+    frozen = scope(ctx, security.get("base", ""))
+    require(all(security.get(key) == value for key, value in frozen.items()),
+            "Security 范围、来源或轮次不符")
+    for job, steps in (("security", ("scope", "scan")), ("delivery", ("tests",)),
+                       ("quick", ("deploy", "tests")), ("browser_accept", ("tests",))):
+        for step in steps:
+            require(needs[job]["outputs"].get(step) == "success", f"{job} / {step} 未通过")
+    artifacts = {}
+    for role, job in (("delivery", "delivery"), ("quick", "quick"), ("accept", "browser_accept")):
+        artifact = needs[job]["outputs"].get("artifact", "")
+        require(re.fullmatch("[1-9][0-9]*", artifact) and artifact not in artifacts.values(),
+                f"{role} 制品标识缺失或重复")
+        artifacts[role] = artifact
+    return artifacts, frozen
+
+
+def verify_matrix_round(ctx, needs, root):
+    """核验集成 PR 和 reg push 的 full/race 确定性分片及单轮制品。"""
+    artifacts, frozen = single_artifacts(ctx, needs)
+    actual = {}
+    for role, artifact in artifacts.items():
+        folder = root / artifact
+        require(folder.is_dir() and not folder.is_symlink(), f"{role} 缺少指定制品 {artifact}")
+        path = folder / f"relaygauge-{role}.json"
+        require(list(folder.iterdir()) == [path] and path.is_file() and not path.is_symlink(),
+                f"{role} 制品文件缺失、重复或错配")
+        try:
+            report = json.loads(path.read_bytes(), object_pairs_hook=evidence.unique_fields)
+        except (OSError, ValueError):
+            raise evidence.Rejected(f"{role} 制品无法读取或字段重复") from None
+        verify_shard(ctx, role, report)
+        actual[role] = report
+
+    expected_matrix = {f"{role}-{index}" for role in ("full", "race") for index in range(CI_SHARD_COUNT)}
+    expected_matrix.add("traffic")
+    exempt = {"traffic": frozen["traffic"] == "false", "race": frozen["race"] == "exempt"}
+    matrix_root = root / "mysql"
+    require(matrix_root.is_dir() and not matrix_root.is_symlink(), "缺少 MySQL 分片制品目录")
+    expected_folders = {f"relaygauge-mysql-{item}-{ctx['actions_run_id']}-{ctx['attempt']}"
+                        for item in expected_matrix}
+    require({path.name for path in matrix_root.iterdir()} == expected_folders,
+            "MySQL 分片制品缺失、额外或 run/attempt 不符")
+    for key in sorted(expected_matrix):
+        if key == "traffic":
+            role, raw_executor, executor = "traffic", "", None
+        else:
+            role, raw_executor = key.rsplit("-", 1)
+            executor = int(raw_executor)
+        folder = matrix_root / f"relaygauge-mysql-{key}-{ctx['actions_run_id']}-{ctx['attempt']}"
+        path = folder / (f"relaygauge-{role}.json" if role == "traffic"
+                         else f"relaygauge-{role}-{raw_executor}.json")
+        require(folder.is_dir() and not folder.is_symlink() and list(folder.iterdir()) == [path]
+                and path.is_file() and not path.is_symlink(), f"{key} 分片文件缺失、重复或错配")
+        try:
+            report = json.loads(path.read_bytes(), object_pairs_hook=evidence.unique_fields)
+        except (OSError, ValueError):
+            raise evidence.Rejected(f"{key} 分片无法读取或字段重复") from None
+        if exempt.get(role):
+            expected_stamp = stamp(ctx, f"mysql:{role}:{raw_executor}")
+            require(report == expected_stamp + ":skipped:success", f"{key} 免测步骤、来源或轮次不符")
+            continue
+        verify_shard(ctx, role, report, executor)
+        actual[key] = report
+
+    require({item.name for item in root.iterdir()} == {*artifacts.values(), "mysql"},
+            "存在额外或缺失的同轮制品")
+    require(len({r["run_id"] for r in actual.values()}) == len(actual), "分片执行标识重复")
+    verify_unique_go_runs(actual)
+    for role in ("full", "race"):
+        shard_reports = [actual[key] for key in sorted(actual) if key.startswith(role + "-")]
+        if not shard_reports:
+            continue
+        expected = ci_plan(role)["test_filters"]
+        observed = {}
+        for report in shard_reports:
+            for package, names in report["ci"]["test_filters"].items():
+                observed.setdefault(package, []).extend(names)
+        observed = {package: sorted(names) for package, names in observed.items()}
+        require(observed == expected, f"{role} 分片并集不完整、重复或越界")
+
+    delivery = actual["delivery"]
+    cases = sorted(delivery["orchestrator_passed"])
+    if "traffic" in actual:
+        require_ci_cases(cases, check_db_traffic.required_ci_tests(actual["traffic"]["traffic"]))
+    lines = []
+    for key, report in actual.items():
+        lines.append(f"{key} 实跑（报告 {report['run_id']}）：" + "、".join(report["planned_stages"]))
+        for group, ref in report["ci"]["pending"].items():
+            if group == "node_tests":
+                files = runner_node.passed_files(actual["quick"]["node_results"])
+                require(key.startswith("full-") and ref == dict(source="quick", files=files),
+                        "full 未直接引用 quick 的完整 Node 实跑结果")
+                lines.append(f"{key} → quick：已核验 Node 逐项实跑结果")
+                continue
+            require(group == "orchestrator_tests" and ref == dict(source="delivery", cases=cases),
+                    f"{key} 未直接引用 delivery 的完整实跑结果")
+            lines.append(f"{key} → delivery：已核验 {group}")
+    if frozen["traffic"] == "false":
+        lines.append(f"traffic 免测：相对 main {frozen['base']}，Security 判定免测。")
+    if frozen["race"] == "exempt":
+        lines.append(f"race 免测：相对 main {frozen['base']}，Security 判定免测。")
+    return "\n".join([*lines, "delivery 编排器逐项实跑通过：", *cases])
 
 
 def verify_round(ctx, needs, root):
@@ -209,13 +321,23 @@ def main():
         job = CI_ROLES[action][0]
         require(job != "mysql" or os.environ.get("CI_MATRIX_SUITE") == action, "矩阵行不符")
         report = json.loads(Path(args[0]).read_bytes(), object_pairs_hook=evidence.unique_fields)
-        verify_shard(context(job), action, report)
+        raw_executor = os.environ.get("CI_EXECUTOR", "")
+        require(not raw_executor or (action in ("full", "race") and
+                raw_executor in {str(index) for index in range(CI_SHARD_COUNT)}), "分片编号无效")
+        executor = int(raw_executor) if raw_executor else None
+        verify_shard(context(job), action, report, executor)
         if action == "traffic":
             print("\n".join(check_db_traffic.markdown(report["traffic"])))
         print(f"{action} 实跑已核验，引用待同轮汇总")
         return
     ctx = context("full")
     needs = json.loads(os.environ["CI_NEEDS"], object_pairs_hook=evidence.unique_fields)
+    if action == "matrix-require":
+        single_artifacts(ctx, needs)
+        return
+    if action == "matrix-round":
+        print(verify_matrix_round(ctx, needs, Path(args[0])))
+        return
     if action == "round":
         print(verify_round(ctx, needs, Path(args[0])))
         return

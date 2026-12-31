@@ -1,6 +1,5 @@
 """main 发布门禁的阶段策略和候选选择测试。"""
 
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -20,12 +19,13 @@ def event(branch="task/42"):
 
 def current_pr():
     value = event()["pull_request"]
-    return dict(state="open", head=value["head"], base=value["base"])
+    return dict(number=42, state="open", merge_commit_sha=CANDIDATE, head=value["head"], base=value["base"])
 
 
 def run(number):
     return dict(id=number, run_attempt=1, event="pull_request", head_branch="task/42",
-                head_sha=CANDIDATE, repository=dict(full_name=REPO), head_repository=dict(full_name=REPO),
+                head_sha=HEAD, path=gate.task_ci.WORKFLOW, status="completed", conclusion="success",
+                repository=dict(full_name=REPO), head_repository=dict(full_name=REPO),
                 pull_requests=[dict(number=42, head=dict(ref="task/42", sha=HEAD),
                                     base=dict(ref="main", sha=BASE))])
 
@@ -47,60 +47,78 @@ class MainReleaseGateTests(unittest.TestCase):
             gate.verify(event(), "task-only", REPO)
             self.assertEqual(verify_task.call_count, 3)
 
-    def test_task_gate_uses_latest_exact_head_base_run_and_attempt(self):
+    def task_api(self, *, candidate=CANDIDATE, first=None, final=None, final_pr=None):
         rows = [run(101), run(102)]
-        identity = Identity(REPO, 42, "task/42", "main", HEAD, BASE, CANDIDATE,
+        lists = iter((rows if first is None else first, rows if final is None else final))
+        pulls = iter((current_pr(), current_pr() if final_pr is None else final_pr))
+        identity = Identity(REPO, 42, "task/42", "main", HEAD, BASE, candidate,
                             "task", "pull_request", gate.task_ci.WORKFLOW, 102, 1)
-        job_rows = [dict(id=i, run_id=102, run_attempt=1, head_branch="task/42", head_sha=CANDIDATE,
-                         name=f"job-{i}") for i in range(1, 5)]
+        jobs = [dict(id=i, run_id=102, run_attempt=1, head_branch="task/42", head_sha=HEAD,
+                     name=name, status="completed", conclusion="success",
+                     url=f"https://api.github.com/repos/{REPO}/actions/jobs/{i}")
+                for i, name in enumerate(gate.task_ci.REQUIRED_JOBS, 1)]
+        jobs[0]["steps"] = [dict(name=gate.task_ci.marker(identity), status="completed", conclusion="success")]
+        root = f"repos/{REPO}"
+        attempt = f"{root}/actions/runs/102/attempts/1"
+        endpoint = f"{root}/actions/workflows/task-ci.yml/runs?branch=task/42&event=pull_request&per_page=100"
+        self.calls = []
 
-        def get(endpoint, *args):
-            if endpoint.endswith("/pulls/42"):
-                return current_pr()
-            if endpoint.endswith("/runs?branch=task/42&event=pull_request&per_page=100"):
+        def get(path, *args):
+            self.calls.append(path)
+            if path == f"{root}/pulls/42":
+                return next(pulls)
+            if path == endpoint:
                 self.assertEqual(args, ("--paginate", "--slurp"))
-                return [dict(total_count=2, workflow_runs=rows)]
-            if endpoint.endswith("/actions/runs/102/attempts/1"):
-                return dict(id=102, run_attempt=1, event="pull_request", head_branch="task/42",
-                            head_sha=CANDIDATE, path=gate.task_ci.WORKFLOW, repository=dict(full_name=REPO),
-                            head_repository=dict(full_name=REPO), pull_requests=rows[1]["pull_requests"],
-                            status="completed", conclusion="success")
-            if endpoint.endswith("/actions/runs/102/attempts/1/jobs?per_page=100"):
-                return [dict(total_count=4, jobs=job_rows)]
-            self.fail(f"unexpected API request: {endpoint}")
+                batch = next(lists)
+                return [dict(total_count=len(batch), workflow_runs=batch)]
+            if path == attempt:
+                return run(102)
+            if path == f"{attempt}/jobs?per_page=100":
+                return [dict(total_count=len(jobs), jobs=jobs)]
+            self.fail(f"unexpected API request: {path}")
 
-        passed = SimpleNamespace(state="passed")
-        with patch.object(gate.task_ci, "binding_from_jobs", return_value=identity.__dict__), \
-                patch.object(gate, "verify_attempt", return_value=passed) as verify:
-            gate.verify_task(event(), REPO, get=get)
-            self.assertEqual(verify.call_args.args[0], identity)
-            self.assertEqual(verify.call_args.kwargs["jobs"], job_rows)
+        return get
+
+    def test_task_gate_uses_latest_exact_head_base_run_and_attempt(self):
+        gate.verify_task(event(), REPO, get=self.task_api())
+        self.assertEqual(self.calls.count(f"repos/{REPO}/pulls/42"), 2)
+        self.assertEqual(sum("/actions/workflows/" in path for path in self.calls), 2)
 
     def test_newer_failed_run_is_not_replaced_by_an_older_success(self):
-        rows = [run(101), run(102)]
-        identity = Identity(REPO, 42, "task/42", "main", HEAD, BASE, CANDIDATE,
-                            "task", "pull_request", gate.task_ci.WORKFLOW, 102, 1)
-        job_rows = [dict(id=i, run_id=102, run_attempt=1, head_branch="task/42", head_sha=CANDIDATE,
-                         name=f"job-{i}") for i in range(1, 5)]
+        rows = [run(101), dict(run(102), conclusion="failure")]
+        with self.assertRaisesRegex(ValueError, "未全部通过"):
+            gate.verify_task(event(), REPO, get=self.task_api(first=rows))
 
-        def get(endpoint, *args):
-            if endpoint.endswith("/pulls/42"):
-                return current_pr()
-            if "/runs?branch=" in endpoint:
-                return [dict(total_count=2, workflow_runs=rows)]
-            if endpoint.endswith("/actions/runs/102/attempts/1"):
-                return dict(id=102, run_attempt=1, event="pull_request", head_branch="task/42",
-                            head_sha=CANDIDATE, path=gate.task_ci.WORKFLOW, repository=dict(full_name=REPO),
-                            head_repository=dict(full_name=REPO), pull_requests=rows[1]["pull_requests"],
-                            status="completed", conclusion="failure")
-            if endpoint.endswith("/jobs?per_page=100"):
-                return [dict(total_count=4, jobs=job_rows)]
-            self.fail(endpoint)
+    def test_job_marker_cannot_supply_the_expected_merge_candidate(self):
+        with self.assertRaisesRegex(ValueError, "未全部通过"):
+            gate.verify_task(event(), REPO, get=self.task_api(candidate="d" * 40))
 
-        with patch.object(gate.task_ci, "binding_from_jobs", return_value=identity.__dict__), \
-                patch.object(gate, "verify_attempt", return_value=SimpleNamespace(state="blocked")):
-            with self.assertRaisesRegex(ValueError, "未全部通过"):
-                gate.verify_task(event(), REPO, get=get)
+    def test_candidate_must_be_known_and_stable(self):
+        for sha in (None, "0" * 40, "d" * 40, HEAD):
+            with self.subTest(sha=sha), self.assertRaisesRegex(ValueError, "候选"):
+                gate.verify_task(event(), REPO, get=self.task_api(final_pr=dict(current_pr(), merge_commit_sha=sha)))
+        stale = event()
+        stale["pull_request"]["merge_commit_sha"] = "d" * 40
+        with self.assertRaisesRegex(ValueError, "候选"):
+            gate.verify_task(stale, REPO, get=self.task_api())
+
+    def test_final_recheck_rejects_new_runs_attempts_and_changed_conclusions(self):
+        for rows in ([run(102), run(103)], [dict(run(102), run_attempt=2)],
+                     [dict(run(102), conclusion="cancelled")], [run(101)], []):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "复查"):
+                gate.verify_task(event(), REPO, get=self.task_api(final=rows))
+
+    def test_pending_run_cannot_extend_the_nine_minute_deadline(self):
+        now = [0]
+        pending = dict(run(102), status="queued", conclusion=None)
+        get = self.task_api(first=[pending])
+
+        def sleep(seconds):
+            self.assertEqual(seconds, 30)
+            now[0] = 9 * 60
+
+        with patch.object(gate.time, "monotonic", side_effect=lambda: now[0]), self.assertRaisesRegex(ValueError, "超时"):
+            gate.verify_task(event(), REPO, get=get, sleep=sleep)
 
     def test_legacy_reg_release_still_requires_the_exact_push_run_and_every_old_job(self):
         legacy = event("reg")
@@ -122,10 +140,15 @@ class MainReleaseGateTests(unittest.TestCase):
                 patch.object(gate.delivery_check, "required_jobs", return_value=selected) as required, \
                 patch.object(gate.delivery_check, "verified_outcome", return_value="success"):
             gate.verify_reg(legacy, REPO, get=get, sleep=lambda _: self.fail("unexpected wait"))
+            self.assertEqual(exact.call_count, 2)
             self.assertEqual(exact.call_args.args[1], HEAD)
             self.assertEqual(required.call_args.kwargs["strict"], True)
             self.assertEqual(required.call_args.args[1], "actions/runs/201/attempts/1")
             self.assertEqual(set(selected), set(gate.delivery_check.REQUIRED))
+            exact.side_effect = [snapshot, dict(snapshot, run_attempt=2)]
+            with patch.object(gate.delivery_check, "run_path", side_effect=["attempts/1", "attempts/2"]):
+                with self.assertRaisesRegex(ValueError, "复查"):
+                    gate.verify_reg(legacy, REPO, get=get)
 
         with patch.object(gate.delivery_check, "branch_tip", return_value=HEAD), \
                 patch.object(gate.delivery_check, "contains_merge", return_value=True), \

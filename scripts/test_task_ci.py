@@ -134,9 +134,9 @@ class WorkflowTests(unittest.TestCase):
         for candidate_has_marker in (False, True):
             with self.subTest(candidate_has_marker=candidate_has_marker), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
-                repo, bin_dir = root / "repo", root / "bin"
+                repo, bin_dir = root / "repo", root / ".local/bin"
                 repo.mkdir()
-                bin_dir.mkdir()
+                bin_dir.mkdir(parents=True)
                 env = dict(os.environ, HOME=folder, GIT_CONFIG_NOSYSTEM="1",
                            GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.org",
                            GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.org")
@@ -175,7 +175,7 @@ class WorkflowTests(unittest.TestCase):
                 fake.chmod(0o700)
                 runner_temp = root / "runner-temp"
                 runner_temp.mkdir()
-                scan_env = dict(env, PATH=f"{bin_dir}:{os.environ['PATH']}", GITHUB_SHA=candidate,
+                scan_env = dict(env, PATH=os.defpath, GITHUB_SHA=candidate,
                                 BASE_SHA=base, RUNNER_TEMP=str(runner_temp), GITHUB_WORKSPACE=str(repo))
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", workflow_script], cwd=repo,
                                         env=scan_env, text=True, capture_output=True, timeout=5)
@@ -195,31 +195,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("len(parents) >= 1 and parents[0] == base", (ROOT / "scripts/task_ci.py").read_text())
 
     def test_delivery_check_tracks_the_actual_main_merge_sha_with_task_push_evidence(self):
-        merge = "d" * 40
-        run = dict(id=301, run_attempt=1, status="completed", conclusion="success", path=WORKFLOW,
-                   event="push", head_branch="main", head_sha=merge)
-        pr = dict(number=42, head=dict(ref="task/42", sha=HEAD), base=dict(ref="main"), merged=True)
-        report = delivery_check.CIReport(42, "main", merge_sha=merge)
-        binding = dict(repository="example/project", pr=42, head_ref="task/42", base_ref="main",
-                       head_sha=HEAD, base_sha=BASE, candidate_sha=merge, kind="main", event="push",
-                       workflow=WORKFLOW, run_id=301, run_attempt=1)
-        rows = [dict(id=i, run_id=301, run_attempt=1, head_branch="main", head_sha=merge,
-                     name=name, status="completed", conclusion="success")
-                for i, name in enumerate(task_ci.REQUIRED_JOBS, 1)]
-
-        def get(endpoint, *args):
-            if "/actions/workflows/" in endpoint:
-                return [dict(total_count=1, workflow_runs=[run])]
-            if endpoint.endswith("/jobs?per_page=100"):
-                return [dict(total_count=4, jobs=rows)]
-            self.fail(endpoint)
-
-        with patch.object(task_ci, "load_binding", return_value=binding), \
-                patch("task_evidence.verify_attempt", return_value=SimpleNamespace(state="passed", job_states=tuple((name, "success") for name in task_ci.REQUIRED_JOBS))):
-            delivery_check.inspect_task_merge("example/project", pr, report, get)
-        self.assertEqual(report.result, "passed")
-        self.assertEqual(report.decision, "ci_accepted")
-        self.assertEqual(report.run.run_id, 301)
+        repo = dict(full_name=PR.repository)
+        run = dict(id=101, run_attempt=2, path=WORKFLOW, repository=repo, head_repository=repo,
+                   event="push", head_branch="main", head_sha=CANDIDATE, **SUCCESS)
+        pr = dict(number=42, head=dict(ref=PR.head_ref, sha=HEAD, repo=repo), base=dict(ref="main", repo=repo),
+                  merged=True, state="closed", draft=False, merge_commit_sha=CANDIDATE)
+        report = delivery_check.CIReport(42, "main")
+        root = delivery_check.ROOT
+        exact = f"{root}/actions/workflows/task-ci.yml/runs?branch=main&event=push&head_sha={CANDIDATE}&per_page=100"
+        data = {root: repo, root + "/pulls/42": pr, root + "/branches/main": dict(name="main", commit=dict(sha=CANDIDATE)),
+                exact: [dict(total_count=1, workflow_runs=[run])],
+                root + "/actions/runs/101/attempts/2/jobs?per_page=100": [dict(total_count=4, jobs=jobs("main"))],
+                f"repos/{PR.repository}/contents/{WORKFLOW}?ref={CANDIDATE}": dict(
+                    path=WORKFLOW, type="file", encoding="base64",
+                    content=base64.b64encode((ROOT / WORKFLOW).read_bytes()).decode())}
+        args = SimpleNamespace(pr=42, branch="main", ci_only=True, wait=False, push_repository=None,
+                               pre_push=False, pre_merge=False, authorized=False, local_verified=False)
+        with patch.object(delivery_check, "read_api", side_effect=lambda url, *a, **kw: data[url]) as get:
+            delivery_check.inspect_ci(args, report, delivery_check.CIQuery(None))
+        self.assertEqual(sum(call.args[0] == exact for call in get.call_args_list), 2)
+        self.assertEqual((report.result, report.decision, report.run.run_id), ("passed", "ci_accepted", 101))
+        self.assertEqual(report.jobs, dict.fromkeys(task_ci.REQUIRED_JOBS, "success"))
+        for state in ("blocked", "unverified"):
+            rejected = delivery_check.CIReport(42, "main")
+            with self.subTest(state=state), patch.object(delivery_check, "read_api", side_effect=lambda url, *a, **kw: data[url]), \
+                    patch("task_evidence.verify_attempt", return_value=SimpleNamespace(state=state)), \
+                    self.assertRaises(delivery_check.VerificationError):
+                delivery_check.inspect_ci(args, rejected, delivery_check.CIQuery(None))
+            self.assertEqual(rejected.decision, "stop")
 
     def freeze(self, queue=False, *, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD)):
         # 在只有合成事件和只读 gh 替身的空目录中执行 Actions 入口。
@@ -364,6 +367,49 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(plan["selection"]["node_files"], ["web/probe-budget.test.cjs"])
         self.assertTrue(plan["selection"]["needs_mysql"])
         self.assertIn("./internal/relaygauge", plan["selection"]["go_packages"])
+
+    def test_database_only_change_runs_all_full_shards_and_disconnect_once(self):
+        self.prepare({"internal/relaygauge/db_traffic_test.go":
+                      'package relaygauge\nimport "testing"\nfunc TestDBTrafficDisconnectMySQL(t *testing.T) {}\n'
+                      'func TestDBTrafficMySQL(t *testing.T) {}\n'})
+        plan = json.loads(self.cli("plan"))
+        self.assertTrue(plan["selection"]["needs_mysql"])
+        self.assertFalse(plan["selection"]["gaps"])
+        self.assertNotIn("accept", plan["roles"])
+        self.assertIn("traffic", plan["roles"])
+        full = [unit for unit in plan["units"] if unit["role"] == "full"]
+        self.assertEqual([unit["executor"] for unit in full], list(range(5)))
+        tests = [name for unit in full for name in unit["ci"]["test_filters"]["./internal/relaygauge"]]
+        self.assertEqual(tests.count("TestDBTrafficDisconnectMySQL"), 1)
+        self.assertNotIn("TestDBTrafficMySQL", tests)
+
+    def test_deployment_runs_once_on_quick_and_requires_success_marker(self):
+        script = "deploy/test-deploy-local.sh"
+        self.prepare({script: 'echo 本机部署回归通过\n'})
+        plan = json.loads(self.cli("plan"))
+        self.assertEqual([key for key in plan["roles"] if task_ci.deployment_script(plan, key)], ["quick"])
+        self.assertFalse(any(key.startswith("full-") or key == "accept" for key in plan["roles"]))
+        path = self.root / "result.json"
+        run = subprocess.run
+
+        def invoke(command, **kwargs):
+            if command[0] == "bash":
+                self.assertEqual(command, ["bash", script])
+                return run(command, cwd=self.root, **kwargs)
+            path.write_text("{}")
+
+        with patch("task_ci.subprocess.run", side_effect=invoke) as calls:
+            task_ci.execute(plan, path, "quick")
+            self.assertEqual(calls.call_count, 2)
+            report = json.loads(path.read_text())
+            self.assertEqual(report.pop("task_deploy_local"), script)
+            quick = dict(plan, roles=["quick"])
+            with self.assertRaisesRegex(ValueError, "模拟部署"):
+                task_ci.verify_bundle(dict(quick, reports={"quick": report}), quick, {})
+            for body in ("exit 0", "echo 本机部署回归通过; exit 1"):
+                (self.root / script).write_text(body)
+                with self.assertRaisesRegex(ValueError, "模拟部署"):
+                    task_ci.execute(plan, path, "quick")
 
     def test_docs_stay_light_but_cannot_reuse_another_attempt_or_checkout(self):
         self.prepare({"README.md": "new\n"})
