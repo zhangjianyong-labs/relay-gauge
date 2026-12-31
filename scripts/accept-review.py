@@ -1,6 +1,7 @@
 """在隔离工作台用两个独立登录会话验收评审中心。"""
 import os
 import re
+from contextlib import contextmanager
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
@@ -148,7 +149,7 @@ def check_confirmation_content(page):
     assert len(colors) == len(icons) == 3
 
 
-def check(browser, works):
+def check_continuous_review(browser, works, *, direct):
     password = (CONFIG / "access-password").read_text().strip()
 
     def login(path):
@@ -171,8 +172,18 @@ def check(browser, works):
     observer.locator("#notification-all").click()
     expect(rows).to_have_count(4)
     observer.locator("#notification-pending").click()
-    reviewer = login(f"#notification={works[2][1]}")
+    expect(rows).to_have_count(2)
+    if direct:
+        reviewer = login(f"#notification={works[2][1]}")
+    else:
+        reviewer = login("")
+        reviewer.locator("#notification-bell").click()
+        reviewer.locator("#notification-pending").click()
+        pending = reviewer.locator("#notification-list .notification-item")
+        expect(pending).to_have_count(2)
+        pending.first.click()
     preview = reviewer.locator("#single-preview")
+    expect(preview).to_be_visible()
     expect(preview).to_have_attribute("src", f"/api/runs/{works[2][0]}/preview")
     expect(rows.first).to_have_attribute("data-unread", "false", timeout=10000)
     expect(rows).to_have_count(2)
@@ -180,7 +191,16 @@ def check(browser, works):
     expect(preview).to_have_attribute("src", f"/api/runs/{works[1][0]}/preview")
     expect(rows).to_have_count(1, timeout=10000)
     reviewer.locator("#preview-fail").click()
+    expect(reviewer.locator("#preview-review-message")).to_have_text("已保存判断，没有更多待评审作品。")
+    expect(preview).to_be_visible()
+    expect(preview).to_have_attribute("src", f"/api/runs/{works[1][0]}/preview")
     expect(rows).to_have_count(0, timeout=10000)
+    reviewer.close()
+    return observer
+
+
+def check_history_and_settings(observer, works):
+    rows = observer.locator("#notification-list .notification-item")
     observer.locator("#notification-all").click()
     expect(rows).to_have_count(4)
     rows.last.click()
@@ -207,23 +227,15 @@ def check(browser, works):
     observer.locator("#notification-settings-dialog [data-close]").click()
     check_confirmation(observer)
     check_confirmation_content(observer)
-    print("评审中心登录返回、分类、已读未评、跨站连续评审、跨设备移除和历史评审通过")
 
 
-with fixture.open_connection(CONFIG) as connection:
+@contextmanager
+def review_records(connection):
     connection.query("START TRANSACTION;")
     records = seed(connection)
     connection.query("COMMIT;")
     try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel="chromium", args=[
-                "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-            ])
-            try:
-                check(browser, records)
-                chromium_version = browser.version
-            finally:
-                browser.close()
+        yield records
     finally:
         ids = ",".join(str(work) for work, _ in records)
         connection.query(f"""
@@ -233,4 +245,23 @@ with fixture.open_connection(CONFIG) as connection:
             DELETE FROM runs WHERE id IN ({ids});
         """)
 
+
+with fixture.open_connection(CONFIG) as connection, sync_playwright() as playwright:
+    browser = playwright.chromium.launch(channel="chromium", args=[
+        "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+    ])
+    try:
+        # 两个入口分别从两份未评作品开始，避免上一次评审影响下一次的待评顺序。
+        with review_records(connection) as records:
+            observer = check_continuous_review(browser, records, direct=True)
+            observer.close()
+        with review_records(connection) as records:
+            observer = check_continuous_review(browser, records, direct=False)
+            check_history_and_settings(observer, records)
+            observer.close()
+        chromium_version = browser.version
+    finally:
+        browser.close()
+
+print("评审中心通知直达与铃铛列表、分类、已读未评、跨站连续评审、跨设备移除和历史评审通过")
 print("browser_passed review", chromium_version, version("playwright"))
