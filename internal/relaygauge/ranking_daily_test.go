@@ -438,11 +438,16 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
 	a, b, db := testNodePair(t)
 	group := saveCodexFixtureGroup(t, a, "open-owner-coverage", "gpt-5")
 	day := beijingDay(time.Now())
+	// Anchor all three owners inside today's published prefix, even in the first hour.
+	// The open-day cursor trails wall time by storeTimeout.
+	if delay := time.Until(day.Add(storeTimeout + 4*time.Second)); delay > 0 {
+		time.Sleep(delay)
+	}
 	for _, item := range []struct {
 		s    *store
 		id   string
 		when time.Time
-	}{{a, "open-owner-a", time.Now().Add(-time.Hour)}, {b, "open-owner-b", time.Now().Add(-30 * time.Minute)}} {
+	}{{a, "open-owner-a", day}, {b, "open-owner-b", day.Add(time.Second)}} {
 		if err := item.s.recordCodexRequest(responses.RequestRecord{
 			ID: item.id, GroupID: group, Model: "gpt-5", Protocol: "responses",
 			StartedAt: item.when.UTC(), FinishedAt: item.when.Add(time.Second).UTC(), Status: "success",
@@ -451,7 +456,7 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
 		}
 	}
 	if _, err := db.Exec(`INSERT INTO codex_relay_requests(id,group_id,group_name,model,started_at,finished_at,status)
- VALUES('open-owner-unowned',?,'fixture','gpt-5',?,?, 'success')`, group, time.Now().Add(-10*time.Minute), time.Now().Add(-9*time.Minute)); err != nil {
+ VALUES('open-owner-unowned',?,'fixture','gpt-5',?,?, 'success')`, group, day.Add(2*time.Second), day.Add(3*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.catchUpDays(t.Context()); err != nil {
@@ -488,7 +493,7 @@ func TestGroupRankingsDailyOpenOwnerCoverageMySQL(t *testing.T) {
 	if err := db.QueryRow("SELECT covered_before FROM codex_daily_coverage WHERE node_id=? AND start_day=?", a.nodeID, dayName(day)).Scan(&coveredBefore); err != nil {
 		t.Fatal(err)
 	}
-	lateStart := coveredBefore.Add(-time.Minute)
+	lateStart := coveredBefore.Add(-time.Second)
 	if err := a.acceptCodexRequest(responses.RequestRecord{ID: "open-owner-late-finish", StartedAt: lateStart.UTC(), Protocol: "responses"}); err != nil {
 		t.Fatal(err)
 	}
