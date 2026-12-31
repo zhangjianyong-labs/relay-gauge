@@ -108,7 +108,7 @@ def check_documents(git, paths, commit):
             raise RuntimeError(f"{path} 格式无效，请核对正文、行尾空白、换行和代码围栏")
         return headings, links
 
-    referring = files & DOCUMENTS
+    referring = files & (DOCUMENTS | {"docs/agents/feature-map.md"})
     if set(paths) - files:
         # 技能定义引用普通文档时只依赖文件存在，删除或改名才检查这些入链。
         referring.update(path for path in files if re.fullmatch(r"\.agents/skills/[^/]+/SKILL\.md", path))
