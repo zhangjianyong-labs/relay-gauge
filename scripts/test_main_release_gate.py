@@ -1,5 +1,7 @@
 """main 发布门禁的阶段策略和候选选择测试。"""
 
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -178,6 +180,57 @@ class MainReleaseGateTests(unittest.TestCase):
 
         with patch.object(gate.time, "monotonic", side_effect=lambda: now[0]), self.assertRaisesRegex(ValueError, "超时"):
             gate.verify_task(event(), REPO, get=get, sleep=sleep)
+
+    def test_only_known_pending_task_can_emit_timeout_evidence_on_the_trusted_gate(self):
+        now = [0]
+        pending = dict(run(102), status="in_progress", conclusion=None)
+
+        def wait(seconds):
+            now[0] += seconds
+
+        def get(path, *options):
+            if path.endswith("/pulls/42"):
+                return current_pr()
+            return [dict(total_count=1, workflow_runs=[pending])]
+
+        with tempfile.TemporaryDirectory() as root, patch.object(gate.time, "monotonic", side_effect=lambda: now[0]):
+            path = Path(root) / "output"
+            with self.assertRaisesRegex(ValueError, "超时"):
+                gate.verify(event(), "task", REPO, get=get, output=path, sleep=wait)
+            self.assertEqual(now[0], 540)
+            self.assertRegex(path.read_text(), r"^timeout=wait-v1 102/1 [a-f0-9]{64}\n$")
+        workflow = Path(".github/workflows/main-source-branch.yml").read_text()
+        self.assertIn("Wait expired ${{ steps.source.outputs.timeout }}", workflow)
+        self.assertIn("failure() && steps.source.outputs.timeout != ''", workflow)
+        self.assertNotIn(": write", workflow)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+
+    def test_timeout_proof_excludes_unavailable_drifting_and_terminal_tasks(self):
+        queued = dict(run(102), status="queued", conclusion=None)
+        for mode in ("missing", "api", "restart", "failure", "cancelled"):
+            now = [0]
+
+            def get(path, *options):
+                if path.endswith("/pulls/42"):
+                    return current_pr()
+                if mode == "api":
+                    now[0] = 540
+                batch = [queued]
+                if mode == "missing":
+                    batch = []
+                if mode == "restart" and now[0]:
+                    batch = [dict(queued, run_attempt=2)]
+                if mode in ("failure", "cancelled"):
+                    batch = [dict(run(102), conclusion=mode)]
+                return [dict(total_count=len(batch), workflow_runs=batch)]
+
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root, \
+                    patch.object(gate.time, "monotonic", side_effect=lambda: now[0]):
+                path = Path(root) / "output"
+                with self.assertRaises(ValueError):
+                    gate.verify(event(), "task", REPO, get=get, output=path,
+                                sleep=lambda wait: now.__setitem__(0, now[0] + wait))
+                self.assertFalse(path.exists())
 
     def test_legacy_reg_release_still_requires_the_exact_push_run_and_every_old_job(self):
         legacy = event("reg")

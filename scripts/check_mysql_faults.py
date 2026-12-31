@@ -28,7 +28,7 @@ class FaultCode(IntEnum):
             return cls.RUNNER_EXIT
 
 
-REQUIRED_CI_SELF_TESTS = frozenset({
+_BASE_CASES = frozenset({
     "test_run_tests.DeliverySelectionTests.test_browser_launch_fails_before_business_tests_or_mysql",
     "test_run_tests.DeliverySelectionTests.test_browser_requires_both_executed_scenarios_and_versions",
     "test_run_tests.DeliverySelectionTests.test_conditional_skip_cannot_be_promoted_or_hide_missing_cli",
@@ -112,18 +112,26 @@ REQUIRED_CI_SELF_TESTS = frozenset({
     "test_runner_coordination.CoordinationTests.test_wait_reports_unknown_holder_without_entering",
     "test_runner_coordination.CoordinationTests.test_wait_timeout_then_new_attempt_runs_again",
 })
-# 本机和历史报告仍按方法短名核对。
+# v1 历史原件生成时没有实验互斥用例，仅按当时短名核对。
+LEGACY_SELF_TESTS = frozenset(case.rsplit(".", 1)[1] for case in _BASE_CASES)
+REQUIRED_CI_SELF_TESTS = _BASE_CASES | frozenset({
+    "test_runner_coordination.CoordinationTests.test_default_queue_resumes_after_release",
+    "test_runner_coordination.CoordinationTests.test_experiment_blocks_diagnostic_builds_but_not_preflight",
+    "test_runner_coordination.CoordinationTests.test_measurements_and_compile_never_overlap_in_either_order",
+    "test_runner_coordination.CoordinationTests.test_selected_experiments_and_ordinary_go",
+    "test_runner_coordination.CoordinationTests.test_standalone_sampling_wait_and_read_only_verification",
+})
 REQUIRED_SELF_TESTS = frozenset(case.rsplit(".", 1)[1] for case in REQUIRED_CI_SELF_TESTS)
 
 
-def verify_self_tests(passed, cases=None):
+def verify_self_tests(passed, cases=None, *, historical=False):
     if not isinstance(passed, list) or not all(isinstance(name, str) for name in passed):
         raise RuntimeError("缺少编排器自测结果")
     if cases is not None:
         if not cases or passed != [case.rsplit(".", 1)[-1] for case in cases]:
             raise RuntimeError("编排器定向自测空跑、漏选或结果不符")
         return
-    missing = REQUIRED_SELF_TESTS.difference(passed)
+    missing = (LEGACY_SELF_TESTS if historical else REQUIRED_SELF_TESTS).difference(passed)
     if missing:
         raise RuntimeError("必要的 MySQL 自测未通过: " + ", ".join(sorted(missing)))
 
@@ -172,8 +180,8 @@ def verify_report(report):
     verify_faults(report)
 
 
-def verify_faults(report):
-    verify_self_tests(report.get("orchestrator_passed"))
+def verify_faults(report, *, historical=False):
+    verify_self_tests(report.get("orchestrator_passed"), historical=historical)
     require_stage(report, "orchestrator_tests")
     verify_injections(report)
 

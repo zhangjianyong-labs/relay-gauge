@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from html.parser import HTMLParser
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -72,11 +73,14 @@ def positive(value):
 class VisibleBody(HTMLParser):
     excluded = ("pre", "code", "blockquote", "del", "s", "strike")
 
-    def __init__(self, html, repository):
+    def __init__(self, html, repository, *, comment=False):
         super().__init__()
         if not isinstance(html, str):
             raise VerificationError("缺少渲染正文")
         self.repository = repository
+        self.comment = comment
+        self.evidence_commits = set()
+        self.render_difference = None
         self.hidden = 0
         self.commits = set()
         self.parts = []
@@ -98,6 +102,12 @@ class VisibleBody(HTMLParser):
                 commit = href.removeprefix(prefix + "commit/")
                 if commit != href and sha(commit):
                     self.commits.add(commit)
+                    # 交付记录按提交证据所在行核对实际链接，不采用链接标题。
+                    if self.comment:
+                        prefix_line = "".join(self.parts).rsplit("\n", 1)[-1]
+                        if re.fullmatch(r"[ \t]*提交证据[ \t]*[：:][ \t]*", prefix_line):
+                            self.evidence_commits.add(commit)
+                        self.parts.append(href)
                 match = re.fullmatch(rf"{re.escape(prefix)}issues/([0-9]+)", href)
                 self.parts.append("#" + match[1] if match else " ")
             self.hidden += 1
@@ -1060,6 +1070,14 @@ def pr_commits(pr):
     return {pr["merge_commit_sha"], *(row["sha"] for row in rows)}
 
 
+COMMENT_FIELDS = ("改动摘要", "提交证据", "验证对象", "历史异常及处理结果", "最终验收结论")
+COMMENT_LABEL = re.compile(r"^[ \t]*(" + "|".join(COMMENT_FIELDS) + r")[ \t]*[：:][ \t]*(.*)$")
+TEMPLATE_RECORD = re.compile(r"^[ \t]*(?:验证对象|最终验收结论)[ \t]*[：:]", re.MULTILINE)
+COMMIT_LINK = re.compile(
+    r"(?:^|(?<=[\s:：（(]))https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/commit/[a-f0-9]{40}(?=$|[\s。，；）)])")
+MANUAL = re.compile(r"(?:人工|手动)验收")
+
+
 UNRESOLVED = re.compile(
     r"(?:未|没(?:有)?|不)(?:全部|能|完全|能全部|实际)?(?:通过|完成|成功|覆盖|验证|验收|测试|运行|执行|跑|结束|成立|属实)"
     r"|(?:仅|只)(?:有|通过|完成|执行)?了?(?:一|少|大)?部分|部分(?:用例|测试|检查|验证|回归)?(?:通过|成功)"
@@ -1069,7 +1087,10 @@ UNRESOLVED = re.compile(
     r"|(?:已|被)(?:取消|跳过)|(?:取消|跳过)(?:用例\s*[：:]|(?!、|和|用例|场景|状态))"
     r"|已(?:经)?(?:自动|手动)?回滚|版本(?:不明|未知|(?:无法|未能|未)(?:确认|核实))"
     r"|(?:无法|未能|未)(?:确认|核实)(?:实际)?(?:运行|部署)?版本"
-    r"|等待|预计|[?？]|失败(?!即停|用例|场景|回滚)|\b(?:failed|pending|blocked|skipped)\b", re.IGNORECASE)
+    r"|(?:证据|结论|结果|提交|版本)[^。；，\n]{0,16}(?:冲突|矛盾|不符|不一致)"
+    r"|未能解决|未决|待定|待填写|仍在排队|等待(?:超时)?|(?:检查|测试|回归|验收|CI|当前|仍|轮)\s*超时"
+    r"|预计|[?？]|失败(?!即停|用例|场景|回滚)|\b(?:failed|pending|blocked|skipped)\b",
+    re.IGNORECASE)
 
 
 CHANGE = re.compile(r"(?:改动|变更|修改|实现|修复|新增|摘要|交付内容|改动摘要|变更摘要)\s*[：:]")
@@ -1079,6 +1100,7 @@ HTTP_STATUS_PAIR = re.compile(
     r"(?![\d/]|\s*(?:项|个|条|组|次|例|用例))", re.IGNORECASE)
 TEST_COUNTS = re.compile(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])")
 RESULT_END = r"(?=$|[\s，。；、：！,.;:!（(])"
+MANUAL_RESULT = re.compile(r"(?:人工|手动)验收[：: ]*已?(?:通过|完成|不适用)" + RESULT_END)
 VERIFIED = re.compile(r"(?:测试|回归|检查|实测|复验|验收|失败恢复流程验证|模拟回滚验证|affected|full|race|accept|\bCI)"
                       r"[ ：:、，\d项均已全部]{0,14}(?:通过|成功)" + RESULT_END, re.IGNORECASE)
 
@@ -1091,52 +1113,172 @@ TEST_SUBJECT = re.compile(
 COVERED_CANCEL = re.compile(
     r"(?:^|(?<=[：:，。；]))[ \t]*覆盖[：:]?[ \t]*(?:[^。；\n]*?[、，][ \t]*)?(取消)保存(?=[、，。；和及\n]|$)", re.MULTILINE)
 # A nested label (e.g. 验收标准) can introduce a requirement even alongside a green CI.
-RESULT_START = r"(?:\A|^[ \t]*(?:验证|实测)[ \t]*[：:])[ \t]*"
+RESULT_START = r"(?:\A|^[ \t]*(?:验证对象|验证|实测)[ \t]*[：:])[ \t]*"
 EVIDENCE_TEST = re.compile(rf"{RESULT_START}(证据失效)反例测试通过{RESULT_END}", re.MULTILINE)
 EVIDENCE_EXAMPLE = re.compile(
     rf"(?:^[ \t]*{CHANGE.pattern}|{RESULT_START}(?:{VERIFIED.pattern}[，,][ \t]*)?覆盖[：:]?)"
     r"(?:[^。；\n]*?[、，和及])?[ \t]*(证据失效)反例(?=[、，。；和及\n]|$)", re.MULTILINE)
 CONDITION_AFTER = re.compile(r"(?:通过|成功)[，,\s]*才(?:可|能|允许)")
 CONDITION_LINE = re.compile(r"(?:如果|若|满足)[^。；\n]*条件[：:]?\s*\n")
+EXCLUDED_COMBINATION = re.compile(
+    rf"(?:^[ \t]*{CHANGE.pattern}|{RESULT_START}(?:[\w \t-]*{VERIFIED.pattern}[，,][ \t]*)?覆盖[：:]?)"
+    r"[ \t]*(?:自动)?排除(未通过)组合(?=[、，。；和及\n]|$)", re.MULTILINE)
+RESOLVED_TIMEOUT = re.compile(
+    r"(?:^|(?<=[。；：:]))[ \t]*来源检查[ \t]*(?:首轮|第一轮)[ \t]*(等待超时)"
+    r"[，,；;][ \t]*(?:来源检查)?第二轮[ \t]*已?通过(?=[，,。；;！!]|[ \t]*$)", re.MULTILINE)
+
+
+def unresolved_problems(text):
+    patterns = (TEST_SUBJECT, COVERED_CANCEL, EVIDENCE_TEST, EVIDENCE_EXAMPLE,
+                EXCLUDED_COMBINATION, RESOLVED_TIMEOUT)
+    subjects = {match.start(match.lastindex) for pattern in patterns for match in pattern.finditer(text)}
+    for match in UNRESOLVED.finditer(text):
+        if match.start() not in subjects:
+            yield match.start(), "否定、未决事项或证据歧义"
+    for pattern in (CONDITION_AFTER, CONDITION_LINE):
+        for match in pattern.finditer(text):
+            yield match.start(), "条件描述不能证明实测结果"
+    offset = 0
+    structured = TEMPLATE_RECORD.search(text)
+    for paragraph in text.split("\n\n"):
+        if structured or VERIFIED.search(paragraph) or re.search(r"通过|更正|实际|仅|只|测试|回归|验证", paragraph):
+            counts = HTTP_STATUS_PAIR.sub(lambda m: " " * len(m[0]), paragraph)
+            for match in TEST_COUNTS.finditer(counts):
+                if match[1] != match[2]:
+                    yield offset + match.start(), "测试比例未全部通过"
+        offset += len(paragraph) + 2
 
 
 def has_unresolved(text):
-    patterns = (TEST_SUBJECT, COVERED_CANCEL, EVIDENCE_TEST, EVIDENCE_EXAMPLE)
-    subjects = {match.start(match.lastindex) for pattern in patterns for match in pattern.finditer(text)}
-    if any(match.start() not in subjects for match in UNRESOLVED.finditer(text)):
+    return any(unresolved_problems(text))
+
+
+def verified_result(line):
+    evidence = VERIFIED.search(line)
+    return (evidence and not CONDITIONAL.search(line, 0, evidence.start())
+            and not re.search(r"预期|验收标准|验收要求|前提|人工|手动", line[:evidence.start()]))
+
+
+def template_problems(lines):
+    fields = {}
+    for number, line in enumerate(lines, 1):
+        match = COMMENT_LABEL.match(line)
+        if not match:
+            continue
+        label, value = match.groups()
+        if label in fields:
+            yield number, label, "字段重复，无法确定唯一证据"
+        fields[label] = number, value.strip()
+    for label in COMMENT_FIELDS:
+        number, value = fields.get(label, (len(lines) + 1, ""))
+        if not value:
+            yield number, label, "缺少内容"
+        elif label == "改动摘要" and len(value) < 3:
+            yield number, label, "请具体说明改动"
+        elif label == "提交证据" and not COMMIT_LINK.fullmatch(value):
+            yield number, label, "须提供含完整 SHA 的 GitHub 提交永久链接"
+        elif label == "验证对象" and not verified_result(value):
+            yield number, label, "缺少独立的测试对象与实测通过结果"
+        elif label == "历史异常及处理结果" and not re.search(
+                r"^无(?:异常)?。?$|通过|成功|已(?:修复|处理|恢复|解决|更正|消除)", value):
+            yield number, label, "请保留原异常并说明处理结果，无异常写“无”"
+        elif label == "最终验收结论" and value.rstrip("。") not in ("通过", "已通过"):
+            yield number, label, "缺少明确的通过结论"
+
+
+def legacy_problems(lines):
+    summary = verified = False
+    summary_line = verification_line = len(lines) + 1
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if CHANGE.match(line):
+            summary_line = number
+        if re.match(r"(?:验证|测试|回归|实测|验收|CI)", line):
+            verification_line = number
+        if VERIFIED.search(line) and not CHANGE.match(line):
+            if not re.match(r"(?:历史|人工验收|手动验收|最终验收结论)", line) and verified_result(line):
+                verified = True
+        elif len(line) >= 6 and not re.match(
+                r"(?:合并提交|相关提交|主要提交|提交证据|历史|验证|测试|回归|验收|人工|手动验收|CI|PR|\d{4}-|https?://)", line):
+            summary = True
+    if not summary:
+        yield summary_line, "改动摘要", "缺少改动摘要"
+    if not verified:
+        yield verification_line, "验证", "验证说明缺失或没有独立实测结果"
+
+
+def draft_problems(lines, *, structured):
+    repositories = set()
+    commit_line = len(lines) + 1
+    for number, line in enumerate(lines, 1):
+        if re.search(r"^(?: {4}|\t|\s*>)|[\x60<>]|~~", line):
+            yield number, "评论正文", "请用可见的纯文本分行记录，离线无法确认 Markdown 渲染"
+        if "提交" in line or "/commit/" in line:
+            commit_line = number
+        repositories.update(COMMIT_LINK.findall(line))
+        if len(repositories) > 1:
+            yield number, "提交证据", "提交链接指向不同仓库"
+            break
+    if not structured and not repositories:
+        yield commit_line, "提交证据", "缺少完整的 GitHub 提交永久链接"
+
+
+def manual_result(line, *, structured):
+    line = line.strip()
+    if MANUAL_RESULT.match(line):
         return True
-    if CONDITION_AFTER.search(text) or CONDITION_LINE.search(text):
-        return True
-    return any(passed != total for paragraph in text.split("\n\n")
-               if VERIFIED.search(paragraph) or re.search(r"通过|更正|实际|仅|只", paragraph)
-               for passed, total in TEST_COUNTS.findall(HTTP_STATUS_PAIR.sub(" ", paragraph)))
+    # 旧格式允许在独立的验证结果句后同一行补充人工结论。
+    verification, _, conclusion = line.partition("。")
+    return (not structured and re.match(r"(?:验证|实测)[：:]", verification)
+            and verified_result(verification) and MANUAL_RESULT.match(conclusion.strip()))
+
+
+def comment_problems(text, *, manual_required, draft=False):
+    lines = text.split("\n")
+    structured = TEMPLATE_RECORD.search(text)
+    if draft:
+        yield from draft_problems(lines, structured=structured)
+    if structured:
+        yield from template_problems(lines)
+    else:
+        yield from legacy_problems(lines)
+    for offset, reason in unresolved_problems(text):
+        number = 1 + text.count("\n", 0, offset)
+        line = lines[number - 1].strip()
+        field = COMMENT_LABEL.match(line)
+        label = "验证" if line.startswith(("验证", "实测")) else "评论正文"
+        yield number, field[1] if field else label, "验证说明需复核，" + reason
+    if manual_required and not any(manual_result(line, structured=structured) for line in lines):
+        number = next((n for n, line in enumerate(lines, 1) if MANUAL.search(line)), len(lines) + 1)
+        yield number, "人工验收", "人工验收未确认"
+
+
+def check_comment_draft(path, manual_required):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        print("无法读取 UTF-8 评论草稿", file=sys.stderr)
+        return 2
+    problems = dict.fromkeys(comment_problems(text, manual_required=manual_required or MANUAL.search(text), draft=True))
+    for number, label, reason in problems:
+        print(f"第 {number} 行 {label}：{reason}")
+    if problems:
+        return 1
+    print("草稿本地检查通过，未核验远端或授权")
+    return 0
 
 
 def needs_manual_review(issue, text):
     requirements = VisibleBody(issue.body_html, issue.repository).text
-    return bool(re.search(r"(?:人工|手动)验收", text + "\n" + requirements))
+    return bool(MANUAL.search(text + "\n" + requirements))
 
 
 def check_explanation(issue, text, result):
-    number = issue.number
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    summary = verified = False
-    for line in lines:
-        evidence = VERIFIED.search(line)
-        if evidence and not CHANGE.match(line):
-            if not CONDITIONAL.search(line, 0, evidence.start()):
-                verified = True
-        elif len(line) >= 6 and not re.match(
-                r"(?:合并提交|相关提交|主要提交|验证|测试|回归|验收|人工|CI|PR|\d{4}-|https?://)", line):
-            summary = True
-    if not summary:
-        result.pending.append(f"#{number} 缺少改动摘要")
-    if not verified or has_unresolved(text):
-        result.pending.append(f"#{number} 验证说明缺失、未通过或存在待办")
-    if needs_manual_review(issue, text):
-        print(f"人工验收：#{number} 仅核对记录，不代替人工判断")
-        if not re.search(r"(?:人工|手动)验收[：: ]*已?(?:通过|完成|不适用)", text):
-            result.pending.append(f"#{number} 人工验收未确认")
+    manual = needs_manual_review(issue, text)
+    if manual:
+        print(f"人工验收：#{issue.number} 仅核对记录，不代替人工判断")
+    for line, label, reason in dict.fromkeys(comment_problems(text, manual_required=manual)):
+        result.pending.append(f"#{issue.number} {reason}（渲染文本第 {line} 行 {label}）")
 
 
 def review_comments(issue, comments):
@@ -1150,8 +1292,16 @@ def review_comments(issue, comments):
         seen.add(comment["id"])
         if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
             continue
-        body = VisibleBody(comment.get("body_html"), repository)
-        if body.commits or re.search(r"(?:交付|改动|变更|提交|验证|测试|验收)[：:]", body.text):
+        raw = comment.get("body")
+        html = comment.get("body_html")
+        body = VisibleBody(html, repository, comment=isinstance(html, str) and "提交证据" in html)
+        template = TEMPLATE_RECORD.search(body.text) or (isinstance(raw, str) and TEMPLATE_RECORD.search(raw))
+        if template:
+            # 仅新模板约定逐行纯文本。旧记录仍按可见内容和同仓库永久链接核对。
+            body.commits = body.evidence_commits
+            body.render_difference = rendering_difference(raw, body.text) if isinstance(raw, str) else "缺少有效原文"
+        if template or body.commits or re.search(
+                r"(?:交付|改动|变更|提交|验证|测试|验收)[：:]", body.text):
             record = comment["id"], body
             correction = None
         elif has_unresolved(body.text):
@@ -1159,6 +1309,19 @@ def review_comments(issue, comments):
     if type(issue.comment_count) is not int or issue.comment_count != len(seen):
         raise VerificationError(f"#{number} 评论数量不符")
     return record, correction
+
+
+def rendering_difference(raw, text):
+    source = ((n, line.strip()) for n, line in enumerate(raw.splitlines(), 1) if line.strip())
+    rendered = (line.strip() for line in text.splitlines() if line.strip())
+    for expected, actual in zip_longest(source, rendered):
+        if expected is None:
+            return "渲染多出内容"
+        number, line = expected
+        if line != actual:
+            field = COMMENT_LABEL.match(line)
+            return f"原文第 {number} 行 {field[1] if field else '评论正文'}"
+    return None
 
 
 def check_record(issue, commits, result, *, comments=None):
@@ -1175,6 +1338,8 @@ def check_record(issue, commits, result, *, comments=None):
     print(f"交付评论：{permalink}{record_id}")
     if correction:
         result.pending.append(f"#{number} 交付后有否定或待办：{permalink}{correction}")
+    if body.render_difference:
+        result.pending.append(f"#{number} 评论原文与渲染不符（{body.render_difference}）")
     links = body.commits & commits
     if not links:
         result.pending.append(f"#{number} 缺少本次交付的永久提交链接")
@@ -1294,6 +1459,9 @@ def main(argv=None, *, push_repository=None):
     parser.add_argument("pr", type=int, nargs="?", help="PR 编号")
     parser.add_argument("--phase", choices=("before", "after"))
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--comment-template", action="store_true", help="离线输出单工单交付评论模板")
+    modes.add_argument("--comment-draft", type=Path, help="离线检查单工单交付评论草稿")
+    parser.add_argument("--manual-required", action="store_true", help="离线评论须单列人工验收结论")
     modes.add_argument("--ci-only", action="store_true", help="仅核实合并提交 CI")
     modes.add_argument("--base-ci", action="store_true", help="正式验收前仅预查 reg 基线 CI")
     modes.add_argument("--pre-merge", action="store_true", help="合并前核对开放 PR、冻结版本与 reg 基线 CI")
@@ -1306,13 +1474,28 @@ def main(argv=None, *, push_repository=None):
     parser.add_argument("--timeout-minutes", type=int, help="等待总时限（默认 60 分钟）")
     parser.add_argument("--pr", type=int, dest="ci_pr", help="独立验收的 PR 编号")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出检查结果和请求统计")
-    parser.add_argument("--branch", default="reg", help="预期目标分支（默认 reg）")
+    parser.add_argument("--branch", help="预期目标分支（默认 reg）")
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
     parser.add_argument("--supplement-pr", type=int, help="原 CI 取消时用于补充验收的后继 PR")
     parser.add_argument("--diff-reviewed", action="store_true", help="已核实取消原因并审查实际差异")
     parser.add_argument("--coverage-reviewed", action="store_true", help="已审查后继测试对原验收要求的覆盖")
     parser.add_argument("--confirm-supplement", help="经用户集中确认的本批补充验收摘要")
     args = parser.parse_args(argv)
+    if args.comment_template or args.comment_draft:
+        if any(value is not None and value is not False for name, value in vars(args).items()
+               if name not in ("comment_template", "comment_draft", "manual_required")):
+            parser.invalid("离线评论模式不接受远端检查选项")
+        if args.comment_draft:
+            return check_comment_draft(args.comment_draft, args.manual_required)
+        for label in COMMENT_FIELDS:
+            print(label + "：")
+        if args.manual_required:
+            print("人工验收：")
+        return 0
+    if args.manual_required:
+        parser.invalid("--manual-required 只适用于离线评论模式")
+    if args.branch is None:
+        args.branch = "reg"
     args.push_repository = push_repository
     if args.timeout_minutes is not None and (not args.wait or not 1 <= args.timeout_minutes <= sys.maxsize):
         parser.invalid("--timeout-minutes 仅限 --wait，须为正整数")

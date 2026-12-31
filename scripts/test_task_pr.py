@@ -3,6 +3,9 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import multiprocessing
+import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -13,6 +16,7 @@ import check_pr_body as draft
 import check_task_pr as review
 import main_release_gate as gate
 import runner_evidence as evidence
+import retry_source_gate as retry
 from test_main_release_gate import BASE, HEAD, CANDIDATE, REPO, current_pr, event, run
 
 
@@ -106,15 +110,15 @@ class ReviewTests(unittest.TestCase):
             return self.pr
         if path.endswith("/branches/main"):
             return dict(name="main", commit=dict(sha=self.branch))
-        if path.endswith("/runs/102/attempts/1"):
+        if path.endswith(f"/runs/102/attempts/{self.task['run_attempt']}"):
             return self.task
         self.assertEqual(options, ("--paginate", "--slurp"))
         if "/workflows/" in path:
             item = self.source if "main-source-branch.yml" in path else self.task
             return [dict(total_count=1, workflow_runs=[item])]
-        if "/runs/103/attempts/1/jobs?" in path:
+        if f"/runs/{self.source['id']}/attempts/{self.source['run_attempt']}/jobs?" in path:
             return [dict(total_count=1, jobs=[self.source_job])]
-        if "/runs/102/attempts/1/jobs?" in path:
+        if f"/runs/102/attempts/{self.task['run_attempt']}/jobs?" in path:
             jobs = [self.job(102, i, name, self.marker if i == 1 else "test")
                     for i, name in enumerate(gate.task_ci.candidate_jobs(), 1)]
             return [dict(total_count=len(jobs), jobs=jobs)]
@@ -133,6 +137,332 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.check(), 0)
         self.assertIn("102/1", self.output.getvalue())
         self.assertIn("103/1", self.output.getvalue())
+
+    def prepare_retry(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.original = Path.cwd()
+        self.addCleanup(os.chdir, self.original)
+        os.chdir(self.root)
+        clean = patch.dict(os.environ, {"PATH": os.environ["PATH"], "HOME": str(self.root),
+                                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": ""}, clear=True)
+        clean.start()
+        self.addCleanup(clean.stop)
+        subprocess.run(["git", "init", "-q"], check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/" + REPO], check=True)
+        os.environ["RELAYGAUGE_SOURCE_EXECUTOR"] = retry.executor_id()
+        self.args.candidate_sha = CANDIDATE
+        self.args.authorized_exclusive = True
+        self.source["conclusion"] = self.source_job["conclusion"] = "failure"
+        self.source_job["steps"] = [
+            dict(name="Verify release phase and source-specific evidence", status="completed", conclusion="failure"),
+            dict(name="Wait expired " + gate.timeout_marker(self.identity, self.pr["body"]),
+                 status="completed", conclusion="success")]
+        self.posts = []
+
+    def retry(self, post, sleep=None):
+        with redirect_stdout(self.output):
+            return retry.recover(self.args, self.pr["body"], get=self.api, post=post, sleep=sleep)
+
+    def test_authorized_retry_waits_for_the_same_task_and_checks_the_new_source_attempt(self):
+        self.prepare_retry()
+        self.args.wait = True
+        self.task.update(status="in_progress", conclusion=None)
+
+        def post(endpoint, timeout):
+            self.assertEqual(self.task["conclusion"], "success")
+            self.assertNotIn("核验通过", self.output.getvalue())
+            self.posts.append(endpoint)
+            self.source.update(run_attempt=2, status="queued", conclusion=None)
+
+        def advance(seconds):
+            if not self.posts:
+                self.task.update(status="completed", conclusion="success")
+            else:
+                self.source.update(status="completed", conclusion="success")
+                self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+                self.source_job["run_attempt"] = 2
+
+        self.assertEqual(self.retry(post, advance), 0)
+        self.assertIn("103/2", self.output.getvalue())
+        self.assertEqual(self.posts, [f"repos/{REPO}/actions/runs/103/rerun"])
+
+    def test_successful_source_rerun_must_not_include_a_timeout_or_failed_step(self):
+        self.prepare_retry()
+        failed, timeout = self.source_job["steps"]
+
+        def post(endpoint, _):
+            self.posts.append(endpoint)
+            self.source.update(run_attempt=2, conclusion="success")
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job["run_attempt"] = 2
+            self.source_job["steps"].append(timeout)
+
+        with self.assertRaises(draft.Blocked):
+            self.retry(post)
+        self.assertEqual(len(self.posts), 1)
+        self.source_job["steps"][-1] = failed
+        with self.assertRaises(draft.Blocked):
+            self.check()
+        self.source_job["steps"][-1] = dict(timeout, name="Wait expired ", conclusion="skipped")
+        self.assertEqual(self.check(), 0)
+
+    def test_pr_repository_ids_must_match_the_repository_and_source_before_posting(self):
+        self.prepare_retry()
+        self.source["repository"]["id"] = self.source["head_repository"]["id"] = 7
+        request = self.api
+        for root_id, base_id, head_id in ((7, 7, 8), (9, 7, 7), (8, 8, 8), (7, 7, True)):
+            self.pr["base"]["repo"]["id"] = base_id
+            self.pr["head"]["repo"]["id"] = head_id
+
+            def api(path, *options):
+                if path == review.ROOT:
+                    return dict(full_name=REPO, id=root_id)
+                return request(path, *options)
+
+            with self.subTest(ids=(root_id, base_id, head_id)), patch.object(self, "api", api), \
+                    self.assertRaises(draft.Blocked):
+                self.retry(lambda *_: self.fail("同名仓库编号冲突，不应补跑"))
+        self.pr["base"]["repo"]["id"] = self.pr["head"]["repo"]["id"] = 7
+        self.args.authorized_exclusive = False
+        self.assertEqual(self.retry(lambda *_: self.fail("只诊断")), 1)
+
+    def test_retry_refuses_ambiguous_run_history_even_after_body_edit(self):
+        self.prepare_retry()
+        request = self.api
+        for change in (dict(run_attempt=2), dict(pull_requests=[]), dict(status="in_progress", conclusion=None),
+                       dict(id=103), dict(path="wrong")):
+            def api(path, *options):
+                if "main-source-branch" in path:
+                    older = dict(self.source, id=100)
+                    older.update(change)
+                    return [dict(total_count=2, workflow_runs=[self.source, older])]
+                return request(path, *options)
+
+            with self.subTest(change=change), patch.object(self, "api", api), self.assertRaises(draft.Blocked):
+                self.retry(lambda *_: self.fail("来源历史不明，禁止发送"))
+
+    def test_changed_history_before_submission_and_at_final_readback_blocks_even_a_successful_rerun(self):
+        self.prepare_retry()
+        request = self.api
+        older = dict(self.source, id=101)
+        observations = []
+
+        def api(path, *options):
+            if "main-source-branch" in path:
+                observations.append(path)
+                rows = [self.source, older]
+                if len(observations) == changed_at:
+                    rows = [self.source, *changed]
+                return [dict(total_count=len(rows), workflow_runs=rows)]
+            return request(path, *options)
+
+        def post(endpoint, timeout):
+            self.posts.append(endpoint)
+            self.source.update(run_attempt=2, conclusion="success")
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job["run_attempt"] = 2
+
+        with patch.object(self, "api", api):
+            changed_at = 2
+            for changed in ([], [older, dict(older, id=100)], [dict(older, conclusion="success")]):
+                observations.clear()
+                with self.subTest(changed=changed), self.assertRaises(draft.Blocked):
+                    self.retry(lambda *_: self.fail("写前来源历史已变化"))
+            changed_at, changed = 4, [dict(older, run_attempt=2)]
+            observations.clear()
+            with self.assertRaises(draft.Blocked):
+                self.retry(post)
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("核验通过", self.output.getvalue())
+
+    def test_source_pr_repository_ids_and_full_names_must_agree_when_supplied(self):
+        pull = self.source["pull_requests"][0]
+        self.source["repository"]["id"] = self.source["head_repository"]["id"] = 7
+        pull["head"]["repo"] = dict(id=7, name="project")
+        pull["base"]["repo"] = dict(full_name=REPO)
+        self.assertEqual(self.check(), 0)
+        for target, change in ((pull["head"]["repo"], dict(id=8)),
+                               (pull["base"]["repo"], dict(full_name="other/project")),
+                               (self.source["head_repository"], dict(id=8))):
+            with self.subTest(change=change), patch.dict(target, change), self.assertRaises(draft.Blocked):
+                self.check()
+
+    def test_denied_post_stops_immediately_and_retains_the_reservation(self):
+        self.prepare_retry()
+        request = self.api
+
+        def api(path, *options):
+            if self.posts:
+                self.fail("写请求已被明确拒绝，不得继续回查")
+            return request(path, *options)
+
+        def deny(endpoint, timeout):
+            self.posts.append(endpoint)
+            raise subprocess.CalledProcessError(1, "private", stderr=b"private: rate limit (HTTP 403)")
+
+        with patch.object(self, "api", api), self.assertRaises(review.RequestDenied):
+            self.retry(deny)
+        with self.assertRaisesRegex(draft.Blocked, "已有补跑占用"):
+            self.retry(deny)
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("private", self.output.getvalue())
+
+    def test_lost_ack_requires_readback_including_the_final_task_jobs(self):
+        self.prepare_retry()
+
+        def post(endpoint, timeout):
+            self.posts.append(endpoint)
+            self.source.update(run_attempt=2, conclusion="success")
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job["run_attempt"] = 2
+            self.marker += "2"
+            raise subprocess.TimeoutExpired("private-value", timeout)
+
+        with self.assertRaisesRegex(draft.Blocked, "同轮"):
+            self.retry(post)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("回执不明", self.output.getvalue())
+        self.assertNotIn("核验通过", self.output.getvalue())
+        self.assertNotIn("private-value", self.output.getvalue())
+
+    def test_retry_freezes_the_first_seen_task_even_if_newer_proof_matches(self):
+        self.prepare_retry()
+        self.args.wait = True
+        self.task.update(id=101, status="in_progress", conclusion=None)
+
+        def advance(_):
+            self.task.update(id=102, status="completed", conclusion="success")
+
+        with self.assertRaisesRegex(draft.Blocked, "任务 CI 运行或轮次已变化"):
+            self.retry(lambda *_: self.fail("任务已经更换，不得补跑"), advance)
+
+    def test_new_source_run_while_waiting_for_task_requires_fresh_diagnosis(self):
+        self.prepare_retry()
+        self.task.update(status="in_progress", conclusion=None)
+        self.args.wait = True
+
+        def advance(_):
+            self.task.update(status="completed", conclusion="success")
+            self.source["id"] = self.source_job["run_id"] = 104
+
+        with self.assertRaisesRegex(draft.Blocked, "来源运行已变化"):
+            self.retry(lambda *_: self.fail("已换轮次"), advance)
+
+    def test_linked_worktrees_compete_once_and_a_crash_cannot_reset_the_claim(self):
+        self.prepare_retry()
+        other = self.root / "linked"
+        subprocess.run(["git", "worktree", "add", "-q", "--orphan", "-b", "fixture", str(other)], check=True)
+        context = multiprocessing.get_context("fork")
+        barrier = context.Barrier(2, timeout=10)
+        requests = self.root / "requests"
+
+        def interrupt(endpoint, _):
+            with requests.open("a") as stream:
+                print(endpoint, file=stream)
+            os._exit(17)
+
+        def compete(tree):
+            os.chdir(tree)
+            self.assertEqual(retry.executor_id(), os.environ["RELAYGAUGE_SOURCE_EXECUTOR"])
+            barrier.wait()
+            with self.assertRaisesRegex(draft.Blocked, "已有补跑占用"):
+                self.retry(interrupt)
+
+        children = [context.Process(target=compete, args=(tree,)) for tree in (self.root, other)]
+        for child in children:
+            child.start()
+        for child in children:
+            child.join(15)
+            if child.is_alive():
+                child.kill()
+                child.join()
+        self.assertCountEqual([child.exitcode for child in children], [0, 17])
+        self.assertEqual(requests.read_text().splitlines(), [f"repos/{REPO}/actions/runs/103/rerun"])
+        self.pr["body"] += "\n编辑"
+        self.source["id"] = self.source_job["run_id"] = 104
+        self.source_job["steps"][1]["name"] = "Wait expired " + gate.timeout_marker(self.identity, self.pr["body"])
+        with self.assertRaisesRegex(draft.Blocked, "已有补跑占用"):
+            self.retry(lambda *_: self.fail("编辑正文不能重置"))
+        record, = (self.root / ".git" / "relaygauge-source-retries").iterdir()
+        record.write_bytes(b"")
+        with self.assertRaisesRegex(draft.Blocked, "已有补跑占用"):
+            self.retry(lambda *_: self.fail("损坏记录不能重置"))
+
+    def test_retry_denies_missing_authority_and_other_executors(self):
+        self.prepare_retry()
+
+        def forbidden(*_):
+            self.fail("未授权")
+
+        self.args.authorized_exclusive = False
+        self.assertEqual(self.retry(forbidden), 1)
+        self.args.authorized_exclusive = True
+        for change in (dict(RELAYGAUGE_SOURCE_EXECUTOR=""), dict(RELAYGAUGE_SOURCE_EXECUTOR="other"),
+                       dict(GITHUB_ACTIONS="true"), dict(GH_HOST="other.example")):
+            with patch.dict(os.environ, change), self.assertRaisesRegex(draft.Blocked, "未获指定"):
+                self.retry(forbidden)
+        with self.assertRaises(draft.Blocked):
+            self.check()
+
+    def test_retry_blocks_unverifiable_and_mismatched_evidence_before_writing(self):
+        self.prepare_retry()
+        steps = self.source_job["steps"]
+        for item, change in (
+                (self.source, dict(conclusion="cancelled")), (self.source, dict(event="pull_request")),
+                (self.source_job, dict(run_attempt=2)), (self.source_job, dict(steps=steps[:1])),
+                (self.source_job, dict(steps=steps + [dict(steps[0], name="checkout")])),
+                (self.source_job, dict(steps=steps + [dict(steps[1], name="Verified " + self.marker)])),
+                (steps[1], dict(conclusion="skipped")), (steps[1], dict(name="Wait expired wait-v1 old")),
+                (self.pr, dict(merge_commit_sha="d" * 40)), (self.pr, dict(body="Refs #42\n编辑")),
+                (self.task, dict(conclusion="failure")), (self.task, dict(run_attempt=2))):
+            with self.subTest(change=change), patch.dict(item, change), self.assertRaises(draft.Blocked):
+                self.retry(lambda *_: self.fail("证据不完整"))
+        with patch.object(self, "api", side_effect=review.NetworkError("private")), self.assertRaises(
+                review.NetworkError):
+            self.retry(lambda *_: self.fail("上游失败"))
+        self.assertNotIn("private", self.output.getvalue())
+
+    def test_lost_ack_and_stale_snapshot_never_allow_another_request(self):
+        self.prepare_retry()
+
+        def lose(endpoint, timeout):
+            self.posts.append(endpoint)
+            raise subprocess.TimeoutExpired("private", timeout)
+
+        self.assertEqual(self.retry(lose), 1)
+        with self.assertRaisesRegex(draft.Blocked, "已有补跑占用"):
+            self.retry(lose)
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("核验通过", self.output.getvalue())
+
+    def test_repeated_source_timeout_is_reported_without_further_retries(self):
+        self.prepare_retry()
+
+        def post(endpoint, timeout):
+            self.posts.append(endpoint)
+            self.source["run_attempt"] = self.source_job["run_attempt"] = 2
+
+        with self.assertRaisesRegex(draft.Blocked, "再次等待超时"):
+            self.retry(post)
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("核验通过", self.output.getvalue())
+
+    def test_lost_receipt_recovers_only_by_reading_the_expected_attempt(self):
+        self.prepare_retry()
+
+        def lose(endpoint, timeout):
+            self.posts.append(endpoint)
+            self.source.update(run_attempt=2, conclusion="success")
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job["run_attempt"] = 2
+            raise subprocess.TimeoutExpired("private", timeout)
+
+        self.assertEqual(self.retry(lose), 0)
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("回执不明", self.output.getvalue())
+        self.assertIn("103/2", self.output.getvalue())
 
     def test_changed_candidate_and_body_block(self):
         for change in (dict(merged=True), dict(draft=True), dict(body="changed"), dict(mergeable=False), dict(mergeable_state="blocked"),

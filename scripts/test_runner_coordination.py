@@ -143,6 +143,8 @@ class WaitClock:
 
     @staticmethod
     def monotonic():
+        if (Path(os.environ["EVENTS"]) / "expire").exists():
+            return 90
         return 30 if (Path(os.environ["EVENTS"]) / "advance").exists() else 0
 
 time = WaitClock
@@ -153,12 +155,22 @@ time = WaitClock
         output = waiter.events / "output"
         self.until(lambda: waiter.poll() is not None or "等待重型回归" in output.read_text())
         self.assertIn("已等待 0 秒，剩余等待预算 90 秒", output.read_text())
+        exhausted = self.start(tree, "race", "--wait-seconds", "90")
+        self.addCleanup(exhausted.terminate)
+        trace = exhausted.events / "output"
+        self.until(lambda: "等待重型回归：full" in trace.read_text())
+        (exhausted.events / "advance").touch()
+        self.until(lambda: "已等待 30 秒" in trace.read_text())
         (waiter.events / "advance").touch()
         self.until(lambda: waiter.poll() is not None or "已等待 30 秒" in output.read_text())
         self.assertIn("已等待 30 秒，剩余等待预算 60 秒", output.read_text())
         second = self.hold(self.trees[1], "disk", "--parallel-verification")
         self.release(first)
         self.until(lambda: waiter.poll() is not None or "等待重型回归：disk" in output.read_text())
+        self.until(lambda: "等待重型回归：disk" in trace.read_text())
+        (exhausted.events / "expire").touch()
+        self.assertEqual(self.report(exhausted)["coordination"]["status"], "timeout")
+        self.assertFalse((exhausted.events / "entered").exists())
         self.assertFalse((waiter.events / "entered").exists())
         self.release(second)
         self.release(waiter)
@@ -201,7 +213,7 @@ fcntl.lockf = delayed_lock
         self.assertEqual(report["coordination"]["status"], "timeout")
         self.assertFalse(report["preflight"])
         self.assertFalse((attempt.events / "entered").exists())
-        following = self.run_once(self.trees[1], "disk")
+        following = self.run_once(self.trees[1], "disk", "--wait-seconds", "0")
         self.assertEqual(following["coordination"]["status"], "acquired")
         self.assertFalse(following["coordination"]["previous_cleanup_unverified"])
 
@@ -218,7 +230,7 @@ fcntl.lockf = delayed_lock
         self.assertEqual(self.report(changed)["coordination"]["status"], "changed")
         self.assertIn("重新发起", (changed.events / "output").read_text())
         self.assertIsNone(owner.poll())
-        self.assertEqual(self.run_once(self.trees[3], "disk")["coordination"]["status"], "busy")
+        self.assertEqual(self.run_once(self.trees[3], "disk", "--wait-seconds", "0")["coordination"]["status"], "busy")
         self.release(owner)
         unknown = self.run_once(tree, "full")
         self.assertFalse(unknown["preflight"])
@@ -272,7 +284,7 @@ fcntl.lockf = delayed_lock
         directory = self.repo / ".git/relaygauge-heavy"
         description, = directory.glob("*.lock")
         description.rename(self.root / "moved")
-        attempt = self.run_once(self.trees[1], "full")
+        attempt = self.run_once(self.trees[1], "full", "--wait-seconds", "0")
         self.assertEqual(attempt["coordination"]["status"], "error")
         self.assertFalse(attempt["preflight"])
         self.release(owner)
@@ -284,7 +296,7 @@ fcntl.lockf = delayed_lock
         first = self.hold(self.trees[0], "full", flag)
         second = self.hold(self.trees[1], "disk", flag)
         self.release(first)
-        normal = self.start(self.trees[2], "full")
+        normal = self.start(self.trees[2], "full", "--wait-seconds", "0")
         self.assertEqual(self.report(normal)["coordination"]["status"], "busy")
         self.release(second)
         self.assertIn(self.report(second)["run_id"], (normal.events / "output").read_text())
@@ -293,7 +305,7 @@ fcntl.lockf = delayed_lock
             self.assertTrue(report["coordination"]["parallel_verification"])
             self.assertFalse(report["evidence"]["valid"])
         self.hold(self.trees[2], "full")
-        self.assertEqual(self.run_once(self.trees[3], "full", flag)["coordination"]["status"], "busy")
+        self.assertEqual(self.run_once(self.trees[3], "full", flag, "--wait-seconds", "0")["coordination"]["status"], "busy")
         for args in (("full", flag, "--formal"), ("quick", flag), ("full", flag, "--preflight")):
             process = self.start(self.trees[4], *args)
             self.assertNotEqual(process.wait(timeout=5), 0)
@@ -390,15 +402,20 @@ print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
         self.assertTrue(expected.exists(), f"尚未进入 {event} 就开始停机")
 
     def test_interrupted_holder_retains_lock_until_cleanup_then_reruns(self):
+        self.env["RELAYGAUGE_RANKING_ROWS"] = "1000"
+        with (self.trees[0] / "scripts/runner_coordination.py").open("a") as stream:
+            stream.write("\ndef cpu_pressure(): return 1000 if (Path(os.environ['EVENTS']) / 'testing').exists() else 10\n")
         tree = self.race_fixture()
         owner = self.start(tree, "race", "--formal")
         self.wait_for_race_event(owner, "testing")
         owner.terminate()
         self.wait_for_race_event(owner, "stopping")
-        self.assertEqual(self.run_once(self.trees[1], "full")["coordination"]["status"], "busy")
+        self.assertEqual(self.run_once(self.trees[1], "full", "--wait-seconds", "0")["coordination"]["status"], "busy")
         self.release(owner)
         self.assertEqual(owner.returncode, 130)
         self.assertEqual(self.report(owner)["status"], "interrupted")
+        failed = (owner.events / "report").read_bytes()
+        self.assertEqual(self.report(owner)["coordination"]["cpu_pressure_us"], 990)
         self.assertEqual(self.report(owner)["cleanup"], "pass")
         self.assertTrue((owner.events / "runtime").is_symlink())
         self.assertFalse((owner.events / "runtime").exists())
@@ -414,6 +431,7 @@ print(json.dumps(sorted(REQUIRED_SELF_TESTS)))
             self.assertTrue(self.report(run)["evidence"]["valid"])
             self.assertFalse(self.report(run)["coordination"]["previous_cleanup_unverified"])
         self.assertNotEqual(self.report(passed)["run_id"], self.report(waiting)["run_id"])
+        self.assertEqual((owner.events / "report").read_bytes(), failed)
 
     def test_detached_nested_cleanup_precedes_unlock(self):
         tree = self.trees[0]
@@ -441,12 +459,12 @@ child.wait()
         owner.terminate()
         self.until(lambda: owner.poll() is not None or (owner.events / "stopping").exists())
         self.assertIsNone(owner.poll())
-        self.assertEqual(self.run_once(self.trees[1], "disk")["coordination"]["status"], "busy")
+        self.assertEqual(self.run_once(self.trees[1], "disk", "--wait-seconds", "0")["coordination"]["status"], "busy")
         self.release(owner)
         self.assertEqual(owner.returncode, 130)
         self.assertFalse(detached.exists())
         self.assertEqual(self.report(owner)["process_cleanup"], "pass")
-        self.assertFalse(self.run_once(self.trees[1], "disk")["coordination"]["previous_cleanup_unverified"])
+        self.assertFalse(self.run_once(self.trees[1], "disk", "--wait-seconds", "0")["coordination"]["previous_cleanup_unverified"])
 
     def test_completed_self_test_with_live_descendant_stops_before_node(self):
         tree = self.trees[0]
@@ -510,9 +528,10 @@ def child_ids():
     def test_browser_scenario_can_start_while_heavy_slot_is_held(self):
         owner = self.hold(self.trees[0], "full")
         tree = self.trees[1]
-        self.assertEqual(self.run_once(tree, "accept")["coordination"]["status"], "busy")
+        self.assertEqual(self.run_once(tree, "accept", "--wait-seconds", "0")["coordination"]["status"], "busy")
         report = self.run_once(tree, "accept", "--scenario", "route")
-        self.assertEqual(report["coordination"]["status"], "not_required")
+        self.assertEqual(report["coordination"]["status"], "acquired")
+        self.assertFalse(report["coordination"]["heavy"])
         self.assertIn("chromium", report["preflight"])
         self.assertIsNone(owner.poll())
 
@@ -528,6 +547,14 @@ def child_ids():
         self.assertEqual(report["frontend_static"], ["web/login.css"])
         self.assertIsNone(owner.poll())
         self.assertFalse((waiting.events / "entered").exists())
+        with (tree / "scripts/runner_coordination.py").open("a") as stream:
+            stream.write("\n")
+        tests = self.run_once(tree, "affected", "--wait-seconds", "0")
+        self.assertTrue(tests["selection"]["framework_tests"])
+        self.assertEqual(tests["coordination"]["status"], "busy")
+        experiment = self.start(tree, "db-traffic", "--parallel-verification", "--wait-seconds", "0")
+        self.assertNotEqual(experiment.wait(timeout=5), 0)
+        self.assertIn("实验", (experiment.events / "output").read_text())
         self.release(owner)
         self.release(waiting)
         self.assertTrue((waiting.events / "entered").exists())
@@ -537,11 +564,12 @@ def child_ids():
         owner = self.hold(self.trees[0], "full")
         tree = self.trees[1]
         for mode in ("race", "accept", "db-traffic"):
-            self.assertEqual(self.run_once(tree, mode)["coordination"]["status"], "busy")
+            self.assertEqual(self.run_once(tree, mode, "--wait-seconds", "0")["coordination"]["status"], "busy")
         diagnostic = self.run_once(tree, "mysql-repeat", "TestFixtureMySQL")
-        self.assertEqual(diagnostic["coordination"], {"status": "not_required", "parallel_verification": False})
+        self.assertEqual(diagnostic["coordination"]["status"], "acquired")
+        self.assertFalse(diagnostic["coordination"]["heavy"])
         self.assertIn("go_build", [stage["name"] for stage in diagnostic["stages"]])
-        for options in (("--formal",), ("--wait-seconds", "1"), ("--parallel-verification",)):
+        for options in (("--formal",), ("--wait-seconds", "-1"), ("--parallel-verification",)):
             invalid = self.start(tree, "mysql-repeat", "TestFixtureMySQL", *options)
             self.assertEqual(invalid.wait(timeout=5), 2)
             self.assertFalse((invalid.events / "report").exists())
@@ -549,16 +577,18 @@ def child_ids():
         for mode in ("billing", "relay", "route", "serve", "quick", "delivery"):
             report = self.run_once(tree, mode)
             self.assertTrue(report["preflight"])
-            self.assertEqual(report["coordination"]["status"], "not_required")
+            self.assertEqual(report["coordination"]["status"], "acquired")
+            self.assertFalse(report["coordination"]["heavy"])
         self.assertEqual(self.run_once(tree, "full", "--preflight")["status"], "preflight_only")
         (tree / "deploy").mkdir()
         (tree / "deploy/ranking.sql").touch()
         local = self.run_once(tree, "affected")
         self.assertTrue(local["selection"]["needs_mysql"])
-        self.assertEqual(local["coordination"]["status"], "not_required")
+        self.assertEqual(local["coordination"]["status"], "acquired")
+        self.assertFalse(local["coordination"]["heavy"])
         (tree / "requirements.txt").touch()
         (tree / "private-marker.md").touch()
-        conflict = self.start(tree, "affected")
+        conflict = self.start(tree, "affected", "--wait-seconds", "0")
         browser = self.report(conflict)
         self.assertIsNone(owner.poll(), "冲突检查完成前模拟任务已退出")
         self.assertNotIn("private-marker", (conflict.events / "output").read_text())
@@ -568,7 +598,7 @@ def child_ids():
         for name in ("runner_coordination.py", "test_runner_coordination.py", "mysql_repeat.py", "test_mysql_repeat.py"):
             source = tree / "scripts" / name
             source.write_text(source.read_text() + "\n")
-            mixed = self.run_once(tree, "affected")
+            mixed = self.run_once(tree, "affected", "--wait-seconds", "0")
             self.assertFalse(mixed["selection"]["full"])
             self.assertTrue(mixed["selection"]["framework_tests"])
             self.assertEqual(mixed["coordination"]["status"], "busy")
@@ -584,7 +614,7 @@ def child_ids():
         self.hold(other, "disk")
 
     def test_five_linked_worktrees_admit_one_heavy_run(self):
-        runs = [self.start(tree, "full" if index % 2 else "disk") for index, tree in enumerate(self.trees)]
+        runs = [self.start(tree, "full" if index % 2 else "disk", "--wait-seconds", "0") for index, tree in enumerate(self.trees)]
         self.until(lambda: all(run.poll() is not None or (run.events / "entered").exists() for run in runs))
         holders = [run for run in runs if (run.events / "entered").exists()]
         self.assertEqual(len(holders), 1)
@@ -605,3 +635,179 @@ def child_ids():
                 self.assertIn(owner[field], output)
             self.assertIn("已运行", output)
             self.assertNotIn(str(self.root), output + json.dumps(report))
+
+    def test_default_queue_resumes_after_release(self):
+        owner = self.hold(self.trees[0], "full")
+        nested = self.trees[2] / "nested"
+        self.git(self.repo, "worktree", "add", "-qd", str(nested))
+        waiter = self.start(nested, "disk")
+        self.until(lambda: waiter.poll() is not None or "等待重型回归" in (waiter.events / "output").read_text())
+        self.assertIsNone(waiter.poll())
+        self.assertIn("剩余等待预算 1800 秒", (waiter.events / "output").read_text())
+        self.assertFalse((waiter.events / "entered").exists())
+        self.release(owner)
+        self.release(waiter)
+        self.assertTrue((waiter.events / "entered").exists())
+        self.assertEqual(self.report(waiter)["coordination"]["status"], "acquired")
+
+    def test_measurements_and_compile_never_overlap_in_either_order(self):
+        self.env.update(RELAYGAUGE_RANKING_WRITES="1", RELAYGAUGE_TEST_SSE_TIMINGS="1")
+        for tree in self.trees[:2]:
+            with (tree / "scripts/runner_preflight.py").open("a") as stream:
+                stream.write("\ndef chromium(root): return dict(channel='chromium', version='1', playwright_version='1')\n")
+        for mode, expected in (("billing", "ranking-writes"), ("accept", "sse"), ("db-traffic", "db-traffic")):
+            for first, second in ((mode, "quick"), ("quick", mode)):
+                with self.subTest(first=first, second=second):
+                    self.check_exclusion(first, second, expected)
+
+    def check_exclusion(self, first, second, experiment):
+        owner = self.hold(self.trees[0], first)
+        waiter = self.start(self.trees[1], second)
+        output = waiter.events / "output"
+        self.until(lambda: "等待" in output.read_text() or (waiter.events / "entered").exists())
+        self.assertFalse((waiter.events / "entered").exists())
+        self.release(owner)
+        self.release(waiter)
+        self.assertTrue((waiter.events / "entered").exists())
+        for run in owner, waiter:
+            report = self.report(run)
+            expected = [] if report["mode"] == "quick" else [experiment]
+            self.assertEqual(report["coordination"]["experiments"], expected)
+            self.assertEqual(report["coordination"]["status"], "acquired")
+        timing = self.report(waiter)["timing"]
+        self.assertGreater(timing["wait_seconds"], 0)
+        self.assertAlmostEqual(timing["wait_seconds"] + timing["execution_seconds"],
+                               self.report(waiter)["seconds"], places=3)
+
+    def test_selected_experiments_and_ordinary_go(self):
+        self.env.update(RELAYGAUGE_RANKING_WRITES="0", RELAYGAUGE_RANKING_ROWS="1000")
+        tree = self.trees[1]
+        package = tree / "internal/relaygauge"
+        package.mkdir(parents=True)
+        target = package / "example_test.go"
+        owner = self.hold(self.trees[0], "quick")
+        for case in ("TestGroupRankingsIncrementalMySQL", "TestGroupRankingsWriteGateMySQL",
+                     "TestGroupRankingsScaleMySQL"):
+            target.write_text(f"func {case}(t *testing.T) {{}}\n")
+            state = self.run_once(tree, "affected", "--wait-seconds", "0")["coordination"]
+            expected = ["ranking-scale"] if case == "TestGroupRankingsScaleMySQL" else []
+            self.assertEqual(state["experiments"], expected)
+            self.assertEqual(state["status"], "busy" if expected else "acquired")
+        self.env.update(RELAYGAUGE_RANKING_WRITES="1", RELAYGAUGE_TEST_SSE_TIMINGS="1")
+        for args, expected in (
+                (("billing",), ["ranking-scale", "ranking-writes"]),
+                (("relay",), ["ranking-scale", "ranking-writes"]),
+                (("route",), []), (("quick",), []), (("affected",), ["ranking-scale"]),
+                (("db-traffic", "--smoke"), ["db-traffic"]),
+                (("db-traffic", "--reads", "--smoke"), ["db-traffic"]),
+                (("accept", "--scenario", "route"), []),
+                (("accept", "--scenario", "service-nodes"), ["sse"]),
+                (("accept",), ["sse"])):
+            with self.subTest(args=args):
+                report = self.run_once(tree, *args, "--wait-seconds", "0")
+                self.assertEqual(report["coordination"]["experiments"], expected)
+                self.assertEqual(report["coordination"]["status"], "busy" if expected else "acquired")
+                if expected:
+                    self.assertFalse(report["preflight"])
+        self.env.update(RELAYGAUGE_RANKING_WRITES="0", RELAYGAUGE_RANKING_ROWS="999",
+                        RELAYGAUGE_TEST_SSE_TIMINGS="0")
+        for args in (("billing",), ("accept", "--scenario", "service-nodes")):
+            self.assertEqual(self.run_once(tree, *args, "--wait-seconds", "0")["coordination"]["experiments"], [])
+        self.assertIsNone(owner.poll())
+
+    def test_experiment_blocks_diagnostic_builds_but_not_preflight(self):
+        owner = self.hold(self.trees[0], "db-traffic")
+        tree = self.trees[1]
+        args = ("mysql-repeat", "TestFixtureMySQL", "--wait-seconds", "0")
+        diagnostic = self.run_once(tree, *args)
+        self.assertEqual(diagnostic["coordination"]["status"], "busy")
+        self.assertFalse(diagnostic["preflight"])
+        self.assertEqual(self.run_once(tree, "serve", "--wait-seconds", "0")["coordination"]["status"], "busy")
+        self.assertEqual(self.run_once(tree, *args, "--preflight")["status"], "preflight_only")
+        self.assertEqual(self.run_once(tree, "full", "--preflight")["status"], "preflight_only")
+        cli = self.root / "bin" / "client"
+        cli.write_text("#!/bin/sh\necho codex-cli 0.179.0\n")
+        cli.chmod(0o700)
+        self.env["RELAYGAUGE_TEST_CODEX"] = str(cli)
+        probe = self.run_once(tree, "full", "--preflight", "--wait-seconds", "30")
+        self.assertEqual(probe["coordination"]["status"], "busy")
+        self.assertFalse(probe["preflight"])
+        smoke = subprocess.run(["./scripts/test.sh", "cli-smoke", "--wait-seconds", "0"], cwd=tree,
+                               env=self.env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(smoke.returncode, 1)
+        self.assertIn("冲突", smoke.stderr)
+        self.assertIsNone(owner.poll())
+        self.release(owner)
+        self.hold(tree, "serve")
+        self.assertEqual(self.run_once(self.trees[0], "db-traffic", "--wait-seconds", "0")["coordination"]["status"],
+                         "busy")
+
+    def test_standalone_sampling_wait_and_read_only_verification(self):
+        from db_traffic_routes import FIXTURE
+        from db_traffic_527_a import FILES
+        from db_traffic_527_common import SHARED
+
+        tree = self.trees[1]
+        for name in [*FIXTURE[:-1], FILES[1], SHARED, VIEW_SOURCE, "testdata/db_traffic_527_check.py"]:
+            source = Path(name).resolve()
+            target = tree / source.relative_to(Path.cwd())
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        self.git(tree, "add", ".")
+        self.git(tree, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
+        owner = self.hold(self.trees[0], "quick")
+        for name in ("routes", "527"):
+            with self.subTest(name=name):
+                cmd = [sys.executable, "-I", "-B", f"scripts/db_traffic_{name}.py"]
+                report = self.root / name
+                def run(*args):
+                    return subprocess.run([*cmd, *args], cwd=tree, env=self.env, text=True,
+                                          capture_output=True, timeout=5)
+                attempt = run("--scenario", "relay", "--report", report, "--wait-seconds", "0")
+                self.assertEqual(attempt.returncode, 1, attempt.stderr)
+                saved = report.read_bytes()
+                failure = json.loads(saved)
+                self.assertEqual(failure["coordination"]["status"], "busy")
+                self.assertEqual(failure["coordination"]["experiments"], ["db-traffic"])
+                self.assertIn("execution_seconds", failure["timing"])
+                self.assertNotIn("等待", run("--verify", report).stderr)
+                self.assertIn("采样参数", run("--verify", report, "--wait-seconds", "0").stderr)
+                self.assertNotEqual(run("--scenario", "relay", "--report", report).returncode, 0)
+                self.assertEqual(report.read_bytes(), saved)
+
+                interrupted = report.with_suffix(".interrupted")
+                output = report.with_suffix(".log")
+                with output.open("wb") as log:
+                    waiter = subprocess.Popen([*cmd, "--scenario", "relay", "--report", interrupted],
+                                              cwd=tree, env=self.env, stderr=log)
+                self.addCleanup(waiter.terminate)
+                self.until(lambda: waiter.poll() is not None or "等待" in output.read_text())
+                self.assertIn("剩余等待预算 1800 秒", output.read_text())
+                waiter.terminate()
+                self.assertEqual(waiter.wait(timeout=5), 130)
+                self.assertEqual(json.loads(interrupted.read_bytes())["coordination"]["status"], "interrupted")
+                self.assertIsNone(owner.poll())
+
+        # 工作树内生成冻结原件，持锁期间只读复核。即使树未变，也不能跨提交核验。
+        original = self.root / "original"
+        with original.open("wb") as out:
+            subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, "testdata")
+import db_traffic_527_check as fixture
+sample = fixture.report("quiet")
+sample["summary"] = fixture.replay.validate(sample)
+sample["checksum"] = fixture.replay.db.checksum(sample)
+print(fixture.json.dumps(sample))
+"""], cwd=tree, env=self.env, stdout=out, timeout=5, check=True)
+        saved = original.read_bytes()
+        verify = [sys.executable, "-I", "-B", "scripts/db_traffic_527.py", "--verify", original]
+        result = subprocess.run(verify, cwd=tree, env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git(tree, "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                 "commit", "--allow-empty", "-qm", "next")
+        result = subprocess.run(verify, cwd=tree, env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("冻结提交", result.stderr)
+        self.assertEqual(original.read_bytes(), saved)
+        self.assertIsNone(owner.poll())

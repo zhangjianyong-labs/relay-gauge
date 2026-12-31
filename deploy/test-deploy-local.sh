@@ -34,11 +34,23 @@ case "$*" in
   *is-active*fixture-db-tunnel.service*) exit 0 ;;
   *is-active*) [[ $(cat state) == active ]] ;;
   *' stop '*)
+    echo stop >>actions
     if [[ -e stop-fails ]]; then rm stop-fails; exit 1; fi
     if [[ -e add-proof ]]; then touch endpoint-upgrade.json; fi
-    if [[ -s pid ]]; then kill "$(cat pid)"; rm pid; fi
+    if [[ -s pid ]]; then
+      # 模拟同步 stop，等待临时程序释放后再允许后续场景覆盖它。
+      running=$(cat pid)
+      kill "$running"
+      for attempt in {1..200}; do
+        [[ -e /proc/$running/exe ]] || break
+        sleep 0.01
+      done
+      [[ ! -e /proc/$running/exe ]] || exit 1
+      rm pid
+    fi
     echo inactive >state ;;
   *' start '*)
+    if cmp -s relaygauge candidate; then echo candidate >>actions; else echo previous >>actions; fi
     if [[ -f reject ]] && cmp -s relaygauge candidate; then exit 1; fi
     trap '' HUP
     ./relaygauge -c 'read -t 60 <>mock-input' 9>&- </dev/null >/dev/null 2>&1 &
@@ -49,6 +61,9 @@ esac
 MOCK
 cat >"$fixture/go" <<'MOCK'
 #!/usr/bin/env bash
+echo build >>"$fixture/actions"
+if [[ -f $fixture/build-fail ]]; then echo EOF >&2; exit 1; fi
+if [[ -f $fixture/drift ]]; then touch "$fixture/task/untracked"; fi
 while [[ $1 != -o ]]; do shift; done
 cat >"$2" <<'CHECK'
 #!/usr/bin/env bash
@@ -96,10 +111,10 @@ run 0 --help
 (
   git init -q -b task/1 "$fixture/task"
   mkdir "$fixture/task/deploy" "$fixture/task/scripts"
-  cp deploy/deploy-local.sh "$fixture/task/deploy/"
-  cp scripts/release_source.py "$fixture/task/scripts/"
+  cp deploy/{deploy-local,estimate-only,load-config,timing}.sh "$fixture/task/deploy/"
+  cp scripts/{release_source,issue_check,delivery_stats,reg_push}.py "$fixture/task/scripts/"
   cd "$fixture/task"
-  git add deploy/deploy-local.sh scripts/release_source.py
+  git add deploy/ scripts/
   git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false commit -qm fixture
   run_args 1 --deploy-main "$(git rev-parse HEAD)"
   grep -Fq 'main 发布来源' "$fixture/log"
@@ -247,6 +262,68 @@ cmp "$fixture/safe" "$target"
 rm "$fixture/reject"
 unset RELAYGAUGE_SAFE_ROLLBACK_SHA256
 run 0 --check
+# 合成发布只读取临时裸仓库，记录实际停服和启动的版本。
+(
+  cd "$fixture/task"
+  git branch -m main
+  git clone -q --bare . "$fixture/main.git"
+  cat >"$fixture/ssh" <<'MOCK'
+#!/usr/bin/env bash
+exec git upload-pack "$fixture/main.git"
+MOCK
+  chmod +x "$fixture/ssh"
+  export GIT_ALLOW_PROTOCOL=ssh GH_HOST=github.com GIT_SSH_VARIANT=ssh GIT_SSH_COMMAND='"$fixture/ssh"'
+  git remote add origin git@github.com:example/project.git
+  export release
+  release=$(git rev-parse HEAD)
+  cat >"$fixture/gh" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *'repos/{owner}/{repo}') echo '{"full_name":"example/project"}' ;;
+  *"/commits/$release/pulls?per_page=100 --include")
+    echo GET >>"$fixture/pages"
+    case $scenario in
+      denied) echo 'private-response' ; echo 'private-address: HTTP 403 EOF' >&2; exit 1 ;;
+      recover) if [[ $(wc -l <"$fixture/pages") == 1 ]]; then echo EOF >&2; exit 1; fi ;;
+    esac
+    printf 'HTTP/2.0 200 OK\n\n'
+    printf '[{"merged_at":"2026-01-01T00:00:00Z","merge_commit_sha":"%s","base":{"ref":"main","repo":{"full_name":"example/project"}},"head":{"ref":"task/1","repo":{"full_name":"example/project"}}}]\n' "$release" ;;
+  *) exit 2 ;;
+esac
+MOCK
+  chmod +x "$fixture/gh"
+  : >"$fixture/actions"
+  export scenario=denied
+  run_args 1 --deploy-main "$release"
+  grep -Fq '关联 PR 查询' "$fixture/log"
+  if grep -Fq 'private-' "$fixture/log"; then exit 1; fi
+  [[ ! -s $fixture/actions && $(wc -l <"$fixture/pages") == 1 ]]
+
+  scenario=healthy
+  touch "$fixture/drift"
+  run_args 1 --deploy-main "$release"
+  grep -Fq '工作树不干净' "$fixture/log"
+  [[ $(cat "$fixture/actions") == build ]]
+  rm "$fixture/drift" untracked
+
+  : >"$fixture/actions"
+  touch "$fixture/build-fail"
+  run_args 1 --deploy-main "$release"
+  [[ $(cat "$fixture/actions") == build ]]
+  rm "$fixture/build-fail"
+
+  : >"$fixture/actions"
+  : >"$fixture/pages"
+  scenario=recover
+  touch "$fixture/reject"
+  run_args 1 --deploy-main "$release"
+  [[ $(wc -l <"$fixture/pages") == 2 ]]
+  [[ $(cat "$fixture/actions") == $'build\nstop\ncandidate\nstop\nprevious' ]]
+  grep -Fq '已自动恢复并启动健康版本' "$fixture/log"
+  cmp "$fixture/safe" "$target"
+  rm "$fixture/reject"
+)
 # 模拟旧版有请求持锁，部署和手动回滚都应直接切换进程。
 digest=$(sha256sum "$fixture/candidate" | awk '{print $1}')
 safe_digest=$(sha256sum "$fixture/safe" | awk '{print $1}')

@@ -185,7 +185,9 @@ sys.exit(int(scenario == 'fail'))
         self.assertNotIn('private-marker', result.stdout + json.dumps(report))
         self.assertEqual(report['worktree'], 'clean')
         self.assertEqual(report['cleanup'], 'pass')
-        self.assertEqual(report['coordination'], {'status': 'not_required', 'parallel_verification': False})
+        self.assertEqual(report['coordination']['status'], 'acquired')
+        self.assertFalse(report['coordination']['heavy'])
+        self.assertEqual(report['coordination']['experiments'], [])
         self.assertFalse(report['formal'])
         self.assertFalse(report['evidence']['valid'])
         self.assertFalse(Path((self.tools / 'instance').read_text()).exists())
@@ -481,7 +483,7 @@ def observe(events, event):
             self.assertEqual(self.command('mysql-repeat', name, '--preflight').returncode, 2)
         for flags in (('--count', '0'), ('--count', '1001'), ('--timeout', '0'), ('--timeout', '3601'),
                       ('--batch-timeout', '21601'), ('--batch-timeout', '-1'), ('--formal',),
-                      ('--wait-seconds', '1'), ('--parallel-verification',),
+                      ('--wait-seconds', '86401'), ('--parallel-verification',),
                       ('--parallel', '2'), ('-test.run=TestOther',), ('TestOther',)):
             self.assertEqual(self.command(*command, *flags).returncode, 2)
         self.assertFalse((self.repo / '.git/started').exists())

@@ -7,6 +7,8 @@ import math
 import os
 from pathlib import Path
 import secrets
+import signal
+import time
 import subprocess
 import sys
 import tempfile
@@ -238,7 +240,33 @@ def check_rounds(w, p):
     return len(w['Rounds']) - len(keys)
 
 
+def finish_timing(report, started):
+    if 'timing' not in report:
+        report.update(ended_at=runner.timestamp(), seconds=round(time.monotonic() - started, 3))
+        report['timing'] = runner.evidence.timing(report)
+
+
+def check_timing(report):
+    state = report['coordination']
+    require(report['mode'] == 'db-traffic' and state['heavy'] is True and state['experiments'] == ['db-traffic']
+            and runner.evidence.pressure_recorded(state)
+            and runner.evidence.duration(report['seconds']) and runner.evidence.duration(state['wait_seconds'])
+            and state['wait_seconds'] <= report['seconds']
+            and db.same_record(report['timing'], runner.evidence.timing(report)), '实验隔离或计时不符')
+    window = report['window']
+    # 总时长和排队时间各自按毫秒舍入，两者之差最多相差一毫秒。
+    require(report['timing']['execution_seconds'] + 0.001000001 >= window['WarmSeconds'] + window['Seconds'],
+            '执行时间未覆盖预热和测量')
+
+
+def sampling_slot(wait_seconds):
+    signal.signal(signal.SIGTERM, runner.interrupt)
+    signal.signal(signal.SIGHUP, runner.interrupt)
+    return argparse.Namespace(mode='db-traffic', preflight=False, parallel_verification=False, wait_seconds=wait_seconds)
+
+
 def validate(report):
+    check_timing(report)
     p = plan(report['scenario'], report['scale'], report['long'])
     w = report['window']
     require(report['fixture'] == db.digest_files(FIXTURE) and report['workload'] == WORKLOAD, '夹具摘要不符')
@@ -302,9 +330,10 @@ def main():
     parser.add_argument('--scale', choices=SCALES, default='main')
     parser.add_argument('--long', action='store_true', help='正式时间轴；默认只做分段诊断')
     parser.add_argument('--report', type=Path)
+    runner_coordination.add_wait_option(parser)
     args = parser.parse_args()
     if args.verify:
-        require(not args.report and not args.long and args.scale == 'main', '离线检查不能指定采样参数')
+        require(args.wait_seconds is None and not args.report and not args.long and args.scale == 'main', '离线检查不能指定采样参数')
         report = json.loads(args.verify.read_text())
         verify(report)
         print('复核通过', {k: report['summary'][k] for k in ('R', 'T', 'sql', 'terminal', 'rounds')})
@@ -314,7 +343,8 @@ def main():
     require(not parent.is_relative_to(Path.cwd()) and not parent.stat().st_mode & 0o077, '需要仓库外已有私有目录')
     env = runner.test_environment(os.environ, 'db-traffic')
     env.update(GOPROXY='off', GOTOOLCHAIN='local', GOWORK='off', RELAYGAUGE_TEST_INTERPOLATE='1')
-    slot = argparse.Namespace(mode='db-traffic', preflight=False, parallel_verification=False, wait_seconds=0)
+    slot = sampling_slot(args.wait_seconds)
+    started = time.monotonic()
     report = dict(base=BASE, scenario=args.scenario, scale=args.scale, long=args.long, status='fail',
                   mode=slot.mode, run_id=secrets.token_hex(16), started_at=runner.timestamp(),
                   selection=None, formal=False, checkpoints=[], evidence=dict(reasons=[]), cleanup='not_started')
@@ -330,16 +360,16 @@ def main():
                     invoke(binary, package, env, 'TestDBTrafficMySQL', report)
                     report['calibrated'] = True
                     invoke(binary, package, env, 'TestRouteTrafficMySQL', report)
+            finish_timing(report, started)
             report['summary'] = validate(report)
             report['status'] = 'pass'
-        except RuntimeError as exc:
-            if report.get('coordination', {}).get('status') == 'busy':
+        except (Exception, KeyboardInterrupt) as exc:
+            report['failure'] = str(exc) if isinstance(exc, RouteFailure) else type(exc).__name__
+            if report.get('coordination', {}).get('status') in ('busy', 'timeout', 'changed'):
                 raise RouteFailure(str(exc)) from None
             raise
-        except RouteFailure as exc:
-            report['failure'] = str(exc)
-            raise
         finally:
+            finish_timing(report, started)
             report['checksum'] = db.checksum(report)
             json.dump(report, out, indent=2)
 
@@ -347,5 +377,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (ValueError, KeyError, TypeError, IndexError, OSError, subprocess.SubprocessError, RuntimeError) as exc:
         sys.exit(str(exc) if isinstance(exc, RouteFailure) else '测量或报告不完整：' + type(exc).__name__)

@@ -273,6 +273,11 @@ FRAMEWORK_CASES = {
                         "DeliverySelectionTests.test_affected_report_records_dependencies_and_timing"),
     "runner_coordination": ("CoordinationTests.test_browser_scenario_can_start_while_heavy_slot_is_held",
                             "CoordinationTests.test_actual_heavy_selection_and_repository_boundary",
+                            "CoordinationTests.test_default_queue_resumes_after_release",
+                            "CoordinationTests.test_experiment_blocks_diagnostic_builds_but_not_preflight",
+                            "CoordinationTests.test_measurements_and_compile_never_overlap_in_either_order",
+                            "CoordinationTests.test_selected_experiments_and_ordinary_go",
+                            "CoordinationTests.test_standalone_sampling_wait_and_read_only_verification",
                             "CoordinationTests.test_traffic_measurement_blocks_heavy_work_but_allows_style_checks",
                             "CoordinationTests.test_wait_detects_same_tree_commit_and_rechecks_plan_and_tools"),
     "run_python_suite": ("DeliverySelectionTests.test_affected_and_ci_reject_skipped_cases",
@@ -312,6 +317,8 @@ FRAMEWORK_CASES = {
 
 
 def framework_cases(path):
+    if path in {"scripts/db_traffic_routes.py", "scripts/db_traffic_527.py", "testdata/db_traffic_527_check.py"}:
+        return {"CoordinationTests.test_standalone_sampling_wait_and_read_only_verification"}
     if path not in FULL_RUNNER_PATHS and not (path.startswith("scripts/runner_") and path.endswith(".py")):
         return set(FRAMEWORK_CASES["check_pr_body"]) if path == "scripts/check_pr_body.py" else set()
     stem = Path(path).stem
@@ -366,7 +373,9 @@ MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
     "scripts/main_release_gate.py", "scripts/check_pr_body.py", ".github/workflows/main-source-branch.yml",
     "scripts/test_manifest.py",
 }
-RELEASE_SOURCE_INPUTS = {"scripts/release_source.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh"}
+RELEASE_SOURCE_INPUTS = GITHUB_INPUTS | {
+    "scripts/release_source.py", "scripts/reg_push.py", "deploy/deploy-local.sh", "deploy/test-deploy-local.sh",
+}
 RESOURCE_ENTRY = {
     "scripts/test.sh", "scripts/run_tests.py", "scripts/resource_manager.py", "scripts/runner_preflight.py", "scripts/resource_inventory.py",
     "scripts/resource_cleanup.py", "scripts/resource_capacity.py", "scripts/resource_admission.py",
@@ -412,7 +421,8 @@ PYTHON_SUITES = {
     "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md", ".github/actions/browser/action.yml"},
     "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
     "scripts/test_task_pr.py": MAIN_RELEASE_INPUTS | {
-        "scripts/check_task_pr.py", "scripts/test_main_release_gate.py", "scripts/runner_evidence.py",
+        "scripts/retry_source_gate.py", "scripts/reg_push.py", "scripts/check_task_pr.py",
+        "scripts/test_main_release_gate.py", "scripts/runner_evidence.py",
         "scripts/run_tests.py", "scripts/test_manifest.py", "scripts/check-sensitive.sh", "scripts/check_sensitive.py"},
     "scripts/test_feature_map.py": {
         "scripts/check_feature_map.py", "scripts/runner_docs.py", "scripts/runner_frontend.py",

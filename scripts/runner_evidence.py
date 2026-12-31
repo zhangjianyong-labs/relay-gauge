@@ -146,8 +146,8 @@ class Snapshot:
 
 def optional_inputs(env):
     names = ["RELAYGAUGE_TEST_CODEX", "RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_ROWS", "RELAYGAUGE_RANKING_WRITES",
-             *("PELICAN_TEST_WORKBENCH_" + name for name in runner_preflight.WORKBENCHES)]
-    flags = {"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_WRITES"}
+             "RELAYGAUGE_TEST_SSE_TIMINGS", *("PELICAN_TEST_WORKBENCH_" + name for name in runner_preflight.WORKBENCHES)]
+    flags = {"RELAYGAUGE_TEST_INTERPOLATE", "RELAYGAUGE_RANKING_WRITES", "RELAYGAUGE_TEST_SSE_TIMINGS"}
     return [name for name in names if env.get(name) and (name not in flags or env[name] == "1")]
 
 
@@ -162,6 +162,45 @@ def ranking_rows(env):
     if re.fullmatch(r"\+?[0-9]+", value) and len(digits) <= 7 and 1000 <= int(digits or 0) <= 1000000:
         return int(digits)
     return None
+
+
+def experiments(report):
+    """None 不参与测量互斥，空列表为可并行负载，非空列表为独占测量。"""
+    mode, selection = report["mode"], report["selection"]
+    if "ci" in report:
+        return None
+    if mode == "affected" and not selection["go"]:
+        return [] if any(selection.get(key) for key in ("framework_tests", "node_all", "deploy_local")) else None
+    if mode == "db-traffic":
+        return ["db-traffic"]
+    inputs = report.get("optional_inputs", ())
+    if mode == "accept":
+        if "RELAYGAUGE_TEST_SSE_TIMINGS" in inputs and "service-nodes" in browser_scenarios(selection):
+            return ["sse"]
+        return []
+    if mode in ("quick", "delivery", "serve", "mysql-repeat", "cli-smoke"):
+        return []
+    if mode == "affected" and TRAFFIC_PACKAGE not in selection["go_packages"]:
+        return []
+    pattern = go_filter(mode, selection, TRAFFIC_PACKAGE)
+    selected = []
+    if report["ranking_rows"] is not None and re.search(pattern, "TestGroupRankingsScaleMySQL"):
+        selected.append("ranking-scale")
+    if "RELAYGAUGE_RANKING_WRITES" in inputs and re.search(pattern, "TestGroupRankingsWriteGateMySQL"):
+        selected.append("ranking-writes")
+    return selected
+
+
+def pressure_recorded(state):
+    value = state.get("cpu_pressure_us", -1)
+    return value is None or type(value) is int and value >= 0
+
+
+def go_filter(mode, selection, package):
+    if selection:
+        fallback = selection["go_regex"]
+        return selection.get("go_filters", {}).get(package, fallback[0] if fallback else "")
+    return next((domain["regex"] for domain in TEST_DOMAINS if domain["name"] == mode), "")
 
 
 def stages(mode, selection, preflight_only=False, *, ci=None):
@@ -197,7 +236,7 @@ def stages(mode, selection, preflight_only=False, *, ci=None):
     return [name for name in names if not ci or name not in ci["pending"]]
 
 
-def verify_stages(report, selection, source, ci=None):
+def verify_stages(report, selection, source, ci=None, *, historical=False):
     mode = report["mode"]
     names = stages(mode, selection, ci=ci)
     require(report["planned_stages"] == names == [stage["name"] for stage in report["stages"]]
@@ -258,7 +297,8 @@ def verify_stages(report, selection, source, ci=None):
                 else:
                     verify_ci_self_tests(report, self_test_cases())
             else:
-                verify_self_tests(report["orchestrator_passed"], (selection or {}).get("framework_tests"))
+                verify_self_tests(report["orchestrator_passed"], (selection or {}).get("framework_tests"),
+                                  historical=historical)
         except RuntimeError as error:
             raise Rejected(str(error)) from None
     else:
@@ -283,6 +323,8 @@ def verify_preflight(report, selection, source):
     require(not inputs or runner_preflight.scope(report['mode'], selection)['needs_mysql'], '未选中数据库却声明可选配置')
     env = dict.fromkeys(inputs, "1")
     require(optional_inputs(env) == inputs, "可选配置摘要无效")
+    require("RELAYGAUGE_TEST_SSE_TIMINGS" not in inputs or report["mode"] == "accept",
+            "SSE 计时选项不适用于该模式")
     rows = report["ranking_rows"]
     require((type(rows) is int and 1000 <= rows <= 1000000) if "RELAYGAUGE_RANKING_ROWS" in inputs else rows is None,
             "排名规模配置摘要无效")
@@ -349,10 +391,6 @@ def expected_go(mode, selection, source, *, historical=False, ci=False, executor
     if mode == "accept":
         return {GO_PREFIX + WORKSPACE}
     packages = go_packages(mode, selection)
-    patterns = [domain["regex"] for domain in TEST_DOMAINS if domain["name"] == mode]
-    if selection:
-        patterns = selection["go_regex"]
-    filters = selection.get("go_filters", {}) if selection else {}
     names = set()
     for path, test in go_declarations(packages, source, historical):
         directory = Path(path).parent
@@ -365,7 +403,7 @@ def expected_go(mode, selection, source, *, historical=False, ci=False, executor
             continue
         if test == "TestMain" or ("./..." not in packages and "./" + str(directory) not in packages):
             continue
-        pattern = filters.get("./" + str(directory), patterns[0] if patterns else "")
+        pattern = go_filter(mode, selection, "./" + str(directory))
         if not pattern or re.search(pattern, test):
             names.add(f"relaygauge/{directory}/{test}")
     if mode in ("full", "race") and executor is not None:
@@ -473,7 +511,7 @@ def verify_database_phases(entry, disk=False):
                 and abs(elapsed - sum(records)) <= 0.000501, "缺少建库、删库或账号清理计时")
 
 
-def verify_mysql(report, *, ci=None):
+def verify_mysql(report, *, ci=None, historical=False):
     expected = mysql_environment(dict.fromkeys(report['optional_inputs'], '1') | {'TZ': 'UTC'})
     require(report.get('mysql_environment') == expected and 'mysql_fault_failure' not in report,
             'MySQL 环境配置不符或存在故障注入失败')
@@ -488,7 +526,7 @@ def verify_mysql(report, *, ci=None):
             if ci:
                 verify_injections(report)
             else:
-                verify_faults(report)
+                verify_faults(report, historical=historical)
         except RuntimeError:
             raise Rejected("故障注入或清理凭证异常") from None
     if report["mode"] != "db-traffic":
@@ -516,7 +554,7 @@ def verify_window(window):
             require(all(isinstance(row[key], str) for key in ("Pool", "Business", "Kind")), "流量贡献维度无效")
 
 
-def verify_traffic(report, *, smoke=False):
+def verify_traffic(report, *, smoke=False, historical=False):
     traffic = report["traffic"]
     parameters = traffic.get("parameters")
     require(isinstance(parameters, dict) and parameters.get("protocol") in (2, 3), "正式验收只接受加权回放")
@@ -536,7 +574,7 @@ def verify_traffic(report, *, smoke=False):
         if smoke:
             check_db_traffic.verify_replay(report, True)
         else:
-            check_db_traffic.verify_report(report)
+            check_db_traffic.verify_report(report, historical=historical)
     except ValueError as error:
         raise Rejected(str(error)) from None
     if not smoke:
@@ -572,7 +610,7 @@ def verify_execution(report, selection, source, *, historical=False, ci=None):
     require("mysql_partitions" not in report or (ci and mode == "full"), "额外的数据库实例分组")
     scope = runner_preflight.scope(mode, selection)
     if mode == "db-traffic":
-        verify_traffic(report, smoke=ci is not None)
+        verify_traffic(report, smoke=ci is not None, historical=historical)
     else:
         require(report["baseline"] is None, "流量基线不适用")
     if selection and selection.get("frontend_static"):
@@ -619,7 +657,7 @@ def verify_execution(report, selection, source, *, historical=False, ci=None):
         require(mode == "full" or not {"mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"}.intersection(report),
                 "额外真实故障执行记录")
     if scope["needs_mysql"]:
-        verify_mysql(report, ci=ci)
+        verify_mysql(report, ci=ci, historical=historical)
     else:
         require(report["cleanup"] == ("not_required" if scope["go"] else "not_started"), "清理状态不符")
     browser = report["browser"]
@@ -768,13 +806,19 @@ def verify(report, select, *, historical=False, ci=None):
     coordination = report["coordination"]
     require(report["process_cleanup"] == "pass", "子进程清理未确认")
     require(coordination["parallel_verification"] is False, "并行验证不能代替正式验收")
-    if heavy_run(report["mode"], selection):
+    heavy = heavy_run(report["mode"], selection)
+    measurements = None if historical else experiments(report)
+    if heavy or measurements is not None:
+        if not (historical or ci):
+            require(coordination.get("heavy") is heavy and same(coordination.get("experiments"), measurements),
+                    "实验与选测不符")
+            require(not measurements or pressure_recorded(coordination), "实验 CPU 等待记录不符")
         require(coordination["status"] == "acquired" and duration(coordination["wait_seconds"])
                 and coordination["wait_seconds"] <= report["seconds"]
                 and type(coordination["previous_cleanup_unverified"]) is bool, "重型回归协调证据不符")
     else:
         require(coordination["status"] == "not_required" and "wait_seconds" not in coordination, "轻量任务协调状态不符")
-    verify_stages(report, selection, source, ci)
+    verify_stages(report, selection, source, ci, historical=historical)
     verify_preflight(report, selection, source)
     verify_execution(report, selection, source, historical=historical, ci=ci)
     if historical:
