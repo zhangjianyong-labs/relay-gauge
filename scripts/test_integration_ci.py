@@ -298,9 +298,121 @@ class CombinationTests(GitFixture):
 
         return ci.verify(self.event, self.candidate, repository="example/project", get=get, policy=self.policy)
 
+    def test_sync_requires_premerge_when_main_does_not_contain_reg(self):
+        # 即使候选是 reg 和 main 的精确合并，也不能让分支头缺少 reg。
+        with self.assertRaises(ValueError):
+            ci.verify_history(self.b, self.a, self.b, self.head, [], sync=True)
+
+    def test_sync_head_can_premerge_main_into_current_reg(self):
+        candidate = self.make("ab", [self.a, self.head])
+        ci.verify_history(self.b, self.a, self.head, candidate, [], sync=True)
+
+    def prepare_sync(self):
+        os.environ["RELAYGAUGE_POLICY_SOURCE"] = "main"
+        self.head = self.b
+        self.candidate = self.make("b", [self.base, self.b])
+        self.tasks = []
+        self.prepare()
+        self.api["branches/main"]["commit"]["sha"] = self.b
+        self.sync = dict(sync=True, main=self.b, purpose="同步主线")
+        self.api["pulls/99"]["body"] = self.event["pull_request"]["body"] = body(self.sync)
+
+    def test_sync_pr_returns_current_main_without_task_evidence(self):
+        self.prepare_sync()
+        self.assertEqual(self.check(), self.b)
+
+    def test_sync_requires_explicit_policy_source(self):
+        self.prepare_sync()
+        del os.environ["RELAYGAUGE_POLICY_SOURCE"]
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_sync_cannot_use_candidate_bootstrap_policy(self):
+        self.prepare_sync()
+        with patch.dict(os.environ, RELAYGAUGE_POLICY_SOURCE="candidate-bootstrap"), self.assertRaises(ValueError):
+            self.check()
+
+    def test_sync_rechecks_branch_tips_pr_and_candidate(self):
+        self.prepare_sync()
+        pr = self.api["pulls/99"]
+        for target, changes in (
+            (self.api["branches/main"]["commit"], dict(sha=self.candidate)),
+            (self.api["branches/reg"]["commit"], dict(sha=self.a)),
+            (pr, dict(state="closed")),
+            (pr, dict(body=body(dict(self.sync, purpose="已更改")))),
+            (pr["head"], dict(sha=self.a)),
+            (pr["base"], dict(sha=self.a)),
+            (pr, dict(merge_commit_sha=self.a)),
+            (self.event["pull_request"], dict(merge_commit_sha=self.a)),
+        ):
+            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(ValueError):
+                self.check()
+        self.git("update-ref", "HEAD", self.a)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_sync_rejects_modified_trees_and_undeclared_history(self):
+        reg, main = self.a, self.b
+        extra = self.make("ab", [reg, main, self.base])
+        for head, files in (
+            (self.make("ab", [main, reg]), "ab"),
+            (extra, "ab"),
+            (self.make("ab", [self.head]), "ab"),
+            (self.make("ab", [self.base, main]), "ab"),
+            (self.make("b", [reg, main]), "b"),
+            (self.make("abextra", [reg, main]), "abextra"),
+        ):
+            with self.subTest(head=head), self.assertRaises(ValueError):
+                ci.verify_history(main, reg, head, self.make(files, [reg, head]), [], sync=True)
+        head = self.head
+        for candidate in (self.make("b", [reg, head]), self.make("ab", [head, reg]),
+                          self.make("ab", [reg, head, self.base])):
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                ci.verify_history(main, reg, head, candidate, [], sync=True)
+
+    def test_sync_rejects_manual_resolution_even_with_a_clean_pr_candidate(self):
+        _, reg, main, _ = self.conflicting_history()
+        files = {"conflict.txt": "resolved\n", "clean.txt": "right line\n", "left-only.txt": "left\n"}
+        head = self.make_commit("resolved", files, reg, main)
+        candidate = self.make_commit("candidate", files, reg, head)
+        with self.assertRaises(ValueError):
+            ci.verify_history(main, reg, head, candidate, [], sync=True)
+
+    def test_sync_requires_missing_main_and_no_tasks(self):
+        with self.assertRaises(ValueError):
+            ci.verify_history(self.b, self.base, self.b, self.make("b", [self.base, self.b]), self.tasks, sync=True)
+        with self.assertRaises(ValueError):
+            head = self.make("a", [self.a, self.base])
+            ci.verify_history(self.base, self.a, head, self.make("a", [self.a, head]), [], sync=True)
+        with self.assertRaises(ValueError):
+            ci.verify_history(self.b, self.a, self.b, self.head, [])
+
+    def test_sync_rejects_duplicate_manifest_with_alternate_fences(self):
+        self.prepare_sync()
+        for fence in ("~~~", "  ~~~", "   ```", "````", "  ````` ", " ~~~~\t"):
+            duplicate = f"{fence}integration\n{json.dumps(self.sync)}\n{fence}"
+            with self.subTest(fence=fence), self.assertRaises(ValueError):
+                text = body(self.sync) + "\n" + duplicate
+                self.api["pulls/99"]["body"] = self.event["pull_request"]["body"] = text
+                self.check()
+
+    def test_sync_pr_requires_exclusive_manifest_and_integration_branch(self):
+        self.prepare_sync()
+        pr = self.api["pulls/99"]
+        event = self.event["pull_request"]
+        for changes in (dict(sync=1), dict(sync=False), dict(sync="true"), dict(purpose=" "),
+                        dict(main=self.b[:8]), dict(tasks=[]), dict(bootstrap=False), dict(bootstrap=True)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                pr["body"] = event["body"] = body(dict(self.sync, **changes))
+                self.check()
+        pr["body"] = event["body"] = body(self.sync)
+        pr["head"]["ref"] = event["head"]["ref"] = "task/11"
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_reg_behind_main_is_rejected(self):
         with self.assertRaises(ValueError):
-            ci.verify_history(self.a, self.base, self.head, self.candidate, self.tasks)
+            ci.verify_history(self.a, self.base, self.head, self.candidate, [dict(head=self.head)])
 
     def test_task_workflow_and_identity_producer_must_match_main(self):
         for path in (".github/workflows/task-ci.yml", "scripts/task_ci.py"):
