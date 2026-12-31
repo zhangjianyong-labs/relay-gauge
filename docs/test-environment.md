@@ -121,11 +121,16 @@ CI 仅在推送到 `reg` 的工作流中按固定角色生成[待汇总分片](t
 
 ### 当前 Python 无法加载 Playwright
 
-先确认运行入口的 Python 环境。若本机已有 uv、缓存的 `requirements.txt` 依赖及配套 Chromium，可在仓库根目录离线复用缓存。预检和执行都要带上同一前缀。
+测试入口优先使用[受控依赖](resource-management.md#共享工具)，会过滤工作树外的临时虚拟环境。已配置受控环境时先核对版本。没有受控环境时，可激活当前工作树已有的兼容虚拟环境。
+
+本机已有 uv、缓存的 `requirements.txt` 依赖和配套 Chromium 时，可在仓库根目录离线准备新环境。仅在 `.venv` 不存在时执行前两行，已有环境不要覆盖。
 
 ```bash
-uv run --no-project --offline --with-requirements requirements.txt -- ./scripts/test.sh accept --scenario review --preflight
-uv run --no-project --offline --with-requirements requirements.txt -- ./scripts/test.sh accept --scenario review
+uv venv --offline .venv
+uv pip install --offline --python .venv/bin/python -r requirements.txt
+source .venv/bin/activate
+./scripts/test.sh accept --scenario review --preflight
+./scripts/test.sh accept --scenario review
 ```
 
 没有缓存或 Chromium 无法启动时，按[浏览器自动验收](#浏览器自动验收)核对依赖。只跑前端用例时，单独说明浏览器路径尚未验证。
