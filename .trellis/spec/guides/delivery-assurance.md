@@ -6,6 +6,15 @@
 
 [重型回归协调](../../../docs/test-environment.md#重型回归协调)和[正式报告复用条件](../../../docs/test-environment.md#复用或追溯报告)按当前运行环境执行。[本机验证范围调整](https://github.com/zhangjianyong66/relay-gauge/issues/478)后，B1–B4、T1–T5 的原始验收门禁、耗时目标和历史例外见[历史验收范围](../../research/archive/delivery-criteria.md)。
 
+## 升级测试与交付工具改进（#569 复盘）
+
+[升级回归 PR #726](https://github.com/zhangjianyong-labs/relay-gauge/pull/726) 暴露了升级测试与生产升级容易混淆的几个环节。生产客户端兼容性与精确授权见[本机数据库升级](../../../docs/deployment.md#本机数据库升级)。[交付工具改进 #728](https://github.com/zhangjianyong-labs/relay-gauge/issues/728) 的六项复核按以下入口查证。
+
+- **部署判定**　按[主线批量交付](../../../docs/issue-check.md#主线批量交付)核对完整文件清单和重命名两端。模拟脚本 `deploy/test-deploy-local.sh` 与 Go 测试同改可以免部署，混入生产脚本或清单不完整时不能据此免部署。
+- **MySQL 预检与失败诊断**　按[单用例隔离诊断](../../../docs/mysql-test-environment.md#单用例隔离诊断)区分建库前的离线检查与两个版本的实际升级回归。失败时保留阶段、客户端版本、原因和退出码，原因不明时如实标记，避免输出完整命令、响应或凭据。
+- **验证入口与队列跟踪**　`verify-report` 只核验[本机报告](../../../docs/test-environment.md#正式验收与只读核验)。向 `reg` 集成时执行[集成基线检查](../../../docs/issue-check.md#集成基线检查)。向 `main` 提交时分别核验[任务 PR](../../../docs/issue-check.md#生成和复核任务-pr-正文)、[队列候选](../../../docs/issue-check.md#主线合并队列)和[实际合并提交](../../../docs/issue-check.md#任务直接发布)的版本与运行轮次。队列条目消失或等待超时均不能证明已合入，也不能据此重复入队。
+- **协调树选择**　先[核对工具和工作流兼容性](../../../docs/resource-management.md#选用协调树前只读检查)。缺少诊断能力时说明限制，无法确认闲置时保留工作树。
+
 ## 历史工单验收与交付自动化
 
 [工单 #712](https://github.com/zhangjianyong-labs/relay-gauge/issues/712) 沿用 [ADR-0006](../../../docs/adr/0006-historical-acceptance.md) 的逐项核验规则。正式取代仅影响明确覆盖的原要求，保留原文、来源、范围和现行行为的实测结果。发布、部署、原任务 CI、跨提交专项确认和关单前后核验仍分别执行。
