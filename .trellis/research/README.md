@@ -7,6 +7,19 @@ Start a topic when you can name the future decision it informs, cite evidence an
 - When a rule becomes a contract, update the owning spec or docs. Keep the research rationale and link to that rule.
 - When research finishes, remove its active catalog entry if appropriate. Before moving material to `archive/`, check incoming links and retain the evidence path or repair references. Archived research remains searchable.
 
-- `sub2api-request-cost.md` — 核对 Sub2API 请求编号写入、用户逐笔用量接口和浏览器授权查账方案；固定版本能力已核实，目标站点仍待验收。
+## Active references
+
+- [Database traffic](db-traffic-baseline.md) distinguishes current evidence from earlier targets.
+- [Sub2API](sub2api-request-cost.md) and [New API](new-api-request-cost.md) document upstream accounting semantics. The [billing guide](../../docs/request-billing.md) owns application behavior.
+- [Codex provider compatibility](codex-cli-custom-provider.md), [Dubias scoring](dubias-model-detection.md), [New API throughput](new-api-log-throughput.md) and [proxy licensing](go-native-proxy-library-evaluation.md) cover version-specific findings.
+- [Web verification research](poteto-agent-workflow.md) records pilot scope, decisions and evidence limits.
+
+## Historical evidence
+
+- [Earlier project comparison](archive/github-existing-projects.md)
+- [Proxy candidates and licensing](archive/proxy-library-candidates.md)
+- [Earlier traffic experiments and measurement plans](archive/db-traffic-experiments.md)
+- [Earlier engineering acceptance criteria](archive/delivery-criteria.md)
+- [Pelican acceptance](../../docs/pelican-acceptance.md), [extension checks](../../docs/browser-extension-import-acceptance-report.md), [fingerprint evidence](../../docs/model-fingerprint-acceptance.md) and [ranking measurements](../../docs/group-ranking-performance.md) remain at their original evidence paths.
 
 `README.md` is not a topic.

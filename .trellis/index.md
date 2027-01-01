@@ -1,48 +1,35 @@
 # 项目知识索引
 
-- README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
-- docs/agents/feature-map.md — 复现工作台交互或选浏览器场景时，按用户说法查找导入、生成、评审、路由和指纹检测的入口、操作与结果。
-- docs/agents/issue-tracker.md — 按风险决定提问与拆单，核对草稿、并行契约、审查与交付顺序。数据库、并发和异步配置写入见文内的 CODING_STANDARDS.md 链接。
-- docs/web-verification.md — 复跑评审中心浏览器自检、视觉诊断与 API 联调，查阅工具选型对照和试点限制。
-- docs/test-environment.md — 区分保留数据的日常开发服务和临时工作台，选择本机回归与浏览器验收入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
-- docs/resource-management.md — 用 task start 和 finish 管理新任务工作树，预检容量、复用依赖、回收独占临时资源，核对保留条件及中断恢复。
-- docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
-- docs/test-framework.md — 区分业务回归与性能实验，核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
-- .trellis/spec/guides/delivery-assurance.md — 核对 B1–B4 的预检、验收证据、重型回归协调和隔离诊断，以及 T1–T5 的交付效率约定与 #666 并行交付验收目标。
-- docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
-- docs/pelican-acceptance.md — 复核按组合自动检测、评审、质量选路与恢复的 26 项验收证据及外部送达边界。
-- docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。
-- docs/browser-extension-import-acceptance-report.md — 查看 ECS2 隔离工作台实测结果、官网 Key 清理记录和未完成事项。
-- docs/request-billing.md — 核对官方价格、历史补算、全渠道估算、独立核价与排名口径。
-- docs/group-ranking-performance.md — 对照分组排名的性能实测、隔离库规模测试与迁移限制。
-- .trellis/spec/guides/relay-workspace.md — 查看面向管理员的中转工作台规划范围、页面决策地图和最终视觉方案。
-- .trellis/spec/guides/relay-detection.md — 查看手动检测入口、历史作品归属、人工结论、超时重试及独立模型指纹检测、作品旁证与自动避让规则。
-- docs/model-fingerprint-design.md — 查看内置指纹库的构建校验、节点独立校验和停用同步、旧配置迁移、手动批次与历史接口、采样评分和自动避让验收条件。
-- docs/model-fingerprint-acceptance.md — 核对模型指纹内置库、独立批次、自动触发与选路的隔离实测、浏览器和未验证项。
-- .trellis/research/dubias-model-detection.md — 核对 Dubias 数字挑战、参考库候选排序、校准边界、公开回放、本地代理实测及 Go 评分兼容性。
-- .trellis/spec/guides/batch-generation.md — 查看自动鹈鹕测试的触发条件、调度规则、恢复计划、评审通知与旧版迁移。
-- .trellis/spec/guides/go-project-layout.md — 查看已确认的 Go 目录规划、迁移范围和兼容边界。
-- .trellis/spec/guides/go-package-boundaries.md — 核对渐进拆包的范围、构建入口和待决包边界。
-- .trellis/spec/guides/logging.md — 核对 Go 服务结构化日志格式、关联编号及敏感字段边界。
-- docs/logging.md — 查询各部署环境 journald 日志及诊断中转请求保存失败。
-- docs/mysql-test-environment.md — 查询隔离 MySQL 的时区与绑定模式、介质、故障码、单用例复跑和清理规则。
-- .trellis/research/db-traffic-baseline.md — 核对自动选路与后台探测的数据库返回量目标、个人使用规模、历史流量测量与归因、调度时限、工作台读路径验收和连接层优化边界。
-- docs/codex-cli.md — 查看客户端配置、请求明细和使用本机 Codex 可执行程序进行开发复验的方法。
-- docs/astra-capability-baseline.md — 查看 GPT-6.3-Astra 的固定目录基线、合成端到端复现命令与失败归因边界。
-- docs/deployment.md — 查看公开前的隐私边界、Git 钩子与敏感信息检查、构建与私有部署配置、服务状态、单节点受控备份升级及共库切换。
-- docs/billing-upgrade.md — 仅估算与多端点双标记安全版本的留存、逐节点部署与回滚。
-- docs/shared-database-rehearsal.md — 核对双入口共库验收的构建组合、备份时间、数据库结构及回退结果。
-- docs/issue-check.md — 预查发布基线，核对父子工单清单、关单前后联合检查、独立合并后 CI 验收，以及批量交付的预览、授权与中断恢复。
-- docs/agents/setup.md — 在无个人工作流的临时环境验证技能发现、工单草稿和安全预检。
-- docs/agents/skills.md — 按目标选择项目技能，核对显式调用、按需使用、来源和维护方法。
-- docs/agents/knowledge.md — 复核启动与检索对照、保存边界和交接样例。
-- docs/agents/investigation-cases.md — 走查访谈、调查和故障诊断的授权与证据边界。
-- docs/agents/agent-acceptance.md — 重放 #637 合成基线、审查范围、协作与受限交付，区分工程结果和模型试验。
-- docs/agents/triage-labels.md — 为 GitHub 工单选择分类标签时查阅。
-- .trellis/research/codex-cli-custom-provider.md — 查看 Codex CLI 自定义服务协议核实、New API 源码对照及接入验收场景。
-- .trellis/research/new-api-log-throughput.md — 对照 New API 单次日志 t/s 与分组性能 avg_tps 的计算口径。
-- .trellis/research/new-api-request-cost.md — 核对 New API 模型响应、消费日志与单笔请求记账金额的关系。
-- .trellis/research/sub2api-request-cost.md — 核对 Sub2API 请求编号、用户逐笔用量接口及已取消的浏览器授权查账方案。
-- .trellis/research/github-existing-projects.md — 对照 GitHub 现有项目对中转站导入、检测、路由、倍率和 Codex 接入的覆盖情况。
-- .trellis/research/go-native-proxy-library-evaluation.md — 判断首期 Go 原生代理协议方案、HTTP transport 适配与依赖许可证边界。
-- .trellis/research/poteto-agent-workflow.md — 对照 Lauren Tan（@poteto）的 pstack 工作流，评估 Agent 验证技能、配置和本项目流程的可迁移做法。
+## 开发与交付
+
+- README.md — 首次部署、站点导入与客户端接入。
+- docs/agents/feature-map.md — 工作台操作与浏览器场景。
+- docs/agents/issue-tracker.md — 工单范围、并行协作、审查与发布授权。
+- docs/test-framework.md — 选测、专项归属、正式验收及 CI 分工。
+- docs/test-environment.md — 隔离测试、后台任务与外部访问。
+- docs/web-verification.md — 评审自检与 API 联调。
+- docs/resource-management.md — 任务工作树、依赖缓存与资源回收。
+- docs/mysql-test-environment.md — 隔离 MySQL、故障诊断与清理。
+- docs/deployment.md — 安全钩子、部署脚本、撤权与共库升级。
+- docs/issue-check.md — 发布基线、合并后 CI 和关单核验。
+- .trellis/spec/guides/delivery-assurance.md — 交付优化和验收边界。
+
+## 产品与实现
+
+- .trellis/spec/guides/go-project-layout.md — Go 构建入口、包职责和测试归属。
+- .trellis/spec/guides/relay-workspace.md — 工作台导航、统计、路线和质量关闭。
+- docs/relay-stations.md — 导入、分组同步、代理测速与端点授权。
+- docs/codex-cli.md — 客户端配置、渠道顺序、冻结和手动恢复。
+- .trellis/spec/guides/relay-detection.md — 人工评审、指纹旁证与连续异常。
+- .trellis/spec/guides/batch-generation.md — 自动鹈鹕触发、调度与评审通知。
+- docs/model-fingerprint-design.md — 内置特征库、采样、评分与避让。
+- docs/request-billing.md — 全渠道估算、独立核价与排名。
+- docs/history-pages.md — 日汇总、明细回退、分页和下钻。
+- docs/db-traffic.md — 节点配置同步、数据库计量和复跑入口。
+- .trellis/research/db-traffic-baseline.md — 负载与流量归因。
+- .trellis/spec/guides/logging.md — 结构化日志、关联编号和敏感字段。
+- .trellis/research/poteto-agent-workflow.md — 验证试点与协作决策。
+
+协作指南见[初始化](../docs/agents/setup.md)、[技能选择](../docs/agents/skills.md)、[知识交接](../docs/agents/knowledge.md)、[调查案例](../docs/agents/investigation-cases.md)、[协作验收](../docs/agents/agent-acceptance.md)和[工单分类](../docs/agents/triage-labels.md)。
+
+专项研究、历史实验和旧版验收见[研究目录](research/README.md)。全部规范见[规范目录](spec/guides/index.md)。
