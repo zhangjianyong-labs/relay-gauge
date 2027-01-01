@@ -331,7 +331,7 @@ python3 -I -B scripts/ci_timing.py "$RUN_ID"
 - **集成 CI 分工**：组合 Python 交付按用例分片并行运行，与 Quick、浏览器、数据库、流量及竞态专项分离；各 job 限时 10 分钟，避免串行重复验证。
 - **任务候选与并发**　`task-ci.yml` 按 PR 编号隔离。每轮先冻结身份，按可信 base 扫描并生成执行计划。草稿仅在范围明确且无需全量时运行 `Task affected`。安全扫描和 `Task affected` 的正式文档检查都需要完整历史，其余任务分片及汇总只检出候选与直接父提交。草稿选测按冻结基线实跑 `affected --formal` 并核验报告。范围不明、转待审、非草稿及队列候选均跑完整矩阵。提交变化、转待审或转回草稿会触发新轮次并取消同 PR 的旧运行。草稿不能通过来源门禁。
 - **合并队列**：启用队列后，`merge_group.checks_requested` 使用队列候选 SHA 运行任务验收，按队列引用隔离。核对运行事件和身份记录中的候选 SHA；普通 PR 的合成提交、合入后 push 或本机模拟都不能代替真实队列运行。
-- **队列适用范围（2026-12-31 确认，#590）**：当前个人账号仓库不满足 [GitHub 合并队列的组织所有权条件](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)，真实队列验收记为“不适用”，保留 `merge_group` 入口和自动化测试。仓库具备队列使用条件后，须重新评估适用性。此例外不免除独立 PR、发布门禁或合入后的实际提交验收。
+- **队列适用范围（#698）**  仓库已转入组织并保持公开，#590 的个人仓库例外已结束。以 GitHub 对 main 实际生效的规则为准。采用[单任务队列决策](adr/0003-main-merge-queue.md)，队列启用前保留原严格保护。启用后，来源门禁还要核对队列引用、双亲、最新 PR 声明和可信任务工作流，完整验证同轮任务和分片。操作与恢复见[任务直接发布](issue-check.md#任务直接发布)。
 - **任务 → `main` 独立路径**：`shadow` 阶段只影子运行任务 CI，不放行任务来源。`dual` 和 `task` 阶段允许同仓库 `task/<issue>` PR；来源门禁重新读取当前 PR，核对任务号对应的可见 `Refs` 行、自动关单指令和生成区版本。通过后用 `Verified task-v1` 步骤标记已验证的候选、任务运行编号和轮次。门禁按最新匹配的任务 CI 运行，等待当前 head/base 的运行完成，并只接受 `Task identity`、`Task security`、`Task delivery`、`Task regression` 在同一 run/attempt 中全部成功的证据。缺失、更新中、失败、取消或身份改变均不放行；PR 更新会取消同 PR 的旧门禁运行。任务证据从不替代 `reg` 组合证据，后者也不参与任务 PR 放行。`task-only` 仅允许任务路径，须在影子验收和分支保护检查完成后另行切换。
 - **分阶段迁移约束**：影子阶段不替换当前必需门禁；启用 `dual` 前核对任务 CI 与来源门禁都已进入 `main`、Actions 允许 `pull_request_target` 并能读取 Actions/PR 元数据。启用双轨门禁时，须原子地把 `main` 的 required checks 从四项旧 `reg` CI 加来源门禁改为只保留来源门禁；该门禁会自行核验旧 `reg` 的四项 CI 或任务级四项 CI，避免新任务被旧必需检查永久挡住。还须给 `reg` 安装服务端规则，要求集成 PR 和 `Integration gate`，阻止普通直推、删除及强推；本机钩子不能替代 GitHub 规则。切换 `task` 前需核实新路径和旧 PR 收尾；进入 `task-only` 前还须完成 #599 端到端影子验收，并确认无待收尾旧发布 PR。工作流不会自动修改 GitHub 分支保护或仓库变量，也不自动合并、部署或移除旧规则。任何配置失败时维持旧阶段和旧门禁。
 - **切换与恢复**：保存阶段、两端 SHA、保护设置和必需检查的应用身份，先验证新门禁，再改配置。每步回读确认严格更新、管理员约束、必须经 PR、禁强推和删除均未放宽。请求失败或响应不明立即冻结发布，回读实际状态，不盲重试或清空检查。仅在已获授权且核实旧策略仍可信时恢复上一阶段和对应保护，再用当前候选重新验收；无法确认则保持阻塞。不得回退分支历史。
@@ -381,7 +381,7 @@ CI 失败先核对任务、日志与用例，定向复现和验证修复。无�
 
 `browser_accept` 另建 Python 虚拟环境，安装固定版本的 Playwright，验证缓存或安装匹配的 Chromium，再运行完整 `accept`；工作台页面、正式扩展包、模拟分组读取与限流、站点共享出口及配置持久化均由该 job 覆盖。浏览器报告必须生成，否则 job 失败。CI 不访问真实站点、在线价格或真实模型，Chromium 的外部域名请求会被验收脚本阻断。
 
-`Main release gate` 独立使用 `pull_request_target`，权限仅含读取内容、Actions 和 PR。它只签出 PR 的 base SHA，并从该可信版本运行来源/证据校验；不执行 PR head 中的脚本。兼容 `reg` 来源时检查同仓库和基线祖先关系；任务来源时拒绝草稿，并从 Actions API 核对当前 PR 的最新正式候选、四项必需检查和同轮 25 个分片。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径和所需只读权限，不得通过放宽权限或跳过证据检查规避。
+`Main release gate` 对普通 PR 使用 `pull_request_target`，权限仅含读取内容、Actions 和 PR。PR 和队列都只签出各自的主线 base SHA，并从该可信版本运行来源/证据校验；不执行 PR head 中的脚本。兼容 `reg` 来源时检查同仓库和基线祖先关系；任务来源时拒绝草稿，并从 Actions API 核对当前 PR 的最新正式候选、四项必需检查和同轮 25 个分片。公开仓库的 Actions 策略仅为 `.github/workflows/main-source-branch.yml` 放行此事件。若检查一直显示 `Expected`，先查看 `Main source branch policy` 的启动错误；若因策略限制出现 `startup_failure`，核对放行路径和所需只读权限，不得通过放宽权限或跳过证据检查规避。
 
 ### 测试成本与信号
 

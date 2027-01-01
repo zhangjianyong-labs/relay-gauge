@@ -97,13 +97,7 @@ def current_identity():
     github_ref = env["GITHUB_REF"]
     parents = git("show", "-s", "--format=%P", "HEAD").split()
     expected_sha = env.get("TASK_CANDIDATE_SHA", env["GITHUB_SHA"])
-    if result.event == "pull_request":
-        parents_match = parents == [base, head]
-    else:
-        # A merge-group candidate can contain earlier queued PRs; only its
-        # first parent is the frozen main base. The platform event binds which
-        # task PR this candidate is being checked.
-        parents_match = len(parents) >= 1 and parents[0] == base
+    parents_match = (len(parents) >= 1 and parents[0] == base if event == "push" else parents == [base, head])
     if (not result.valid() or not re.fullmatch(r"task/[1-9][0-9]*", ref) or marker(result) != env["TASK_BINDING"]
             or (run, attempt) != (env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"])
             or candidate != expected_sha or actual["commit"] != candidate or actual["worktree"] != "clean"

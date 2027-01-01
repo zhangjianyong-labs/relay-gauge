@@ -108,13 +108,8 @@ jobs:
           if env["GITHUB_EVENT_NAME"] == "push":
               base_sha = parents[0]
           require(all(re.fullmatch("[0-9a-f]{40}", value) for value in (candidate_sha, base_sha, head["sha"])))
-          if env["GITHUB_EVENT_NAME"] == "pull_request":
+          if env["GITHUB_EVENT_NAME"] != "push":
               require(parents == [base_sha, head["sha"]])
-          elif env["GITHUB_EVENT_NAME"] == "merge_group":
-              # A merge-group candidate can include earlier queued PRs. GitHub
-              # keeps the target branch as first parent; the accumulated queue
-              # head is intentionally not forced to equal this PR's head.
-              require(parents[0] == group["base_sha"] == base_sha)
           fields = dict(pr=pr, head_ref=head["ref"], head_sha=head["sha"], base_sha=base_sha,
                         candidate_sha=candidate_sha, run_id=env["GITHUB_RUN_ID"], run_attempt=env["GITHUB_RUN_ATTEMPT"])
           with open(env["GITHUB_OUTPUT"], "a") as out:
@@ -122,7 +117,7 @@ jobs:
               for key, value in fields.items():
                   print(f"{key}={value}", file=out)
               print("binding=task-v1", *fields.values(), file=out)
-              if env["GITHUB_EVENT_NAME"] == "pull_request":
+              if env["GITHUB_EVENT_NAME"] != "push":
                   # Only the initial plain declaration block can attest scope.
                   # Quoted examples, code and hidden text cannot add issues.
                   refs = []
