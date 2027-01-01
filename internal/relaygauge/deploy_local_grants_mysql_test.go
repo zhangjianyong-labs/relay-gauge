@@ -108,6 +108,10 @@ func testRefusedUpgradeGrant(t *testing.T, scenario string) {
 		case "global":
 			upgradeSQL(t, db, "GRANT "+upgradePrivileges+" ON *.* TO "+account)
 		case "role":
+			// MySQL 8.0 may deny selecting the database before it evaluates
+			// the role's escaped schema grant. Allow USE via one table only,
+			// so both servers reach the direct schema privilege check.
+			upgradeSQL(t, db, "GRANT SELECT ON `"+target.Database+"`.independent_node_cutover TO "+account)
 			role := "'r" + user + "'@'localhost'"
 			upgradeSQL(t, db, "CREATE ROLE "+role)
 			t.Cleanup(func() { upgradeSQL(t, db, "DROP ROLE "+role) })
