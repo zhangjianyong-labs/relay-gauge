@@ -344,7 +344,9 @@ def verify_queue_workflow(identity, commit, get):
                     target=sha256(target).hexdigest(), expires=expires)
     # 唯一序列化格式同时拒绝重复键、多余字段和含混的授权记录。
     require(raw == (json.dumps(expected, indent=2) + "\n").encode(), "工作流升级授权与任务或版本不符")
-    deadline = datetime.strptime(expires, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    expiry = datetime.strptime(expires, "%Y-%m-%dT%H:%M:%SZ")
+    require(expiry.isoformat() + "Z" == expires, "工作流升级授权时间格式无效")
+    deadline = expiry.replace(tzinfo=timezone.utc).timestamp()
     require(time.time() < deadline, "工作流升级授权已过期")
 
     tree_sha = commit["tree"]["sha"]

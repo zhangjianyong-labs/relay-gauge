@@ -49,8 +49,11 @@ gh run list --event merge_group --commit "$QUEUE_SHA" --json workflowName,headSh
 3. **中止或变更** 先核实是否已经合入。缺证、过期或工作流内容变化时停止，未切换时通过保留旧工作流的独立 PR 撤销或重新评审更新授权。已切换后如需回退，按相同流程反向授权并切换。不要关闭保护、绕过门禁或重写旧验收记录。
 
 ```bash
-git show "$BASE:.github/workflows/task-ci.yml" | sha256sum
-git show "$REVIEWED:.github/workflows/task-ci.yml" | sha256sum
+set -euo pipefail
+fingerprint=$(git show "$BASE:.github/workflows/task-ci.yml" | sha256sum)
+echo "$fingerprint"
+fingerprint=$(git show "$REVIEWED:.github/workflows/task-ci.yml" | sha256sum)
+echo "$fingerprint"
 ```
 
 ```json

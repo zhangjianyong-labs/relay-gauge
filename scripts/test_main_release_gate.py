@@ -457,7 +457,8 @@ class QueueTests(unittest.TestCase):
             with patch("time.time", side_effect=[1893455999, 1893456000]), self.assertRaisesRegex(ValueError, "过期"):
                 self.verify()
             for change in (dict(repository="other/project"), dict(task="task/43"), dict(current=grant["target"]),
-                           dict(target=grant["current"]), dict(expires="2029-12-31T23:59:59Z"), dict(extra="x")):
+                           dict(target=grant["current"]), dict(expires="2029-12-31T23:59:59Z"),
+                           dict(expires="2030-1-1T0:0:0Z"), dict(extra="x")):
                 gate.UPGRADE.write_text(json.dumps(dict(grant, **change), indent=2) + "\n")
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     self.verify()
