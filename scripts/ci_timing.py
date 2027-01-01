@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import delivery_check
-from check_task_pr import verify_source_jobs
+from check_task_pr import TIMING_SOURCE_JOBS, verify_source_jobs
 from issue_check import VerificationError, read_api
 import task_ci
 from test_manifest import CI_SHARD_COUNT, DELIVERY_SHARD_COUNT
@@ -80,7 +80,9 @@ def checked_jobs(run, jobs):
                     "Browser acceptance with isolated MySQL", "Integration evidence",
                     "Integration gate", *delivery_check.MATRIX}
     elif path == ".github/workflows/main-source-branch.yml" and event == "pull_request_target":
-        required = {"PR source branch is reg"}
+        if len(passed) != 1 or jobs[0]["name"] not in TIMING_SOURCE_JOBS:
+            raise VerificationError("来源门禁任务缺失、重复或名称不符")
+        required = set(passed)
         baseline = not re.fullmatch(r"Main source branch PR [1-9][0-9]* [0-9a-f]{40} [0-9a-f]{40}",
                                     run["display_title"])
     else:

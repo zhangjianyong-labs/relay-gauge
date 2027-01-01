@@ -94,7 +94,7 @@ class ReviewTests(unittest.TestCase):
         self.identity = gate.Identity(REPO, 42, "task/42", "main", HEAD, BASE, CANDIDATE,
                                       "task", "pull_request", gate.task_ci.WORKFLOW, 102, 1)
         self.marker = gate.task_ci.marker(self.identity)
-        self.source_job = self.job(103, 7, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
+        self.source_job = self.job(103, 7, "Main release gate", "Verified " + gate.source_marker(self.identity, self.pr))
         self.branch = BASE
         self.output = StringIO()
 
@@ -130,6 +130,14 @@ class ReviewTests(unittest.TestCase):
         with redirect_stdout(self.output):
             return review.check(self.args, "Refs #42\n", get=self.api, sleep=sleep)
 
+    def test_release_gate_name_matches_workflow_and_rejects_other_checks(self):
+        workflow = Path(review.WORKFLOW).read_text()
+        self.assertIn("    name: Main release gate", workflow.splitlines())
+        self.assertEqual(self.check(), 0)
+        for name in ("PR source branch is reg", "Integration gate"):
+            with self.subTest(name=name), patch.dict(self.source_job, name=name), self.assertRaises(draft.Blocked):
+                self.check()
+
     def test_edited_pr_must_refresh_source_but_not_task(self):
         workflow = Path(gate.task_ci.WORKFLOW).read_text()
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]",
@@ -158,7 +166,7 @@ class ReviewTests(unittest.TestCase):
                 self.task.update(status="completed", conclusion="success")
             else:
                 self.source.update(status="completed", conclusion="success")
-                self.source_job = self.job(104, 8, "PR source branch is reg",
+                self.source_job = self.job(104, 8, "Main release gate",
                                            "Verified " + gate.source_marker(self.identity, self.pr))
 
         with redirect_stdout(self.output):
@@ -254,7 +262,7 @@ class ReviewTests(unittest.TestCase):
                 self.task.update(status="completed", conclusion="success")
             else:
                 self.source.update(status="completed", conclusion="success")
-                self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
+                self.source_job = self.job(103, 8, "Main release gate", "Verified " + gate.source_marker(self.identity, self.pr))
                 self.source_job["run_attempt"] = 2
 
         self.assertEqual(self.retry(post, advance), 0)
@@ -268,7 +276,7 @@ class ReviewTests(unittest.TestCase):
         def post(endpoint, _):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
+            self.source_job = self.job(103, 8, "Main release gate", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
             self.source_job["steps"].append(timeout)
 
@@ -334,7 +342,7 @@ class ReviewTests(unittest.TestCase):
         def post(endpoint, timeout):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
+            self.source_job = self.job(103, 8, "Main release gate", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
 
         with patch.object(self, "api", api):
@@ -388,7 +396,7 @@ class ReviewTests(unittest.TestCase):
         def post(endpoint, timeout):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
+            self.source_job = self.job(103, 8, "Main release gate", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
             self.marker += "2"
             raise subprocess.TimeoutExpired("private-value", timeout)
@@ -528,7 +536,7 @@ class ReviewTests(unittest.TestCase):
         def lose(endpoint, timeout):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
+            self.source_job = self.job(103, 8, "Main release gate", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
             raise subprocess.TimeoutExpired("private", timeout)
 
