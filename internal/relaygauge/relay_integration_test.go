@@ -129,7 +129,8 @@ func openRelayTestStore(t *testing.T) (*store, *sql.DB) {
 }
 
 func TestRelayImportWorkflowMySQL(t *testing.T) {
-	parallelDatabaseTest(t)
+	// Keep this test serial while it replaces safeRelayTransport. Other tests
+	// read the same transport when constructing HTTP clients.
 	s, db := openRelayTestStore(t)
 	relay := &relayScenario{
 		t: t,

@@ -27,63 +27,59 @@ func (c delayedRelayConn) Read(p []byte) (int, error) {
 
 func TestNekoSyncWithMySQLLatency(t *testing.T) {
 	parallelDatabaseTest(t)
-	for _, ms := range []int{30, 36, 42, 55} {
-		t.Run(fmt.Sprintf("%dms", ms), func(t *testing.T) {
-			t.Parallel()
-			_, db := openRelayTestStore(t)
-			target := preflightTestTarget(t, db)
-			cfg := mysql.NewConfig()
-			cfg.Net, cfg.Addr = "unix", target.Socket
-			cfg.DBName, cfg.User, cfg.Passwd = target.Database, target.User, target.Password
-			var delay atomic.Int64
-			cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				return delayedRelayConn{conn, &delay}, nil
-			}
-			connector, err := mysql.NewConnector(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pool := sql.OpenDB(connector)
-			t.Cleanup(func() { pool.Close() })
-			service := newRelayService(secondRelayTestStore(t, pool))
-			input := importNekoTestGroups(t, service)
-			// Only the resync should incur remote MySQL latency.
-			delay.Store(int64(time.Duration(ms) * time.Millisecond))
-			defer delay.Store(0)
-			input.StationOwner = "manual"
-			key := browserStationKey{owner: input.StationOwner, connectionID: input.ConnectionID}
-			if ready, err := service.renewBrowserStation(key, ""); err != nil || !ready {
-				t.Fatalf("start station lease: ready=%v, err=%v", ready, err)
-			}
-			defer service.releaseBrowserStation(key, "")
+	_, db := openRelayTestStore(t)
+	target := preflightTestTarget(t, db)
+	cfg := mysql.NewConfig()
+	cfg.Net, cfg.Addr = "unix", target.Socket
+	cfg.DBName, cfg.User, cfg.Passwd = target.Database, target.User, target.Password
+	var delay atomic.Int64
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return delayedRelayConn{conn, &delay}, nil
+	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := sql.OpenDB(connector)
+	t.Cleanup(func() { pool.Close() })
+	service := newRelayService(secondRelayTestStore(t, pool))
+	input := importNekoTestGroups(t, service)
+	// The local station lease has no periodic MySQL ownership checks. Exercise
+	// the largest per-read delay across all three resyncs on the same lease.
+	delay.Store(int64(55 * time.Millisecond))
+	defer delay.Store(0)
+	input.StationOwner = "manual"
+	key := browserStationKey{owner: input.StationOwner, connectionID: input.ConnectionID}
+	if ready, err := service.renewBrowserStation(key, ""); err != nil || !ready {
+		t.Fatalf("start station lease: ready=%v, err=%v", ready, err)
+	}
+	defer service.releaseBrowserStation(key, "")
 
-			for i, want := range []float64{0.12, 0.25, 0.048} {
-				group := &input.Groups[i]
-				group.Multiplier = &want
-				input.GroupIDs = []string{group.ID}
-				for _, action := range []string{"prepare", "sync"} {
-					value, err := service.browserRelay(t.Context(), action, input)
-					if err != nil {
-						t.Fatalf("%s %s: %v", action, group.Name, err)
-					}
-					results := value.(browserRelayResponse).Results
-					if len(results) != 1 || !results[0].OK || results[0].GroupID != group.ID {
-						t.Fatalf("%s %s: %+v", action, group.Name, results)
-					}
-				}
-				var got float64
-				err := db.QueryRowContext(t.Context(), `SELECT q.multiplier FROM relay_group_quotes q
-					JOIN station_groups g ON g.id = q.group_id WHERE g.station_id = ? AND g.name = ?`,
-					input.StationID, group.Name).Scan(&got)
-				if err != nil || got != want {
-					t.Fatalf("%s quote = %v, want %v, err=%v", group.Name, got, want, err)
-				}
+	for i, want := range []float64{0.12, 0.25, 0.048} {
+		group := &input.Groups[i]
+		group.Multiplier = &want
+		input.GroupIDs = []string{group.ID}
+		for _, action := range []string{"prepare", "sync"} {
+			value, err := service.browserRelay(t.Context(), action, input)
+			if err != nil {
+				t.Fatalf("%s %s: %v", action, group.Name, err)
 			}
-		})
+			results := value.(browserRelayResponse).Results
+			if len(results) != 1 || !results[0].OK || results[0].GroupID != group.ID {
+				t.Fatalf("%s %s: %+v", action, group.Name, results)
+			}
+		}
+		var got float64
+		err := db.QueryRowContext(t.Context(), `SELECT q.multiplier FROM relay_group_quotes q
+			JOIN station_groups g ON g.id = q.group_id WHERE g.station_id = ? AND g.name = ?`,
+			input.StationID, group.Name).Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("%s quote = %v, want %v, err=%v", group.Name, got, want, err)
+		}
 	}
 }
 
@@ -123,8 +119,8 @@ func importNekoTestGroups(t *testing.T, service *relayService) browserRelayReque
 	return input
 }
 
-// A page heartbeat and the next request may arrive while a save spans several
-// background checks. None may use the session running the transaction.
+// A heartbeat and the next request may arrive during a save. Browser sync
+// must not tie the transaction to a MySQL named-lock session.
 func TestRelayStationChecksDuringTransactionMySQL(t *testing.T) {
 	s, _ := openRelayTestStore(t)
 	service := newRelayService(s)
@@ -138,6 +134,9 @@ func TestRelayStationChecksDuringTransactionMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	if ctx.Value(relayStationLockContextKey{}) != nil {
+		t.Fatal("browser sync bound to a MySQL named lock")
+	}
 	err = s.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if ready, err := service.renewBrowserStation(key, "session", true); err != nil || !ready {
 			return fmt.Errorf("heartbeat during save: %v, %v", ready, err)
@@ -147,7 +146,7 @@ func TestRelayStationChecksDuringTransactionMySQL(t *testing.T) {
 			return err
 		}
 		done()
-		_, err = tx.ExecContext(ctx, "SELECT SLEEP(2.3)")
+		_, err = tx.ExecContext(ctx, "SELECT 1")
 		return err
 	})
 	if err != nil {

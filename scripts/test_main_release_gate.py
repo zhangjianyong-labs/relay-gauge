@@ -154,7 +154,7 @@ class MainReleaseGateTests(unittest.TestCase):
         pending = dict(run(102), status="in_progress", conclusion=None)
 
         def get(path, *args):
-            if now[0] < 24:
+            if now[0] < 42:
                 if path.endswith("/pulls/42"):
                     return current_pr()
                 if "/actions/workflows/" in path:
@@ -167,7 +167,7 @@ class MainReleaseGateTests(unittest.TestCase):
 
         with patch.object(gate.time, "monotonic", side_effect=lambda: now[0]):
             gate.verify_task(event(), REPO, get=get, sleep=sleep)
-        self.assertEqual(waits, [2] * 12)
+        self.assertEqual(waits, [2] * 15 + [6, 6])
 
     def test_pending_run_cannot_extend_the_nine_minute_deadline(self):
         now = [0]

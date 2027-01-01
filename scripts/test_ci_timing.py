@@ -51,15 +51,21 @@ def candidate():
 
 
 class TimingTests(unittest.TestCase):
-    def test_queue_and_finalization_are_separate_from_inclusive_30_second_budget(self):
+    def test_queue_and_finalization_count_towards_inclusive_30_second_budget(self):
         run, jobs = sample("main-source-branch", "pull_request_target", [("PR source branch is reg", 44, 74)])
         result = ci_timing.measure(run, jobs)
         self.assertEqual(result["queue_seconds"], 44)
         self.assertEqual(result["execution_seconds"], 30)
         self.assertEqual(result["end_to_end_seconds"], 82)
-        self.assertTrue(result["within_budget"])
-        jobs[0]["completed_at"] = stamp(74.001)
+        self.assertFalse(result["within_budget"])
+        jobs[0].update(started_at=stamp(4), completed_at=stamp(29))
+        run.update(updated_at=stamp(30))
+        self.assertTrue(ci_timing.measure(run, jobs)["within_budget"])
+        run.update(updated_at=stamp(30.001))
         self.assertFalse(ci_timing.measure(run, jobs)["within_budget"])
+        run.update(run_attempt=2, run_started_at=stamp(4))
+        jobs[0].update(run_attempt=2)
+        self.assertTrue(ci_timing.measure(run, jobs)["within_budget"])
 
     def test_waits_between_jobs_count_and_reruns_do_not_inherit_previous_rounds(self):
         run, jobs = sample("task-ci", "push", [
@@ -88,13 +94,14 @@ class TimingTests(unittest.TestCase):
                        "Task regression shard (accept)", "Task regression shard (traffic)", "Python delivery shard (2)"):
             with self.subTest(prefix=prefix), self.assertRaises(ci_timing.VerificationError):
                 ci_timing.measure(run, [row for row in jobs if not row["name"].startswith(prefix)])
-        run.update(display_title=run["display_title"].replace("candidate", "draft"))
+        run.update(display_title=run["display_title"].replace("candidate", "draft"), updated_at=stamp(30))
         self.assertTrue(ci_timing.measure(run, jobs)["within_budget"])
 
     def test_push_allows_selected_regression_but_requires_quick_and_delivery(self):
         rows = [("Task identity", 4, 5), ("Task security", 6, 12), ("Task delivery", 23, 25),
                 ("Task regression shard (quick)", 13, 19), ("Task regression", 26, 29)]
         run, jobs = sample("task-ci", "push", rows + delivery())
+        run.update(updated_at=stamp(30))
         self.assertTrue(ci_timing.measure(run, jobs)["within_budget"])
         for bad in (jobs[:-1], jobs[:5], jobs[:3] + jobs[4:]):
             with self.assertRaises(ci_timing.VerificationError):
@@ -126,7 +133,11 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(result["execution_seconds"], 31)
         self.assertEqual(result["queue_seconds"], 2)
         self.assertEqual(result["end_to_end_seconds"], 83)
-        checks[0].update(completed_at=stamp(32))
+        checks[0].update(completed_at=stamp(30))
+        task.update(updated_at=stamp(30))
+        gate.update(updated_at=stamp(31))
+        self.assertFalse(report(1)["within_budget"])
+        gate.update(updated_at=stamp(30))
         self.assertTrue(report(0)["within_budget"])
         for before, after in [("123", "124"), ("1"*40, "4"*40), ("2"*40, "4"*40)]:
             report(2, second=dict(gate, display_title=gate["display_title"].replace(before, after)))
@@ -208,11 +219,12 @@ class TimingTests(unittest.TestCase):
 
     def test_cli_uses_attempt_pages_and_rechecks_latest_attempt_after_fetching_jobs(self):
         run, jobs = sample("main-source-branch", "pull_request_target", [("PR source branch is reg", 4, 24)])
+        run.update(updated_at=stamp(30))
         page = dict(total_count=1, jobs=jobs)
         url = "repos/{owner}/{repo}/actions/runs/101"
         for expected, first, pages, last in (
                 (0, run, [page], run),
-                (1, run, [dict(page, jobs=[dict(jobs[0], completed_at=stamp(35))])], run),
+                (1, dict(run, updated_at=stamp(35)), [page], dict(run, updated_at=stamp(35))),
                 (2, run, [dict(page, total_count=2)], run),
                 (2, run, [page], dict(run, run_attempt=2)),
                 (2, dict(run, id=102), [page], run)):

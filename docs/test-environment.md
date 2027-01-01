@@ -148,7 +148,7 @@ source .venv/bin/activate
 
 ## 浏览器自动验收
 
-`affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 运行全部七个场景。前四项共用一个工作台，与独立工作台上的指纹检测并行，两组结束后再运行质量覆盖和服务节点。只验收评审与确认弹窗时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。
+`affected` 在 `browser_scenarios` 列出选中场景。`accept --scenario NAME` 可指定其中一个场景，支持 `workspace`、`review`、`desktop`、`route`、`fingerprint`、`quality-override`、`service-nodes`。完整 `accept` 运行全部七个场景。三个组并行执行。前三项共用一个工作台，指纹检测单独运行，第三组依次运行路线、质量覆盖和服务节点，各自使用隔离库。并行前统一安装进程内的模拟传输，按预期目标分派指纹和质量覆盖请求，拒绝未知目标。所有组结束后按清单顺序输出验收标志。只验收评审与确认弹窗时可按下面的示例绑定单场景。核验时指定 `--require-browser` 或只指定 `--mode accept` 均要求整套通过。
 
 ```bash
 ./scripts/test.sh accept --scenario review --formal --report "$OUT/review.json"

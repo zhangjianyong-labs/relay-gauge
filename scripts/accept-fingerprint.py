@@ -100,9 +100,8 @@ def check_usage(container):
     expect(container).to_contain_text('分组倍率：2')
     questions = container.locator('.preview-fingerprint-question')
     expect(questions).to_have_count(3)
-    for i in range(3):
-        expect(questions.nth(i)).to_contain_text('Token：输入 100 · 缓存 40 · 输出 50 · 总计 150')
-        expect(questions.nth(i)).to_contain_text('估算费用：0.00066 USD')
+    expect(questions).to_contain_text(['Token：输入 100 · 缓存 40 · 输出 50 · 总计 150'] * 3)
+    expect(questions).to_contain_text(['估算费用：0.00066 USD'] * 3)
 
 
 def check_work(page, target, work, cycle):
@@ -458,14 +457,15 @@ with sync_playwright() as pw:
     # Reopening a page does not publish the first node's policy to the relay node.
     synced = peer.request.post('/api/workbench/sync-config', data={}, max_redirects=0)
     assert synced.ok, f'中转节点同步指纹策略失败：HTTP {synced.status}'
-    peer.close()
     fits(page)
     page.set_viewport_size({'width': 1366, 'height': 800})
     find('#fp-recovery').click()
     expect(find('#fp-target-title')).to_contain_text('异常排查')
     expect(find('#fp-targets .fp-queue-item')).to_have_count(0)
     page.close()
-    page = login(browser, sys.argv[1])
+    # Keep the relay node's isolated browser session. The first action in
+    # check_flow opens the groups page and reads the synchronized routes.
+    page = peer
     find = page.locator
     check_flow(page, target, work_id)
     find('#fp-auto').click()

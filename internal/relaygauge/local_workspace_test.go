@@ -32,34 +32,69 @@ func TestLocalWorkspaceMySQL(t *testing.T) {
 	selected := func(name string) bool {
 		return mode == "accept" && slices.Contains(scenarios, name)
 	}
-	common := selected("workspace") || selected("review") || selected("desktop") || selected("route")
-	if common && selected("fingerprint") {
-		// Keep the database-writing fixtures together. Fingerprinting owns a
-		// separate workbench and must finish before QualityOverride replaces
-		// the same process-wide mock transport. Publish markers in plan order.
-		var primary, fingerprint strings.Builder
-		t.Run("Workbenches", func(t *testing.T) {
-			t.Run("Primary", func(t *testing.T) {
-				parallelDatabaseTest(t)
-				checkLocalWorkspace(t, mode, func(name string) bool {
-					return name != "fingerprint" && selected(name)
-				}, &primary)
-			})
-			t.Run("Fingerprint", func(t *testing.T) {
-				parallelDatabaseTest(t)
-				checkLocalWorkspace(t, mode, func(name string) bool { return name == "fingerprint" }, &fingerprint)
-			})
-		})
-		fmt.Print(primary.String(), fingerprint.String())
-	} else if mode != "accept" || common || selected("fingerprint") {
+	if mode != "accept" {
 		checkLocalWorkspace(t, mode, selected, os.Stdout)
+		return
 	}
-	if selected("quality-override") {
-		t.Run("QualityOverride", checkQualityOverrideBrowser)
+
+	// Install the process-wide transport once, before any parallel work.
+	// The in-process handlers use disjoint fixture destinations.
+	received := make(chan string, 8)
+	quality := qualityBrowserUpstream(t, received)
+	fingerprint, checkFlow := fingerprintBrowserUpstream(t)
+	mockRecoveryGeneration(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case selected("fingerprint") && r.URL.String() == fingerprintBrowserEndpoint+"/v1/responses":
+			fingerprint(w, r)
+		case selected("quality-override") && (r.URL.String() == robotURL || r.URL.Host == "primary.fixture.example"):
+			quality(w, r)
+		default:
+			t.Error("unexpected browser fixture request")
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	})
+
+	// Balance three groups without running more than three browsers at once.
+	// Only the first group uses the seed fixture beside the MySQL socket.
+	var primary, route, evidence, nodeOutput strings.Builder
+	t.Run("Workbenches", func(t *testing.T) {
+		group := func(name string, output io.Writer, members ...string) {
+			if !slices.ContainsFunc(members, selected) {
+				return
+			}
+			t.Run(name, func(t *testing.T) {
+				parallelDatabaseTest(t)
+				checkLocalWorkspace(t, mode, func(scenario string) bool {
+					return slices.Contains(members, scenario) && selected(scenario)
+				}, output)
+			})
+		}
+		group("Primary", &primary, "workspace", "review", "desktop")
+		group("Fingerprint", &evidence, "fingerprint")
+		if selected("route") || selected("quality-override") || selected("service-nodes") {
+			t.Run("Routing", func(t *testing.T) {
+				parallelDatabaseTest(t)
+				if selected("route") {
+					t.Run("Route", func(t *testing.T) {
+						checkLocalWorkspace(t, mode, func(name string) bool { return name == "route" }, &route)
+					})
+				}
+				if selected("quality-override") {
+					t.Run("QualityOverride", func(t *testing.T) {
+						checkQualityOverrideBrowser(t, received, &nodeOutput)
+					})
+				}
+				if selected("service-nodes") {
+					t.Run("ServiceNodes", func(t *testing.T) { checkServiceNodeBrowser(t, &nodeOutput) })
+				}
+			})
+		}
+	})
+	if selected("fingerprint") {
+		checkFlow()
 	}
-	if selected("service-nodes") {
-		t.Run("ServiceNodes", checkServiceNodeBrowser)
-	}
+	// The runner verifies browser markers in manifest order.
+	fmt.Print(primary.String(), route.String(), evidence.String(), nodeOutput.String())
 }
 
 func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool, output io.Writer) {
@@ -76,7 +111,7 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool, 
 			t.Fatal("需要本次启动的本地模拟上游")
 		}
 		proxy = []string{"HTTP_PROXY=" + upstream.String(), "HTTPS_PROXY=" + upstream.String(), "NO_PROXY="}
-		if !selected("fingerprint") {
+		if !selected("fingerprint") && !selected("route") {
 			dir = filepath.Join(filepath.Dir(cfg.Socket), "workspace")
 			if err := os.Mkdir(dir, 0700); err != nil {
 				t.Fatal(err)
@@ -268,12 +303,11 @@ func checkLocalFingerprintBatch(t *testing.T, db *sql.DB, key []byte, target dat
 			upstream.steps <- fingerprintReply{question: i + 1, count: count, model: "gpt-5-mini"}
 		}
 	}
-	checkFlow := localFingerprintFlow(t, db, peer)
+	localFingerprintFlow(t, db, peer)
 	syncLocalWorkspace(t, bench)
 	browser := httptest.NewServer(newHandler(peer, false))
 	defer browser.Close()
 	run("accept-fingerprint.py", strings.TrimPrefix(browser.URL, "http://127.0.0.1:"))
-	checkFlow()
 	if upstream.calls.Load() != 7 {
 		t.Fatal("unexpected manual batch request count")
 	}
@@ -294,13 +328,13 @@ func localFingerprintNumbers(question int, matched bool) string {
 	return text.String()
 }
 
-func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) func() {
-	t.Helper()
+const fingerprintBrowserEndpoint = "https://fingerprint.fixture.example"
+
+func fingerprintBrowserUpstream(t *testing.T) (http.HandlerFunc, func()) {
 	var samples, works, business atomic.Int32
-	const endpoint = "https://fingerprint.fixture.example"
-	mockRecoveryGeneration(t, func(w http.ResponseWriter, r *http.Request) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
 		var in generationResponsesRequest
-		if r.Method != http.MethodPost || r.URL.String() != endpoint+"/v1/responses" || json.NewDecoder(r.Body).Decode(&in) != nil || in.Model != "gpt-4o" || !in.Stream {
+		if r.Method != http.MethodPost || r.URL.String() != fingerprintBrowserEndpoint+"/v1/responses" || json.NewDecoder(r.Body).Decode(&in) != nil || in.Model != "gpt-4o" || !in.Stream {
 			t.Error("unexpected request to fingerprint flow fixture")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -342,7 +376,18 @@ func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) func() {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", localFingerprintNumbers(question, n/3%4 >= 2))
 		fmt.Fprint(w, `data: {"type":"response.completed","response":{"status":"completed","model":"gpt-4o","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":50,"total_tokens":150}}}`+"\n\n")
-	})
+	}
+	return handler, func() {
+		t.Helper()
+		if samples.Load() != 24 || works.Load() != 1 || business.Load() != 7 {
+			t.Fatalf("unexpected loopback calls: samples=%d work=%d business=%d", samples.Load(), works.Load(), business.Load())
+		}
+	}
+}
+
+func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) {
+	t.Helper()
+	const endpoint = fingerprintBrowserEndpoint
 	// Use the same approved first import as an active multi-endpoint workspace.
 	s.endpointCheck = func(_ context.Context, base string) error {
 		if base != endpoint+"/v1" {
@@ -393,10 +438,5 @@ func localFingerprintFlow(t *testing.T, db *sql.DB, s *store) func() {
 	}
 	if err := s.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
-	}
-	return func() {
-		if samples.Load() != 24 || works.Load() != 1 || business.Load() != 7 {
-			t.Fatalf("unexpected loopback calls: samples=%d work=%d business=%d", samples.Load(), works.Load(), business.Load())
-		}
 	}
 }

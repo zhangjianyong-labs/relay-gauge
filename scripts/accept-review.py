@@ -166,14 +166,16 @@ def check_continuous_review(browser, works, *, direct):
     observer.locator("#notification-bell").click()
     rows = observer.locator("#notification-list .notification-item")
     expect(rows).to_have_count(2)
-    observer.locator("#notification-exceptions").click()
-    expect(rows).to_have_count(1)
-    expect(rows.first).to_contain_text("超时")
-    observer.locator("#notification-all").click()
-    expect(rows).to_have_count(4)
-    observer.locator("#notification-pending").click()
-    expect(rows).to_have_count(2)
+    # The observer's filters use the same fixture in both runs. Exercise
+    # them once, then keep both reviewer entry points on fresh pending data.
     if direct:
+        observer.locator("#notification-exceptions").click()
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("超时")
+        observer.locator("#notification-all").click()
+        expect(rows).to_have_count(4)
+        observer.locator("#notification-pending").click()
+        expect(rows).to_have_count(2)
         reviewer = login(f"#notification={works[2][1]}")
     else:
         reviewer = login("")
@@ -205,8 +207,11 @@ def check_history_and_settings(observer, works):
     expect(rows).to_have_count(4)
     rows.last.click()
     expect(observer.locator("#single-preview")).to_have_attribute("src", f"/api/runs/{works[0][0]}/preview")
-    observer.locator("#preview-pass").click()
-    expect(observer.locator("#preview-review-message")).to_contain_text("已保存判断")
+    with observer.expect_response(lambda r: r.request.method == "POST" and
+                                  r.url.endswith(f"/api/runs/{works[0][0]}/judgment"), timeout=15000) as saved:
+        observer.locator("#preview-pass").click()
+    assert saved.value.ok, f"历史评审保存失败，HTTP {saved.value.status}"
+    expect(observer.locator("#preview-review-message")).to_contain_text("已保存判断", timeout=10000)
     observer.locator("#preview-dialog [data-close]").click()
     observer.locator("#notification-bell").click()
     observer.locator("#notification-settings").click()

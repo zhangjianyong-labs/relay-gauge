@@ -63,6 +63,7 @@ func retryUsageHistory(t *testing.T, status string, reports ...string) retryUsag
 }
 
 func TestGenerationRetryUsageMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	// Both calls are below the long-context threshold even though their sum isn't.
 	d := retryUsageHistory(t, "success",
 		`{"input_tokens":150000,"input_tokens_details":{"cached_tokens":0},"output_tokens":10,"total_tokens":150010}`,
@@ -76,9 +77,11 @@ func TestGenerationRetryUsageMySQL(t *testing.T) {
 }
 
 func TestGenerationRetryPartialUsageMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	const known = `{"input_tokens":80,"input_tokens_details":{"cached_tokens":0},"output_tokens":10,"total_tokens":90}`
 	for i, usage := range [][2]string{{known, "null"}, {"null", known}} {
 		t.Run(fmt.Sprintf("known-attempt-%d", i+1), func(t *testing.T) {
+			parallelDatabaseTest(t)
 			d := retryUsageHistory(t, "success", usage[0], usage[1])
 			if len(d.Attempts) != 2 {
 				t.Fatal("missing per-attempt usage")
@@ -98,6 +101,7 @@ func TestGenerationRetryPartialUsageMySQL(t *testing.T) {
 		})
 	}
 	t.Run("exhausted with partial reports", func(t *testing.T) {
+		parallelDatabaseTest(t)
 		d := retryUsageHistory(t, "error", `{"output_tokens":7}`, `{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"total_tokens":0}`, `{"output_tokens":3}`)
 		if len(d.Attempts) != 3 || d.Attempts[1].Amount == nil || *d.Attempts[1].Amount != "0" ||
 			d.Amount != "" || d.Metrics.OutputTokens == nil || *d.Metrics.OutputTokens != 10 || d.Metrics.InputTokens != nil ||

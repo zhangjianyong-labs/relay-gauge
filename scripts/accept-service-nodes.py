@@ -23,7 +23,9 @@ async def login(page, node):
 
 
 async def check_node(page, node):
-    await expect(page.get_by_label("服务节点", exact=True)).to_have_value(node * 32)
+    # Both isolated viewers can be loading the application at once. Keep the
+    # separate live-event deadline in check_events independent of startup.
+    await expect(page.get_by_label("服务节点", exact=True)).to_have_value(node * 32, timeout=15000)
     rows = page.locator(".relay-overview-active-table tbody tr")
     await expect(rows).to_have_count(1)
     await expect(rows).to_contain_text("live-" + node.upper())

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,9 +14,8 @@ import (
 	"testing"
 )
 
-func checkQualityOverrideBrowser(t *testing.T) {
-	received := make(chan string, 8)
-	mockRecoveryGeneration(t, func(response http.ResponseWriter, request *http.Request) {
+func qualityBrowserUpstream(t *testing.T, received chan<- string) http.HandlerFunc {
+	return func(response http.ResponseWriter, request *http.Request) {
 		if request.URL.String() == robotURL && request.Method == http.MethodPost {
 			text := robotText(t, request, true)
 			received <- text
@@ -30,7 +30,10 @@ func checkQualityOverrideBrowser(t *testing.T) {
 			t.Error("unexpected recovery upstream")
 		}
 		response.WriteHeader(http.StatusBadGateway)
-	})
+	}
+}
+
+func checkQualityOverrideBrowser(t *testing.T, received <-chan string, output io.Writer) {
 	admin, relay, db := testNodePair(t)
 	pausedQualityTarget(t, admin, db)
 	relay.close()
@@ -50,9 +53,10 @@ func checkQualityOverrideBrowser(t *testing.T) {
 	cmd.Dir = "../.."
 	cmd.Env = workbenchEnvironment()
 	cmd.Stdin = strings.NewReader(password + "\n" + robotConfig)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil || calls.Load() != 1 {
-		t.Fatalf("quality override browser: %v, upstream calls: %d", err, calls.Load())
+	cmd.Stdout = output
+	runBrowserCommand(t, cmd, "accept-quality-override.py")
+	if calls.Load() != 1 {
+		t.Fatalf("quality override upstream calls: %d", calls.Load())
 	}
 	if !strings.Contains(nextRobotText(t, received), "通知测试") {
 		t.Fatal("expected a test message before enabling the subscription")
