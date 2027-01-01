@@ -69,32 +69,49 @@ if args == ["api", "graphql", "--input", "-"]:
 elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent"]
       and "writes" in data):
     method, path = args[2:4]
-    match = re.fullmatch(r'repos/([\w.-]+/[\w.-]+)/issues/(\d+)(/comments)?', path)
-    repo, number, comment = match.groups()
-    key = 'repos/{owner}/{repo}/issues/' + number
+    revision = re.fullmatch(r'repos/([\w.-]+/[\w.-]+)/issues/comments/(\d+)', path)
+    if revision:
+        repo, ident = revision.groups()
+        (key, original), = [(endpoint.split('/comments?')[0], note)
+                            for endpoint, pages in data.items() if endpoint.endswith('/comments?per_page=100')
+                            for page in pages for note in page if note['id'] == int(ident)]
+        number = key.split('/')[-1]
+        comment = None
+    else:
+        match = re.fullmatch(r'repos/([\w.-]+/[\w.-]+)/issues/(\d+)(/comments)?', path)
+        repo, number, comment = match.groups()
+        key = 'repos/{owner}/{repo}/issues/' + number
     issue = data[key]
     assert issue['repository_url'] == 'https://api.github.com/repos/' + repo
     payload = json.load(sys.stdin)
-    step = 'comment' if comment else 'checklist' if 'body' in payload else 'close'
+    step = 'revise' if revision else 'comment' if comment else 'checklist' if 'body' in payload else 'close'
     assert method == ('POST' if comment else 'PATCH')
     record(method, step)
     with open(os.path.join(folder, "write-order"), "a") as order:
         print(step, number, file=order)
     outcome = next_response(data['writes'][step])
     if outcome in ('lost', 'ok'):
-        if comment:
+        if comment or revision:
             body = payload['body']
-            html = ''.join(f'<p><a href="{p}">link</a></p>' if p.startswith('https://') else f'<p>{p}</p>'
+            html = ''.join(f'<p><a href="{p}">{p}</a></p>' if p.startswith('https://') else f'<p>{p}</p>'
                            for p in body.splitlines())
+            if 'render_refs' in data:
+                project = data['render_refs']
+                html = html.replace(' #463 ', f'<a href="https://github.com/{repo}/issues/463">#463</a>')
+                html = html.replace('bbbbbbb ', f' <a href="https://github.com/{project}/commit/{"b"*40}">'
+                                    '<tt>bbbbbbbbb</tt></a>')
             if data.get('link_deployment'):
                 html = re.sub(r'（main） ([a-f0-9]{40})，',
-                              rf'（main） <a href="https://github.com/{repo}/commit/\1">short</a>，', html)
-            pages = data[key + '/comments?per_page=100']
-            ident = max((note['id'] for page in pages for note in page), default=0) + 1
-            pages[-1].append(dict(id=ident, author_association='OWNER', body=body, body_html=html,
-                                  issue_url='https://api.github.com/' + path.removesuffix('/comments'),
-                                  user=data['user'], updated_at='time'))
-            issue['comments'] += 1
+                              rf'（main） <a href="https://github.com/{repo}/commit/\1"><tt>\1</tt></a>，', html)
+            if revision:
+                original.update(body=body, body_html=html, updated_at='after')
+            else:
+                pages = data[key + '/comments?per_page=100']
+                ident = max((note['id'] for page in pages for note in page), default=0) + 1
+                pages[-1].append(dict(id=ident, author_association='OWNER', body=body, body_html=html,
+                                      issue_url='https://api.github.com/' + path.removesuffix('/comments'),
+                                      user=data['user'], updated_at='time'))
+                issue['comments'] += 1
         else:
             issue.update(payload)
             if step == 'checklist':
@@ -109,6 +126,10 @@ elif (args[:2] == ["api", "--method"] and args[4:] == ["--input", "-", "--silent
         save()
     if outcome == 'ok':
         sys.exit(0)
+    if outcome == 'client_closed':
+        sys.exit('gh: private-diagnostic (HTTP 499)')
+    if outcome == 'request_timeout':
+        sys.exit('gh: private-diagnostic (HTTP 408)')
     if outcome == 'denied':
         sys.exit('gh: private-diagnostic (HTTP 403)')
     sys.exit('private-diagnostic: unexpected EOF')
@@ -164,7 +185,10 @@ def graph_response(request):
                for key, pages in data.items() if key.endswith(sub) for page in pages for item in page}
     for alias, number in re.findall(r'(i\d+):issue\(number:(\d+)\)', query):
         key = root + number
-        row = data[key]
+        row = data.get(key)
+        if row is None and 'assignees(' not in query:
+            row = next(item for endpoint, pages in data.items() if endpoint.endswith(sub)
+                       for page in pages for item in page if item['number'] == int(number))
         node = dict(status(row), parent=parents.get(int(number)), body=row.get('body'), bodyHTML=row.get('body_html'),
                     updatedAt=row.get('updated_at', 'time'))
         if 'assignees(' in query:
@@ -180,6 +204,8 @@ def graph_response(request):
         elif 'subIssues(first:1)' in query:
             node['subIssues'] = dict(totalCount=row['sub_issues_summary']['total'])
         repo[alias] = node
+    if 'viewer {' not in query:
+        return dict(data=dict(repository=repo))
     return dict(data=dict(viewer=data['user'], repository=repo))
 
 response = next_response(data.get(endpoint, 'auto'))

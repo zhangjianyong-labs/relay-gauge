@@ -5063,7 +5063,10 @@ class AffectedSelectionTests(unittest.TestCase):
                 "scripts/delivery_check.py", "scripts/gh_fixture.py", "scripts/issue_check.py", "scripts/delivery_stats.py",
             ),
             "delivery_check": ("scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
-            "delivery_batch": ("scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
+            "delivery_transport": ("scripts/delivery_session.py", "scripts/delivery_retry.py",
+                                   "scripts/resource_worktrees.py", "scripts/reg_push.py"),
+            "delivery_batch": ("scripts/delivery_history.py", "scripts/delivery_decisions.py",
+                               "scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
             "task_evidence": (
                 "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
                 "scripts/gh_fixture.py", "scripts/delivery_stats.py",

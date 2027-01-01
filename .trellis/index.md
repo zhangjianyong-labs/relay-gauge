@@ -15,6 +15,9 @@
 - docs/adr/0005-task-ci-upgrade.md — 任务工作流升级为何需要独立授权和切换。
 - .trellis/spec/guides/delivery-assurance.md — 交付优化和验收边界。
 
+- docs/adr/0006-historical-acceptance.md — 逐项核对历史要求与后续正式决策。
+- docs/delivery-benchmark.md — 复跑批量交付和历史联合检查的请求与耗时对照。
+
 ## 产品与实现
 
 - .trellis/spec/guides/go-project-layout.md — Go 构建入口、包职责和测试归属。

@@ -27,7 +27,7 @@ docs/billing-upgrade.md docs/browser-extension-import-acceptance-report.md
 docs/browser-extension-import-acceptance.md docs/codex-cli.md docs/codex-overview-fixtures.md
 docs/db-connections.md docs/db-traffic-pools.md docs/db-traffic-probes.md docs/db-traffic-reads.md
 docs/db-traffic-rehearsal.md docs/db-traffic-results.md docs/db-traffic.md docs/deployment.md
-docs/group-ranking-performance.md docs/history-pages.md docs/issue-check.md docs/logging.md
+docs/delivery-benchmark.md docs/group-ranking-performance.md docs/history-pages.md docs/issue-check.md docs/logging.md
 docs/model-fingerprint-acceptance.md docs/model-fingerprint-design.md docs/mysql-test-environment.md
 docs/new-api-channels.md docs/pelican-acceptance.md docs/ranking-marker-compatibility.md
 docs/relay-stations.md docs/request-billing-acceptance.md docs/request-billing.md

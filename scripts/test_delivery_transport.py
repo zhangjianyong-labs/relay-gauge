@@ -1,12 +1,16 @@
 """通过隔离 CLI 和模拟 gh 的请求序列核对交付传输统计与写后确认。"""
 
+import base64
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_delivery_check import DeliveryBase, ROOT, REPO, HEAD, EXACT, JOBS, SINCE_MERGE, runs
+from test_delivery_check import DeliveryBase, ROOT, REPO, MERGE, HEAD, RUNS, EXACT, JOBS, SINCE_MERGE, runs
 
 
 class DeliveryFixture(DeliveryBase):
@@ -211,6 +215,200 @@ except NetworkError:
         self.assertEqual(self.apply(1, dict(comment='denied')), ['POST comment'])
         self.assertEqual(self.requests()[-1], 'POST comment')
         self.assertEqual(self.check_stats('apply')['reason'], 'denied')
+
+
+class RetryCITests(DeliveryBase):
+    def setUp(self):
+        super().setUp()
+        self.batch_workspace()
+        self.script = self.script.with_name('delivery_session.py')
+        for name in ('delivery_session', 'delivery_retry', 'resource_worktrees', 'reg_push', 'task_ci', 'task_evidence'):
+            source = Path(__file__).with_name(name + '.py')
+            shutil.copy(source, self.script.parent)
+        subprocess.run(['git', 'remote', 'add', 'origin', f'https://github.com/{REPO}'], cwd=self.root, check=True)
+        git = self.root / 'git'
+        git.unlink()
+        git.symlink_to(shutil.which('git'))
+        self.data[ROOT + '/contents/.github/workflows/ci.yml?ref=' + MERGE] = dict(
+            path='.github/workflows/ci.yml', type='file', encoding='base64',
+            content=base64.b64encode(self.workflow.read_bytes()).decode())
+        self.data[ROOT].update(id=42, html_url=f'https://github.com/{REPO}', permissions=dict(push=True))
+        self.data['user'] = dict(login='private-actor', id=19)
+        self.pr['head'].update(ref='feature', repo=dict(full_name=REPO))
+        self.run_info.update(head_repository=dict(full_name=REPO, id=42), workflow_id=32,
+                             created_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+        self.run_info['repository']['id'] = 42
+        self.first = dict(self.run_info, run_attempt=1, conclusion='cancelled')
+        self.data[ROOT + '/actions/runs/81/attempts/1'] = self.first
+        self.data['post'] = 'ok'
+        self.data['after'] = runs(self.run_info)
+        gh = self.root / 'gh'
+        gh.write_text(gh.read_text().replace('options = []', '''
+if args == ["api", "-X", "POST", "repos/example/project/actions/runs/81/rerun"]:
+    record("POST", args[-1])
+    log.flush()
+    if data["post"] == "denied":
+        sys.exit("gh: private-denial (HTTP 403)")
+    if data["post"] == "interrupt":
+        os.kill(os.getppid(), 9)
+        sys.exit(0)
+    data[data["exact"]] = data["after"]
+    save()
+    if data["post"] == "lost":
+        sys.exit("private-response: EOF")
+    sys.exit(0)
+options = []''', 1))
+        self.branch = 'reg'
+        self.data['exact'] = EXACT
+        # 可变读走模拟服务，避免预生成的静态响应遮蔽写后状态。
+        self.data[EXACT] = dict(sequence=[runs(self.first)])
+        self.data[JOBS.replace('attempts/2', 'attempts/1')] = [
+            dict(total_count=1, jobs=[dict(self.jobs[0], run_attempt=1, conclusion='cancelled')])]
+        for status in ('in_progress', 'queued', 'pending', 'requested', 'waiting'):
+            self.data[RUNS + '&status=' + status + '&per_page=100'] = runs()
+
+    def retry(self, expected, *options):
+        self.run_check(expected, self.prepare_gh(self.data), self.script, 'retry-ci', '--pr', '325',
+                       '--branch', self.branch, '--merge-sha', MERGE, '--json', *options, controlled_time=True)
+        report = json.loads(self.stdout)
+        self.assertEqual(report['stats']['actual'], len(self.requests()))
+        return report
+
+    def test_cancelled_preview_never_sends_without_exclusive_authorization(self):
+        preview = self.retry(1)
+        self.assertEqual(preview['reason'], 'cancelled')
+        self.assertIn('并发', preview['next_step'])
+        self.assertRegex(preview['digest'], '^[0-9a-f]{64}$')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+        self.assertEqual(self.retry(1, '--apply', preview['digest'])['reason'], 'authorization')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_lost_receipt_tracks_same_run_after_delay_and_checks_all_jobs(self):
+        self.data['post'] = 'lost'
+        queued = dict(self.run_info, status='queued', conclusion=None)
+        self.data['after'] = dict(sequence=[runs(self.first), runs(queued), runs(self.run_info)])
+        approval = self.retry(1)['digest']
+        result = self.retry(0, '--authorized-exclusive', '--apply', approval)
+        self.assertEqual((result['original'], result['run_attempt'], result['conclusion']),
+                         ('cancelled', 2, 'success'))
+        self.assertEqual(result['stats']['wait_seconds'], 60)
+        self.assertEqual(result['receipt'], 'unknown')
+        log = self.requests()
+        send = 'POST repos/example/project/actions/runs/81/rerun'
+        self.assertEqual(log.count(send), 1)
+        self.assertLess(log.index(send), log.index('GET ' + JOBS))
+        self.assertEqual(log[-1], 'GET ' + EXACT)
+        self.assertNotIn(approval, self.stdout)
+
+    def test_hosted_runner_acquisition_failure_can_rerun_task_main(self):
+        exact = self.task_push()
+        task = self.root / '.github/workflows/task-ci.yml'
+        task.parent.mkdir(parents=True)
+        shutil.copy(Path(__file__).resolve().parents[1] / task.relative_to(self.root), task)
+        self.first.update(path=self.run_info['path'], head_branch='main', conclusion='failure')
+        self.data[exact] = dict(sequence=[runs(self.first)])
+        self.data['exact'] = exact
+        self.data.update({key.replace('ci.yml', 'task-ci.yml').replace('branch=reg', 'branch=main'): runs()
+                          for key in self.data if '&status=' in key})
+        check = f'repos/{REPO}/check-runs/17'
+        job = dict(self.jobs[0], conclusion='failure', run_attempt=1, steps=[], runner_id=0, runner_name='',
+                   check_run_url=f'https://api.github.com/{check}', labels=['ubuntu-24.04'])
+        self.data[JOBS.replace('attempts/2', 'attempts/1')] = [dict(total_count=1, jobs=[job])]
+        self.data[check] = dict(id=17, head_sha=MERGE, app=dict(slug='github-actions'), status='completed',
+                                conclusion='failure', output=dict(annotations_count=1))
+        self.data[check + '/annotations?per_page=100'] = [[dict(
+            path='.github', annotation_level='failure',
+            message='The job was not acquired by Runner of type hosted even after multiple attempts')]]
+        self.branch = 'main'
+        approval = self.retry(1)
+        self.assertEqual(approval['reason'], 'hosted_runner')
+        result = self.retry(0, '--apply', approval['digest'], '--authorized-exclusive')
+        self.assertEqual(result['original'], 'failure')
+        self.assertEqual(result['jobs']['Task identity'], 'success')
+        self.assertEqual(sum(line.startswith('POST') for line in self.requests()), 1)
+
+    def test_delayed_effect_after_interruption_is_read_only_even_with_fresh_invocations(self):
+        self.data['post'] = 'interrupt'
+        apply = ('--apply', self.retry(1)['digest'], '--authorized-exclusive')
+        self.run_check(-9, self.prepare_gh(self.data), self.script, 'retry-ci', '--branch', 'reg',
+                       '--pr', '325', '--merge-sha', MERGE, *apply)
+        self.assertTrue(self.requests()[-1].startswith('POST'))
+        self.assertEqual(self.retry(1, *apply)['reason'], 'reserved')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+        self.assertEqual(self.retry(1, '--wait', '--timeout-minutes', '1')['reason'], 'timeout')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+        self.data[EXACT] = runs(self.run_info)
+        self.assertEqual(self.retry(0)['original'], 'cancelled')
+        self.assertIn('GET ' + ROOT + '/actions/runs/81/attempts/1', self.requests())
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_queued_run_becoming_active_before_send_blocks_retry(self):
+        apply = ('--apply', self.retry(1)['digest'], '--authorized-exclusive')
+        active = dict(self.first, id=82, head_sha=HEAD, status='in_progress', conclusion=None)
+        self.data[RUNS + '&status=in_progress&per_page=100'] = dict(sequence=[runs(), runs(active)])
+        self.assertEqual(self.retry(1, *apply)['reason'], 'concurrent')
+        requests = self.requests()
+        self.assertTrue(all(row.startswith('GET ') for row in requests))
+        self.assertIn('status=queued', requests[-2])
+        self.assertIn('status=in_progress', requests[-1])
+
+    def test_stale_attempt_or_authorization_change_while_planning_never_posts(self):
+        apply = ('--apply', self.retry(1)['digest'], '--authorized-exclusive')
+        for key, replacement in (
+                (EXACT, dict(sequence=[runs(self.first), runs(dict(self.run_info, conclusion='failure'))])),
+                ('user', dict(sequence=[self.data['user'], dict(id=23)])),
+                (ROOT + '/pulls/325', dict(sequence=[self.pr, dict(self.pr, merge_commit_sha=HEAD)])),
+                (RUNS + '&status=queued&per_page=100', runs(dict(self.run_info, id=82, head_sha=HEAD))),
+                (EXACT, runs(dict(self.first, status='in_progress', conclusion=None))),
+                (EXACT, runs(dict(self.first, run_attempt=2))),
+                (EXACT, runs(dict(self.first, conclusion='failure'))),
+                (EXACT, runs(dict(self.first, conclusion='timed_out'))),
+                (EXACT, runs(dict(self.first, created_at='2020-01-01T00:00:00Z')))):
+            with self.subTest(target=key):
+                old = self.data[key]
+                self.data[key] = replacement
+                self.retry(1, *apply)
+                self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+                self.data[key] = old
+        self.data[EXACT] = runs(self.run_info)
+        self.retry(0, *apply)
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_unknown_or_failed_step_on_cancelled_run_blocks_rerun(self):
+        failed = dict(self.jobs[0], run_attempt=1, conclusion='failure',
+                      steps=[dict(name='private-step', status='completed', conclusion='failure')])
+        self.data[JOBS.replace('attempts/2', 'attempts/1')] = [dict(total_count=1, jobs=[failed])]
+        for state in ('failure', 'cancelled'):
+            self.first.update(conclusion=state)
+            result = self.retry(1)
+            self.assertNotIn('digest', result)
+            self.assertIn('复现', result['next_step'])
+
+    def test_skipped_jobs_and_mixed_attempts_cannot_confirm_rerun(self):
+        self.jobs[0]['conclusion'] = 'skipped'
+        apply = ('--apply', self.retry(1)['digest'], '--authorized-exclusive')
+        self.assertEqual(self.retry(1, *apply)['reason'], 'incomplete')
+        self.data[EXACT] = runs(self.run_info)
+        self.jobs[0].update(run_attempt=1, conclusion='success')
+        self.retry(2, *apply)
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+        self.jobs[0]['run_attempt'] = 2
+        self.run_info['conclusion'] = 'failure'
+        self.assertEqual(self.retry(1, *apply)['reason'], 'exhausted')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_write_denied_does_not_retry_or_poll_and_reservation_survives(self):
+        self.data['post'] = 'denied'
+        apply = ('--apply', self.retry(1)['digest'], '--authorized-exclusive')
+        self.assertEqual(self.retry(1, *apply)['reason'], 'denied')
+        self.assertTrue(self.requests()[-1].startswith('POST'))
+        self.assertEqual(self.retry(1, *apply)['reason'], 'reserved')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_mismatched_workflow_id_at_final_check_cannot_pass(self):
+        changed = dict(self.run_info, workflow_id=77)
+        self.data['after'] = dict(sequence=[runs(self.run_info), runs(changed)])
+        self.retry(1, '--apply', self.retry(1)['digest'], '--authorized-exclusive')
 
 
 if __name__ == '__main__':

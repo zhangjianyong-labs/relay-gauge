@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -44,6 +43,7 @@ def issue(number):
 
 def comment(number):
     return {"id": number + 100, "author_association": "OWNER",
+            "body": f"改动：实现工单清单核对。\n合并提交 https://github.com/{REPO}/commit/{MERGE}\n验证：隔离回归测试通过。",
             "issue_url": f"https://api.github.com/repos/{REPO}/issues/{number}",
             "body_html": f'<p>改动：实现工单清单核对。</p><p>合并提交 <a href="https://github.com/{REPO}/commit/{MERGE}">链接</a></p>'
                          '<p>验证：隔离回归测试通过。</p>'}
@@ -146,7 +146,7 @@ printf '%s\\n' "$(<frozen-ci.yml)"
         scripts = self.root / 'scripts'
         scripts.mkdir()
         subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
-        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_batch'):
+        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_decisions', 'delivery_history', 'delivery_batch'):
             shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
         scanner = scripts / 'check-sensitive.sh'
         scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
@@ -785,7 +785,8 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.data[JOBS.replace("/81/", "/82/")] = [dict(total_count=4, jobs=jobs)]
         self.pr["head"]["ref"] = "task/320"
         self.jobs[0]["steps"][0]["name"] = self.jobs[0]["steps"][0]["name"].replace("task/322", "task/320")
-        self.comments[322]["body_html"] = self.comments[322]["body_html"].replace(MERGE, tip)
+        for key in ("body", "body_html"):
+            self.comments[322][key] = self.comments[322][key].replace(MERGE, tip)
         args = ("after", "--branch", "main", "--json")
         self.check(1, *args)
         args += ("--child-pr", "322", "326")
@@ -793,9 +794,10 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.assertEqual(json.loads(self.stdout)["task"]["child"]["head"], tip)
         with patch.dict(jobs[-1], conclusion="failure"):
             self.check(1, *args)
-        with patch.dict(self.comments[320], body_html=self.comments[322]["body_html"]):
+        with patch.dict(self.comments[320], body=self.comments[322]["body"], body_html=self.comments[322]["body_html"]):
             self.check(1, *args)
         self.child.update(state="open", state_reason=None)
+        self.data[ROOT + "/issues/322"].update(state="open", state_reason=None)
         self.check(1, *args)
 
     def test_only_verified_closed_task_exposes_identity_for_local_retirement(self):
@@ -1267,6 +1269,34 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         messages = self.stderr.splitlines()
         self.assertEqual(len(messages), len(set(messages)), messages)
 
+    def test_joint_diagnostics_locate_rendering_and_other_independent_findings(self):
+        link = f"https://github.com/{REPO}/commit/{MERGE}"
+        raw = (f"改动摘要：private-summary\n提交证据： {link}\n验证对象：隔离回归测试通过。\n"
+               "历史异常及处理结果：无\n最终验收结论：通过")
+        html = raw.replace(link, f'<a href="{link}">链接</a>').replace("\n", "<br>")
+        self.comments[322].update(body=raw, body_html=html.replace("隔离回归", "专项"))
+        self.parent.update(state="open", state_reason=None)
+        self.jobs[0].update(conclusion="failure")
+        output = self.check(1, "after", "--json")
+        report = json.loads(output)
+        self.assertEqual(report["result"], "blocked")
+        self.assertNotIn("decision", report)
+        self.assertNotIn(REPO, output)
+        findings = report["diagnostics"]
+        mismatch, = [item for item in findings if "原文与渲染" in item["reason"]]
+        self.assertEqual((mismatch["source"], mismatch["issue"], mismatch["comment_id"],
+                          mismatch["field"], mismatch["line"]), ("comment", 322, 422, "验证对象", 3))
+        self.assertIs(mismatch["recoverable"], False)
+        self.assertIn("渲染", mismatch["next_step"])
+        self.assertTrue(any(item["issue"] == 320 and "未以完成" in item["reason"] for item in findings))
+        self.assertTrue(any(item["source"] == "ci" and "失败" in item["reason"] for item in findings))
+        calls = self.requests()
+        text = self.check(1, "after")
+        self.assertEqual(calls, self.requests())
+        for item in findings:
+            self.assertIn(item["reason"], text)
+            self.assertIn(item["next_step"], text)
+
     def test_draft_does_not_use_test_merge_sha(self):
         self.pr.update(state="open", merged=False, draft=True)
         report = self.check(1)
@@ -1292,6 +1322,83 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         for name in NAMES:
             self.assertIn(f"{name}：成功", report)
 
+    def test_joint_comment_window_checks_the_same_issues_and_rejects_drift(self):
+        for number in range(323, 333):
+            self.parent["sub_issues_summary"]["total"] += 1
+            self.data[ROOT + "/issues/320/sub_issues?per_page=100"][0].append(issue(number))
+            self.data[f"{ROOT}/issues/{number}/comments?per_page=100"] = [[comment(number)]]
+            self.pr["body_html"] += f"<p>Refs #{number}</p>"
+        result = json.loads(self.check(0, "after", "--json"))
+        self.assertLessEqual(result["stats"]["logical"], 10)
+        self.assertEqual(result["stats"]["graphql"], 1)
+        self.assertFalse(any("/comments?" in call for call in self.requests()))
+        self.data["graph_changes"] = [{ROOT + "/issues/320": {"state": "open"}}]
+        self.assertIn("#320", self.check(2, "after"))
+        self.data["graphql"] = "limited"
+        report = json.loads(self.check(2, "after", "--json"))
+        self.assertIn("限流", report["diagnostics"][0]["reason"])
+        self.assertEqual(self.requests()[-1], "POST graphql")
+
+    def test_joint_reuses_only_the_same_commit_pair_and_rechecks_a_moving_branch(self):
+        exact = self.task_push()
+        branch = ROOT + "/branches/main"
+        other = "f" * 40
+        compare = f"{ROOT}/compare/{MERGE}...{HEAD}?per_page=1"
+        self.data[compare] = dict(status="ahead", base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
+        self.data[compare.replace(HEAD, other)] = dict(
+            status="behind", base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=other))
+        self.data[branch]["commit"]["sha"] = HEAD
+        self.check(0, "after", "--branch", "main")
+        self.assertEqual(self.requests().count("GET " + compare), 1)
+        self.assertEqual(self.requests().count("GET " + branch), 2)
+        self.assertEqual(self.requests().count("GET " + exact), 2)
+        self.data[branch] = {"sequence": [self.data[branch], dict(name="main", commit=dict(sha=other))]}
+        self.check(1, "after", "--branch", "main")
+        self.assertIn("GET " + compare.replace(HEAD, other), self.requests())
+
+    def test_joint_reports_skipped_checks_and_keeps_independent_comment_findings(self):
+        self.data[ROOT + "/pulls/325/commits?per_page=100"] = [[]]
+        self.child["comments"] = 0
+        self.data[ROOT + "/issues/322/comments?per_page=100"] = [[]]
+        findings = json.loads(self.check(2, "after", "--json"))["diagnostics"]
+        self.assertTrue(any(item["issue"] == 322 and "缺少可信" in item["reason"] for item in findings))
+        self.assertTrue(any(item["field"] == "提交证据" and item["status"] == "skipped" for item in findings))
+        self.data[ROOT + "/pulls/325"] = "denied"
+        self.parent.update(state="open", state_reason=None)
+        findings = json.loads(self.check(2, "after", "--json"))["diagnostics"]
+        self.assertEqual(self.requests()[-1], "GET " + ROOT + "/pulls/325")
+        self.assertTrue(any(item["source"] == "issue" and "未以完成" in item["reason"] for item in findings))
+        self.assertEqual({item["source"] for item in findings if item["status"] == "skipped"},
+                         {"ci", "commits", "comment"})
+
+    def test_joint_history_is_explicit_and_normal_reads_are_constant(self):
+        self.data[ROOT + "/branches/reg"]["commit"]["sha"] = HEAD
+        candidates = []
+        for index in range(50):
+            commit = HEAD if index == 49 else f"{index + 1:040x}"
+            self.data[f"{ROOT}/compare/{MERGE}...{commit}?per_page=1"] = dict(
+                status="ahead", base_commit=dict(sha=MERGE), merge_base_commit=dict(sha=MERGE))
+            candidates.append(dict(self.run_info, id=82 + index, head_sha=commit))
+        calls = []
+        for count in (0, 50):
+            self.data[SINCE_MERGE] = runs(self.run_info, *candidates[:count])
+            report = json.loads(self.check(0, "after", "--json"))
+            calls.append(self.requests())
+            self.assertEqual(report["stats"]["actual"], len(calls[-1]))
+            self.assertEqual(calls[-1].count("GET " + EXACT), 2)
+            self.assertNotIn("GET " + SINCE_MERGE, calls[-1])
+        self.assertEqual(calls[0], calls[1])
+        report = json.loads(self.check(0, "after", "--history", "--json"))
+        self.assertEqual(len(report["history"]), 50)
+        self.assertEqual(report["history"][25]["sha"], candidates[25]["head_sha"])
+        self.assertTrue(report["history"][25]["contains_merge"])
+        self.assertEqual(sum("/compare/" in call for call in self.requests()), 50)
+        self.assertEqual(self.requests().count("GET " + SINCE_MERGE), 1)
+        self.data[SINCE_MERGE] = runs(dict(self.run_info, run_attempt=3))
+        self.assertIn("检查期间发生变化", self.check(1, "after", "--history"))
+        self.data[EXACT] = {"sequence": [runs(self.run_info), runs()]}
+        self.assertIn("运行消失", self.check(2, "after"))
+
     def test_merge_ci_changes_during_verification_require_a_fresh_check(self):
         for phase in ("before", "after"):
             for change, outcome in (({"run_attempt": 3, "conclusion": "failure"}, "失败"),
@@ -1300,7 +1407,7 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
                                     ({"conclusion": "cancelled"}, "取消")):
                 with self.subTest(phase=phase, change=change):
                     observed = {**self.run_info, **change}
-                    self.data[SINCE_MERGE] = [{"total_count": 1, "workflow_runs": [observed]}]
+                    self.data[EXACT] = {"sequence": [runs(self.run_info), runs(observed)]}
                     report = self.check(1, phase)
                     self.assertIn("阻塞：合并提交 CI 在检查期间发生变化", report)
                     self.assertIn(f"{outcome} https://github.com/{REPO}/actions/runs/"
@@ -1511,6 +1618,7 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.data[ROOT + "/pulls/325/commits?per_page=100"] = [[{"sha": "c" * 40}], [{"sha": HEAD}]]
         record = self.comments[322]
         original = record["body_html"]
+        record["body"] = record["body"].replace(MERGE, HEAD)
         record["body_html"] = original.replace(MERGE, HEAD)
         self.assertIn(f"https://github.com/{REPO}/commit/{HEAD}", self.check(0))
         for invalid in (original.replace(MERGE, "d" * 40), original.replace(MERGE, MERGE[:7]),
@@ -1569,6 +1677,45 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
             self.draft(0, text + detail + "。")
         for extra in ("仍在等待", "部署失败", "更正：实际 3/5 通过", "待部署"):
             self.draft(1, text + extra)
+
+    def test_historical_delivery_comment_separates_the_permalink_and_ci_attempts(self):
+        link = f"https://github.com/{REPO}/commit/{MERGE}"
+        draft = (f"改动摘要：调整 #463 的跟踪方式。\n提交证据：\n{link}\n"
+                 "验证对象：HTTP 400/422 隔离回归测试通过。\n"
+                 "历史异常及处理结果：首轮 CI 被取消，原提交第二轮复测通过。\n最终验收结论：通过")
+        self.draft(0, draft)
+        for change in ("原提交第二轮复测通过率 50%", "其他提交第二轮复测通过", "原提交第二轮复测通过，实际 3/5 通过"):
+            self.assertIn("第 5 行 历史异常及处理结果", self.draft(1, draft.replace("原提交第二轮复测通过", change)))
+        self.assertIn("第 2 行 提交证据", self.draft(1, draft.replace(link, "参考：" + link)))
+
+    def test_comment_autolinks_require_the_same_repository_reference_and_unique_commit(self):
+        root = f"https://github.com/{REPO}"
+        link = f"{root}/commit/{MERGE}"
+        raw = (f"改动摘要：调整 #463 的跟踪方式。\n提交证据：\n{link}\n"
+               f"验证对象：{HEAD[:7]} 的 HTTP 400/422 回归测试通过。\n"
+               "历史异常及处理结果：首轮 CI 被取消，原提交第二轮复测通过。\n最终验收结论：通过")
+        rendered = (raw.replace("#463", f'<a href="{root}/issues/463">#463</a>')
+                    .replace(link, f'<a href="{link}"><code>{MERGE[:7]}</code></a>')
+                    .replace(HEAD[:7], f' <a href="{root}/commit/{HEAD}"><code>{HEAD[:9]}</code></a>')
+                    .replace("\n", "<br>\n"))
+        record = self.comments[322]
+        record.update(body=raw, body_html=rendered)
+        self.check(0)
+        for changed, field in ((rendered.replace("/issues/463", "/issues/464"), "改动摘要"),
+                               (rendered.replace("/issues/463", "/issues/463#other"), "改动摘要"),
+                               (rendered.replace("#463", "#464"), "改动摘要"),
+                               (rendered.replace(HEAD, "c" * 40), "验证对象"),
+                               (rendered.replace(HEAD[:9] + "</code>", "c" * 9 + "</code>"), "验证对象"),
+                               (rendered.replace(REPO + "/commit/" + HEAD, "another/project/commit/" + HEAD), "验证对象"),
+                               (rendered.replace(MERGE, HEAD), "提交证据"),
+                               (rendered.replace("回归测试通过", "<span hidden>回归测试通过</span>"), "验证对象")):
+            with self.subTest(field=field, changed=changed):
+                record.update(body_html=changed)
+                self.assertIn(field, self.check(1))
+        record.update(body_html=rendered)
+        self.pr["commits"] = 2
+        self.data[ROOT + "/pulls/325/commits?per_page=100"][0].append({"sha": HEAD[:7] + "d" * 33})
+        self.assertIn("原文第 4 行 验证对象", self.check(1))
 
     def test_comment_context_keeps_current_failures_in_any_field(self):
         history = "来源检查首轮等待超时，第二轮通过。"
@@ -1701,6 +1848,8 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         original = record["body_html"].replace("验证：隔离回归测试通过。", "隔离回归测试通过。")
         for phase in ("before", "after"):
             with self.subTest(phase=phase):
+                record["body"] = (record["body"].replace("实现工单清单核对", "新增测试通过率统计")
+                                  .replace("验证：隔离回归测试通过。", "隔离回归测试通过。"))
                 record["body_html"] = original.replace("实现工单清单核对", "新增测试通过率统计")
                 self.assertIn("交付评论：", self.check(0, phase))
                 record["body_html"] = original.replace("改动：实现工单清单核对。", "")
@@ -1728,6 +1877,7 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         for note in ("前后端两部分测试全部通过。", "隔离回归测试通过！", "测试通过（5/5 项）。",
                      "当前分支测试通过。", "回归测试通过，覆盖仅当 CI 通过才通知的场景。"):
             with self.subTest(note=note):
+                record["body"] = comment(322)["body"].replace("隔离回归测试通过。", note)
                 record["body_html"] = original.replace("隔离回归测试通过。", note)
                 self.assertIn("关单前检查通过", self.check(0))
 
@@ -1792,7 +1942,7 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
     def test_feature_names_do_not_hide_negative_results(self):
         ticket = batch.parse_issue(issue(322))
         def check(note):
-            result = SimpleNamespace(pending=[])
+            result = batch.audit.AuditResult()
             batch.audit.check_explanation(ticket, "改动：修复设置保存。\n验证：" + note, result)
             return result.pending
 
@@ -1839,14 +1989,16 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
     def test_summary_can_list_evidence_expiry_counterexamples(self):
         record = self.comments[322]
         summary = "整合审查、受限交付、干净环境和证据失效反例，注明适用范围"
-        record["body_html"] = record["body_html"].replace("实现工单清单核对", summary)
+        for key in ("body", "body_html"):
+            record[key] = record[key].replace("实现工单清单核对", summary)
         self.assertIn("关单前检查通过", self.check(0))
         record["body_html"] += "<p>更正：原证据已失效。</p>"
         self.assertIn("待人工确认：#322 验证说明", self.check(1))
 
     def test_summary_describing_cancelled_runs_is_not_a_cancelled_verification(self):
         record = self.comments[322]
-        record["body_html"] = record["body_html"].replace("实现工单清单核对", "区分 CI 取消、跳过和替代运行")
+        for key in ("body", "body_html"):
+            record[key] = record[key].replace("实现工单清单核对", "区分 CI 取消、跳过和替代运行")
         self.assertIn("关单前检查通过", self.check(0))
         record["body_html"] += "<p>浏览器验收已取消</p>"
         self.assertIn("待人工确认：#322 验证说明", self.check(1))
@@ -1865,12 +2017,14 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
                 self.assertIn("待人工确认：#322", self.check(1))
         record["body_html"] = original.replace("改动：实现工单清单核对。", "")
         self.assertIn("#322 缺少改动摘要", self.check(1))
+        record["body"] += "人工验收已通过。"
         record["body_html"] = original.replace("验证：隔离回归测试通过。", "验证：隔离回归测试通过。人工验收已通过。")
         self.assertIn("人工验收", self.check(0))
 
     def test_checked_manual_gate_still_needs_explicit_evidence(self):
         self.child["body_html"] = '<li><input type="checkbox" checked>需人工验收或手工复核页面</li>'
         self.assertIn("待人工确认：#322 人工验收", self.check(1, "after"))
+        self.comments[322]["body"] += "\n人工验收已通过：核对浏览器页面。"
         self.comments[322]["body_html"] += "<p>人工验收已通过：核对浏览器页面。</p>"
         self.assertIn("仅核对记录", self.check(0, "after"))
 

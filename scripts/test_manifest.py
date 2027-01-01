@@ -359,7 +359,8 @@ TRAFFIC_PATHS = (
 )
 
 GITHUB_INPUTS = {"scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py"}
-DELIVERY_INPUTS = GITHUB_INPUTS | {"scripts/delivery_check.py", "scripts/delivery_batch.py", "scripts/delivery_graph.py"}
+DELIVERY_INPUTS = GITHUB_INPUTS | {"scripts/delivery_check.py", "scripts/delivery_batch.py", "scripts/delivery_graph.py",
+                                  "scripts/delivery_decisions.py", "scripts/delivery_history.py"}
 NON_DELIVERY_SCRIPTS = {
     "scripts/codex-catalog.py", "scripts/seed-codex-overview-fixture.py",
     "scripts/accept-browser.py", "scripts/accept-route.py",
@@ -465,7 +466,10 @@ PYTHON_SUITES = {
         "scripts/reg_push.py", ".githooks/pre-push", ".github/workflows/ci.yml",
         ".github/actions/python-delivery/action.yml",
     },
-    "scripts/test_delivery_transport.py": DELIVERY_INPUTS | {"scripts/test_delivery_check.py"},
+    "scripts/test_delivery_transport.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
+        "scripts/test_delivery_check.py", "scripts/delivery_session.py", "scripts/delivery_retry.py",
+        "scripts/resource_worktrees.py", "scripts/reg_push.py",
+    },
     "scripts/test_delivery_batch.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
         "scripts/test_delivery_check.py", "scripts/test_delivery_transport.py",
     },
