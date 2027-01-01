@@ -7,7 +7,7 @@
 - docs/agents/issue-tracker.md — 工单范围、并行协作、审查与发布授权。
 - docs/test-framework.md — 选测、专项归属、正式验收及 CI 分工。
 - docs/test-environment.md — 隔离测试、后台任务与外部访问。
-- docs/web-verification.md — 评审自检与 API 联调。
+- docs/web-verification.md — 复跑评审中心浏览器自检、确认弹窗多视口诊断与 API 联调，核对试点限制。
 - docs/resource-management.md — 任务工作树、依赖缓存与资源回收。
 - docs/mysql-test-environment.md — 隔离 MySQL、故障诊断与清理。
 - docs/deployment.md — 安全钩子、部署脚本、撤权与共库升级。
