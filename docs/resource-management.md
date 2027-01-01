@@ -134,6 +134,6 @@ Go 编译缓存按下节共享，模块仍使用用户配置。受控 Python 环
 按 [ADR-0004](adr/0004-worktree-delivery-evidence.md) 核对任务与整组证据。主代理确认任务完成、使用者退出、相关代理结束、成果已保存且无需副本后，在树外执行 task finish 表示明确交还。原任务 PR 仅覆盖该子任务时，按下列条件选择调用。
 
 - 父单仍开放、子单已独立验收关闭时使用 `./scripts/test.sh task finish "$CHILD" "$ORIGINAL_PR" --parent "$PARENT" --independent`。父单仍需整组验收。
-- 父单已关闭时将 --independent 换成 `--group-pr "$GROUP_PR"`。原任务与整组分别执行关单后核验。保留工单、两份 PR、实际合并提交和对应 CI 供复核。证据或交还记录变化时保留现场。
+- 父单已关闭时将 --independent 换成 `--group-pr "$GROUP_PR"`。可用 `python3 -I -B scripts/delivery_check.py "$PARENT" "$GROUP_PR" --branch main --phase after --child-pr "$CHILD" "$ORIGINAL_PR"` 只读核对。仅该子单使用独立通过核验的原任务提交集。原先因占用而保留的独立交还记录在副本身份和原任务证据相同时仍有效。保留工单、两份 PR、实际合并提交和对应 CI 供复核。证据或交还记录变化时保留现场。
 
 开工和收尾复查已登记并交还的副本。只能回收安全检查通过的副本及独占资源，保留分支。未登记或未明确交还的历史任务目录只盘点并建议复核。单棵连续保留超过七天、累计超过 5 GB 或容量不足影响开工时集中提醒。按交还时间或首次盘点时间计算，无法测量的目录另计。提醒本身不授权删除。

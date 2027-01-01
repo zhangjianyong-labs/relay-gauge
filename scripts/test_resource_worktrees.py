@@ -313,11 +313,13 @@ class WorktreeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 tasks.finish(self.repo, "321", "456", "320", independent=True)
             self.assertTrue(root.exists())
-            parent.state = "open"
+            tasks.recheck_returns(self.repo, "123")
+            self.assertTrue(root.exists())
+            audit.return_value = dict(self.receipt, parent=320, pr=789, child=self.receipt)
+            with patch("resource_worktrees._usage", return_value="busy"):
+                self.assertEqual(tasks.finish(self.repo, "321", "456", "320", group_pr="789")["status"], "retained")
             tasks.recheck_returns(self.repo, "123")
             self.assertFalse(root.exists())
-            parent.state = "closed"
-            audit.side_effect = [dict(self.receipt, parent=320, pr=789), self.receipt]
             self.assertEqual(tasks.finish(self.repo, "321", "456", "320", group_pr="789")["status"], "absent")
 
     def test_retention_thresholds(self):

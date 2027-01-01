@@ -1,12 +1,13 @@
 """本机交付会话。只读核实远端，禁止凭进度自动重发。"""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,7 +73,13 @@ def remote(plan):
         if (plan["operation"] == "merge" and pr["merged"] is True and sha(merge)
                 and main != merge and contains_merge(merge, main, strict=True)):
             main = merge
-    require(reconcile(plan, tip, pr, main), "结果未知或远端变化")
+    advanced = plan["operation"] in ("create", "update") and plan["base"] != main
+    if advanced:
+        require(sha(plan["base"]) and sha(main) and contains_merge(plan["base"], main, strict=True),
+                "主线历史不连续")
+    require(reconcile(dict(plan, base=main), tip, pr, main), "结果未知或远端变化")
+    if advanced:
+        return dict(pr=pr["number"], merge=None, recheck_base=True, main=main)
     return dict(pr=pr and pr["number"], merge=pr and pr.get("merge_commit_sha") if plan["operation"] == "merge" else None)
 
 
@@ -92,9 +99,16 @@ def exclusive(folder, name):
         yield lock.fileno()
 
 
+def intent_path(folder, plan):
+    if plan["operation"] == "merge":
+        return folder / "merge-pending"
+    key = [plan["repository"].lower(), plan["branch"]]
+    return folder / ("pending-" + hashlib.sha256(json.dumps(key).encode()).hexdigest())
+
+
 def cancel_unsent(folder, plan):
-    pending = folder / "merge-pending"
-    require(plan["operation"] == "merge" and json.loads(pending.read_bytes()) == plan,
+    pending = intent_path(folder, plan)
+    require(json.loads(pending.read_bytes()) == plan,
             "待验证操作与声明不匹配")
     pending.rename(folder / ("cancelled-" + str(time.time_ns())))
 
@@ -104,20 +118,25 @@ def recover(args, folder, repo):
     require(not path.is_symlink() and not path.resolve().is_relative_to(repo)
             and path.parent.stat().st_uid == os.getuid() and not path.parent.stat().st_mode & 0o077,
             "须使用仓库外私有目录")
-    from contextlib import ExitStack
     with ExitStack() as stack:
         if args.command == "prepare" and args.operation == "merge":
-            stack.enter_context(exclusive(folder, "acceptance.lock"))
+            stack.enter_context(queued(folder, args.wait, 0))
             resolve_pending(folder)
         stack.enter_context(exclusive(folder, "operations.lock"))
-        intent = folder / "merge-pending"
         if args.command == "prepare":
             branch = _git(repo, "symbolic-ref", "--short", "HEAD").decode().strip()
             require(re.fullmatch(r"task/[1-9]\d*", branch), "须在任务分支运行")
-            plan = dict(operation=args.operation, branch=branch, repository=read_api(ROOT)["full_name"],
+            plan = dict(operation=args.operation, branch=branch, attempt=os.urandom(16).hex(),
+                        repository=read_api(ROOT)["full_name"],
                         head=_git(repo, "rev-parse", "HEAD").decode().strip(),
                         base=read_api(ROOT + "/branches/main")["commit"]["sha"],
                         actor=read_api("user")["login"], pr=args.pr)
+            intent = intent_path(folder, plan)
+            branch_intent = intent_path(folder, dict(plan, operation="push"))
+            require(not branch_intent.exists(), "本分支有待核实操作")
+            merge = folder / "merge-pending"
+            if merge.exists():
+                require(json.loads(merge.read_bytes())["branch"] != branch, "本分支合并待核实")
             if args.operation != "push":
                 require(args.title and args.body_file and (args.operation == "create" or positive(args.pr)),
                         "缺少目标标题、正文或 PR")
@@ -129,8 +148,7 @@ def recover(args, folder, repo):
                 json.dump(plan, out)
                 out.flush()
                 os.fsync(out.fileno())
-            if args.operation == "merge":
-                write_private(intent, plan)
+            write_private(intent, plan)
             print("已登记，操作须另行核实授权及门禁")
             return
         info = _owned(path)
@@ -146,9 +164,13 @@ def recover(args, folder, repo):
             cancel_unsent(folder, plan)
             print("保留未发送记录，重新核验授权和基线后才能继续")
             return
+        intent = intent_path(folder, plan)
+        if intent.exists():
+            require(json.loads(intent.read_bytes()) == plan, "登记已变化")
         result = remote(plan)
-        if plan["operation"] == "merge" and intent.exists() and json.loads(intent.read_bytes()) == plan:
-            write_private(folder / "last-merge", result)
+        if intent.exists():
+            if plan["operation"] == "merge":
+                write_private(folder / "last-merge", result)
             intent.unlink()
         print(json.dumps(dict(verified=True, **result)))
 
@@ -204,9 +226,9 @@ def targeted(args, folder, repo):
         try:
             now = current()
         except (ValueError, OSError, subprocess.SubprocessError):
-            print("无法冻结输入，重新执行普通专项", flush=True)
-            return subprocess.call(cmd)
+            now = None
         try:
+            require(now is not None, "无法冻结输入")
             _owned(cache)
             previous = json.loads(cache.read_text())
             old = previous["base"]
@@ -225,8 +247,8 @@ def targeted(args, folder, repo):
         code = subprocess.call(cmd)
         elapsed = round(time.monotonic() - start, 3)
         print(json.dumps(dict(suite=name, reused=False, executions=1, seconds=elapsed,
-                              reason="missing_or_changed_inputs")))
-        if not code:
+                              reason="missing_or_changed_inputs" if now else "unknown_inputs")))
+        if not code and now is not None:
             require(now == current(), "测试期间发生变化")
             try:
                 difference(repo, args.main, now["head"])
@@ -257,18 +279,55 @@ def resolve_pending(folder):
             intent.unlink()
 
 
-def admission(args, folder, repo):
-    # 只覆盖本机最终验收。持锁命令退出后内核释放，不影响远端队列顺序。
-    deadline = time.monotonic() + args.wait
-    from contextlib import ExitStack
-    with ExitStack() as stack:
+@contextmanager
+def queued(folder, wait, rank):
+    """就绪合并检查优先，同级按登记顺序。等待进程退出后由下一位清理空位。"""
+    deadline = time.monotonic() + wait
+    name = f"waiting-{rank}-{time.monotonic_ns():020}-{os.urandom(8).hex()}"
+    ticket = folder / name
+    with exclusive(folder, name), ExitStack() as cleanup:
+        cleanup.callback(ticket.unlink, missing_ok=True)
         while True:
+            with ExitStack() as turn:
+                try:
+                    fd = turn.enter_context(exclusive(folder, "acceptance.lock"))
+                except BlockingIOError:
+                    pass
+                else:
+                    for other in sorted(folder.glob("waiting-*")):
+                        if other >= ticket:
+                            ticket.unlink()
+                            yield fd
+                            return
+                        try:
+                            with exclusive(folder, other.name):
+                                other.unlink(missing_ok=True)
+                        except BlockingIOError:
+                            break
+            require(time.monotonic() < deadline, "本机验收繁忙，稍后重新排队")
+            time.sleep(.1)
+
+
+def run_acceptance(cmd, repo, guard, timeout):
+    require(timeout > 0, "验收时限须为正数")
+    # 只终止本次启动的命令组。父进程退出时，仍在执行的验收命令继承锁。
+    with subprocess.Popen(cmd, cwd=repo, pass_fds=(guard,), start_new_session=True) as proc:
+        try:
+            return proc.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
             try:
-                guard = stack.enter_context(exclusive(folder, "acceptance.lock"))
-                break
-            except BlockingIOError:
-                require(time.monotonic() < deadline, "本机验收繁忙，稍后重新排队")
-                time.sleep(0.5)
+                os.killpg(proc.pid, signal.SIGTERM)
+                # 不提前回收组长，避免其退出后组号被复用。孙进程也可能持锁。
+                time.sleep(2)
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+
+
+def admission(args, folder, repo):
+    with queued(folder, args.wait, 0 if args.command == "guard" else 1) as guard:
         resolve_pending(folder)
         base = read_api(ROOT + "/branches/main")["commit"]["sha"]
         tip = _git(repo, "rev-parse", "HEAD").decode().strip()
@@ -278,10 +337,10 @@ def admission(args, folder, repo):
             return 0
         require(args.run and args.run[0] == "--" and len(args.run) > 1, "缺少最终验收命令")
         # 即使协调进程意外退出，也要让仍在执行的验收命令持有同一锁。
-        result = subprocess.run(args.run[1:], cwd=repo, pass_fds=(guard,))
+        code = run_acceptance(args.run[1:], repo, guard, args.timeout)
         require(base == read_api(ROOT + "/branches/main")["commit"]["sha"]
                 and tip == _git(repo, "rev-parse", "HEAD").decode().strip(), "候选变化，须重新核验")
-        return result.returncode
+        return code
 
 
 def main():
@@ -290,6 +349,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("prepare")
     prepare.add_argument("operation", choices=("push", "create", "update", "merge"))
+    prepare.add_argument("--wait", type=int, default=300)
     prepare.add_argument("--title")
     prepare.add_argument("--body-file", type=Path)
     prepare.add_argument("--pr", type=int)
@@ -305,6 +365,7 @@ def main():
         else:
             sub.add_argument("--wait", type=int, default=300)
             if name == "accept":
+                sub.add_argument("--timeout", type=int, default=3600)
                 sub.add_argument("run", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     repo = Path.cwd()

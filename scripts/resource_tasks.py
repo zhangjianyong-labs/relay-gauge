@@ -141,9 +141,9 @@ def start(repo, number):
     return root
 
 
-def _audit(repo, parent, pr):
+def _audit(repo, parent, pr, *extra):
     result = subprocess.run([sys.executable, "-I", "-B", "scripts/delivery_check.py", parent, pr,
-                             "--phase", "after", "--branch", "main", "--json"],
+                             "--phase", "after", "--branch", "main", "--json", *extra],
                             cwd=repo, capture_output=True, check=True, timeout=300)
     report = json.loads(result.stdout)
     if (not isinstance(report, dict) or report.get("decision") != "accepted_closed"
@@ -322,13 +322,15 @@ def child_proof(repo, number, pr, parent, group_pr):
     if issues[0].repository.lower() != _origin(repo):
         raise ValueError
     if group_pr:
-        group = _audit(repo, parent, group_pr)
+        group = _audit(repo, parent, group_pr, "--child-pr", number, pr)
         if (group["parent"] != int(parent) or group["pr"] != int(group_pr)
                 or group["repository"].lower() != _origin(repo)):
             raise ValueError
-    elif issues[0].state != "open":
-        raise ValueError
-    task = _audit(repo, number, pr)
+        task = group["child"]
+    else:
+        if issues[0].state != "open":
+            raise ValueError
+        task = _audit(repo, number, pr)
     if task.get("parent") != int(number):
         raise ValueError
     return dict(task, parent=int(parent))
@@ -398,7 +400,16 @@ def _finish_local(repo, number, pr, parent, task, branch, origin, returned, proo
     if returned is not None or os.path.lexists(receipt):
         try:
             expected = _expected_return(admin, delivery, number, parent, pr)
-            if (returned is not None and returned != expected) or trees.return_record(admin) != expected:
+            actual = trees.return_record(admin)
+            if returned is None and proof.isdecimal() and actual != expected:
+                # 整组复核通过后可沿用同一副本的独立交还，更新前核对原回执。
+                original = _expected_return(admin, replace(delivery, proof="independent"), number, parent, pr)
+                if actual != original:
+                    raise ValueError
+                from repair_security_hooks import publish
+                publish(receipt, expected.encode(), 0o600, replace=(trees._owned(receipt), original.encode()))
+                actual = trees.return_record(admin)
+            if (returned is not None and returned != expected) or actual != expected:
                 raise ValueError
         except LOCAL_ERRORS:
             return dict(status="retained", reason="return_changed")

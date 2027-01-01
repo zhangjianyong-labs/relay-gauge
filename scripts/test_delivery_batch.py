@@ -1,6 +1,7 @@
 """以真实批量 CLI 和临时 Git 仓库核对模拟 gh 的读写顺序和整批请求量。"""
 
 import base64
+import subprocess
 import json
 from pathlib import Path
 import shutil
@@ -642,7 +643,10 @@ atexit.register(event, 'end')
         self.init()
         self.preview()
 
-    def fresh_plan(self):
+    def fresh_plan(self, *, same_remote=False):
+        if not same_remote:
+            for item in (self.root / ".git/relay-delivery").glob("issue-*"):
+                item.unlink()
         # 同一审批计划的独立故障场景，不能遗留上一轮私有进度。
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -681,6 +685,44 @@ atexit.register(event, 'end')
         self.assertFalse(self.writes())
         self.assertIn('final', stats['phases'])
         self.assertIn('GET ' + JOBS, self.requests())
+
+    def test_copied_plan_cannot_bypass_pending_or_concurrent_writer(self):
+        self.approved()
+        self.data["writes"]["comment"] = "not_applied"
+        scanner = self.root / "scripts/check-sensitive.sh"
+        original = scanner.read_text()
+        scanner.write_text(original + """
+import pathlib, time
+pathlib.Path("entered").touch()
+for _ in range(500):
+    if pathlib.Path("resume").exists():
+        break
+    time.sleep(.02)
+""")
+        env = self.prepare_gh(self.data)
+        args = ["--apply", self.approval, "--json"]
+        with subprocess.Popen([sys.executable, "-I", "-B", self.script, self.plan, *args],
+                              env=env, cwd=self.root, stdout=subprocess.PIPE) as first:
+            try:
+                for _ in range(400):
+                    if (self.root / "entered").exists():
+                        break
+                    time.sleep(.02)
+                self.assertTrue((self.root / "entered").exists())
+                self.fresh_plan(same_remote=True)
+                scanner.write_text(original)
+                result = subprocess.run([sys.executable, "-I", "-B", self.script, self.plan, *args],
+                                        env=env, cwd=self.root, capture_output=True, timeout=6)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(self.writes())
+            finally:
+                (self.root / "resume").touch()
+            first.communicate(timeout=8)
+        self.assertEqual(self.writes(), ["comment 322"])
+        self.apply(1)
+        self.assertFalse(self.writes())
+        self.preview()
+        self.assertIn("未生效确认摘要", self.stdout)
 
     def test_unapplied_write_needs_explicit_confirmation_for_this_attempt(self):
         self.approved()

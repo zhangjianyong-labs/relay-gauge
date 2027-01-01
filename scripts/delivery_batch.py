@@ -1,6 +1,6 @@
 """按已审阅的本地计划交付同一仓库的父单和直接子单。"""
 
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import fcntl
 from graphlib import CycleError, TopologicalSorter
 import hashlib
@@ -412,11 +412,43 @@ def validate_checkpoint(path, token, approval, done, todo, notes):
     return digest(saved)
 
 
-def checkpoint(path, token, confirmed, notes, pending=None):
-    # 写前只登记待核对步骤；必须由远端回读确认后才能推进已完成前缀。
-    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
-        json.dump(dict(binding=digest(token), confirmed=confirmed, comments=notes, pending=pending), stream)
-    os.replace(stream.name, path)
+def shared_targets(stack, scope):
+    # 共同 Git 目录由普通仓库或 git worktree 的管理目录确定。
+    git = Path.cwd() / ".git"
+    if git.is_file():
+        common = Path(os.fsdecode(subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=10)).rstrip("\n"))
+    else:
+        common = git
+    require(common.is_dir() and not common.is_symlink() and common.stat().st_uid == os.getuid(),
+            "无法确认仓库管理目录")
+    folder = common / "relay-delivery"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    require(folder.resolve() == folder and folder.stat().st_uid == os.getuid()
+            and not folder.stat().st_mode & 0o077, "交付目录必须私有")
+    paths = {}
+    for n in sorted(scope.numbers):
+        key = "issue-" + digest([scope.repository.lower(), n])
+        fd = os.open(folder / (key + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock = stack.enter_context(os.fdopen(fd, "r+"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise VerificationError(f"#{n} 正在交付，稍后重新核对") from None
+        paths[n] = folder / key
+    return paths
+
+
+def checkpoint(path, token, confirmed, notes, pending=None, *, shared):
+    # 共享记录先落盘，即使换目录或在写入时中断，其他会话也必须回读。
+    for target in (shared, path):
+        with tempfile.NamedTemporaryFile(mode='w', dir=target.parent, delete=False) as stream:
+            json.dump(dict(binding=digest(token), confirmed=confirmed, comments=notes, pending=pending), stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stream.name, target)
+    if pending is None:
+        shared.unlink()
 
 
 def ancestor_or_same(base, tip):
@@ -467,7 +499,7 @@ def task_history(number, repository, ci, deployment):
             f'https://github.com/{repository}/{ci}')
 
 
-def execute(scope, plan, args):
+def execute(scope, plan, args, targets):
     tickets, state = plan['tickets'], args.progress
     require(set(tickets) <= set(map(str, scope.numbers)), '计划范围不符，请重新预览')
     deployed, release_pr = args.verified_local_main, args.verified_release_pr
@@ -509,6 +541,16 @@ def execute(scope, plan, args):
     path = args.plan.with_name(f'delivery-progress-{digest(args.plan.name)}.json')
     notes = receipts(scope, done)
     confirmation = validate_checkpoint(path, token, approval, done, todo, notes)
+    resolved = []
+    for n, shared in targets.items():
+        if not os.path.lexists(shared):
+            continue
+        attempt = validate_checkpoint(shared, token, approval, done, todo, notes)
+        if attempt:
+            require(confirmation in (None, attempt), "共享进度与原计划不符，暂停重发")
+            confirmation = attempt
+        else:
+            resolved.append(shared)
     if args.status:
         state.delivery_status = dict(
             parent=scope.parent, pr=scope.pr, branch=scope.branch, merge=scope.merge,
@@ -546,6 +588,8 @@ def execute(scope, plan, args):
     state.resumed = len(done)
     refresh(scope)
     require(verify(scope, plan, drafts)[0] == done and receipts(scope, done) == notes, '扫描期间工单进度变化')
+    for shared in resolved:
+        shared.unlink()
     if scope.branch == 'main' and todo:
         recheck_ci(scope)
     for number, step in todo:
@@ -569,23 +613,23 @@ def execute(scope, plan, args):
             payload = dict(body=drafts[number] if step == 'comment' else bodies[number])
         check_plan(args)
         pending = dict(number=number, step=step, attempt=os.urandom(16).hex(), acknowledged=False)
-        checkpoint(path, approval, len(done), notes, pending)
+        checkpoint(path, approval, len(done), notes, pending, shared=targets[number])
         try:
             acknowledged = write(scope, number, payload, comment=step == 'comment')
         except VerificationError:
             # 明确拒绝或无法执行，不是结果未知。
-            checkpoint(path, approval, len(done), notes)
+            checkpoint(path, approval, len(done), notes, shared=targets[number])
             raise
         state.pending = dict(number=number, step=step)
         if acknowledged:
-            checkpoint(path, approval, len(done), notes, dict(pending, acknowledged=True))
+            checkpoint(path, approval, len(done), notes, dict(pending, acknowledged=True), shared=targets[number])
         with stats.phase('readback'):
             refresh(scope)
             require(receipts(scope, done) == notes, '已发评论发生变化')
             done.append((number, step))
             require(verify(scope, plan, drafts)[0] == done, f'#{number} 写入结果未确认')
         notes = receipts(scope, done)
-        checkpoint(path, approval, len(done), notes)
+        checkpoint(path, approval, len(done), notes, shared=targets[number])
         state.pending = None
         state.confirmed += 1
         if not acknowledged:
@@ -800,7 +844,8 @@ def run(args):
             current = header(scope, plan['tickets'])
             plan.update({key: current[key] for key in added})
             print('旧计划已按远端证据补齐，请重新预览并核对摘要')
-        execute(scope, plan, args)
+        with ExitStack() as locks:
+            execute(scope, plan, args, shared_targets(locks, scope))
 
 
 def save_pending(args):

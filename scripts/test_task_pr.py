@@ -705,6 +705,136 @@ class RecoveryTests(unittest.TestCase):
             session.cancel_unsent(folder, plan)
             self.assertFalse(pending.exists())
 
+    def test_recover_four_writes_in_isolated_repository(self):
+        import shutil
+        import sys
+        from gh_fixture import FAKE_GH
+        from delivery_session import ROOT
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            scripts = repo / "scripts"
+            scripts.mkdir(parents=True)
+            for name in ("delivery_session", "delivery_check", "delivery_stats", "issue_check", "resource_worktrees"):
+                shutil.copy(Path(__file__).with_name(name + ".py"), scripts)
+            gh = root / "gh"
+            gh.write_text(f"#!{sys.executable} -IS\n" + FAKE_GH)
+            gh.chmod(0o700)
+            env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], HOME=tmp, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_ALLOW_PROTOCOL="")
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Test", "-c",
+                        "user.email=test@example.org", *args], cwd=repo, env=env, text=True).strip()
+            git("init", "--template=", "-q", "-b", "task/123")
+            git("commit", "--allow-empty", "-qm", "initial")
+            head = git("rev-parse", "HEAD")
+            body = root / "body"
+            body.write_text("Refs #123")
+            pr = dict(number=123, title="test", body=body.read_text(), state="open", merged=False,
+                      head=dict(ref="task/123", sha=head, repo=dict(full_name=REPO)),
+                      base=dict(ref="main", sha=BASE, repo=dict(full_name=REPO)))
+            main = dict(sha=BASE)
+            ref = dict(sha=head)
+            rows = []
+            data = {ROOT: dict(full_name=REPO), "user": dict(login="test"),
+                    ROOT + "/branches/main": dict(commit=main), ROOT + "/git/ref/heads/task/123": dict(object=ref),
+                    ROOT + "/pulls/123": pr,
+                    ROOT + "/pulls?state=all&base=main&head=" + REPO.split("/")[0] + ":task/123&per_page=100": [rows]}
+            def call(expected, *args):
+                (root / "fixtures.json").write_text(json.dumps(data))
+                proc = subprocess.run([sys.executable, "-I", "-B", "scripts/delivery_session.py", *args],
+                                      cwd=repo, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertFalse((root / "unexpected").exists())
+                return proc.stdout
+            for op in ("push", "create", "update", "merge"):
+                plan = root / op
+                opts = [] if op == "push" else ["--body-file", body, "--title", "test"]
+                if op in ("update", "merge"):
+                    opts += ["--pr", "123"]
+                call(0, "prepare", op, plan, *opts)
+                call(1, "prepare", op, root / "another", *opts)
+                if op == "create":
+                    call(1, "recover", plan)
+                    rows.append(pr)
+                elif op == "update":
+                    with patch.dict(pr, title="edited"):
+                        call(1, "recover", plan)
+                elif op == "push":
+                    with patch.dict(ref, sha=BASE):
+                        call(1, "recover", plan)
+                else:
+                    call(1, "recover", plan)
+                    pr.update(state="closed", merged=True, merge_commit_sha=CANDIDATE)
+                    main.update(sha=CANDIDATE)
+                if op in ("create", "update"):
+                    with patch.dict(main, sha=CANDIDATE), patch.dict(pr["base"], sha=CANDIDATE):
+                        data[ROOT + f"/compare/{BASE}...{CANDIDATE}?per_page=1"] = dict(
+                            status="ahead", base_commit=dict(sha=BASE), merge_base_commit=dict(sha=BASE))
+                        result = json.loads(call(0, "recover", plan))
+                        self.assertTrue(result["verified"] and result["recheck_base"])
+                else:
+                    self.assertTrue(json.loads(call(0, "recover", plan))["verified"])
+
+    def test_pending_is_bound_to_attempt_and_target(self):
+        import delivery_session as session
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for operation in ("push", "create", "update", "merge"):
+                plan = dict(operation=operation, pr=123, head=HEAD, branch="task/123",
+                            repository=REPO, attempt="first")
+                pending = session.intent_path(folder, plan)
+                session.write_private(pending, dict(plan, attempt="second"))
+                with self.assertRaises(ValueError):
+                    session.cancel_unsent(folder, plan)
+                self.assertTrue(pending.exists())
+                session.cancel_unsent(folder, dict(plan, attempt="second"))
+                self.assertFalse(pending.exists())
+
+    def test_ready_queue_and_blocked_holder_timeout(self):
+        import sys
+        import time
+        import delivery_session as session
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            subprocess.run(["git", "init", "-q", "--template=", tmp], check=True)
+            code = """import sys, time
+from pathlib import Path
+from delivery_session import queued, run_acceptance
+folder = Path(sys.argv[1]) / '.git'
+with queued(folder, 10, int(sys.argv[2])) as fd:
+    print('entered', flush=True)
+    if sys.argv[3] == 'hold':
+        import subprocess
+        try:
+            descendant = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(12)"
+            parent = ("import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', "
+                      + repr(descendant) + "], close_fds=False); time.sleep(60)")
+            run_acceptance([sys.executable, '-c', parent], folder, fd, 2)
+        except subprocess.TimeoutExpired:
+            sys.exit(42)
+    else:
+        with (folder / 'order').open('a') as out:
+            out.write(sys.argv[3])
+"""
+            def start(rank, name):
+                proc = subprocess.Popen([sys.executable, "-B", "-c", code, tmp, str(rank), name],
+                                        cwd=Path(__file__).parent, stdout=subprocess.PIPE, text=True)
+                self.addCleanup(proc.__exit__, None, None, None)
+                return proc
+            holder = start(1, "hold")
+            self.assertEqual(holder.stdout.readline(), "entered\n")
+            slow = start(1, "b")
+            for _ in range(100):
+                if list((folder / ".git").glob("waiting-*")):
+                    break
+                time.sleep(.01)
+            ready = start(0, "a")
+            self.assertEqual(holder.wait(timeout=10), 42)
+            self.assertEqual(ready.wait(timeout=10), 0)
+            self.assertEqual(slow.wait(timeout=10), 0)
+            self.assertEqual((folder / ".git/order").read_text(), "ab")
+
     def test_targeted_command_reuses_only_disjoint_docs_on_same_inputs(self):
         import shutil
         import sys
@@ -730,7 +860,7 @@ class RecoveryTests(unittest.TestCase):
             git("update-ref", "refs/remotes/origin/main", old)
             def execute(base):
                 return subprocess.check_output([sys.executable, "-I", "-B", "scripts/delivery_session.py",
-                        "targeted", "--main", base, "test_task_pr"], cwd=repo, env=env, text=True)
+                        "targeted", "--main", base, "test_task_pr"], cwd=repo, env=env, text=True, stderr=subprocess.PIPE)
             execute(old)
             (repo / "README.md").write_text("documentation")
             git("add", "README.md")
@@ -740,9 +870,19 @@ class RecoveryTests(unittest.TestCase):
             git("switch", "--quiet", "--detach", old)
             self.assertIn('"reused": true', execute(new))
             self.assertEqual((root / "runs").read_text(), "x")
+            target = scripts / "test_task_pr.py"
+            original = target.read_text()
+            target.write_text(original + "  self.fail()\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                execute(new)
+            target.write_text(original)
+            self.assertIn('"reused": false', execute(new))
+            git("update-ref", "refs/remotes/origin/main", old)
+            execute(old)
+            git("update-ref", "refs/remotes/origin/main", new)
             env["LANG"] = "C"
             execute(new)
-            self.assertEqual((root / "runs").read_text(), "xx")
+            self.assertEqual((root / "runs").read_text(), "xxxxx")
 
 
 if __name__ == "__main__":
