@@ -6,6 +6,10 @@ if ! command -v python3 >/dev/null; then
   echo '测试入口需要 Python 3.9+，请核对 PATH 或激活项目虚拟环境。' >&2
   exit 1
 fi
+case "${1:-}" in
+  go) exec python3 -I -B scripts/resource_go.py "$@" ;;
+  go-cache) shift; exec python3 -I -B scripts/resource_go.py "$@" ;;
+esac
 if [[ ${1:-} == task ]]; then
   shift
   exec python3 -I -B scripts/resource_tasks.py "$@"

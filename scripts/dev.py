@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 
+import resource_go
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CREDENTIALS = ("master-key", "node-id")
@@ -194,7 +196,10 @@ def start(data, work):
     port = 0 if fresh else validate_existing_data(data)
     binary = work / "relaygauge"
     try:
-        startup_command(["go", "build", "-trimpath", "-o", binary, "./cmd/relaygauge"], "编译工作台", cwd=ROOT)
+        env = os.environ.copy()
+        with resource_go.use(ROOT, env) as fds:
+            startup_command(["go", "build", "-trimpath", "-o", binary, "./cmd/relaygauge"],
+                            "编译工作台", cwd=ROOT, env=env, pass_fds=fds)
     except StartupInterrupted:
         return
     path = work / "mysql.sock"

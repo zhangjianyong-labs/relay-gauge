@@ -106,4 +106,25 @@ task_dir=$(./scripts/test.sh task start "$ISSUE") || exit 1
 
 ## 共享工具
 
-保留兼容的 Go 构建与模块缓存设置，不借用其他任务的私有目录。受控 Python 环境按解释器和 `requirements.txt` 区分，浏览器程序按 Playwright 版本匹配。用 `python3 -I -B scripts/resource_dependencies.py path` 或将末尾参数改为 `browser-path` 查看本机位置。首次准备见 [依赖入口说明](../scripts/resource_dependencies.py)，仅在没有使用者时操作，不覆盖现有目录。未配置受控环境时只使用系统环境或当前工作树的虚拟环境；受控环境不匹配时先核对依赖和 Chromium，不绕过预检。共享工具不等于复用测试结果。
+Go 编译缓存按下节共享，模块仍使用用户配置。受控 Python 环境按解释器和 `requirements.txt` 区分，浏览器程序按 Playwright 版本匹配。用 `python3 -I -B scripts/resource_dependencies.py path` 或将末尾参数改为 `browser-path` 查看本机位置。首次准备见 [依赖入口说明](../scripts/resource_dependencies.py)，仅在没有使用者时操作，不覆盖现有目录。未配置受控环境时只使用系统环境或当前工作树的虚拟环境；受控环境不匹配时先核对依赖和 Chromium，不绕过预检。共享工具不等于复用测试结果。
+
+## Go 编译缓存
+
+在仓库根目录运行。首次构建自动创建私有目录。可在构建期间查看快照，输出含本机路径，仅供本机查看。
+
+```sh
+./scripts/test.sh go-cache status
+./scripts/test.sh go build ./...
+./scripts/test.sh go test ./internal/openai
+./scripts/test.sh go-cache baseline
+# 确认需要释放空间、已停止直接使用该目录的其他命令后执行
+./scripts/test.sh go-cache clean
+```
+
+本机实跑测试、独立流量实验编译、`dev.sh` 构建和上述 Go 入口使用 Git 公共目录下的 `relay-gauge-go/build`，覆盖调用者的 `GOCACHE`。入口还支持 `run`、`list`、`version` 和按名称查询 `env`。预览不创建缓存。项目不迁移或清空原缓存，初次构建可能增加总占用。模块和工具链沿用用户设置。测试预检仍离线，缺依赖时先在允许联网的开发环境运行封装的构建命令准备所需版本。独立 CI、部署脚本以及直接执行的 Go 命令不纳入本机协调。
+
+多个构建可同时持共享锁。`clean` 只尝试一次排他锁，繁忙时等使用者退出再执行。不要并发手改专属目录或在其中放入其他数据。目录身份不符、链接、挂载或保留标记 `.keep` 会阻止回收。清理只针对本仓库的编译缓存，下一次构建需冷编译。数据块按文件系统分配统计，清理报告中的 `bytes` 是操作前的占用。
+
+回收先建立硬链接副本，删除活动目录失败时恢复原内容。需要同一文件系统支持硬链接和足够目录空间。活动目录完整移除后回收已提交，若释放副本失败会返回 2 和 `released=false`。强制中断或磁盘异常留下 `recovery` 或 `partial` 时入口停止。先停止所有使用者，保留现场，核实 `build` 和副本的完整性及归属。只在确认后把残留移到专属目录外，保留完整活动目录或恢复完整的 `recovery` 为 `build`，再用 `status` 复查。无法判断时不要删除或伪造标记。
+
+[重复基线](test-framework.md#跨工作树编译复用)使用已下载的项目依赖和本机完整 Go SDK。另需模块缓存中与项目最低版本、主机平台对应的官方工具链压缩包和校验数据库记录。实验在临时目录编译一个模拟较低版本的 Go 启动器，保持 `GOTOOLCHAIN=auto`，向空工具链目录通过回环 HTTP 下载已有包并由 Go 校验，停止代理后在关联工作树离线复查。它不访问公网，不清理当前项目缓存。验收以末行 `status=pass` 为准。`offline_missing` 表示离线材料不足，`download_failed` 请检查工具链包和校验数据，`build_failed` 请检查构建环境，`reuse_mismatch` 请核对编译条件，`reclaim_refused` 请核对锁和临时目录。

@@ -73,7 +73,7 @@ def _mount(fd):
     raise ValueError
 
 
-def _root(stack, repo, create=False):
+def common_dir(repo):
     # 不继承指向其他项目的 GIT_DIR、GIT_COMMON_DIR 等覆盖项。
     result = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
@@ -82,6 +82,11 @@ def _root(stack, repo, create=False):
     top, common = map(Path, os.fsdecode(result.stdout).splitlines())
     if top != Path(repo).resolve() or not common.is_absolute() or common.resolve() != common:
         raise ValueError
+    return common
+
+
+def _root(stack, repo, create=False):
+    common = common_dir(repo)
     base = _open(stack, common, DIRECTORY)
     if create:
         try:
