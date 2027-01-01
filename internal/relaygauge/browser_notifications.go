@@ -16,6 +16,7 @@ type desktopEvent struct {
 }
 
 type desktopPage struct {
+	SourceNode  string         `json:"source_node,omitempty"`
 	Cursor      int64          `json:"cursor"`
 	Items       []desktopEvent `json:"items"`
 	More        bool           `json:"more"`
@@ -55,7 +56,13 @@ func (h *benchmarkHandler) browserNotifications(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
+	// A workspace URL may now route to a different node. Never apply
+	// the previous source's cursor or upgrade window to this one.
+	if query.Has("source_node") && query.Get("source_node") != h.workspace.nodeID {
+		after, legacyThrough = -1, 0
+	}
 	page, err := h.workspace.desktopDelivery(after, subscriber, legacyThrough)
+	page.SourceNode = h.workspace.nodeID
 	page.Independent = after < 0
 	writeStoreResult(w, http.StatusOK, page, err)
 }
@@ -66,10 +73,11 @@ func (s *store) desktopNotifications(after int64) (desktopPage, error) {
 
 func (s *store) desktopDelivery(after int64, subscriber string, legacyThrough int64) (desktopPage, error) {
 	m := &s.workbench
+	cursorKey := s.nodeID + ":" + subscriber
 	m.mu.Lock()
 	summary := m.bell
-	if after >= 0 && subscriber != "" {
-		after = max(after, m.desktop[subscriber])
+	if after >= 0 && subscriber != "" && s.nodeID != "" {
+		after = max(after, m.desktop[cursorKey])
 	}
 	m.mu.Unlock()
 	var err error
@@ -92,14 +100,16 @@ func (s *store) desktopDelivery(after int64, subscriber string, legacyThrough in
 	page.Cursor = after
 	err = s.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		// Only real deltas reach this transaction. Serialize competing polls
-		// for one binding across nodes, not across unrelated subscribers.
+		// for one binding on this source node, not across other nodes or
+		// unrelated subscribers.
 		var delivered int64
-		if subscriber != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO desktop_notification_cursors(subscriber,through_id) VALUES (?,0)
-				ON DUPLICATE KEY UPDATE through_id=through_id`, subscriber); err != nil {
+		if subscriber != "" && s.nodeID != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO desktop_notification_node_cursors(source_node_id,subscriber,through_id) VALUES (?,?,0)
+				ON DUPLICATE KEY UPDATE through_id=through_id`, s.nodeID, subscriber); err != nil {
 				return err
 			}
-			if err := tx.QueryRowContext(ctx, "SELECT through_id FROM desktop_notification_cursors WHERE subscriber=? FOR UPDATE", subscriber).Scan(&delivered); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT through_id FROM desktop_notification_node_cursors
+				WHERE source_node_id=? AND subscriber=? FOR UPDATE`, s.nodeID, subscriber).Scan(&delivered); err != nil {
 				return err
 			}
 			page.Cursor = max(page.Cursor, delivered)
@@ -109,6 +119,12 @@ func (s *store) desktopDelivery(after int64, subscriber string, legacyThrough in
 				continue
 			}
 			page.Cursor = item.ID
+			// Shared history remains visible through the workbench, but desktop
+			// alerts are never claimed or exposed by a non-source node. Unknown
+			// legacy origins stay unknown rather than being attributed locally.
+			if s.nodeID == "" || item.sourceNode != s.nodeID {
+				continue
+			}
 			event := sub.deliveryEvent(item)
 			if event == "" {
 				continue
@@ -136,20 +152,21 @@ func (s *store) desktopDelivery(after int64, subscriber string, legacyThrough in
 				page.Items = append(page.Items, desktopEvent{item.ID, event, item.Round, item.Result})
 			}
 		}
-		if subscriber != "" && page.Cursor > delivered {
-			_, err := tx.ExecContext(ctx, "UPDATE desktop_notification_cursors SET through_id=? WHERE subscriber=?", page.Cursor, subscriber)
+		if subscriber != "" && s.nodeID != "" && page.Cursor > delivered {
+			_, err := tx.ExecContext(ctx, `UPDATE desktop_notification_node_cursors SET through_id=?
+				WHERE source_node_id=? AND subscriber=?`, page.Cursor, s.nodeID, subscriber)
 			return err
 		}
 		return nil
 	})
 	// Repeated checks (including a lost response) need no SQL. Eviction
-	// only costs a cursor lookup: the cross-node transaction owns dedup.
-	if err == nil && subscriber != "" && page.Cursor > after {
+	// only costs a cursor lookup: the durable cursor still prevents duplicates.
+	if err == nil && subscriber != "" && s.nodeID != "" && page.Cursor > after {
 		m.mu.Lock()
 		if m.desktop == nil || len(m.desktop) >= 512 {
 			m.desktop = make(map[string]int64)
 		}
-		m.desktop[subscriber] = max(m.desktop[subscriber], page.Cursor)
+		m.desktop[cursorKey] = max(m.desktop[cursorKey], page.Cursor)
 		m.mu.Unlock()
 	}
 	return page, err

@@ -19,6 +19,7 @@ type notificationSummary struct {
 }
 
 type notification struct {
+	sourceNode  string
 	ID          int64   `json:"id"`
 	Kind        string  `json:"kind"`
 	Created     int64   `json:"created_ms"`
@@ -55,6 +56,7 @@ const notificationSummarySQL = `SELECT (SELECT COALESCE(MAX(id),0) FROM workspac
 // Never wait for SQL while holding the monitor lock. Publish only on commit,
 // and only one event even when a transaction generated several notifications.
 type notificationBatch struct {
+	nodeID  string
 	ids     []int64
 	summary *notificationSummary
 	review  bool
@@ -194,8 +196,9 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			n.source_id,n.outcome,COALESCE(f.station_id,r.station_id),COALESCE(f.station_name,r.station_name,''),
 			COALESCE(f.group_id,g.group_id),COALESCE(f.group_name,g.group_name,''),
 			COALESCE(g.multiplier,0),COALESCE(f.model,r.model),COALESCE(r.created_at,''),d.judgment,`+judgmentRevisionSQL+`,m.duration_ms,COALESCE(m.failure_kind, ''),
-			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons,COALESCE(grant_source.judged_run_id,0),COALESCE(grant_source.fingerprint_run_id,0)
+			COALESCE((`+pendingWork+`),0),COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons,COALESCE(grant_source.judged_run_id,0),COALESCE(grant_source.fingerprint_run_id,0),COALESCE(o.source_node_id,'')
 			FROM workspace_notifications n LEFT JOIN model_fingerprint_notifications f ON f.notification_id=n.id
+ LEFT JOIN workspace_notification_origins o ON o.notification_id=n.id
  LEFT JOIN codex_quality_grant_evidence grant_source ON n.kind='fingerprint_grant_expired' AND grant_source.expiry_key=n.source_id
 			LEFT JOIN runs r ON f.notification_id IS NULL AND r.id=n.source_id
 			LEFT JOIN run_groups g ON g.run_id=r.id LEFT JOIN run_detection d ON d.run_id=r.id`+judgmentRevisionJoin+`
@@ -221,7 +224,7 @@ func (s *store) queryNotifications(before, after int64, view string, id int64) (
 			r := &item.Run
 			if err := rows.Scan(&item.ID, &item.Kind, &item.Created, &item.Read, &r.ID, &item.Result,
 				&r.StationID, &r.StationName, &r.GroupID, &r.GroupName, &r.Multiplier, &r.Model, &r.CreatedAt, &r.Judgment, &r.JudgmentRevision, &item.Duration, &failure,
-				&item.Pending, &automatic, &trigger, &reasons, &item.JudgedRunID, &item.OriginRunID); err != nil {
+				&item.Pending, &automatic, &trigger, &reasons, &item.JudgedRunID, &item.OriginRunID, &item.sourceNode); err != nil {
 				return err
 			}
 			if reasons != nil {

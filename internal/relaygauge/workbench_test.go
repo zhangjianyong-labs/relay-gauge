@@ -647,6 +647,9 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 		exec("INSERT INTO station_group_secrets VALUES (?,?)", id, sealed)
 	}
 	exec(`UPDATE workbench_versions SET config=42 WHERE id=1`)
+	if stale := get(path, 200); stale.Config == nil || *stale.Config != 0 || len(stale.Stations) != 0 {
+		t.Fatal("database catalog revision implicitly refreshed the node")
+	}
 	want := []stationView{
 		{ID: 1, Name: "导入", BaseURL: "https://api.example", Model: "gpt-5.1", Imported: true, OfficialURL: "https://panel.example",
 			GenerationBaseURL: "https://generate.example", UseUpstreamProxy: true, EgressMode: "fixed", EgressNode: "本节点",
@@ -663,10 +666,13 @@ func TestWorkbenchConfigMySQL(t *testing.T) {
 		t.Fatal("configuration changed station metadata, group order or model eligibility")
 	}
 	exec(`UPDATE station_group_models SET models_json='["other"]' WHERE group_id=2`)
+	if stale := get(path, 200); stale.Config == nil || *stale.Config != 1 || !reflect.DeepEqual(stale.Stations, want) {
+		t.Fatal("reading the catalog changed eligibility without synchronization")
+	}
 	configClient(t, s)(syncURL, "{}", 200)
 	want[0].Groups[0].Models = []string{}
 	want[0].Groups[0].CodexRoutable = false
-	if !reflect.DeepEqual(get(path, 200).Stations, want) {
+	if refreshed := get(path, 200); refreshed.Config == nil || *refreshed.Config != 2 || !reflect.DeepEqual(refreshed.Stations, want) {
 		t.Fatal("a bound group without a supported model must not be routable")
 	}
 	exec(`DELETE FROM workbench_versions WHERE id=1`)

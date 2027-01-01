@@ -179,8 +179,17 @@ func TestPelicanCountFirstRequestAcrossRestartMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry.close()
+	if _, err := database.ExecContext(t.Context(), `INSERT INTO pelican_recovery_plans(station_id,group_id,model,phase,due_at)
+		VALUES(?,?,?,'waiting',?)`, target.StationID, target.GroupID, target.Model, start); err != nil {
+		t.Fatal(err)
+	}
 	entry = open()
 	setPelicanTestClock(t, start.Add(15*time.Minute), entry)
+	entry.submitDetections()
+	waitDetectionDrain(t, entry)
+	if calls.Load() != 1 || waitPelicanWorks(t, entry, 1, "success").ID != work.ID {
+		t.Fatal("restart resumed a legacy recovery plan")
+	}
 	if code := pelicanBusinessRequest(entry, target, true, func() int { return 200 }); code != 200 {
 		t.Fatalf("second request status %d", code)
 	}

@@ -11,7 +11,7 @@ import (
 
 func TestPelicanReviewSettingsMySQL(t *testing.T) {
 	first, second, _ := testNodePair(t)
-	saved := autoSettingsAPI(t, first, combinedPelicanFields)
+	saved := autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":17,"auto_pelican_validity_minutes":45,"auto_pelican_cooldown_minutes":9,"auto_pelican_retry_count":1`)
 	if saved["auto_pelican_pass_slowdown"] != nil || saved["auto_pelican_pending_limit"] != true {
 		t.Fatal("unexpected review options")
 	}
@@ -20,10 +20,17 @@ func TestPelicanReviewSettingsMySQL(t *testing.T) {
 	if saved["auto_pelican_pending_limit"] != false {
 		t.Fatal("pending limit did not change")
 	}
-	settings, err := second.workspaceSettings()
-	if err != nil || !settings.Enabled || settings.RequestThreshold != 200 {
-		t.Fatalf("independent updates changed the schedule: %v", err)
+	check := func(node *store, pending bool) {
+		t.Helper()
+		settings, err := node.workspaceSettings()
+		if err != nil || settings.PendingLimit != pending || !settings.Enabled || settings.RequestThreshold != 17 || settings.ValidityMinutes != 45 || settings.CooldownMinutes != 9 || settings.RetryCount != 1 {
+			t.Fatalf("independent updates changed the schedule or pending limit: %v", err)
+		}
 	}
+	check(second, false)
+	check(first, true)
+	configClient(t, first)(syncURL, "{}", 200)
+	check(first, false)
 	handler := newHandler(second, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	for _, field := range []string{`"auto_pelican_pass_slowdown":null`, `"auto_pelican_pending_limit":1`} {

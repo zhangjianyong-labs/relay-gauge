@@ -207,9 +207,8 @@ func TestSharedRelayBrowserLeaseHandoffMySQL(t *testing.T) {
 		defer close(finished)
 		defer done()
 		writeErr = db.relayStationTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO handoff_probe WITH RECURSIVE seq AS (
-				SELECT 1 AS id UNION ALL SELECT id+1 FROM seq WHERE id<100
-			) SELECT (lhs.id-1)*100+rhs.id FROM seq lhs CROSS JOIN seq rhs`); err != nil {
+			// The channel keeps this transaction open through the handoff.
+			if _, err := tx.ExecContext(ctx, "INSERT INTO handoff_probe VALUES (1)"); err != nil {
 				return err
 			}
 			close(written)
@@ -237,7 +236,7 @@ func TestSharedRelayBrowserLeaseHandoffMySQL(t *testing.T) {
 		}
 	}
 	assertManualReady(false)
-	wantRows := 10000
+	const wantRows = 1
 
 	batch.releaseBrowserStation(key, "")
 	assertBatchClaim(false, nil)
@@ -445,10 +444,18 @@ func TestSharedRelayResumeOneAfterRestartMySQL(t *testing.T) {
 	}
 	jobID := start["job_id"].(string)
 	stopRelaySyncBrowserTimers(s.syncJob)
-	if state, err := newRelayService(peer).relaySyncStatus(""); err != nil || state["status"] != "idle" {
+	db.close()
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	other := newRelayService(peer)
+	if state, err := other.relaySyncStatus(""); err != nil || state["status"] != "idle" {
 		t.Fatal("peer received queue", err)
 	}
-	db.close()
+	input := relaySyncStart{JobID: jobID, StationID: a.StationID, ResumeStation: true, Owner: "new"}
+	if _, err := other.startRelaySync(input); err == nil {
+		t.Fatal("peer resumed another node's batch")
+	}
 	db, err = startTestStoreOnNode(t, sqlDB, readTestTarget(t, sqlDB), bytes.Repeat([]byte{73}, 32), "node-a")
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +471,6 @@ func TestSharedRelayResumeOneAfterRestartMySQL(t *testing.T) {
 	if flag["total_groups"] != 2 || flag["processed_groups"] != 1 || flag["group_name"] != "" || flag["running"] != false {
 		t.Fatal(flag)
 	}
-	input := relaySyncStart{JobID: jobID, StationID: a.StationID, ResumeStation: true, Owner: "new"}
 	if _, err := next.startRelaySync(input); err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +478,12 @@ func TestSharedRelayResumeOneAfterRestartMySQL(t *testing.T) {
 	if err != nil || claim["task"] == nil {
 		t.Fatal(claim, err)
 	}
-	if _, err = next.finishBrowserSync(relaySyncBrowserFinish{JobID: jobID, Owner: "new", ConnectionID: a.ID, Results: []relaySyncResult{{Status: "updated", GroupName: "已导入组"}}}); err != nil {
+	finish := relaySyncBrowserFinish{JobID: jobID, Owner: "old", ConnectionID: a.ID, Results: []relaySyncResult{{Status: "updated", GroupName: "已导入组"}}}
+	if _, err := next.finishBrowserSync(finish); err == nil {
+		t.Fatal("old page finished a resumed task")
+	}
+	finish.Owner = "new"
+	if _, err = next.finishBrowserSync(finish); err != nil {
 		t.Fatal(err)
 	}
 	state = waitRelaySyncStatus(t, next, jobID, "paused")
@@ -537,10 +548,12 @@ func (p cancelRelayCreate) Create(ctx context.Context, session *relayprotocol.Se
 }
 
 func TestRelaySyncCreateFenceMySQL(t *testing.T) {
+	a, b, _ := testNodePair(t)
 	for _, mode := range []string{"stale", "lost", "writeback"} {
 		t.Run(mode, func(t *testing.T) {
-			a, b, _ := testNodePair(t)
-			c := saveRelaySyncTestStation(t, a, relayConnection{Name: "管理站点", Provider: "sub2api", AccountID: "42", PanelURL: "https://sync.example.com", BaseURL: "https://sync.example.com/v1", Session: []byte("{}")}, "11")
+			// Each station has its own reservation and independent upstream.
+			origin := "https://" + mode + ".example.com"
+			c := saveRelaySyncTestStation(t, a, relayConnection{Name: "管理站点" + mode, Provider: "sub2api", AccountID: "42", PanelURL: origin, BaseURL: origin + "/v1", Session: []byte("{}")}, "11")
 			if err := b.syncConfig(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -577,6 +590,15 @@ func TestRelaySyncCreateFenceMySQL(t *testing.T) {
 				}
 				if err := ensure(two, mock); !errors.Is(err, relayprotocol.ErrCreateUnknown) {
 					t.Fatal("missing result must be pending", err)
+				}
+				duplicate := mock.pendingKey
+				duplicate.ID = "duplicate"
+				mock.keys["11"] = []relayprotocol.Key{mock.pendingKey, duplicate}
+				if err := ensure(two, mock); !errors.Is(err, relayprotocol.ErrCreateUnknown) {
+					t.Fatal("ambiguous result must remain pending", err)
+				}
+				if op, err := a.loadRelayKeyOperation(c.ID, "11"); err != nil || !op.awaitingDiscovery() {
+					t.Fatal("ambiguous result changed reservation", err)
 				}
 				mock.keys["11"] = []relayprotocol.Key{mock.pendingKey}
 			case "writeback":
@@ -736,6 +758,17 @@ func TestRelaySyncManagedCheckpointMySQL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("worker did not stop")
 	}
+	// A checkpoint only needs its Key rechecked. A newer quote saved while
+	// this node is down must survive even if the old catalog still says 2.
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.saveRelayGroup(t.Context(), relayGroupInput{
+		ConnectionID: c.ID, Revision: c.Revision, RemoteID: "11", RemoteKeyID: "new-key",
+		Name: "已导入组", Model: "gpt-5", APIKey: "fixture-secret-new-key", Multiplier: 3, StableID: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	db, err = startTestStoreOnNode(t, sqlDB, readTestTarget(t, sqlDB), bytes.Repeat([]byte{73}, 32), "node-a")
 	if err != nil {
 		t.Fatal(err)
@@ -751,6 +784,9 @@ func TestRelaySyncManagedCheckpointMySQL(t *testing.T) {
 	result := waitRelaySyncStatus(t, next, id, "completed")["results"].([]relaySyncResult)
 	if p, err := db.loadBrowserProgress(t.Context(), c.ID); err != nil || p.Run != "" {
 		t.Fatal("completed checkpoint remained pending", err)
+	}
+	if groups, err := peer.relayLocalGroups(c.StationID); err != nil || len(groups) != 2 || groups[0].Name != "已导入组" || groups[0].Multiplier != 3 {
+		t.Error("resume overwrote the completed group or lost the second group", err)
 	}
 	if len(result) != 2 || result[0].Status != "multiplier_changed" || result[1].Status != "added" || first.firstModels != 1 || second.firstModels != 0 || second.firstKeys != 1 || len(mock.createIDs) != 1 {
 		t.Fatal("completed group was lost or replayed", len(result), first.firstModels, second.firstModels, second.firstKeys, len(mock.createIDs))

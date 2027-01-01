@@ -5097,7 +5097,7 @@ class AffectedSelectionTests(unittest.TestCase):
         locks = self.select("internal/relaygauge/ranking_worker.go", "internal/relaygauge/store_named_lock.go")
         self.assertTrue(locks["needs_mysql"])
         for name in ("TestGroupRankingsBackfillLockOrderMySQL", "TestGroupRankingsConcurrentBackfillMySQL",
-                     "TestSharedRelayStationWritesRejectLostMySQLLock"):
+                     "TestSharedRelayStationWriteDisconnectMySQL"):
             self.assertRegex(name, locks["race_filters"][package])
         groups = self.select("internal/relaygauge/groups.go")
         self.assertRegex("TestGroupGenerationConcurrencyMySQL", groups["race_filters"][package])
@@ -5233,7 +5233,7 @@ class AffectedSelectionTests(unittest.TestCase):
             ("cache_estimate", ("TestCacheEstimateHistoryMySQL",)),
             ("endpoint_migration", ("TestEndpointMigrationMySQL", "TestEndpointMigrationExceptionsMySQL")),
             ("relay_station_lock", ("TestRelayStationChecksDuringTransactionMySQL", "TestRelayStationStopsOnShutdownMySQL")),
-            ("store_named_lock", ("TestConnectionLockReserveMySQL", "TestSharedRelayStationWritesRejectLostMySQLLock")),
+            ("store_named_lock", ("TestConnectionLockReserveMySQL", "TestSharedDatabaseStartupMySQL", "TestSharedRelayStationWriteDisconnectMySQL")),
             ("responses_store", ("TestCodexModelRouteMigrationMySQL", "TestCodexModelRouteWritesAndAvailabilityMySQL")),
         ):
             with self.subTest(path=path):

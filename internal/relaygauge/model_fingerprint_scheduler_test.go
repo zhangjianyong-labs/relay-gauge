@@ -295,10 +295,12 @@ func TestGenerationModelFingerprintSchedulingSharedMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case got := <-started:
-		t.Fatalf("run %d started while run %d occupied the local fingerprint slot", got, runID)
-	case <-time.After(150 * time.Millisecond):
+	// Force a scheduling pass while the first runner is blocked.
+	owner.fingerprintTick()
+	live := owner.localDetections()["fingerprints"].([]fingerprintRunView)
+	if len(live) != 2 || live[0].ID != runID || live[0].Status != "running" ||
+		live[1].ID != secondID || live[1].Status != "queued" {
+		t.Fatal("local fingerprint limit failed to hold the second run in queue")
 	}
 
 	release <- struct{}{}
@@ -376,6 +378,9 @@ func TestGenerationModelFingerprintCancellationSharedMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := peer.cancelFingerprintRun(queuedWork, queuedID); err != sql.ErrNoRows {
+		t.Fatal("peer could cancel an unstarted run")
+	}
 	if err := owner.cancelFingerprintRun(queuedWork, queuedID); err != nil {
 		t.Fatal(err)
 	}
@@ -426,6 +431,32 @@ func TestGenerationModelFingerprintStoppedInstanceIsNotReplayedMySQL(t *testing.
 	case <-time.After(5 * time.Second):
 		t.Fatal("fingerprint run did not start")
 	}
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	peerWork := insertReviewableWork(t, db, station.ID, station.Groups[0].ID, "generated-route")
+	peerRelease := make(chan struct{})
+	peer.fingerprintRunner = func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+		started <- task.ID
+		select {
+		case <-peerRelease:
+			return testFingerprintResult(), nil
+		case <-ctx.Done():
+			return fingerprintResult{}, ctx.Err()
+		}
+	}
+	other, err := peer.startFingerprintRun(peerWork, "fe5a5aa6-9047-4b22-9c30-c340d5710013")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case id := <-started:
+		if id != other {
+			t.Fatal("wrong peer run")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer run did not start independently")
+	}
 	owner.close()
 	waitFingerprintStatus(t, db, runID, "error")
 	var message string
@@ -435,7 +466,12 @@ func TestGenerationModelFingerprintStoppedInstanceIsNotReplayedMySQL(t *testing.
 	if !strings.Contains(message, "是否已发出未知") || !strings.Contains(message, "不会重放") {
 		t.Fatalf("interrupted run reason = %q", message)
 	}
-	time.Sleep(100 * time.Millisecond)
+	close(peerRelease)
+	waitFingerprintStatus(t, db, other, "success")
+	_, result := fingerprintHistoryAt(t, peer, workID, "error")
+	if !result.SendUnknown || result.EstimateUSD != nil {
+		t.Fatal("shutdown reported a known total for an unresolved sample")
+	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("run was replayed after accepting instance stopped: %d executions", got)
 	}

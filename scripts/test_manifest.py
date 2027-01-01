@@ -85,7 +85,7 @@ GO_CONSUMERS = {
 }
 STORE_CASES = {
     "store_named_lock.go": "ConnectionLockReserveMySQL|RelayStationChecksDuringTransactionMySQL|"
-                           "RelayStationLosesInstanceLockMySQL|SharedRelayStationWritesRejectLostMySQLLock",
+                           "SharedDatabaseStartupMySQL|SharedRelayStationWriteDisconnectMySQL",
     "app_startup.go": "DatabasePreflightProcessMySQL|SharedDatabaseStartupMySQL",
     "groups.go": "GroupKeyEncryption|GroupMultiplierValidationAndJSONDefaults|RelayStoreMySQL|StoreMySQL|"
                  "GroupGenerationConcurrencyMySQL",
@@ -116,7 +116,7 @@ DATABASE_TESTS_WITHOUT_SUFFIX = frozenset({
     "TestCodexOrderedChannelsSkipFrozenPrimary", "TestCreateProxySubscriptionKeepsSavedViewAfterInitialRefreshFailure",
     "TestDiscoverSavedStationUsesDirect", "TestResponsesLegacyGroupAfterRouteRemoval", "TestSaveRelayQuoteRefreshesTimeAndKeepsZero",
     "TestBrowserQuotaMySQLSerializesSensitiveReservations", "TestNekoSyncWithMySQLLatency",
-    "TestSharedRelayStationWritesRejectLostMySQLLock", "TestProxyManagementReadsRefreshTimeWithRuntimeMySQLConfig",
+    "TestProxyManagementReadsRefreshTimeWithRuntimeMySQLConfig",
 })
 
 # CI 中每个顶层 Go 测试只允许一个执行归属。此清单是竞态检查的唯一用例范围。
@@ -127,6 +127,7 @@ RACE_TESTS = frozenset({
     "TestBackgroundUnroutedRecoveryMySQL", "TestBackgroundDispatch", "TestBackgroundRetryAndRecovery",
     "TestBackgroundBusinessDeadlineSurvivesFailures",
     "TestBillingUpgradeControlVerifiesDatabaseAndReportsSharedStateMySQL",
+    "TestSharedRelayStationWriteDisconnectMySQL", "TestConcurrentCrossNodeReviewReminderKeepsDetectionOriginMySQL",
     "TestBrowserNotificationsSharedClaimMySQL", "TestCodexActiveRequestsSharedMySQL",
     "TestCodexRequestAttemptAuditConcurrentMySQL", "TestCodexRequestProcessingLockMySQL",
     "TestCodexRouteQualitySharedPauseMySQL", "TestConnectionLockReserveMySQL",

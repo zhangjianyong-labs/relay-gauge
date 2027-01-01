@@ -12,6 +12,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -406,8 +407,22 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 			queuedARun, queuedBRun := a.submit(t, queuedA), b.submit(t, queuedB)
 			a.waitForRun(t, queuedARun, "queued")
 			b.waitForRun(t, queuedBRun, "queued")
+			nodeID, err := readNodeID(filepath.Join(dirA, nodeIDFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
 			tc.stop(t, a, aOwner)
+			beforeRestart := "running"
+			if tc.name == "graceful stop" {
+				beforeRestart = "error"
+			}
+			for _, id := range []int64{activeARun, queuedARun} {
+				b.waitForRun(t, id, beforeRestart)
+			}
 			a = f.startWithConfig(t, binaries[0], dirA, "A")
+			if current, err := readNodeID(filepath.Join(dirA, nodeIDFileName)); err != nil || current != nodeID {
+				t.Fatal("restart lost the accepting node identity")
+			}
 			requireStopped := func(bench sharedWorkbench, id int64) {
 				t.Helper()
 				failed := bench.waitForRun(t, id, "error")
@@ -478,6 +493,9 @@ func TestSharedDatabaseProcessesMySQL(t *testing.T) {
 			t.Fatalf("run %d has incorrect recovery reason: %+v", active, failed)
 		}
 		requireFailureNotification(t, f.db, active)
+		if total, _, _ := f.upstreamCounts(); total != 1 {
+			t.Fatalf("orphaned generation was replayed: %d upstream calls", total)
+		}
 	})
 }
 
@@ -497,7 +515,7 @@ func TestThreeSharedWorkbenchesMySQL(t *testing.T) {
 	if candidate == "" {
 		candidate = currentWorkbench(t)
 	}
-	f := newSharedGenerationFixture(t, 5)
+	f := newSharedGenerationFixture(t, 4)
 	a := f.start(t, binaries[0], "A")
 	b := f.start(t, binaries[1], "B")
 	first := a.submit(t, 0)
@@ -510,12 +528,16 @@ func TestThreeSharedWorkbenchesMySQL(t *testing.T) {
 	}
 	second := b.submit(t, 1)
 	other := f.waitForUpstream(t, 1, "B")
-	third := c.submit(t, 2)
-	f.waitForUpstream(t, 2, "C")
-	fourth := a.submit(t, 3)
-	last := f.waitForUpstream(t, 3, "A")
-	fifth := b.submit(t, 4)
-	next := f.waitForUpstream(t, 4, "B")
+	// A distinct submitter may independently run the same target.
+	third := c.submit(t, 0)
+	if third == first || f.ownerOf(t, third) == f.ownerOf(t, first) {
+		t.Fatal("joining node reused the original task or owner")
+	}
+	f.waitForUpstream(t, 0, "C")
+	fourth := a.submit(t, 2)
+	last := f.waitForUpstream(t, 2, "A")
+	fifth := b.submit(t, 3)
+	next := f.waitForUpstream(t, 3, "B")
 	c.stop()
 	a.waitForRun(t, third, "error")
 	for _, req := range []sharedGenerationRequest{active, other, last, next} {

@@ -120,12 +120,18 @@ func TestFingerprintNotificationMySQL(t *testing.T) {
 			t.Fatalf("%s: got %d events, want %d: %v", view, len(page.Items), count, err)
 		}
 	}
+	if err := second.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.notificationSummary(); err != nil {
+		t.Fatal(err)
+	}
 	desktop, err := first.desktopNotifications(0)
-	if err != nil || len(desktop.Items) != 3 || desktop.Items[0].Event != "fingerprint_recovered" || desktop.Items[1].Event != "fingerprint_budget" || desktop.Items[2].Event != "fingerprint_budget" {
+	if err != nil || len(desktop.Items) != 2 || desktop.Items[0].Event != "fingerprint_recovered" || desktop.Items[1].Event != "fingerprint_budget" {
 		t.Fatalf("unexpected desktop delivery: %v", err)
 	}
-	if page, err := second.desktopNotifications(0); err != nil || len(page.Items) != 0 {
-		t.Fatalf("repeated desktop delivery: %v", err)
+	if page, err := second.desktopNotifications(0); err != nil || len(page.Items) != 1 || page.Items[0].ID != all.Items[7].ID || page.Items[0].Event != "fingerprint_budget" {
+		t.Fatalf("wrong second node delivery: %+v %v", page, err)
 	}
 	if err := first.markNotificationsRead(all.Items[1].ID, false); err != nil {
 		t.Fatal(err)

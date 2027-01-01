@@ -225,10 +225,6 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 	if response.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated cancellation returned %d", response.Code)
 	}
-	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work+1)), cookie)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("foreign work cancellation returned %d", response.Code)
-	}
 	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work)), cookie)
 	if response.Code != http.StatusNotFound {
 		t.Fatalf("peer cancellation returned %d", response.Code)
@@ -247,6 +243,10 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 	}
 	handler = newHandler(owner, false)
 	cookie = &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
+	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, queuedWork)), cookie)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("wrong work cancellation on accepting node returned %d", response.Code)
+	}
 	response = callWeb(handler, newWebJSON(cancelPath, fmt.Sprintf(`{"work_id":%d}`, work)), cookie)
 	queuedPath := fmt.Sprintf("/api/model-fingerprint/runs/%d/cancel", queuedID)
 	queuedResponse := callWeb(handler, newWebJSON(queuedPath, fmt.Sprintf(`{"work_id":%d}`, queuedWork)), cookie)
@@ -300,8 +300,17 @@ func TestGenerationFingerprintCancellationAcrossEntriesMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if status != "error" || message != "模型指纹运行已取消。" || len(result) == 0 || strings.Contains(string(result), "ranking") {
-		t.Fatalf("terminal cancellation changed: %s %q %s", status, message, result)
+		t.Fatalf("terminal cancellation changed: %s", status)
 	}
+	waitReviewIdle(t, owner)
+	owner.queueMu.Lock()
+	owner.fingerprintRunner = peer.fingerprintRunner
+	owner.queueMu.Unlock()
+	retry, err := owner.startFingerprintRun(work, "fe5a5aa6-9047-4b22-9c30-c340d5710005")
+	if err != nil {
+		t.Fatalf("group slot was not released after cancellation: %v", err)
+	}
+	waitFingerprintStatus(t, db, retry, "success")
 }
 
 func TestGenerationFingerprintStoppedOwnerIsUnknownAndNotReplayedMySQL(t *testing.T) {

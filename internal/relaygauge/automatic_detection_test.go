@@ -118,8 +118,13 @@ func TestAutomaticDetectionBothMySQL(t *testing.T) {
 		n.fingerprintCatalogMu.Unlock()
 		n.queueMu.Unlock()
 	}
-	autoSettingsAPI(t, one, `,"auto_pelican_enabled":true,"auto_pelican_pending_limit":false`)
-	fpToggle(t, one, true)
+	// Default 200-request boundaries are exercised by the usage and owner tests.
+	autoSettingsAPI(t, one, `,"auto_pelican_enabled":true,"auto_pelican_pending_limit":false,"auto_pelican_request_threshold":2`)
+	policy := fpOverview(t, one).Policy
+	policy.Enabled, policy.SuccessThreshold = true, 2
+	if err := one.applyFingerprintPolicy(fingerprintPolicyChange{Policy: policy, Confirmed: true}); err != nil {
+		t.Fatal(err)
+	}
 	if err := two.syncConfig(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -139,40 +144,44 @@ func TestAutomaticDetectionBothMySQL(t *testing.T) {
 		if calls.Load() != int32(count) || !slices.Equal(w.PelicanReasons, []string{reason}) {
 			t.Fatalf("wrong pelican count/reason: %d %v", calls.Load(), w.PelicanReasons)
 		}
-		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
-			live := n.localDetections()
-			if len(live["runs"].([]runView))+len(live["fingerprints"].([]fingerprintRunView)) == 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("task did not finish")
-			}
+		if w.Endpoint.InstanceID != n.nodeID {
+			t.Fatal("pelican history has the wrong accepting node")
 		}
+		waitDetectionDrain(t, n)
 	}
 	for i, n := range []*store{one, two} {
-		if code := pelicanBusinessRequest(n, target, true, func() int { return 400 }); code != 400 {
-			t.Fatal(code)
-		}
+		reviewBusinessRequest(t, n, target, 400)
 		wait(n, i+1, "first")
 	}
 	clock(20 * time.Minute)
 	for i, n := range []*store{one, two, one, two} {
-		for j := range 100 {
-			r := fingerprintBusiness(i*100+j, target, true)
-			r.Status, r.FinishedAt = "success", time.Now()
-			for range 2 {
-				if err := n.recordCodexRequest(r); err != nil {
-					t.Fatal(err)
-				}
+		r := fingerprintBusiness(i, target, true)
+		r.Status, r.FinishedAt = "success", time.Now()
+		for range 2 {
+			if err := n.recordCodexRequest(r); err != nil {
+				t.Fatal(err)
 			}
 		}
 		if i < 2 {
-			if len(starts) > 0 || calls.Load() != 2 {
+			waitDetectionDrain(t, n)
+			if len(starts) > 0 || calls.Load() != 2 || fpOverview(t, n).Targets[0].Successes != 1 {
 				t.Fatal("duplicate or cross-node count")
 			}
 		} else {
 			wait(n, i+1, "count")
 		}
+	}
+	clock(140 * time.Minute)
+	for _, n := range []*store{one, two} {
+		n.submitDetections()
+		waitDetectionDrain(t, n)
+	}
+	if len(starts) != 0 || calls.Load() != 4 {
+		t.Fatal("expiry alone started a detection")
+	}
+	for i, n := range []*store{two, one} {
+		reviewBusinessRequest(t, n, target, 400)
+		wait(n, i+5, "expired")
 	}
 }
 

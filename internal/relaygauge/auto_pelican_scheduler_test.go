@@ -189,10 +189,11 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first did not start")
 	}
-	select {
-	case model := <-started:
-		t.Fatalf("parallel model %s", model)
-	case <-time.After(100 * time.Millisecond):
+	s.submitDetections()
+	local := s.localDetections()
+	pending := local["pelican_demands"].([]pelicanDemand)
+	if len(local["runs"].([]runView)) != 1 || len(pending) != 1 || pending[0].Model != "gpt-5-mini" {
+		t.Fatal("second model did not wait for its group")
 	}
 	record("serial-3", "gpt-5", now.Add(5*time.Minute-time.Second))
 	record("serial-4", "gpt-5-mini", now.Add(5*time.Minute-time.Second))
@@ -207,22 +208,13 @@ func TestAutoPelicanSerializesAndDeduplicatesModelsMySQL(t *testing.T) {
 		t.Fatal("second did not start")
 	}
 	release <- struct{}{}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		state, err := s.state()
-		if err != nil {
-			t.Fatal(err)
-		}
-		runs := state.(benchmarkState).Runs
-		if len(runs) == 2 && runs[0].Status == "success" && runs[1].Status == "success" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("runs %+v", runs)
-		}
+	waitDetectionDrain(t, s)
+	state, err := s.state()
+	if err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case model := <-started:
-		t.Fatalf("duplicate model %s", model)
-	case <-time.After(200 * time.Millisecond):
+	runs := state.(benchmarkState).Runs
+	if len(runs) != 2 || runs[0].Status != "success" || runs[1].Status != "success" || len(started) != 0 {
+		t.Fatalf("expected one success per model, got %d runs and %d extra starts", len(runs), len(started))
 	}
 }

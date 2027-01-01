@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +81,15 @@ func setReminderClock(t *testing.T, entry *store, at time.Time) {
 func reminderWork(t *testing.T, entry *store, at time.Time, target detectionTarget, event string) int64 {
 	t.Helper()
 	setReminderClock(t, entry, at)
+	runID := startReminderWork(t, entry, at, target, event)
+	if err := entry.writeTaskRun(runTask{id: runID, stationID: target.StationID, groupID: target.GroupID, model: target.Model}, "success", stubPreview, nil, openai.Metrics{}); err != nil {
+		t.Fatal(err)
+	}
+	return runID
+}
+
+func startReminderWork(t *testing.T, entry *store, at time.Time, target detectionTarget, event string) int64 {
+	t.Helper()
 	var runID int64
 	err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `INSERT INTO runs(station_id,station_name,base_url,model,created_at,status)
@@ -103,9 +113,6 @@ func reminderWork(t *testing.T, entry *store, at time.Time, target detectionTarg
 		return nil
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := entry.writeTaskRun(runTask{id: runID, stationID: target.StationID, groupID: target.GroupID, model: target.Model}, "success", stubPreview, nil, openai.Metrics{}); err != nil {
 		t.Fatal(err)
 	}
 	return runID
@@ -168,6 +175,226 @@ func TestReviewReminderAfterReadMySQL(t *testing.T) {
 	}
 	if len(reminderFeed(t, first, items[0].ID)) != 0 {
 		t.Fatal("unexpected third reminder")
+	}
+}
+
+func TestDetectionNotificationSourceAndReminderInheritanceMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	runID := reminderWork(t, first, at, target, "first")
+	var detectionNode sql.NullString
+	if err := db.QueryRow(`SELECT source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='detection' AND n.source_id=?`, runID).Scan(&detectionNode); err != nil {
+		t.Fatal(err)
+	}
+	if !detectionNode.Valid || detectionNode.String != first.nodeID {
+		t.Fatalf("detection origin = %q (valid %v), want source node", detectionNode.String, detectionNode.Valid)
+	}
+	if err := second.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return notifyReviewReminder(ctx, tx, runID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reminderNode sql.NullString
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&reminderNode); err != nil {
+		t.Fatal(err)
+	}
+	if !reminderNode.Valid || reminderNode.String != first.nodeID {
+		t.Fatalf("reminder origin = %q (valid %v), want detection source node", reminderNode.String, reminderNode.Valid)
+	}
+}
+
+func TestReviewReminderOriginFailureRollsBackAndRetriesMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	runID := reminderWork(t, first, at, target, "first")
+	admin := rankingTestAdmin(t, db)
+	if _, err := admin.Exec(`CREATE TRIGGER reject_reminder_origin BEFORE INSERT ON workspace_notification_origins
+		FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic reminder origin failure'`); err != nil {
+		t.Fatal(err)
+	}
+	triggerInstalled := true
+	dropTrigger := func() {
+		t.Helper()
+		if !triggerInstalled {
+			return
+		}
+		if _, err := admin.Exec(`DROP TRIGGER reject_reminder_origin`); err != nil {
+			t.Fatal(err)
+		}
+		triggerInstalled = false
+	}
+	t.Cleanup(func() {
+		dropTrigger()
+		_ = admin.Close()
+	})
+	createReminder := func() error {
+		return second.transaction(func(ctx context.Context, tx *sql.Tx) error {
+			return notifyReviewReminder(ctx, tx, runID)
+		})
+	}
+	if err := createReminder(); err == nil {
+		t.Fatal("expected reminder origin failure")
+	}
+	assertCounts := func(wantReminders, wantOrigins int) {
+		t.Helper()
+		var reminders, origins int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notifications WHERE kind='review_reminder' AND source_id=?`, runID).Scan(&reminders); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notification_origins o
+			JOIN workspace_notifications n ON n.id=o.notification_id
+			WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&origins); err != nil {
+			t.Fatal(err)
+		}
+		if reminders != wantReminders || origins != wantOrigins {
+			t.Fatalf("reminder transaction left %d reminders and %d origins, want %d and %d", reminders, origins, wantReminders, wantOrigins)
+		}
+	}
+	assertCounts(0, 0)
+	dropTrigger()
+	if err := createReminder(); err != nil {
+		t.Fatal(err)
+	}
+	if err := createReminder(); err != nil {
+		t.Fatal(err)
+	}
+	assertCounts(1, 1)
+	var sourceNode string
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&sourceNode); err != nil {
+		t.Fatal(err)
+	}
+	if sourceNode != first.nodeID {
+		t.Fatalf("retried reminder origin = %q, want detection node", sourceNode)
+	}
+}
+
+func TestConcurrentCrossNodeReviewReminderKeepsDetectionOriginMySQL(t *testing.T) {
+	first, second, db := testNodePair(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	runID := reminderWork(t, first, at, detectionTarget{11, 22, "gpt-5"}, "first")
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var ready sync.WaitGroup
+	ready.Add(2)
+	for _, entry := range []*store{first, second} {
+		entry := entry
+		go func() {
+			ready.Done()
+			<-start
+			results <- entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+				return notifyReviewReminder(ctx, tx, runID)
+			})
+		}()
+	}
+	ready.Wait()
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reminders, origins int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notifications WHERE kind='review_reminder' AND source_id=?`, runID).Scan(&reminders); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&origins); err != nil {
+		t.Fatal(err)
+	}
+	var sourceNode string
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, runID).Scan(&sourceNode); err != nil {
+		t.Fatal(err)
+	}
+	if reminders != 1 || origins != 1 || sourceNode != first.nodeID {
+		t.Fatalf("concurrent reminder state: reminders=%d origins=%d source=%q; want one reminder and origin from detection node", reminders, origins, sourceNode)
+	}
+}
+
+func TestLegacyDetectionNotificationOriginRemainsUnknownMySQL(t *testing.T) {
+	entry, db := openRelayTestStore(t)
+	work := reminderWork(t, entry, time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC), detectionTarget{11, 22, "gpt-5"}, "first")
+	// A pre-upgrade event has no origin row. Its reminder must remain unknown
+	// instead of inheriting the node that happens to write it later.
+	var detectionID int64
+	if err := db.QueryRow(`SELECT id FROM workspace_notifications WHERE kind='detection' AND source_id=?`, work).Scan(&detectionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM workspace_notification_origins WHERE notification_id=?`, detectionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := entry.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return notifyReviewReminder(ctx, tx, work)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var reminderNode sql.NullString
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='review_reminder' AND n.source_id=?`, work).Scan(&reminderNode); err != nil {
+		t.Fatal(err)
+	}
+	if reminderNode.Valid {
+		t.Fatalf("legacy reminder origin = %q, want explicitly unknown", reminderNode.String)
+	}
+}
+
+func TestDetectionOriginFailureRollsBackTerminalTransactionMySQL(t *testing.T) {
+	entry, db := openRelayTestStore(t)
+	at := time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC)
+	target := detectionTarget{11, 22, "gpt-5"}
+	runID := startReminderWork(t, entry, at, target, "first")
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec(`CREATE TRIGGER reject_notification_origin BEFORE INSERT ON workspace_notification_origins
+		FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic origin failure'`); err != nil {
+		t.Fatal(err)
+	}
+	err := entry.writeTaskRun(runTask{id: runID, stationID: target.StationID, groupID: target.GroupID, model: target.Model},
+		"success", stubPreview, nil, openai.Metrics{})
+	if err == nil {
+		t.Fatal("expected notification origin failure")
+	}
+	if _, err := admin.Exec("DROP TRIGGER reject_notification_origin"); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	var notices int
+	if err := db.QueryRow(`SELECT status FROM runs WHERE id=?`, runID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_notifications WHERE kind='detection' AND source_id=?`, runID).Scan(&notices); err != nil {
+		t.Fatal(err)
+	}
+	if status != "running" || notices != 0 {
+		t.Fatalf("terminal transaction partially committed: status=%q notifications=%d", status, notices)
+	}
+}
+
+func TestRecoveredDetectionNotificationKeepsStableNodeOriginMySQL(t *testing.T) {
+	entry, _, db := testNodePair(t)
+	runID := startReminderWork(t, entry, time.Date(2030, 1, 2, 9, 1, 0, 0, time.UTC), detectionTarget{11, 22, "gpt-5"}, "first")
+	if err := entry.recoverDetections(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	var nodeID string
+	if err := db.QueryRow(`SELECT o.source_node_id FROM workspace_notification_origins o
+		JOIN workspace_notifications n ON n.id=o.notification_id
+		WHERE n.kind='detection' AND n.source_id=? AND n.outcome='error'`, runID).Scan(&nodeID); err != nil {
+		t.Fatal(err)
+	}
+	if nodeID != entry.nodeID {
+		t.Fatalf("recovered detection origin = %q, want source node", nodeID)
 	}
 }
 

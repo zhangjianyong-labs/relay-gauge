@@ -16,7 +16,7 @@ import (
 type notificationBatchKey struct{}
 
 func (s *store) notifyingTransaction(ctx context.Context, conn *sql.Conn, action func(context.Context, *sql.Tx) error) error {
-	var batch notificationBatch
+	batch := notificationBatch{nodeID: s.nodeID}
 	if err := inTransaction(context.WithValue(ctx, notificationBatchKey{}, &batch), conn, action); err != nil {
 		return err
 	}
@@ -27,7 +27,7 @@ func (s *store) notifyingTransaction(ctx context.Context, conn *sql.Conn, action
 	return nil
 }
 
-func recordNotification(ctx context.Context, result sql.Result, err error) error {
+func recordNotification(ctx context.Context, tx *sql.Tx, result sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
@@ -39,8 +39,7 @@ func recordNotification(ctx context.Context, result sql.Result, err error) error
 	if err != nil {
 		return err
 	}
-	rememberNotificationID(ctx, id)
-	return nil
+	return recordLocalNotification(ctx, tx, id)
 }
 
 func rememberNotificationID(ctx context.Context, id int64) {
@@ -130,6 +129,7 @@ func (h *benchmarkHandler) deliverFeishu(event feishuEvent) error {
             COALESCE(f.station_name,r.station_name),COALESCE(f.group_name,g.group_name),COALESCE(f.model,r.model),
             COALESCE(details.automatic,0),COALESCE(tr.reason,''),merged.reasons
             FROM workspace_notifications n
+            JOIN workspace_notification_origins o ON o.notification_id=n.id AND o.source_node_id <=> NULLIF(?,'')
             LEFT JOIN workspace_notifications first_round ON n.kind='review_reminder' AND first_round.kind='detection' AND first_round.source_id=n.source_id
             LEFT JOIN model_fingerprint_notifications f ON f.notification_id=n.id
             LEFT JOIN runs r ON f.notification_id IS NULL AND r.id=n.source_id
@@ -139,7 +139,7 @@ func (h *benchmarkHandler) deliverFeishu(event feishuEvent) error {
             LEFT JOIN notification_triggers tr ON tr.run_id=r.id
             LEFT JOIN notification_trigger_sets merged ON merged.run_id=r.id
             WHERE n.id=? AND (f.notification_id IS NOT NULL OR g.run_id IS NOT NULL)
-            AND (n.outcome<>'success' OR (`+latestPendingRun+`))`, event.id).Scan(
+            AND (n.outcome<>'success' OR (`+latestPendingRun+`))`, s.nodeID, event.id).Scan(
 			&item.Kind, &item.Result, &item.Run.ID, &item.Created, &item.Run.StationName, &item.Run.GroupName, &item.Run.Model, &automatic, &trigger, &reasons)
 	})
 	if err == sql.ErrNoRows {

@@ -277,18 +277,22 @@ func TestFingerprintUnrestrictedRoundsMySQL(t *testing.T) {
 }
 
 func TestFingerprintLocalSlotsMySQL(t *testing.T) {
-	started := make(chan int64, 4)
-	release := make(chan struct{})
-	one, two, db, first := fingerprintAutoFixture(t, func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
-		started <- task.ID
-		select {
-		case <-release:
-			return syntheticFingerprint(true), nil
-		case <-ctx.Done():
-			return fingerprintResult{}, ctx.Err()
+	started, peerStarted := make(chan int64, 4), make(chan int64, 2)
+	release, peerRelease := make(chan struct{}, 2), make(chan struct{}, 1)
+	runner := func(starts chan<- int64, resume <-chan struct{}) fingerprintRunner {
+		return func(ctx context.Context, task fingerprintTask) (fingerprintResult, error) {
+			starts <- task.ID
+			select {
+			case <-resume:
+				return syntheticFingerprint(true), nil
+			case <-ctx.Done():
+				return fingerprintResult{}, ctx.Err()
+			}
 		}
-	})
+	}
+	one, two, db, first := fingerprintAutoFixture(t, runner(started, release))
 	defer close(release)
+	defer close(peerRelease)
 	targets := []detectionTarget{first}
 	for _, name := range []string{"secondary", "tertiary"} {
 		target := detectionTarget{GroupID: saveCodexFixtureGroup(t, one, name, first.Model), Model: first.Model}
@@ -299,35 +303,50 @@ func TestFingerprintLocalSlotsMySQL(t *testing.T) {
 	}
 	setPelicanTestRoutes(t, one, targets...)
 	fpToggle(t, one, true)
+	if err := two.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	two.queueMu.Lock()
+	two.fingerprintRunner = runner(peerStarted, peerRelease)
+	two.queueMu.Unlock()
 	for i, target := range targets {
 		if err := one.recordCodexRequest(fingerprintBusiness(i, target, true)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	wait := func() int64 {
+	wait := func(ch <-chan int64) int64 {
 		t.Helper()
 		select {
-		case id := <-started:
+		case id := <-ch:
 			return id
 		case <-time.After(8 * time.Second):
 			t.Fatal("missing concurrent start")
 			return 0
 		}
 	}
-	a, b := wait(), wait()
+	a, b := wait(started), wait(started)
+	// The same target on another node must start while both local slots are full.
+	if err := two.recordCodexRequest(fingerprintBusiness(3, first, true)); err != nil {
+		t.Fatal(err)
+	}
+	peer := wait(peerStarted)
+	if peer == a || peer == b {
+		t.Fatal("automatic fingerprint reused the other node's run")
+	}
 	one.fingerprintTick()
 	two.fingerprintTick()
 	if a == b || len(started) > 0 || fpOverview(t, two).Used != 0 {
 		t.Fatal("local slots exceeded or unfinished work counted")
 	}
 	release <- struct{}{}
-	c := wait()
+	c := wait(started)
 	if c == a || c == b || fpOverview(t, one).Used != 1 {
 		t.Fatal("third job did not use released slot")
 	}
 	release <- struct{}{}
 	release <- struct{}{}
-	for _, id := range []int64{a, b, c} {
+	peerRelease <- struct{}{}
+	for _, id := range []int64{a, b, c, peer} {
 		waitFingerprintStatus(t, db, id, "success")
 	}
 }

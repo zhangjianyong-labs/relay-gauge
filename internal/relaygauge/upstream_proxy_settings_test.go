@@ -104,124 +104,151 @@ func TestStationTransportSnapshotFailsClosedAndPassesThroughByDefault(t *testing
 }
 
 func TestProxyBindingsPersistPerNodeAndStationMySQL(t *testing.T) {
-	proxyARequests := make(chan string, 2)
-	proxyBRequests := make(chan string, 1)
-	proxyA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyARequests <- r.Host
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer proxyA.Close()
-	proxyB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyBRequests <- r.Host
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer proxyB.Close()
-
-	s, other, sqlDB := testNodePair(t)
-	s.node, other.node = "A local node", "B local node"
-	created, err := s.saveStationGroups(StationInput{
-		Name: "proxy fixture", BaseURL: "https://relay.example/v1",
-		Groups: []GroupInput{{Name: "default", Model: "gpt-5", APIKey: "sample-secret", Multiplier: 1}},
-	})
+	type attempt struct{ proxy, host string }
+	requests := make(chan attempt, 1)
+	proxy := func(name string) string {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				t.Error("expected a CONNECT request")
+			}
+			select {
+			case requests <- attempt{name, r.Host}:
+			default:
+				t.Error("unexpected additional proxy request")
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	// A direct request must remain on loopback even if the binding regresses.
+	origin := func() string {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("direct request bypassed the proxy")
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(server.Close)
+		return server.Listener.Addr().String()
+	}
+	oldHost, newHost := origin(), origin()
+	a, b, db := testNodePair(t)
+	a.node, b.node = "A local node", "B local node"
+	station := StationInput{Name: "proxy fixture", BaseURL: "https://" + oldHost + "/v1",
+		Groups: []GroupInput{{Name: "default", Model: "gpt-5", APIKey: "fixture", Multiplier: 1}}}
+	created, err := a.saveStationGroups(station)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stationID := created.(stationView).ID
-	secondCreated, err := s.saveStationGroups(StationInput{
-		Name: "second fixture", BaseURL: "https://second.example/v1",
-		Groups: []GroupInput{{Name: "default", Model: "gpt-5", APIKey: "sample-secret", Multiplier: 1}},
-	})
+	site := created.(stationView)
+	other, err := a.saveStationGroups(sharedStationInput(1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondStationID := secondCreated.(stationView).ID
-
-	viewA, err := s.createProxyEndpoint(proxyEndpointInput{Name: "external endpoint A", URL: proxyA.URL})
-	if err != nil {
+	second := other.(stationView).ID
+	bind := func(node *store, name string, id int64) string {
+		t.Helper()
+		view, err := node.createProxyEndpoint(proxyEndpointInput{Name: name, URL: proxy(name)})
+		if err != nil || len(view.Nodes) != 1 {
+			t.Fatalf("proxy endpoint count=%d, err=%v", len(view.Nodes), err)
+		}
+		proxyID := view.Nodes[0].ID
+		if err := node.configureEgress(egressInput{StationID: id, Mode: "fixed", ProxyID: proxyID}); err != nil {
+			t.Fatal(err)
+		}
+		return proxyID
+	}
+	bindings := func(node *store, first, other bool) {
+		t.Helper()
+		list := configClient(t, node)(configURL, "", 200).Stations
+		if len(list) != 2 || list[0].UseUpstreamProxy != first || list[1].UseUpstreamProxy != other {
+			t.Fatalf("%s: unexpected station bindings", node.nodeID)
+		}
+	}
+	received := func(name, host string) {
+		t.Helper()
+		select {
+		case got := <-requests:
+			if got != (attempt{name, host}) {
+				t.Fatalf("expected %s to connect to %s, got %v", name, host, got)
+			}
+		default:
+			t.Fatal("request did not reach the expected proxy")
+		}
+	}
+	relay := func(node *store, stationID int64, name string) {
+		t.Helper()
+		transport, err := node.stationTransport(stationID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://target.example/path", nil)
+		if _, err := transport.RoundTrip(request); !errors.Is(err, relaytransport.ErrProxyUnavailable) {
+			t.Fatalf("%s: bound request error = %v", name, err)
+		}
+		received(name, "target.example:443")
+	}
+	bind(a, "proxy A", site.ID)
+	bindings(a, true, false)
+	relay(a, site.ID, "proxy A")
+	if _, err := a.saveWorkspaceSettings("", detectionTimeoutSettings{Total: 6 * time.Minute, Idle: time.Minute}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(viewA.Nodes) != 1 {
-		t.Fatalf("node A proxies = %d, want 1", len(viewA.Nodes))
-	}
-	if err := s.configureEgress(egressInput{StationID: stationID, Mode: "fixed", ProxyID: viewA.Nodes[0].ID}); err != nil {
-		t.Fatal(err)
-	}
-	stateValue, err := s.state()
-	state := stateValue.(benchmarkState)
-	if err != nil || len(state.Stations) != 2 || !state.Stations[0].UseUpstreamProxy || state.Stations[1].UseUpstreamProxy {
-		t.Fatalf("node A station bindings = %+v, %v", state.Stations, err)
-	}
-	request, _ := http.NewRequest(http.MethodGet, "https://target.example/path", nil)
-	transport, err := s.stationTransport(stationID, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := transport.RoundTrip(request); !errors.Is(err, relaytransport.ErrProxyUnavailable) {
-		t.Fatalf("node A bound request error = %v", err)
-	}
-	if got := <-proxyARequests; got != "target.example:443" {
-		t.Fatalf("node A CONNECT target = %q", got)
-	}
-	if _, err := s.saveWorkspaceSettings("", detectionTimeoutSettings{Total: 6 * time.Minute, Idle: time.Minute}, nil); err != nil {
-		t.Fatal(err)
-	}
-	updated := created.(stationView)
-	updated.ID = stationID
-	if _, err := s.saveStationGroups(StationInput{
-		ID: &updated.ID, Name: updated.Name, BaseURL: updated.BaseURL,
-		Groups: []GroupInput{{Name: "default", Model: "gpt-5", APIKey: "sample-secret", Multiplier: 1}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	stateValue, err = s.state()
-	state = stateValue.(benchmarkState)
-	if err != nil || !state.Stations[0].UseUpstreamProxy || state.Stations[1].UseUpstreamProxy {
-		t.Fatalf("node A bindings after station update = %+v, %v", state.Stations, err)
-	}
-
-	s = other
-	configClient(t, s)(syncURL, "{}", 200)
-	settings, err := s.workspaceSettings()
+	configClient(t, b)(syncURL, "{}", 200)
+	settings, err := b.workspaceSettings()
 	if err != nil || settings.ProxyURL != "" || settings.NodeName != "B local node" {
-		t.Fatalf("node B workspace settings = %+v, %v", settings, err)
+		t.Fatalf("node B workspace settings: %v", err)
 	}
-	stateValue, err = s.state()
-	state = stateValue.(benchmarkState)
-	if err != nil || len(state.Stations) != 2 || state.Stations[0].UseUpstreamProxy || state.Stations[1].UseUpstreamProxy {
-		t.Fatalf("node B initial station bindings = %+v, %v", state.Stations, err)
-	}
-	viewB, err := s.createProxyEndpoint(proxyEndpointInput{Name: "external endpoint B", URL: proxyB.URL})
-	if err != nil {
+	bindings(b, false, false)
+	proxyID := bind(b, "proxy B", second)
+	bindings(b, false, true)
+	relay(b, second, "proxy B")
+	if err := b.configureEgress(egressInput{StationID: site.ID, Mode: "fixed", ProxyID: proxyID}); err != nil {
 		t.Fatal(err)
-	}
-	if len(viewB.Nodes) != 1 {
-		t.Fatalf("node B proxies = %d, want 1", len(viewB.Nodes))
-	}
-	if err := s.configureEgress(egressInput{StationID: secondStationID, Mode: "fixed", ProxyID: viewB.Nodes[0].ID}); err != nil {
-		t.Fatal(err)
-	}
-	nodeBTransport, err := s.stationTransport(secondStationID, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nodeBTransport.RoundTrip(request); !errors.Is(err, relaytransport.ErrProxyUnavailable) {
-		t.Fatalf("node B bound request error = %v", err)
-	}
-	if got := <-proxyBRequests; got != "target.example:443" {
-		t.Fatalf("node B CONNECT target = %q", got)
-	}
-	stateValue, err = s.state()
-	state = stateValue.(benchmarkState)
-	if err != nil || state.Stations[0].UseUpstreamProxy || !state.Stations[1].UseUpstreamProxy {
-		t.Fatalf("node B station bindings = %+v, %v", state.Stations, err)
 	}
 
-	if _, err := sqlDB.Exec(`DELETE FROM stations WHERE id = ?`, stationID); err != nil {
+	runs := 0
+	detect := func(node *store, name, host string) {
+		t.Helper()
+		ids, err := node.startDetectionRun(detectionTarget{site.ID, site.Groups[0].ID, "gpt-5"})
+		if err != nil || len(ids) != 1 {
+			t.Fatalf("detection admission: %v", err)
+		}
+		runs++
+		if work := waitPelicanWorks(t, node, runs, "error"); work.ID != ids[0] {
+			t.Fatal("wrong detection result")
+		}
+		received(name, host)
+	}
+	update := func(host string) {
+		t.Helper()
+		station.ID = &site.ID
+		station.Groups[0].ID = site.Groups[0].ID
+		station.BaseURL = "https://" + host + "/v1"
+		if _, err := a.saveStationGroups(station); err != nil {
+			t.Fatal(err)
+		}
+		bindings(a, true, false)
+	}
+	update(newHost)
+	detect(a, "proxy A", newHost)
+	detect(b, "proxy B", oldHost)
+	configClient(t, b)(syncURL, "{}", 200)
+	detect(b, "proxy B", newHost)
+	update(oldHost)
+	b.close()
+	b = openQualityNode(t, db, b.nodeID)
+	bindings(b, true, true)
+	detect(b, "proxy B", oldHost)
+	configClient(t, a)(syncURL, "{}", 200)
+	detect(a, "proxy A", oldHost)
+
+	if _, err := db.Exec("DELETE FROM stations WHERE id=?", site.ID); err != nil {
 		t.Fatal(err)
 	}
-	var remaining int
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM station_egress_settings WHERE station_id = ?`, stationID).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("proxy bindings after station delete = %d, %v", remaining, err)
+	var remaining, unrelated int
+	if err := db.QueryRow("SELECT COUNT(CASE WHEN station_id=? THEN 1 END),COUNT(CASE WHEN station_id=? AND node_id=? AND current_proxy_node_id=? THEN 1 END) FROM station_egress_settings", site.ID, second, b.nodeID, proxyID).Scan(&remaining, &unrelated); err != nil || remaining != 0 || unrelated != 1 {
+		t.Fatalf("deleted station bindings=%d, unrelated bindings=%d, err=%v", remaining, unrelated, err)
 	}
 }
 

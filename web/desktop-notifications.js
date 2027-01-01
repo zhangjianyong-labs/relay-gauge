@@ -27,7 +27,7 @@
       if (!result?.ok) {
         const link = element("a", "", "下载浏览器扩展");
         link.href = "/browser-extension.zip";
-        note.replaceChildren(link, "，安装或更新至 1.15.0 后重新加载。");
+        note.replaceChildren(link, "，安装或更新至 1.16.0 后重新加载。");
         return;
       }
       note.textContent = result.granted ? "此浏览器已授权，登录有效时后台接收。" : "此浏览器尚未授权。";

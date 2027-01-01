@@ -918,6 +918,12 @@ func (s *store) initialize(ctx context.Context) error {
 			subscriber CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
 			through_id BIGINT NOT NULL
 		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS desktop_notification_node_cursors (
+			source_node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+			subscriber CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+			through_id BIGINT NOT NULL,
+			PRIMARY KEY(source_node_id,subscriber)
+		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS desktop_notification_claims (
 			notification_id BIGINT NOT NULL PRIMARY KEY
 		) ENGINE=InnoDB`,
@@ -938,6 +944,10 @@ func (s *store) initialize(ctx context.Context) error {
 			read_at TIMESTAMP(3) NULL,
 			UNIQUE KEY notification_source (kind, source_id),
 			KEY notification_unread (read_at, id)
+		) ENGINE=InnoDB`,
+		`CREATE TABLE IF NOT EXISTS workspace_notification_origins (
+			notification_id BIGINT NOT NULL PRIMARY KEY,
+			source_node_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL
 		) ENGINE=InnoDB`,
 		`CREATE TABLE IF NOT EXISTS generation_jobs (
 			group_id BIGINT NOT NULL PRIMARY KEY,
@@ -1516,6 +1526,9 @@ func (s *store) persistTaskRun(task runTask, status string, html, message any, m
 		}
 		noticeID, err := notice.LastInsertId()
 		if err != nil {
+			return err
+		}
+		if err := saveNotificationOrigin(ctx, tx, noticeID, s.nodeID); err != nil {
 			return err
 		}
 		*pendingNotice = noticeID

@@ -13,6 +13,7 @@ import (
 type configPage struct {
 	KeyID        string        `json:"key_id"`
 	DefaultModel string        `json:"default_model"`
+	Runs         []runView     `json:"runs"`
 	Stations     []stationView `json:"stations"`
 	Revision     int64         `json:"config"`
 	Status       struct {
@@ -60,7 +61,7 @@ func TestNodeConfigMySQL(t *testing.T) {
 }
 
 func testConfigLocal(t *testing.T) {
-	a, b, _ := testNodePair(t)
+	a, b, db := testNodePair(t)
 	h := newHandler(a, false)
 	if callWeb(h, newWebJSON(syncURL, "{}"), nil).Code != 401 {
 		t.Fatal("同步须登录")
@@ -71,7 +72,15 @@ func testConfigLocal(t *testing.T) {
 		t.Fatal("跨站同步未被拒绝")
 	}
 	first, second := configClient(t, a), configClient(t, b)
-	if _, err := a.saveStation(sharedStationInput(1)); err != nil {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGenerationStream(w, stubPreview)
+	}))
+	t.Cleanup(upstream.Close)
+	station := sharedStationInput(1)
+	station.BaseURL = upstream.URL
+	station.Groups[0].Model = "gpt-5"
+	station.Groups[0].Models = []string{"gpt-5", "gpt-5-mini", "gpt-5-nano"}
+	if _, err := a.saveStation(station); err != nil {
 		t.Fatal(err)
 	}
 	if len(first(configURL, "", 200).Stations) != 1 {
@@ -86,6 +95,54 @@ func testConfigLocal(t *testing.T) {
 	if len(page.Stations) != 1 || page.Status.LastSync == "" {
 		t.Fatal("同步应加载整代并记录成功时间")
 	}
+
+	count := 0
+	generateGroup := func(s *store, want string) runView {
+		t.Helper()
+		ids, err := s.startGroupRuns([]RunTarget{{StationID: 1, GroupID: 1}})
+		if err != nil || len(ids) != 1 {
+			t.Fatalf("group generation: %v", err)
+		}
+		count++
+		work := waitPelicanWorks(t, s, count, "success")
+		if work.ID != ids[0] || work.Model != want {
+			t.Fatalf("generation %d used %q, want %q", count, work.Model, want)
+		}
+		return work
+	}
+	const mini = `{"station_id":1,"group_id":1,"model":"gpt-5-mini"}`
+	const nano = `{"station_id":1,"group_id":1,"model":"gpt-5-nano"}`
+	first("/api/group-model", mini, 200)
+	work := generateGroup(a, "gpt-5-mini")
+	history := second("/api/workbench/history?group_id=1", "", 200)
+	if len(history.Runs) != 1 || history.Runs[0].ID != work.ID || history.Runs[0].Model != "gpt-5-mini" {
+		t.Fatal("missing shared generation history")
+	}
+	if second(configURL, "", 200).Stations[0].Groups[0].Model != "gpt-5" {
+		t.Fatal("history refreshed the local model")
+	}
+	generateGroup(b, "gpt-5")
+	second(syncURL, "{}", 200)
+	generateGroup(b, "gpt-5-mini")
+
+	// The station write follows the group update in the same transaction.
+	admin := rankingTestAdmin(t, db)
+	defer admin.Close()
+	if _, err := admin.Exec(`CREATE TRIGGER reject_model BEFORE UPDATE ON stations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture'`); err != nil {
+		t.Fatal(err)
+	}
+	first("/api/group-model", nano, 503)
+	var stored string
+	if err := db.QueryRow("SELECT model FROM station_groups WHERE id=1").Scan(&stored); err != nil || stored != "gpt-5-mini" {
+		t.Fatalf("group write survived rollback: %q, %v", stored, err)
+	}
+	generateGroup(a, "gpt-5-mini")
+	if _, err := admin.Exec("DROP TRIGGER reject_model"); err != nil {
+		t.Fatal(err)
+	}
+	first("/api/group-model", nano, 200)
+	b.close()
+	generateGroup(openQualityNode(t, db, b.nodeID), "gpt-5-nano")
 }
 
 func testConfigFailure(t *testing.T) {
@@ -238,6 +295,41 @@ func testConfigPending(t *testing.T) {
 	call("/api/codex/key/issue", "{}", 503)
 	if call(syncURL, "{}", 200).Status.Pending || call("/api/model-settings", "", 200).DefaultModel != initialDefaultGPTModel {
 		t.Fatal("同步须恢复已提交配置")
+	}
+
+	// Commit inside the fixture so the outer COMMIT cannot acknowledge it.
+	// A matching witness confirms immediately. A superseded one requires sync.
+	for _, replaced := range []bool{false, true} {
+		want := "gpt-5-mini"
+		if replaced {
+			want = "gpt-5-nano"
+		}
+		err := a.commitConfig(t.Context(), func(ctx context.Context, tx *sql.Tx, next *nodeConfig) error {
+			next.defaultModel = want
+			if _, err := tx.ExecContext(ctx, `INSERT INTO model_settings (id,default_model) VALUES(1,?) ON DUPLICATE KEY UPDATE default_model=VALUES(default_model)`, want); err != nil {
+				return err
+			}
+			if replaced {
+				if _, err := tx.ExecContext(ctx, "UPDATE config_commit SET stamp=RANDOM_BYTES(16) WHERE id=1"); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		})
+		if replaced {
+			if err != errConfigPending || !call(configURL, "", 200).Status.Pending {
+				t.Fatalf("missing pending status: %v", err)
+			}
+			call("/api/model-settings", "", 503)
+			if call(syncURL, "{}", 200).Status.Pending {
+				t.Fatal("committed setting still pending after sync")
+			}
+		} else if err != nil {
+			t.Fatalf("matching witness not recognized: %v", err)
+		}
+		if call("/api/model-settings", "", 200).DefaultModel != want {
+			t.Fatal("lost a committed setting")
+		}
 	}
 }
 

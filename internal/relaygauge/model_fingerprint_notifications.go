@@ -74,7 +74,9 @@ func notifyFingerprint(ctx context.Context, tx *sql.Tx, target detectionTarget, 
 	if err != nil {
 		return err
 	}
-	rememberNotificationID(ctx, id)
+	if err := recordLocalNotification(ctx, tx, id); err != nil {
+		return err
+	}
 	if kind == "budget" {
 		_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_notifications
 			(notification_id,station_id,station_name,group_id,group_name,model) VALUES (?,0,'',0,'','')`, id)

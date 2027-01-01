@@ -41,6 +41,11 @@ func generate(ctx context.Context, task runTask, progress func(openai.Metrics)) 
 	if err != nil {
 		return "", openai.Metrics{}, err
 	}
+	return generateWithTransport(ctx, task, progress, transport)
+}
+
+func generateWithTransport(ctx context.Context, task runTask, progress func(openai.Metrics), transport http.RoundTripper) (string, openai.Metrics, error) {
+	var err error
 	var routeObservation *routeTrip
 	if task.route.auto && task.route.endpointID == task.endpoint.EndpointID {
 		routeObservation = &routeTrip{rt: transport}

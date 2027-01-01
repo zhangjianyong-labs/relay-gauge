@@ -66,6 +66,12 @@ func TestDetectionNodeQueueMySQL(t *testing.T) {
 	}
 	wait()
 	queued := start(a, 1)
+	if start(a, 1) != queued {
+		t.Fatal("local queued resubmission duplicated a task")
+	}
+	if runs := b.localDetections()["runs"].([]runView); len(runs) != 1 || runs[0].ID != other {
+		t.Fatal("foreign queue visible on peer")
+	}
 	handler := newHandler(a, false)
 	cookie := &http.Cookie{Name: sessionCookie, Value: handler.createSession()}
 	live := func() []runView {
