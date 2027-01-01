@@ -174,7 +174,7 @@ func checkLocalWorkspace(t *testing.T, mode string, selected func(string) bool, 
 		}
 	}
 	if selected("review") {
-		run("accept-review.py")
+		checkLocalReview(t, db, key, cfg.Target, bench, run)
 	}
 	if selected("desktop") {
 		run("accept-desktop.py")
@@ -215,6 +215,59 @@ func runBrowserCommand(t *testing.T, cmd *exec.Cmd, script string) {
 		}
 		t.Fatalf("%s: %v, lines %v", script, err, lines)
 	}
+}
+
+// Review navigation needs real group membership. Fingerprint previews also
+// resolve the group's sampling route from the workbench configuration.
+func checkLocalReview(t *testing.T, db *sql.DB, key []byte, target databaseTarget, bench sharedWorkbench, run func(string, ...string)) {
+	t.Helper()
+	peer, err := startTestStoreOnNode(t, db, target, key, "review-browser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.close()
+	defer syncLocalWorkspace(t, bench)
+	var ids []string
+	for n := 1; n <= 2; n++ {
+		input := sharedStationInput(1)
+		input.Name = fmt.Sprintf("评审站%d", n)
+		input.BaseURL = os.Getenv("RELAYGAUGE_TEST_UPSTREAM")
+		input.Groups[0].Name = fmt.Sprintf("组%d", n)
+		input.Groups[0].Model = "gpt-5"
+		saved, err := peer.saveStation(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		station := saved.(stationView)
+		defer func() {
+			if err := peer.transaction(func(ctx context.Context, tx *sql.Tx) error {
+				groupID := station.Groups[0].ID
+				for _, deletion := range []struct {
+					query string
+					id    int64
+				}{
+					{"DELETE FROM station_group_generation_settings WHERE group_id=?", groupID},
+					{"DELETE FROM station_group_models WHERE group_id=?", groupID},
+					{"DELETE FROM station_group_secrets WHERE group_id=?", groupID},
+					{"DELETE FROM station_groups WHERE id=?", groupID},
+					{"DELETE FROM station_generation_settings WHERE station_id=?", station.ID},
+					{"DELETE FROM station_secrets WHERE station_id=?", station.ID},
+					{"DELETE FROM stations WHERE id=?", station.ID},
+				} {
+					if _, err := tx.ExecContext(ctx, deletion.query, deletion.id); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		}()
+		saveLocalCompatibilityEndpoint(t, peer, station)
+		ids = append(ids, fmt.Sprintf("%d:%d", station.ID, station.Groups[0].ID))
+	}
+	syncLocalWorkspace(t, bench)
+	run("accept-review.py", ids...)
 }
 
 func syncLocalWorkspace(t *testing.T, bench sharedWorkbench) {
