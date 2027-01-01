@@ -15,7 +15,8 @@
 - [检测与质量](../../docs/shared-database-acceptance.md#检测质量和技术故障)已有节点独立计数、并发、技术冻结和质量关闭用例。路由资格与恢复见[模型与接入](../spec/guides/relay-workspace.md#模型与接入)。
 - [统计与后台任务](../../docs/shared-database-acceptance.md#统计工作台通知和迁移)列明日汇总、页面读取、核价、代理刷新、批次断点、飞书及补提醒的验证范围。日汇总取代逐笔排名入队和旧六表扫描，缺失或无效时按[历史分页](../../docs/history-pages.md)回退明细。旧索引实验只降低顺序读量，未进一步降低 SQL 或字节，见[兼容记录](../../docs/ranking-marker-compatibility.md)。
 - **日统计版本差异**　上述隔离记录使用本机补齐已结束日期的版本。当前 [日统计](../../docs/history-pages.md)按原归属补齐共库中的历史，包括其他节点和无归属请求。手动重算仍限本节点。当天可合并已汇总部分与明细，累计 500 笔普通终态可唤醒后台。跨日扫描从上次成功的北京时间日界继续，有未提交终态的节点日暂不封账。见[后台实现](../../internal/relaygauge/ranking_worker.go)和[跨日测试](../../internal/relaygauge/ranking_daily_test.go)。
-- **[检测结果的桌面通知归属](https://github.com/zhangjianyong66/relay-gauge/issues/555)（2026-12-29 确认，此处只记录决策，实施与验收需单独核实）。** 哪个服务节点执行检测，就由哪个节点向浏览器提供相应的桌面提醒并在本节点防重。其他节点可查看站内通知历史，不代发，也不消耗来源节点的提醒机会。原节点以相同身份重启后，继续发送已持久化、尚未发送且仍符合订阅条件的提醒，不重新执行检测。沿用 [reg 的浏览器授权规则](https://github.com/zhangjianyong66/relay-gauge/blob/572cc406922c8c1603fc4356ea4356495f46f090/docs/relay-stations.md#浏览器桌面通知)，不同授权独立，同一授权每轮最多一次。服务端已记录发送进度后，即使响应丢失也不重发。此规则只涉及已生成的桌面提醒，不恢复未到期的评审计时器，也不改变飞书发送规则。
+- **[检测结果的桌面通知归属](https://github.com/zhangjianyong66/relay-gauge/issues/555)（2026-12-29 确认）。** 哪个服务节点执行检测，就由哪个节点向浏览器提供相应的桌面提醒并在本节点防重。其他节点可查看站内通知历史，不代发，也不消耗来源节点的提醒机会。原节点以相同身份重启后，继续发送已持久化、尚未发送且仍符合订阅条件的提醒，不重新执行检测。按[浏览器桌面通知授权规则](../../docs/relay-stations.md#浏览器桌面通知)，不同授权独立，同一授权每轮最多一次。服务端已记录发送进度后，即使响应丢失也不重发。此规则只涉及已生成的桌面提醒，不恢复未到期的评审计时器，也不改变飞书发送规则。
+  - [服务端](../../internal/relaygauge/browser_notifications.go)已按来源节点过滤提醒，按来源节点和授权编号保存进度。[双节点用例](../../internal/relaygauge/browser_notifications_test.go) `TestDesktopDeliveryIsSourceNodeLocalAndSurvivesRestartMySQL` 覆盖跨节点隔离和同一身份重启后的投递。
 
 ## 数据库出站优化目标与实测结果
 
