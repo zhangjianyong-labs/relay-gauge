@@ -139,6 +139,21 @@ chmod 600 "$fixture/endpoint-upgrade.json"
 export RELAYGAUGE_DB_MIGRATION_CNF="$fixture/migration.cnf"
 cat >"$fixture/mysql" <<'MOCK'
 #!/usr/bin/env bash
+fixture=${0%/*}
+if [[ $1 == --no-defaults && ${!#} == --version ]]; then
+  echo 'mysql  Ver 8.4.0'
+  exit 0
+fi
+if [[ -e $fixture/rotate ]]; then
+  [[ $(stat -c '%a' -- "${1#--defaults-file=}") == 600 ]] || exit 8
+  printf '%s' "${1#--defaults-file=}" >"$fixture/snapshot"
+  grep -Fxq 'user=fixture' "${1#--defaults-file=}" || exit 8
+  if [[ ! -e $fixture/original.cnf ]]; then
+    mv "$fixture/migration.cnf" "$fixture/original.cnf"
+    printf '[client]\nuser=replacement\n' >"$fixture/migration.cnf"
+    chmod 600 "$fixture/migration.cnf"
+  fi
+fi
 query=
 for arg in "$@"; do [[ $arg == --execute=* ]] && query=${arg#--execute=}; done
 case "$query" in
@@ -171,6 +186,10 @@ chmod 400 "$fixture/migration.cnf"
 run 1 --upgrade
 grep -Fq '迁移账号配置权限必须严格为 0600' "$fixture/log"
 chmod 600 "$fixture/migration.cnf"
+printf '  !include unused.cnf\n' >>"$fixture/migration.cnf"
+run 1 --upgrade
+grep -Fq '不能包含外部配置' "$fixture/log"
+sed -i '$d' "$fixture/migration.cnf"
 mv "$fixture/endpoint-upgrade.json" "$fixture/endpoint-upgrade.json.saved"
 run 1 --upgrade
 grep -Fq '必须先准备与目标数据库相符的 endpoint-upgrade.json' "$fixture/log"
@@ -192,7 +211,11 @@ done
 printf 'migrator@localhost\tSELECT,CREATE,INSERT,UPDATE,ALTER,TRIGGER\n' >"$fixture/grants"
 printf '0123456789abcdef0123456789abcdef\n' >"$fixture/.relaygauge-upgrade-in-progress"
 printf '0\t0\tnone\t0\t0\t0\t0\tnone\t0\tnone\n' >"$fixture/metadata"
+touch "$fixture/rotate"
 printf 'y\n' | SHELL=/bin/bash script -qec './deploy/deploy-local.sh --upgrade' /dev/null >"$fixture/log" 2>&1 || { cat "$fixture/log"; exit 1; }
+[[ ! -e $(cat "$fixture/snapshot") ]]
+rm "$fixture/rotate"
+mv "$fixture/original.cnf" "$fixture/migration.cnf"
 cmp deploy/codex-requests-upgrade.sql "$fixture/ddl"
 [[ $(cat "$fixture/state") == active && ! -e $fixture/.relaygauge-upgrade-in-progress ]]
 # A DDL failure must leave the service stopped and the marker in place; a

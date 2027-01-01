@@ -30,6 +30,8 @@
 
 ### 单用例隔离诊断
 
+本机升级回归使用 `./scripts/test.sh mysql-repeat TestDeployLocalUpgradeMySQL`。将同一版本的 `mysql` 和 `mysql_config_editor` 放在 `PATH` 首位，分别用 8.0 和 8.4 运行。其中 `mysql_config_editor` 仅用于在临时目录中生成冲突登录文件。再运行 `./scripts/test.sh mysql-repeat TestDeployLocalUpgradeGrantsMySQL`，核对精确授权、拒绝和恢复。该用例仅在临时实例上串行验证 `partial_revokes` 的 OFF 和 ON 两种设置，结束时恢复原设置。按报告分别核对客户端及服务器版本、用例状态和清理结果。
+
 在仓库根目录运行。`OUT` 指向仓库外已有的私有目录，报告必须是新文件。默认只运行一次；`--preflight` 只检查依赖，不编译、不查测试名是否存在，也不启动实例。
 
 ```sh

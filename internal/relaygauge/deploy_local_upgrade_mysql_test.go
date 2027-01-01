@@ -33,6 +33,7 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 	legacy.DatabaseID = databaseID
 	appAccount := readTestTarget(t, referenceDB).Account
 	fixture, targetDir, runUpgrade := newLocalUpgradeFixture(t, legacy, appAccount, user, password, compatibleBackup)
+	assertLoginIsolation := prepareUpgradeLoginConflict(t, fixture, db, referenceDB, user)
 	marker := filepath.Join(targetDir, ".relaygauge-upgrade-in-progress")
 	assertStopped := func() {
 		t.Helper()
@@ -43,7 +44,39 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 			t.Fatal("failed upgrade must leave service stopped and retain database marker")
 		}
 	}
-	if resume {
+	assertClientRefusal := func() {
+		t.Helper()
+		// Simulate a client that advertises 8.4 but lacks login isolation.
+		// Never forward arguments or SQL to another client.
+		unavailable := filepath.Join(fixture, "mysql")
+		writeFixture(t, fixture, "mysql", `#!/bin/sh
+if [ "$*" = "--no-defaults --version" ]; then echo 'mysql  Ver 8.4.0'; exit 0; fi
+echo private-diagnostic >&2
+exit 1
+`)
+		output, err := runUpgrade()
+		if removeErr := os.Remove(unavailable); removeErr != nil {
+			t.Fatal(removeErr)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||
+			!bytes.Contains(output, []byte("无法确认 MySQL 客户端登录文件隔离")) ||
+			bytes.Contains(output, []byte("private-diagnostic")) {
+			t.Fatal("expected sanitized client isolation refusal before grant checks")
+		}
+	}
+	if !resume {
+		assertClientRefusal()
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) ||
+			strings.Contains(mustRead(t, filepath.Join(fixture, "systemctl.calls")), " stop ") ||
+			strings.TrimSpace(mustRead(t, filepath.Join(fixture, "state"))) != "active" {
+			t.Fatal("client failure changed service or upgrade marker")
+		}
+		var added int
+		if err := db.QueryRow("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='codex_relay_requests' AND column_name='node_id'").Scan(&added); err != nil || added != 0 {
+			t.Fatal("client failure changed legacy schema")
+		}
+	} else {
 		// A generated column blocks the second DROP COLUMN in MySQL. The
 		// preceding ALTER statements must remain committed across attempts.
 		if _, err := db.Exec(`ALTER TABLE codex_relay_request_stations
@@ -72,6 +105,31 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 		if _, err := db.Exec("ALTER TABLE codex_relay_request_stations DROP COLUMN keep_ranking"); err != nil {
 			t.Fatal(err)
 		}
+		if compatibleBackup {
+			before, err := os.Stat(marker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertClientRefusal()
+			assertStopped()
+			if _, err := db.Exec("UPDATE independent_node_cutover SET database_id=REPEAT('a',32) WHERE id=1"); err != nil {
+				t.Fatal(err)
+			}
+			output, err := runUpgrade()
+			if err == nil || !bytes.Contains(output, []byte("数据库节点切换标记与当前目标不符")) {
+				t.Fatal("expected changed database identity to block resume")
+			}
+			assertStopped()
+			if _, err := db.Exec("UPDATE independent_node_cutover SET database_id=? WHERE id=1", databaseID); err != nil {
+				t.Fatal(err)
+			}
+			if after, err := os.Stat(marker); err != nil || !os.SameFile(before, after) {
+				t.Fatal("refused resume replaced original marker")
+			}
+			if _, err := db.Exec("SELECT ranking_changed FROM codex_relay_request_stations LIMIT 0"); err != nil {
+				t.Fatal("refused resume advanced DDL")
+			}
+		}
 	}
 	output, err := runUpgrade()
 	if resume && !compatibleBackup {
@@ -81,6 +139,7 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 			t.Fatalf("expected explicit refusal of incompatible release, got %v", err)
 		}
 		assertStopped()
+		assertLoginIsolation(2)
 		return
 	}
 	if err != nil || !bytes.Contains(output, []byte("数据库升级和新版部署成功")) {
@@ -90,6 +149,8 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 		t.Fatalf("expected upgrade marker to be removed, got %v", err)
 	}
 
+	// Request expansion, six ranking columns and daily statistics.
+	assertLoginIsolation(8)
 	assertUpgradedSchema(t, db, legacy.Database, referenceDB)
 	calls := mustRead(t, filepath.Join(fixture, "systemctl.calls"))
 	for _, invocation := range []string{" stop ", " start "} {
@@ -99,6 +160,45 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 	}
 	if got := strings.TrimSpace(mustRead(t, filepath.Join(fixture, "state"))); got != "active" {
 		t.Fatalf("fixture service state: %q", got)
+	}
+}
+
+// A real login file overrides --defaults-file even in batch mode. Prove
+// the conflict on the private socket first, then check server-side evidence.
+func prepareUpgradeLoginConflict(t *testing.T, fixture string, db, referenceDB *sql.DB, user string) func(int) {
+	t.Helper()
+	app := readTestTarget(t, referenceDB)
+	appUser, _, _ := strings.Cut(app.Account, "@")
+	socket := mysqlTestAdminConfig(t).Addr
+	login := filepath.Join(fixture, ".mylogin.cnf")
+	env := []string{"HOME=" + fixture, "MYSQL_TEST_LOGIN_FILE=" + login}
+	editor := exec.Command("mysql_config_editor", "set", "--login-path=client", "--user="+appUser)
+	editor.Env = env
+	if err := editor.Run(); err != nil {
+		t.Fatal("could not prepare conflicting client login", err)
+	}
+	control := exec.Command("mysql", "--defaults-file="+filepath.Join(fixture, "migration.cnf"),
+		"--protocol=socket", "--socket="+socket, "--batch", "--execute=SELECT CURRENT_USER()")
+	control.Env = env
+	output, err := control.CombinedOutput()
+	if err == nil || !bytes.Contains(output, []byte("ERROR 1045")) ||
+		!bytes.Contains(output, []byte(appUser)) {
+		t.Fatal("conflicting login did not override migration user in control")
+	}
+	return func(wantAlters int) {
+		t.Helper()
+		var alters, selects, updates, otherTables int
+		if err := db.QueryRow(`SELECT
+			COALESCE(SUM(IF(event_name='statement/sql/alter_table',count_star-sum_errors,0)),0),
+			COALESCE(SUM(IF(event_name='statement/sql/select',count_star,0)),0),
+			COALESCE(SUM(IF(event_name='statement/sql/update',count_star,0)),0)
+			FROM performance_schema.events_statements_summary_by_user_by_event_name WHERE user=?`, user).Scan(&alters, &selects, &updates); err != nil ||
+			alters != wantAlters || selects == 0 || updates == 0 {
+			t.Fatalf("unexpected migration account activity: ALTER=%d SELECT=%d UPDATE=%d err=%v", alters, selects, updates, err)
+		}
+		if err := referenceDB.QueryRow("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()").Scan(&otherTables); err != nil || otherTables != 0 {
+			t.Fatal("conflicting login's database must remain empty", err)
+		}
 	}
 }
 
@@ -243,41 +343,24 @@ chmod 0700 "$2"
 	}
 
 	env := []string{"TZ=UTC", "PATH=" + fixture + ":" + os.Getenv("PATH"), "FIXTURE=" + fixture, "SHELL=/bin/bash", "HOME=" + fixture,
-		"RELAYGAUGE_DEPLOY_CONFIG=" + deployConfig, "RELAYGAUGE_DB_MIGRATION_CNF=" + cnf}
-	// MySQL 8.0 lacks --no-login-paths. Match the test runner's login
-	// file isolation on that client, forwarding all SQL to the real CLI.
-	client := exec.Command("mysql", "--no-defaults", "--version")
-	client.Env = append(env, "MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf")
-	version, err := client.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(version, []byte("Ver 8.0.")) {
-		env = append(env, "FIXTURE_MYSQL="+client.Path)
-		writeFixture(t, fixture, "mysql", `#!/usr/bin/env bash
-set -eu
-[[ $1 == "--defaults-file=$RELAYGAUGE_DB_MIGRATION_CNF" && $2 == --no-login-paths ]]
-export MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf
-exec "$FIXTURE_MYSQL" "$1" "${@:3}"
-`)
-	}
+		"RELAYGAUGE_DEPLOY_CONFIG=" + deployConfig, "RELAYGAUGE_DB_MIGRATION_CNF=" + cnf,
+		"MYSQL_TEST_LOGIN_FILE=" + filepath.Join(fixture, ".mylogin.cnf"), "MYSQL_UNIX_PORT=" + filepath.Join(fixture, "unused.sock")}
 	runUpgrade := func() ([]byte, error) {
 		command := exec.Command("script", "-qec", `[[ $(command -v systemctl) == "$FIXTURE/systemctl" ]] && exec ./deploy/deploy-local.sh --upgrade`, "/dev/null")
 		command.Dir, command.Env = root, env
 		command.Stdin = strings.NewReader("y\n")
-		output, err := command.CombinedOutput()
-		if err != nil && bytes.Contains(output, []byte("无法确认迁移账号在目标库的直接库级权限")) {
-			t.Fatal("upgrade rejected direct schema grants before DDL")
-		}
-		return output, err
+		return command.CombinedOutput()
 	}
 	return fixture, targetDir, runUpgrade
 }
 
 func newLegacyUpgradeDatabase(t *testing.T, referenceDB *sql.DB, databaseID string) (*sql.DB, string, string) {
 	t.Helper()
-	// The upgrade preflight compares SCHEMA_PRIVILEGES literally. Use a
-	// random name without grant wildcards for the legacy database.
+	return newLegacyUpgradeDatabaseWithPrefix(t, referenceDB, databaseID, "upgrade_case_")
+}
+
+func newLegacyUpgradeDatabaseWithPrefix(t *testing.T, referenceDB *sql.DB, databaseID, prefix string) (*sql.DB, string, string) {
+	t.Helper()
 	defer measureTestPhase(t, "create_database")()
 	admin := rankingTestAdmin(t, referenceDB)
 	t.Cleanup(func() { admin.Close() })
@@ -285,13 +368,13 @@ func newLegacyUpgradeDatabase(t *testing.T, referenceDB *sql.DB, databaseID stri
 	if _, err := rand.Read(suffix); err != nil {
 		t.Fatal(err)
 	}
-	database := "upgrade" + hex.EncodeToString(suffix[:6])
-	if _, err := admin.Exec("CREATE DATABASE " + database); err != nil {
+	database := prefix + hex.EncodeToString(suffix[:6])
+	if _, err := admin.Exec("CREATE DATABASE `" + database + "`"); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		defer measureTestPhase(t, "drop_database")()
-		if _, err := admin.Exec("DROP DATABASE " + database); err != nil {
+		if _, err := admin.Exec("DROP DATABASE `" + database + "`"); err != nil {
 			t.Error(err)
 		}
 	})

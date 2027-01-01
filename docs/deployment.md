@@ -201,9 +201,22 @@ RelayGauge 的部署服务名、程序名、默认配置目录、环境变量和
 
 ### 本机数据库升级
 
-将私有配置中的 `RELAYGAUGE_DB_MIGRATION_CNF` 指向仓库外权限为 `0600` 的独立迁移账号 MySQL 客户端配置（`[client]`，包含连接方式、用户及凭据）。不要复制应用账号或给它追加 `ALTER`。脚本在确认和停服前只读核对当前授权账户及目标库的直接库级授权：预检需要 `SELECT`，执行扩表或改列需要 `ALTER, CREATE, INSERT`，旧排名退役或旧日统计升级另需 `UPDATE`，退役触发器还需 `TRIGGER`。不以其他库、全局、表级或角色授权替代；库名中的通配符须按服务器设置精确转义。此检查不能保证执行时权限、锁或磁盘条件不变。
+使用 MySQL 8.0 或 8.4 的 `mysql` 客户端。首次升级和续跑均先离线核验客户端，预检查询、各阶段 DDL 和复核共用同一客户端及私有配置。脚本通过 `env -i` 清除继承的连接设置，将主目录和 `MYSQL_TEST_LOGIN_FILE` 指向无法加载登录文件的位置，8.4 还会核验并使用 `--no-login-paths`。请在迁移配置中写全连接参数，文件路径使用绝对路径。迁移配置须为独立文件，不能通过 `!include` 或 `!includedir` 引入其他配置。升级在私有构建目录中保存本轮使用的 0600 副本，退出时随目录清理。期间轮换原文件会在下次运行时生效。
 
-如因缺权中断，脚本不会停服或执行 DDL；若此前已有升级标记，保持服务隔离并改用合规迁移账号。若首次切换确认已过期，先核实原文件来源并移至私有备份，重新确认备份、隔离和排空，不直接修改有效期。然后执行：
+若提示无法确认登录文件隔离，检查 `PATH` 中的客户端版本、安装完整性及系统的 `/dev/null` 设备。脚本在停服和 DDL 前拒绝继续，不回退到用户登录配置。若续跑时隔离、目标身份或授权核验失败，保留原升级标记和停服状态，核对原目标和已提交的结构变更，修复原因后重新执行同一命令。不要删除标记或直接启动旧版。
+
+将私有配置中的 `RELAYGAUGE_DB_MIGRATION_CNF` 指向仓库外权限为 `0600` 的独立迁移账号 MySQL 客户端配置（`[client]`，包含连接方式、用户及凭据）。不要复制应用账号或给它追加 `ALTER`。脚本在确认和停服前只读核对当前账号的直接库级授权。预检需要 `SELECT`，扩表或改列需要 `ALTER, CREATE, INSERT`，旧排名退役或旧日统计升级另需 `UPDATE`，旧排名退役还需 `TRIGGER`。此检查不能保证执行时权限、锁或磁盘条件不变。
+
+先在目标服务器执行 `SELECT @@GLOBAL.partial_revokes;`。以只需升级请求表的合成库 `example_database` 为例，由管理员按结果选用一行，替换示例库名和迁移账号。脚本不会修改服务器设置或自动授权。
+
+```sql
+-- 0 (OFF) 时分别用 \_ 和 \% 匹配字面下划线和百分号
+GRANT SELECT, ALTER, CREATE, INSERT ON `example\_database`.* TO 'example_migrator'@'localhost';
+-- 1 (ON) 时直接写字面库名
+GRANT SELECT, ALTER, CREATE, INSERT ON `example_database`.* TO 'example_migrator'@'localhost';
+```
+
+若提示缺少直接库级权限，在私有连接中用 `SELECT CURRENT_USER(), DATABASE();` 和 `SHOW GRANTS;` 核对实际账号、库名和转义，按本轮步骤补齐缺项。覆盖多库的通配授权、相似库或其他库的授权、全局、表级或角色授权均不能替代。首次预检失败时脚本不会停服或执行 DDL。续跑也会重新核验身份和权限，拒绝时保留原标记，保持服务停止。若首次切换确认已过期，先核实原文件来源并移至私有备份，重新确认备份、隔离和排空，不直接修改有效期。然后执行：
 
 ```bash
 ./deploy/deploy-local.sh --upgrade
@@ -355,9 +368,9 @@ Go 服务默认以 `INFO` 级别输出 JSON 结构化日志到标准错误，由
 | `RELAYGAUGE_NGINX_CONF`、`RELAYGAUGE_NGINX_SITE_DIR`、`RELAYGAUGE_CERT_DIR` | 反向代理和证书位置 |
 | `RELAYGAUGE_MC_PORT`、`RELAYGAUGE_LEGACY_PORT`、`RELAYGAUGE_REMOTE_MYSQL_SOCKET` | 监听端口和数据库连接端点 |
 
-`${RELAYGAUGE_DB_USER}@localhost` 对 `${RELAYGAUGE_DATABASE}` 使用库级 `CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES` 权限。库名在 MySQL `GRANT` 语句中必须转义下划线，以精确授权给目标库。当前服务运行时只使用这些权限，不授予 `GRANT OPTION`、管理级权限或 `DROP`。启动和 `-check-db` 会核对所需库级权限，缺少时会在监听 HTTP 端口前给出具体缺项。
+`${RELAYGAUGE_DB_USER}@localhost` 对 `${RELAYGAUGE_DATABASE}` 使用库级 `CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES` 权限。按[本机数据库升级](#本机数据库升级)中的服务器设置精确指定库名。当前服务运行时只使用这些权限，不授予 `GRANT OPTION`、管理级权限或 `DROP`。启动和 `-check-db` 会核对所需库级权限，缺少时会在监听 HTTP 端口前给出具体缺项。
 
-新环境或权限修复时，由管理员通过私有数据库连接执行以下授权。下面仅为示例，请替换库名和账号。数据库名中的 `\_` 用于匹配字面下划线。
+新环境或权限修复时，由管理员通过私有数据库连接执行以下授权。下面仅为示例，请替换库名和账号。示例适用于 `partial_revokes=OFF`，若为 `ON`，将库名写为 `example_database`。
 
 ```sql
 GRANT CREATE, SELECT, INSERT, UPDATE, DELETE, REFERENCES

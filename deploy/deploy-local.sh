@@ -109,7 +109,7 @@ save_release() {
   mkdir -p -m 700 -- "$releases" "$directory"
   if [[ -e $destination || -L $destination ]]; then
     safe_release "$destination" "$digest" ||
-      fail "版本留存文件校验失败：$destination"
+      fail '版本留存文件校验失败，请核对留存版本的完整性和兼容性。'
     return
   fi
   install -m 755 -- "$source" "$destination.tmp.$$"
@@ -176,13 +176,30 @@ run_upgrade() {
   local tool table column_present
   local -a ranking_source_tables=()
 
-  for tool in mysql python3 stat; do
+  for tool in mysql python3 stat env; do
     command -v "$tool" >/dev/null || fail "--upgrade 缺少命令 $tool。"
   done
   [[ -n $migration_cnf ]] || fail '请在私有部署配置中设置 RELAYGAUGE_DB_MIGRATION_CNF，指向权限为 0600 的 MySQL 迁移账号配置文件。'
-  [[ -f $migration_cnf && ! -L $migration_cnf && -r $migration_cnf ]] || fail '迁移账号配置必须是当前用户可读的普通文件，且不能是符号链接。'
-  mode_bits=$(stat -c '%a' -- "$migration_cnf") || fail '无法核对迁移账号配置权限。'
-  [[ $mode_bits == 600 ]] || fail '迁移账号配置权限必须严格为 0600。'
+  # Pin a self-contained configuration for all connections, including after
+  # the operator prompt. The private build directory is removed on exit.
+  python3 - "$migration_cnf" "$work/migration.cnf" <<'PY' || fail '无法固定迁移配置，升级未继续。'
+import os, stat, sys
+try:
+    with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError()
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise SystemExit("迁移账号配置权限必须严格为 0600。")
+        data = source.read()
+        if any(line.lstrip().startswith(b"!") for line in data.splitlines()):
+            raise SystemExit("迁移账号配置必须独立，不能包含外部配置。")
+        with os.fdopen(os.open(sys.argv[2], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as target:
+            target.write(data)
+except OSError:
+    raise SystemExit("迁移账号配置必须是当前用户可读的普通文件，且不能是符号链接。")
+PY
+  migration_cnf="$work/migration.cnf"
 
   target_json=$(python3 - "$config_dir/mysql.json" <<'PY'
 import json, sys
@@ -223,13 +240,31 @@ except Exception:
 PY
   ) || fail '无法读取 mysql.json 中的数据库身份编号。'
 
+  # --defaults-file alone still accepts .mylogin.cnf. MySQL 8.0 lacks
+  # --no-login-paths. Both possible login paths have a non-directory parent.
+  timing_phase 核验客户端登录文件隔离
+  local client version isolation_error='无法确认 MySQL 客户端登录文件隔离，请检查 8.0 或 8.4 客户端。本次未执行停服或 DDL。'
+  client=$(type -P mysql) || fail "$isolation_error"
+  [[ -c /dev/null ]] || fail "$isolation_error"
+  local -a mysql_cmd=(env -i HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf "$client")
+  local -a login_options=()
+  version=$("${mysql_cmd[@]}" --no-defaults --version 2>/dev/null) || fail "$isolation_error"
+  [[ $version =~ (^|/)mysql[[:space:]]+Ver[[:space:]]+8\.(0|4)\.[0-9]+ && $version != *MariaDB* ]] ||
+    fail "$isolation_error"
+  if [[ ${BASH_REMATCH[2]} == 4 ]]; then
+    login_options=(--no-login-paths)
+    "${mysql_cmd[@]}" --no-defaults "${login_options[@]}" --version >/dev/null 2>&1 || fail "$isolation_error"
+  fi
+  migration_mysql() {
+    "${mysql_cmd[@]}" --defaults-file="$migration_cnf" "${login_options[@]}" --batch --database="$expected_db" "$@" 2>/dev/null
+  }
   migration_query() {
-    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --skip-column-names --silent \
-      --database="$expected_db" --execute="$1"
+    migration_mysql --skip-column-names --silent --execute="$1"
   }
   # Keep identity values in separate result columns. The mysql CLI escapes a
   # literal tab embedded in CONCAT as `\t` in batch mode, so a concatenated
   # field cannot be reliably split by Bash's tab-delimited read.
+  timing_phase 核验迁移目标身份
   actual_target=$(migration_query 'SELECT @@server_uuid,DATABASE()') ||
     fail '迁移账号无法连接目标数据库；未停止服务或执行 DDL。'
   IFS=$'\t' read -r actual_server actual_db <<<"$actual_target"
@@ -238,13 +273,19 @@ PY
 
   # Require direct grants on this exact schema. A global grant, a role or a
   # privilege on a similarly named database is not proof of this contract.
+  # With wildcard grants, compare the canonical escaped name byte for byte.
+  # CHAR(92) keeps the backslash independent of the session SQL mode.
   timing_phase 核验迁移账号权限
   local grant_row migration_account grants
   grant_row=$(migration_query "SELECT CURRENT_USER(), COALESCE((
     SELECT GROUP_CONCAT(privilege_type ORDER BY privilege_type)
     FROM information_schema.schema_privileges
-    WHERE grantee=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)),'@',QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))
-      AND BINARY table_schema=BINARY DATABASE()
+    WHERE BINARY grantee=BINARY CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)),'@',QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))
+      AND BINARY table_schema=BINARY CASE @@GLOBAL.partial_revokes
+        WHEN 0 THEN REPLACE(REPLACE(REPLACE(DATABASE(), CHAR(92), CHAR(92,92)),
+                            '_', CHAR(92,95)), '%', CHAR(92,37))
+        WHEN 1 THEN DATABASE()
+      END
   ),'-')") || fail '无法读取目标库迁移授权；本次未执行停服或 DDL。'
   IFS=$'\t' read -r migration_account grants <<<"$grant_row"
   [[ $migration_account == ?*@?* && $migration_account != *@*@* && -n $grants && $grant_row != *$'\n'* ]] ||
@@ -463,13 +504,13 @@ PY
 
   if [[ $need_requests == true ]]; then
     timing_phase 升级请求表结构
-    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --database="$expected_db" < deploy/codex-requests-upgrade.sql ||
+    migration_mysql < deploy/codex-requests-upgrade.sql ||
       fail '请求表 DDL 失败；服务保持停止，请核对数据库结构后再继续。'
   fi
   if [[ $need_ranking == true ]]; then
     timing_phase 退役旧排名结构
     awk '/^ALTER TABLE / { exit } { print }' deploy/ranking-retire.sql >"$work/ranking-retire-pre.sql"
-    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --database="$expected_db" <"$work/ranking-retire-pre.sql" ||
+    migration_mysql <"$work/ranking-retire-pre.sql" ||
       fail '旧排名退役前置语句失败；服务保持停止，请核对数据库结构。'
     mapfile -t ranking_source_tables < <(sed -nE 's/^ALTER TABLE ([a-zA-Z_][a-zA-Z0-9_]*) DROP COLUMN ranking_changed, ALGORITHM=INSTANT;.*/\1/p' deploy/ranking-retire.sql)
     [[ ${#ranking_source_tables[@]} == 6 ]] || fail '旧排名迁移脚本的来源表清单异常；服务保持停止。'
@@ -486,7 +527,7 @@ PY
   fi
   if [[ $need_daily == true ]]; then
     timing_phase 升级日统计结构
-    mysql --defaults-file="$migration_cnf" --no-login-paths --batch --database="$expected_db" < deploy/ranking-daily-upgrade.sql ||
+    migration_mysql < deploy/ranking-daily-upgrade.sql ||
       fail '日统计 DDL 失败；服务保持停止，请核对数据库结构后再继续。'
   fi
 
