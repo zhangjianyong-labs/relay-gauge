@@ -1,7 +1,6 @@
 package relaygauge
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,20 +12,8 @@ import (
 )
 
 func TestCodexActiveRequestsSharedMySQL(t *testing.T) {
-	db := newTestDatabase(t)
-	key := bytes.Repeat([]byte{73}, 32)
-	target := enrollTestDatabase(t, db, key)
-	open := func(name string) *benchmarkHandler {
-		t.Helper()
-		s, err := startTestStore(t, db, target, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(s.close)
-		s.node = name
-		return newHandler(s, false)
-	}
-	a, b := open("local"), open("remote")
+	localStore, remoteStore, _ := testNodePair(t)
+	a, b := newHandler(localStore, false), newHandler(remoteStore, false)
 	start := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Second)
 	local := responses.RequestRecord{ID: "local", StartedAt: start, Model: "gpt-5", Protocol: "responses", Status: "running"}
 	remote := responses.RequestRecord{ID: "remote", StartedAt: start.Add(-time.Second), Model: "gpt-5", Protocol: "chat_completions", Status: "running", StationID: 3, StationName: "测试站", GroupName: "线路", GroupID: 8, ReasoningCaptured: true, ReasoningEffort: stringPointer("high")}
@@ -43,7 +30,7 @@ func TestCodexActiveRequestsSharedMySQL(t *testing.T) {
 		res := callWeb(a, httptest.NewRequest(http.MethodGet, "/api/codex/active-requests"+scope, nil), cookie)
 		var result codexActiveRequestList
 		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &result) != nil {
-			t.Fatalf("snapshot %s", res.Body)
+			t.Fatalf("invalid snapshot, status %d", res.Code)
 		}
 		return result.Requests
 	}
@@ -59,10 +46,22 @@ func TestCodexActiveRequestsSharedMySQL(t *testing.T) {
 	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &overview) != nil || overview.Active != 1 || overview.Total != 0 {
 		t.Fatalf("active=%d history=%d", overview.Active, overview.Total)
 	}
-	// A stopped database must not hide local progress or resurrect another process's requests.
-	offline := newHandler(nil, false)
-	a = offline
-	cookie.Value = a.createSession()
+	// Keep the handler, session and activity hub alive during a failed read.
+	localStore.connMu.Lock()
+	conn := localStore.conn
+	localStore.conn = nil
+	localStore.connMu.Unlock()
+	defer func() {
+		localStore.connMu.Lock()
+		localStore.conn = conn
+		localStore.connMu.Unlock()
+	}()
+	if _, err := localStore.listCodexRequests(); err != errStoreUnavailable {
+		t.Fatal("history read did not exercise the unavailable database")
+	}
+	if list := read(""); len(list) != 1 || list[0].ID != local.ID {
+		t.Fatal("lost active request during database outage")
+	}
 	local.ReceivedBytes = 1234
 	a.activeRequests.update(local)
 	if list := read(""); len(list) != 1 || list[0].ReceivedBytes != 1234 {

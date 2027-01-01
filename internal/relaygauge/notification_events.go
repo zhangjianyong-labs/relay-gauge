@@ -41,6 +41,27 @@ func setNotificationTrigger(ctx context.Context, tx *sql.Tx, runID int64, trigge
 	return err
 }
 
+func recordLocalNotification(ctx context.Context, tx *sql.Tx, id int64) error {
+	batch, ok := ctx.Value(notificationBatchKey{}).(*notificationBatch)
+	if !ok {
+		return nil
+	}
+	if err := saveNotificationOrigin(ctx, tx, id, batch.nodeID); err != nil {
+		return err
+	}
+	rememberNotificationID(ctx, id)
+	return nil
+}
+
+// The notification table is shared history and predates stable node identity.
+// Keep provenance in a companion table so existing service accounts need only
+// CREATE privileges for additive schema, while old events remain unknown.
+func saveNotificationOrigin(ctx context.Context, tx *sql.Tx, notificationID int64, nodeID string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO workspace_notification_origins(notification_id,source_node_id)
+		VALUES (?,NULLIF(?,''))`, notificationID, nodeID)
+	return err
+}
+
 // Each outage transaction creates at most one event. Its allocated ID
 // identifies the exact insert even when another node reports the same work.
 // Do not issue a second insert until a locking read proves rollback.
@@ -98,7 +119,9 @@ func notifyTechnicalOutage(ctx context.Context, tx *sql.Tx, model string) error 
 	if err != nil {
 		return err
 	}
-	rememberNotificationID(ctx, id)
+	if err := recordLocalNotification(ctx, tx, id); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO model_fingerprint_notifications
 		(notification_id,station_id,station_name,group_id,group_name,model) VALUES (?,0,'',0,'',?)`, id, model)
 	return err
@@ -121,7 +144,7 @@ func notifyManualPause(ctx context.Context, tx *sql.Tx, closure qualityClosure) 
 	kind := "quality_paused:" + strconv.FormatInt(closure.Revision, 10)
 	result, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome)
 		VALUES (?,?,'fail') ON DUPLICATE KEY UPDATE source_id=source_id`, kind, closure.RunID)
-	return recordNotification(ctx, result, err)
+	return recordNotification(ctx, tx, result, err)
 }
 
 func clearRecoveredPause(ctx context.Context, tx *sql.Tx, target detectionTarget) error {
@@ -142,7 +165,7 @@ func notifyReviewException(ctx context.Context, tx *sql.Tx, kind string, runID i
 		FROM runs r LEFT JOIN run_detection d ON d.run_id=r.id
 		WHERE r.id=? AND (d.judgment='fail' OR r.status='error')
 		ON DUPLICATE KEY UPDATE source_id=source_id`, kind, runID)
-	return recordNotification(ctx, result, err)
+	return recordNotification(ctx, tx, result, err)
 }
 
 func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
@@ -151,7 +174,27 @@ func notifyReviewReminder(ctx context.Context, tx *sql.Tx, runID int64) error {
 		LEFT JOIN run_detection d ON d.run_id=r.id
 		WHERE r.id=? AND `+latestPendingRun+`
 		ON DUPLICATE KEY UPDATE source_id=source_id`, runID)
-	return recordNotification(ctx, result, err)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return err
+	}
+	reminderID, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	// Do not substitute the reminder writer's node. A missing detection origin
+	// is legacy/unknown and remains NULL through the reminder chain.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_notification_origins(notification_id,source_node_id)
+		VALUES (?,(SELECT origin.source_node_id FROM workspace_notifications detection
+		LEFT JOIN workspace_notification_origins origin ON origin.notification_id=detection.id
+		WHERE detection.kind='detection' AND detection.source_id=? LIMIT 1))`, reminderID, runID); err != nil {
+		return err
+	}
+	rememberNotificationID(ctx, reminderID)
+	return nil
 }
 
 func (item *notification) classify(automatic bool, trigger string) {

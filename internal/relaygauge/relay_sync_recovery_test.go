@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -219,8 +221,8 @@ func TestRelaySyncBrowserFinishRollbackMySQL(t *testing.T) {
 	checkRecoveryBrowser(t, newRelayService(db), input.JobID, c.StationID, "completed", 1)
 }
 
-// Lose the acknowledgement of a real batch transaction without killing the
-// instance-lock session. Count checkpoint verification, not status reads.
+// Inject a fault at a real transaction boundary. Count checkpoint verification,
+// not status reads.
 type batchFaultConnector struct {
 	driver.Connector
 	lose, failRead, rollback atomic.Bool
@@ -228,8 +230,9 @@ type batchFaultConnector struct {
 }
 type batchFaultConn struct {
 	dbtraffic.MySQLConn
-	f     *batchFaultConnector
-	batch bool
+	f            *batchFaultConnector
+	batch        bool
+	beforeCommit func()
 }
 
 func (f *batchFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -270,6 +273,10 @@ type batchFaultTx struct {
 }
 
 func (tx *batchFaultTx) Commit() error {
+	if f := tx.c.beforeCommit; f != nil {
+		tx.c.beforeCommit = nil
+		f()
+	}
 	if tx.c.batch && tx.c.f.rollback.Swap(false) {
 		if err := tx.Tx.Rollback(); err != nil {
 			return err
@@ -317,6 +324,84 @@ func faultBatchStore(t *testing.T) (*store, *batchFaultConnector, func() *store)
 		t.Cleanup(restarted.close)
 		return restarted
 	}
+}
+
+// Station locks are node-local. The ordinary work session owns the group
+// transaction, including its binding, credential and latest quote.
+func TestSharedRelayStationWriteDisconnectMySQL(t *testing.T) {
+	writer, _, _ := faultBatchStore(t)
+	site := saveRelaySyncTestStation(t, writer, relayConnection{
+		Name: "并发站", Provider: "sub2api", AccountID: "42", PanelURL: "https://write.example.com",
+		BaseURL: "https://write.example.com/v1", Session: []byte("{}"),
+	}, "7")
+	peer, err := startTestStoreOnNode(t, writer.db, readTestTarget(t, writer.db), bytes.Repeat([]byte{73}, 32), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(peer.close)
+	ctx := t.Context()
+	stale := relayGroupInput{ConnectionID: site.ID, Revision: site.Revision, StableID: true, RemoteID: "7",
+		Name: "旧结果", Model: "gpt-5", RemoteKeyID: "old", APIKey: "fixture-old", Multiplier: 9}
+	assertGroup := func(name, keyID, secret string, multiplier float64) {
+		t.Helper()
+		groups, err := peer.relayLocalGroups(site.StationID)
+		if err != nil || len(groups) != 1 || groups[0].Name != name || groups[0].Multiplier != multiplier {
+			t.Fatal("分组名称或倍率被覆盖", err)
+		}
+		if got, err := peer.lookupRelayKeySecret(site.ID, "7", keyID); err != nil || got != secret {
+			t.Fatal("分组绑定或凭据被覆盖", err)
+		}
+		var quote float64
+		if err := peer.db.QueryRowContext(ctx, "SELECT multiplier FROM relay_group_quotes WHERE group_id=?", groups[0].ID).Scan(&quote); err != nil || quote != multiplier {
+			t.Fatal("分组报价被覆盖", err)
+		}
+	}
+	op := relayNamedOperationPrefix + strings.Repeat("b", 24)
+	if _, created, err := writer.beginRelayKeyOperation(ctx, site.ID, site.Revision, "7", op); err != nil || !created {
+		t.Fatal("未保留创建操作", err)
+	}
+
+	// Cut the actual work session after saveRelayGroup has written all rows,
+	// immediately before the driver sends COMMIT.
+	id := workSessionID(t, writer)
+	var killed bool
+	err = writer.withConnection(func(_ context.Context, conn *sql.Conn) error {
+		return conn.Raw(func(raw any) error {
+			raw.(*batchFaultConn).beforeCommit = func() {
+				if _, err := peer.db.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
+					t.Error("未能中断写入连接", err)
+					return
+				}
+				killed = true
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.saveRelayGroup(ctx, stale); !killed || !errors.Is(err, errConfigPending) {
+		t.Fatal("未在分组提交前断线或错误确认成功", err)
+	}
+	assertGroup("已导入组", "original", "fixture-original", 1)
+	fresh := stale
+	fresh.Name, fresh.RemoteKeyID, fresh.APIKey, fresh.Multiplier = "新结果", "new", "fixture-new", 2
+	if _, err := peer.saveRelayGroup(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.saveRelayGroup(ctx, stale); !errors.Is(err, errStoreUnavailable) {
+		t.Error("原节点断线后仍可写入旧分组", err)
+	}
+	if err := writer.clearRelayKeyOperation(ctx, site.ID, op); !errors.Is(err, errStoreUnavailable) {
+		t.Error("断线后仍可撤销未决操作", err)
+	}
+	if err := writer.completeRelayKeyOperation(ctx, site.ID, op, stale.RemoteKeyID, stale.APIKey); !errors.Is(err, errStoreUnavailable) {
+		t.Error("断线后仍可确认未决操作", err)
+	}
+	if pending, err := peer.loadRelayKeyOperation(site.ID, "7"); err != nil || pending.ID != op || !pending.awaitingDiscovery() {
+		t.Error("未决操作丢失或被改写", err)
+	}
+	assertGroup("新结果", "new", "fixture-new", 2)
 }
 
 func TestRelaySyncBrowserFinishUncertainMySQL(t *testing.T) {

@@ -254,8 +254,8 @@ func TestFingerprintReviewStaleMySQL(t *testing.T) {
 			reviewRound(t, owner, target, 1)
 			waitReviewIdle(t, owner)
 			first := fpOverview(t, owner).Targets[0]
-			if first.NextMS == 0 {
-				t.Fatal("missing review deadline")
+			if first.NextMS == 0 || first.EffectiveVerdict != "mismatch" || first.EffectiveRunID == 0 {
+				t.Fatal("missing mismatch or review deadline")
 			}
 			queued := tc != "reset before first question"
 			if queued {
@@ -292,14 +292,16 @@ func TestFingerprintReviewStaleMySQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			before := fpOverview(t, owner).Targets[0]
 			close(release)
 			waitReviewIdle(t, owner)
-			if sent.Load() != 0 || queued && started.Load() != 0 {
+			if sent.Load() != 0 || queued && started.Load() != 0 || !queued && started.Load() != 1 {
 				t.Fatalf("stale review started=%d sent=%d", started.Load(), sent.Load())
 			}
 			waitFingerprintStatus(t, db, review, "error")
 			after := fpOverview(t, owner).Targets[0]
-			if after.Avoiding || after.NextMS != 0 || after.Failures != 0 || after.LastValidMS != first.LastValidMS {
+			if after.Avoiding || after.NextMS != 0 || after.Failures != 0 || after.LastValidMS != first.LastValidMS ||
+				after.BackoffMS != before.BackoffMS || after.EffectiveRunID != before.EffectiveRunID || after.EffectiveVerdict != before.EffectiveVerdict {
 				t.Fatal("expired review changed the local decision or backoff")
 			}
 		})

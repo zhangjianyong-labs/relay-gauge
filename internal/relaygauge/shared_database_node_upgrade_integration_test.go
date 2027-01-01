@@ -238,9 +238,12 @@ func rehearseNodeUpgrade(t *testing.T, f *sharedGenerationFixture, admin *sql.DB
 	history.check(t, a, true)
 	history.check(t, b, true)
 	a.call(t, http.MethodPost, fmt.Sprintf("/api/runs/%d/judgment", quality.work), map[string]any{"judgment": "pass", "judgment_revision": 1}, http.StatusConflict)
+	// Compare restored data before A scans B's newer events and advances
+	// its own cursor. Both nodes must still return no desktop releases.
+	checkQuality(replay)
 	quality.checkRestored(t, a)
 	quality.checkRestored(t, b)
-	checkQuality(replay)
+	requireUpgradeCount(t, replay, 2, "SELECT COUNT(*) FROM desktop_notification_node_cursors WHERE subscriber=? AND through_id=?", upgradeSubscriber, quality.cursor)
 	t.Log("quality re-upgrade: A/B retain alias, four closure records, revision 3, fingerprint history and cursor without redelivery")
 	checkUpgradePause(t, a, "", 0)
 	checkUpgradePause(t, b, job.JobID, st.ID)

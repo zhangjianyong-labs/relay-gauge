@@ -59,8 +59,12 @@ func TestQualityClosureMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending := saveCodexRouteTestWork(t, db, group, qualityModel, "2026-12-09T00:00:00Z")
-	judge(work, "fail")
+	configClient(t, a)(fmt.Sprintf("/api/runs/%d/judgment", work), `{"judgment":"fail"}`, 200)
 	available(a, false)
+	history := configClient(t, b)(fmt.Sprintf("/api/workbench/history?group_id=%d", group), "", 200)
+	if len(history.Runs) < 2 || history.Runs[1].ID != work || history.Runs[1].Judgment == nil || *history.Runs[1].Judgment != "fail" {
+		t.Fatal("peer did not see the shared judgment")
+	}
 	if queued.BeforeSend(t.Context()) == nil {
 		t.Fatal("sent after closure")
 	}
@@ -111,6 +115,21 @@ func TestQualityClosureMySQL(t *testing.T) {
 	available(a, false)
 	judge(work, "pass")
 	available(a, false)
+	// A newer passing work and elapsed time cannot lift the manual closure.
+	setPelicanTestClock(t, time.Now().UTC().Add(30*24*time.Hour), a, b)
+	judge(pending, "pass")
+	available(a, false)
+	syncNode(a)
+	available(a, false)
+	available(b, true)
+	b.close()
+	b = openQualityNode(t, db, b.nodeID)
+	available(b, false)
+	restoreManualRoute(t, b, group)
+	available(b, true)
+	available(a, false)
+	syncNode(a)
+	available(a, true)
 }
 
 func restoreChannel(t *testing.T, s *store, target detectionTarget, v qualityClosure, want int) {

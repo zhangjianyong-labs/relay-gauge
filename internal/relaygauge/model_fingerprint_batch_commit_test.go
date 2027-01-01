@@ -155,6 +155,11 @@ func TestFingerprintBatchUncertainCommitMySQL(t *testing.T) {
 		if err != context.DeadlineExceeded || fault.writes.Load() != 1 || fault.reads.Load() != 1 || len(localRuns(owner)) != 0 {
 			t.Fatal("failed statement mistaken for uncertain commit", err)
 		}
+		var residual int
+		if err := db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM model_fingerprint_runs) +
+			(SELECT COUNT(*) FROM model_fingerprint_evidence) + (SELECT COUNT(*) FROM model_fingerprint_batch_runs)`).Scan(&residual); err != nil || residual != 0 {
+			t.Fatalf("link failure left %d rows: %v", residual, err)
+		}
 	})
 	t.Run("verification unavailable", func(t *testing.T) {
 		fault.writes.Store(0)
@@ -181,6 +186,7 @@ func TestFingerprintBatchUncertainCommitMySQL(t *testing.T) {
 		{"other process", update + `r.accepted_instance='previous'` + second},
 		{"terminal", update + `r.status='error'` + second},
 		{"missing member", `DELETE FROM model_fingerprint_batch_runs WHERE batch_id=? AND round_number=2`},
+		{"wrong target", update + `r.model='gpt-5'` + second},
 		{"wrong round", update + `b.round_number=1` + second},
 		{"wrong run", update + `r.id=1000,b.run_id=1000` + second},
 		{"different submission", `UPDATE model_fingerprint_runs SET submission_id=UUID() WHERE submission_id=?`},

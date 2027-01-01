@@ -156,6 +156,8 @@ func TestCodexRecoveryMySQL(t *testing.T) {
 		return page
 	}
 	restarted := start(dir)
+	restarted.close()
+	restarted = start(dir)
 	var invalid bool
 	if err := db.QueryRow("SELECT NOT complete AND revision=1 FROM codex_daily_state WHERE node_id=? AND start_day=?", a.nodeID, dayName(old)).Scan(&invalid); err != nil || !invalid {
 		t.Fatal("recovery did not invalidate the start day", err)

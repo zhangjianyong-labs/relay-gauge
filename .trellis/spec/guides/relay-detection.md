@@ -128,7 +128,7 @@
 
 - 自动鹈鹕只在本机等待建单时合并普通原因（`first`、`expired`、`count`），受理后不追加，`recovery` 只兼容旧记录。`savePelicanTriggers` 在终态事务中与站内通知一并保存原因。保留首个原因兼容原事件，多原因另存 `notification_trigger_sets`。`deliveryEvent` 按合并顺序匹配各渠道订阅，首轮和补提醒每轮飞书最多一次，桌面按授权订阅者各最多一次。任务内重试不逐次通知。仅有旧模式 `time`、`requests` 或无细分原因的自动成功记录为 `automatic`，不推断原因。最终失败或超时归为 `auto_failed`，手动结果为 `manual`、`manual_failed`。
 - `codex_quality_pauses` 仅合并暂停通知，不控制选路。人工暂停按模型跨节点合并，恢复后同一作品以新修订再次关闭可重新提醒。新通知的持久化类型为 `quality_paused:<关闭修订>`，来源仍是作品编号；历史查询与推送统一按 `quality_paused` 处理。指纹正式异常与手动恢复在判定或恢复事务登记通知，提交后才推送。
-- 飞书仅由来源节点在通知提交后按新编号复核并异步投递。桌面扩展按授权编号和游标增量领取；作品提醒须复核是否仍为最新待评审作品，不能以已读状态代替。投递、旧游标兼容及补提醒见[评审通知](batch-generation.md#评审通知)。`GET /api/notifications/subscriptions` 回显两渠道，POST 同路径按 `channel`、`enabled`、`events` 单独保存。
+- 飞书仅由来源节点在通知提交后按新编号复核并异步投递。桌面提醒只在来源节点按授权编号独立领取。检测终态、通知和 `workspace_notification_origins` 来源记录同事务写入。补提醒继承首轮来源，缺失来源只保留站内历史；作品提醒须复核是否仍为最新待评审作品，不能以已读状态代替。投递、旧游标兼容及补提醒见[评审通知](batch-generation.md#评审通知)。`GET /api/notifications/subscriptions` 回显两渠道，POST 同路径按 `channel`、`enabled`、`events` 单独保存。
 
 ### 发起检测
 

@@ -1,4 +1,5 @@
 import os
+import re
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
@@ -9,11 +10,14 @@ from playwright.sync_api import expect, sync_playwright
 
 BASE = "http://127.0.0.1:" + str(int(os.environ["RELAYGAUGE_TEST_PORT"])) + "/"
 CONFIG = Path(os.environ["RELAYGAUGE_TEST_WORKSPACE"])
+NODE_ID = (CONFIG / "node-id").read_text().strip()
+if not re.fullmatch(r"[0-9a-fA-F]{32}", NODE_ID):
+    raise ValueError("测试节点身份无效")
 fixture = import_module("seed-codex-overview-fixture")
 desktop = import_module("accept-desktop-fixture")
 
 
-def check(context, connection, works):
+def check(context, connection, works, node_id):
     page = context.new_page()
     page.goto(BASE)
     page.bring_to_front()
@@ -31,6 +35,8 @@ def check(context, connection, works):
             INSERT INTO run_groups(run_id,group_id,group_name) VALUES (@work,@desktop_group,'组');
             INSERT INTO notification_triggers(run_id,reason) VALUES (@work,'{reason}');
             INSERT INTO workspace_notifications(kind,source_id,outcome) VALUES ('detection',@work,'{status}');
+            INSERT INTO workspace_notification_origins(notification_id,source_node_id)
+              VALUES (LAST_INSERT_ID(),'{node_id}');
             SELECT @work;
         """)
         works.append(int(result))
@@ -102,7 +108,7 @@ with fixture.open_connection(CONFIG) as connection, TemporaryDirectory() as tmp,
             INSERT INTO station_groups(station_id,position,name,model) VALUES (@desktop_station,1,'组','gpt-5');
             SET @desktop_group=LAST_INSERT_ID();
         """)
-        check(context, connection, works)
+        check(context, connection, works, NODE_ID)
         chromium_version = context.browser.version
     finally:
         context.close()
@@ -114,6 +120,8 @@ with fixture.open_connection(CONFIG) as connection, TemporaryDirectory() as tmp,
         if works:
             ids = ",".join(map(str, works))
             connection.query(f"""
+                DELETE o FROM workspace_notification_origins o
+                  JOIN workspace_notifications n ON n.id=o.notification_id WHERE n.source_id IN ({ids});
                 DELETE FROM workspace_notifications WHERE source_id IN ({ids});
                 DELETE FROM notification_triggers WHERE run_id IN ({ids});
                 DELETE FROM run_detection WHERE run_id IN ({ids});

@@ -75,7 +75,7 @@ func robotWork(t *testing.T, entry *store, group int, trigger, outcome string) i
 		completed := time.Date(2026, 12, 25, 9, 1, 0, 0, time.UTC)
 		notice, err := tx.ExecContext(ctx, `INSERT INTO workspace_notifications(kind,source_id,outcome,created_at)
 			VALUES('detection',?,?,FROM_UNIXTIME(?))`, runID, outcome, completed.Unix())
-		return recordNotification(ctx, notice, err)
+		return recordNotification(ctx, tx, notice, err)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -178,10 +178,14 @@ func TestFeishuSharedDeliveryMySQL(t *testing.T) {
 	if !strings.Contains(last, "恢复额度耗尽") || !strings.Contains(last, "不过关") || !strings.Contains(last, "处理：https://workspace.example.test/#notification=") {
 		t.Fatal("exhaustion must include final result and action link")
 	}
-	select {
-	case <-received:
-		t.Fatal("duplicate delivery")
-	case <-time.After(1500 * time.Millisecond):
+	// Use another subscribed event as an ordered barrier behind the prior
+	// deliveries. An extra dispatch would arrive before this marker.
+	robotWork(t, first, 4, "first", "success")
+	if !strings.Contains(nextRobotText(t, received), "分组4") {
+		t.Fatal("duplicate delivery before marker")
+	}
+	if got := len(reminderFeed(t, second, 0)); got != 7 {
+		t.Fatalf("expected seven unique notifications, got %d", got)
 	}
 }
 
@@ -208,7 +212,7 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	target := enrollTestDatabase(t, db, key)
 	open := func() *store {
 		t.Helper()
-		entry, err := startTestStore(t, db, target, key)
+		entry, err := startTestStoreOnNode(t, db, target, key, "feishu-node")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -248,8 +252,16 @@ func TestFeishuFailureAndRestartMySQL(t *testing.T) {
 	close(resume)
 	waitForResult("503")
 	entry.close()
+	// Commit an eligible notification before the dispatcher is attached.
+	// Closing the node now leaves a real unsent event, unlike filtered work.
+	offline := open()
+	robotWork(t, offline, 8, "first", "success")
+	offline.close()
 	restarted := open()
 	admin = robotAdmin(t, restarted)
+	if !strings.Contains(admin(robotPath, "", 200).LastResult, "503") {
+		t.Fatal("lost failure result on restart")
+	}
 	robotWork(t, restarted, 4, "recovery", "success")
 	if !strings.Contains(nextRobotText(t, received), "触发原因：恢复检测") {
 		t.Fatal("restart replayed failure, reviewed or superseded work")
@@ -278,12 +290,28 @@ func TestFeishuSourceOnlyMySQL(t *testing.T) {
 	// The peer hasn't adopted this subscription. Its history is shared,
 	// but the next local notification must not pick up the peer's work.
 	robotWork(t, peer, 1, "first", "success")
-	robotWork(t, first, 2, "first", "success")
+	work := robotWork(t, first, 2, "first", "success")
 	if !strings.Contains(nextRobotText(t, received), "分组2") {
 		t.Fatal("another node took over delivery")
 	}
 	if len(reminderFeed(t, peer, 0)) != 2 {
 		t.Fatal("shared history lost")
+	}
+	if err := peer.syncConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	robotAdmin(t, peer)
+	if err := peer.transaction(func(ctx context.Context, tx *sql.Tx) error {
+		return notifyReviewReminder(ctx, tx, work)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	robotWork(t, peer, 3, "first", "success")
+	if !strings.Contains(nextRobotText(t, received), "分组3") {
+		t.Fatal("peer sent a reminder owned by the detection node")
+	}
+	if len(reminderFeed(t, first, 0)) != 4 {
+		t.Fatal("expected one shared reminder and three works")
 	}
 }
 
@@ -294,8 +322,8 @@ func TestFeishuDisabledTrafficMySQL(t *testing.T) {
 	admin(robotPath, robotConfig, 200)
 	meter.Drain()
 	robotWork(t, entry, 1, "first", "success")
-	// BEGIN, four fixture inserts and COMMIT. No cursor, settings or payload read.
-	if got := meter.Drain().Total; got.SQL != 6 || got.Affected != 4 {
+	// BEGIN, five fixture inserts including the source and COMMIT. No cursor, settings or payload read.
+	if got := meter.Drain().Total; got.SQL != 7 || got.Affected != 5 {
 		t.Fatalf("disabled notification traffic: %+v", got)
 	}
 	err := entry.commitConfig(t.Context(), func(_ context.Context, tx *sql.Tx, _ *nodeConfig) error { return tx.Rollback() })

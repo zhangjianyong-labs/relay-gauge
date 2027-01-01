@@ -301,7 +301,7 @@ func (h upgradeQualityHistory) firstUpgrade(t *testing.T, db *sql.DB, b sharedWo
 	if page := upgradeDesktop(t, b, fmt.Sprintf("%s&legacy_through=%d", upgradeDesktopQuery, h.legacyCursor)); len(page.Items) != 0 || page.Cursor != h.legacyCursor {
 		t.Fatal("legacy desktop claim replayed")
 	}
-	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM desktop_notification_cursors WHERE subscriber=? AND through_id=?", upgradeSubscriber, h.legacyCursor)
+	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM desktop_notification_node_cursors WHERE subscriber=? AND through_id=?", upgradeSubscriber, h.legacyCursor)
 	return h.checkRoutes(t, b, bothClosed)
 }
 
@@ -391,7 +391,7 @@ func (h upgradeQualityHistory) snapshot(t *testing.T, db *sql.DB) func(*sql.DB) 
 	requireUpgradeCount(t, db, 3, "SELECT COUNT(*) FROM quality_closures WHERE restored_at IS NOT NULL AND restore_stamp IS NOT NULL")
 	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM run_judgment_revisions WHERE run_id=? AND revision=3", h.work)
 	requireUpgradeCount(t, db, 1, `SELECT COUNT(*) FROM quality_group_aliases WHERE station_id=? AND remote_key=UNHEX(SHA2('remote:sub2api:21',256)) AND group_key=UNHEX(SHA2('remote:21',256))`, h.station)
-	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM desktop_notification_cursors WHERE subscriber=? AND through_id=?", upgradeSubscriber, h.cursor)
+	requireUpgradeCount(t, db, 1, "SELECT COUNT(*) FROM desktop_notification_node_cursors WHERE subscriber=? AND through_id=?", upgradeSubscriber, h.cursor)
 	read := func(db *sql.DB) [][]string {
 		return [][]string{
 			preflightTestRows(t, db, "SELECT id FROM quality_closure_upgrade ORDER BY id"),
@@ -402,6 +402,8 @@ func (h upgradeQualityHistory) snapshot(t *testing.T, db *sql.DB) func(*sql.DB) 
 			preflightTestRows(t, db, "SELECT JSON_ARRAY(run_id,identity_hash,cycle,decision) FROM model_fingerprint_evidence ORDER BY run_id"),
 			preflightTestRows(t, db, "SELECT JSON_ARRAY(id,model,package_version,SHA2(result_json,256)) FROM model_fingerprint_runs ORDER BY id"),
 			preflightTestRows(t, db, "SELECT notification_id FROM desktop_notification_claims ORDER BY notification_id"),
+			preflightTestRows(t, db, "SELECT JSON_ARRAY(source_node_id,subscriber,through_id) FROM desktop_notification_node_cursors ORDER BY source_node_id,subscriber"),
+			preflightTestRows(t, db, "SELECT JSON_ARRAY(notification_id,source_node_id) FROM workspace_notification_origins ORDER BY notification_id"),
 			preflightTestRows(t, db, "SELECT JSON_ARRAY(subscriber,through_id) FROM desktop_notification_cursors ORDER BY subscriber"),
 		}
 	}

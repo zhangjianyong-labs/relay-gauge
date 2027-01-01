@@ -56,43 +56,59 @@ func TestAutoPelicanThresholdAndToggleKeepProgressMySQL(t *testing.T) {
 	})
 	now := time.Now().UTC()
 	setPelicanTestClock(t, now, first, peer)
-	if _, err := first.startDetectionRun(target); err != nil {
-		t.Fatal(err)
+	// Each node needs a recent reviewed sample to isolate the count trigger.
+	setCountThreshold(t, first, 4)
+	configClient(t, peer)(syncURL, "{}", 200)
+	for index, node := range []*store{first, peer} {
+		if _, err := node.startDetectionRun(target); err != nil {
+			t.Fatal(err)
+		}
+		work := waitPelicanWorks(t, node, index+1, "success")
+		if err := node.saveDetectionJudgment(work.ID, "pass"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	work := waitPelicanWorks(t, first, 1, "success")
-	if err := first.saveDetectionJudgment(work.ID, "pass"); err != nil {
-		t.Fatal(err)
-	}
-	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true`)
 	setPelicanTestClock(t, now.Add(15*time.Minute), first, peer)
-	for index := range 150 {
+	for index := range 3 {
 		if err := first.recordCodexRequest(countBusinessRecord(fmt.Sprintf("volume-%d", index), target)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	autoSettingsAPI(t, first, `,"auto_pelican_enabled":false`)
-	for index := range 50 {
-		if err := first.recordCodexRequest(countBusinessRecord(fmt.Sprintf("disabled-%d", index), target)); err != nil {
-			t.Fatal(err)
-		}
+	if err := first.recordCodexRequest(countBusinessRecord("disabled", target)); err != nil {
+		t.Fatal(err)
 	}
 	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true`)
 	first.wakeScheduler()
-	waitPelicanWorks(t, peer, 1, "success")
+	waitPelicanWorks(t, first, 2, "success")
 	configClient(t, first)(syncURL, "{}", 200)
-	setPelicanTestClock(t, now.Add(16*time.Minute), first)
-	if pelicanBusinessRequest(first, target, true, func() int { return 400 }) != 400 {
-		t.Fatal("unexpected business response")
-	}
-	waitPelicanWorks(t, first, 1, "success")
-	autoSettingsAPI(t, first, `,"auto_pelican_request_threshold":100,"auto_pelican_retry_count":2`)
+	setPelicanTestClock(t, now.Add(16*time.Minute), first, peer)
+	reviewBusinessRequest(t, first, target, 400)
+	waitPelicanWorks(t, first, 2, "success")
+
+	autoSettingsAPI(t, first, `,"auto_pelican_request_threshold":3,"auto_pelican_retry_count":2`)
 	first.wakeScheduler()
-	waitPelicanWorks(t, first, 1, "success")
-	if pelicanBusinessRequest(first, target, true, func() int { return 400 }) != 400 {
-		t.Fatal("unexpected business response")
-	}
-	if run := waitPelicanWorks(t, first, 2, "success"); len(run.PelicanReasons) != 1 || run.PelicanReasons[0] != "count" {
+	waitPelicanWorks(t, first, 2, "success")
+	reviewBusinessRequest(t, first, target, 400)
+	run := waitPelicanWorks(t, first, 3, "success")
+	if len(run.PelicanReasons) != 1 || run.PelicanReasons[0] != "count" {
 		t.Fatal("progress was lost or misattributed")
+	}
+	if err := first.saveDetectionJudgment(run.ID, "pass"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The peer still needs four successes until explicitly synchronized.
+	for range 3 {
+		reviewBusinessRequest(t, peer, target, 200)
+	}
+	reviewBusinessRequest(t, peer, target, 400)
+	waitPelicanWorks(t, peer, 3, "success")
+	configClient(t, peer)(syncURL, "{}", 200)
+	waitPelicanWorks(t, peer, 3, "success")
+	reviewBusinessRequest(t, peer, target, 400)
+	if run := waitPelicanWorks(t, peer, 4, "success"); len(run.PelicanReasons) != 1 || run.PelicanReasons[0] != "count" {
+		t.Fatal("peer failed to apply the synchronized threshold")
 	}
 }
 
@@ -135,6 +151,9 @@ func TestAutoPelicanSettingsSharedMySQL(t *testing.T) {
 		t.Fatalf("unexpected new installation defaults: %v", err)
 	}
 	autoSettingsAPI(t, first, `,"auto_pelican_enabled":true,"auto_pelican_request_threshold":7,"auto_pelican_validity_minutes":1440`)
+	if local, err := second.workspaceSettings(); err != nil || local.Enabled || local.RequestThreshold != 200 {
+		t.Fatalf("peer changed before sync: %v", err)
+	}
 	configClient(t, second)(syncURL, "{}", 200)
 	autoSettingsAPI(t, second, `,"auto_pelican_retry_count":0`)
 	configClient(t, first)(syncURL, "{}", 200)
@@ -178,10 +197,18 @@ func TestAutoPelicanSettingsInterleavedMySQL(t *testing.T) {
 	// A different node updates the shared settings before another stale form submits.
 	configClient(t, peer)(syncURL, "{}", 200)
 	autoSettingsAPI(t, peer, `,"auto_pelican_retry_count":5`)
-	post(body, 400)
+	// A form captured after A's first save must still conflict with B's edit.
+	currentSnapshot, err := json.Marshal(current.autoPelicanSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(`{"proxy_url":"","total_timeout_ms":600000,"idle_timeout_ms":120000,"auto_pelican_retry_count":4,"expected_auto_pelican":`+string(currentSnapshot)+`}`, 400)
+	if local, err := first.workspaceSettings(); err != nil || local.RetryCount != 2 || local.Detection != current.Detection {
+		t.Fatalf("conflict changed local settings: %v", err)
+	}
 	configClient(t, first)(syncURL, "{}", 200)
 	current, err = first.workspaceSettings()
-	if err != nil || current.RetryCount != 5 || current.Detection.TotalTimeoutMS != 900000 {
+	if err != nil || current.RetryCount != 5 || current.Detection.TotalTimeoutMS != 900000 || current.Detection.IdleTimeoutMS != 90000 {
 		t.Fatalf("stale automatic save overwrote newer settings: %v", err)
 	}
 }
