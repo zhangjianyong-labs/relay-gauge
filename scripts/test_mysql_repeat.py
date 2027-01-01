@@ -52,8 +52,12 @@ if (root/'slow_start').exists():
     time.sleep(6)
 import socket
 server = socket.socket(socket.AF_UNIX)
-server.bind(os.environ['PELICAN_TEST_MYSQL_SOCKET'])
+# 启动器看到套接字路径就会核对对端。先监听，避免在 bind 和 listen 之间连接。
+path = Path(os.environ['PELICAN_TEST_MYSQL_SOCKET'])
+staging = path.with_name('tmp')
+server.bind(str(staging))
 server.listen()
+staging.rename(path)
 while True:
     server.accept()[0].close()
 ''')

@@ -323,7 +323,12 @@ func testJointChoiceCost(t *testing.T, switchExit bool) {
 				t.Fatal(err)
 			}
 			e := view.Sites[0]
-			if sampled && !e.Probing && e.Probe.Status == "waiting" && e.Probe.CompletedAt != 0 &&
+			// The view changes before persistChoice returns. Wait for the worker
+			// to read the commit reply before draining this round's traffic.
+			s.probes.mu.Lock()
+			_, running := s.probes.jobs[id]
+			s.probes.mu.Unlock()
+			if sampled && !running && !e.Probing && e.Probe.Status == "waiting" && e.Probe.CompletedAt != 0 &&
 				e.Blocked == (want == 0) && (want == 0 || e.EndpointID == want) {
 				// Completion observation is in the same accounting window.
 				if snap, err := s.siteEgressNode(t.Context(), nil, id); err == nil {
