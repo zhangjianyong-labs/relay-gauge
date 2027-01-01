@@ -12,6 +12,7 @@
 - docs/mysql-test-environment.md — 隔离 MySQL、故障诊断与清理。
 - docs/deployment.md — 安全钩子、部署脚本、撤权与共库升级。
 - docs/issue-check.md — 发布基线、合并后 CI 和关单核验。
+- docs/adr/0005-task-ci-upgrade.md — 任务工作流升级为何需要独立授权和切换。
 - .trellis/spec/guides/delivery-assurance.md — 交付优化和验收边界。
 
 ## 产品与实现

@@ -766,6 +766,38 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.assertEqual(changed["run_attempt"], 3)
         self.assertEqual(set(changed["jobs"].values()), {"unknown"})
 
+    def test_group_and_original_task_have_disjoint_commits(self):
+        exact = self.task_push()
+        original, tip = "d" * 40, "e" * 40
+        self.data[ROOT + "/issues/322"] = dict(self.child, sub_issues_summary={"total": 0})
+        self.data[ROOT + "/issues/322/sub_issues?per_page=100"] = [[]]
+        self.data[ROOT + "/pulls/326"] = dict(self.pr, number=326, body_html="<p>Refs #322</p>",
+                                              head=dict(self.pr["head"], sha=tip), merge_commit_sha=original)
+        self.data[ROOT + "/pulls/326/commits?per_page=100"] = [[dict(sha=tip)]]
+        self.data[ROOT + f"/compare/{original}...{MERGE}?per_page=1"] = dict(
+            status="ahead", base_commit=dict(sha=original), merge_base_commit=dict(sha=original))
+        key = f"repos/{REPO}/contents/.github/workflows/task-ci.yml?ref="
+        self.data[key + original] = self.data[key + MERGE]
+        self.data[exact.replace(MERGE, original)] = runs(dict(self.run_info, id=82, head_sha=original))
+        jobs = [dict(job, run_id=82, head_sha=original) for job in self.jobs]
+        jobs[0]["steps"] = [dict(name=f"task-v1 326 task/322 {tip} {'c' * 40} {original} 82 2",
+                                 status="completed", conclusion="success")]
+        self.data[JOBS.replace("/81/", "/82/")] = [dict(total_count=4, jobs=jobs)]
+        self.pr["head"]["ref"] = "task/320"
+        self.jobs[0]["steps"][0]["name"] = self.jobs[0]["steps"][0]["name"].replace("task/322", "task/320")
+        self.comments[322]["body_html"] = self.comments[322]["body_html"].replace(MERGE, tip)
+        args = ("after", "--branch", "main", "--json")
+        self.check(1, *args)
+        args += ("--child-pr", "322", "326")
+        self.check(0, *args)
+        self.assertEqual(json.loads(self.stdout)["task"]["child"]["head"], tip)
+        with patch.dict(jobs[-1], conclusion="failure"):
+            self.check(1, *args)
+        with patch.dict(self.comments[320], body_html=self.comments[322]["body_html"]):
+            self.check(1, *args)
+        self.child.update(state="open", state_reason=None)
+        self.check(1, *args)
+
     def test_only_verified_closed_task_exposes_identity_for_local_retirement(self):
         self.task_push()
         args = ("after", "--branch", "main", "--json")

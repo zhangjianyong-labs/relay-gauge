@@ -1032,7 +1032,8 @@ def task_merge_jobs(repository, pr, run, path, jobs, api):
             return [dict(total_count=len(jobs), jobs=jobs)]
         return api(endpoint, *options)
 
-    binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=snapshot)
+    binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=snapshot,
+                                   merged_sha=pr["merge_commit_sha"])
     # load_binding 会把 TimeoutError 当作 OSError 捕获，须先区分总时限耗尽和身份读取失败。
     api.remaining()
     if not binding:
@@ -1394,7 +1395,7 @@ def check_supplement(args, repository, merge, scope, result):
     print("补充验收通过，原 CI 仍为取消")
 
 
-def audit(args, *, accepted=None):
+def audit(args, *, accepted=None, evidence=None):
     task_pr = None
     issues = check_issues(args.parent)
     print_report(issues)
@@ -1405,6 +1406,20 @@ def audit(args, *, accepted=None):
     merge = check_pr(pr, args, repository, result)
     declared = check_scope(pr, issues, result)
     check_phase(args, issues, declared, result)
+    child = {}
+    child_commits = set()
+    child_number = None
+    if getattr(args, "child_pr", None):
+        child_number, original = args.child_pr
+        if child_number == args.parent or child_number not in declared:
+            raise VerificationError("原任务不在已声明的直接子单中")
+        single = argparse.Namespace(**dict(vars(args), parent=child_number, pr=original, child_pr=None))
+        code = audit(single, accepted=child, evidence=child_commits)
+        if code:
+            return code
+        if (child.get("repository") != repository or child.get("branch") != f"task/{child_number}"
+                or child.get("head") not in child_commits):
+            raise VerificationError("缺少原任务的同仓合入证据")
     scope = declared
     if args.phase == "before" and len(issues) > 1 and (args.closing or args.parent) == args.parent:
         print("父单另须核实合入 main 和本地部署成功，本检查不验证部署")
@@ -1442,7 +1457,8 @@ def audit(args, *, accepted=None):
             for issue in issues:
                 if issue.repository == repository and issue.number in scope:
                     try:
-                        check_record(issue, commits, result)
+                        allowed = child_commits if issue.number == child_number else commits
+                        check_record(issue, allowed, result)
                     except VerificationError as error:
                         result.errors.append(f"交付评论 #{issue.number}：{error}")
     code = result.report(args.phase)
@@ -1450,6 +1466,10 @@ def audit(args, *, accepted=None):
             and task_pr["head"]["ref"] in {f"task/{number}" for number in declared}):
         accepted.update(repository=repository, parent=args.parent, pr=args.pr,
                         branch=task_pr["head"]["ref"], head=task_pr["head"]["sha"], merge=merge)
+        if evidence is not None:
+            evidence.update(commits)
+        if child:
+            accepted["child"] = child
     return code
 
 
@@ -1483,6 +1503,8 @@ def main(argv=None, *, push_repository=None):
     parser.add_argument("--pr", type=int, dest="ci_pr", help="独立验收的 PR 编号")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出检查结果和请求统计")
     parser.add_argument("--branch", help="预期目标分支（默认 reg）")
+    parser.add_argument("--child-pr", type=int, nargs=2, metavar=("CHILD", "PR"),
+                        help="整组关单后单独核验该子单的原任务 PR")
     parser.add_argument("--closing", type=int, help="关单前本次要关闭的工单（默认父单）")
     parser.add_argument("--supplement-pr", type=int, help="原 CI 取消时用于补充验收的后继 PR")
     parser.add_argument("--diff-reviewed", action="store_true", help="已核实取消原因并审查实际差异")
@@ -1528,6 +1550,9 @@ def main(argv=None, *, push_repository=None):
         args.pr = args.ci_pr
     elif args.pr is None or not args.phase or args.ci_pr is not None or args.wait:
         parser.invalid("联合检查需要父工单、PR 和 --phase，不接受独立验收选项")
+    if args.child_pr and (independent or args.phase != "after" or args.branch != "main"
+                          or not all(map(positive, args.child_pr)) or args.pr == args.child_pr[1]):
+        parser.invalid("--child-pr 仅适用于主线整组关单后核对不同的原任务 PR")
     if args.supplement_pr is not None:
         if independent or args.branch != "reg" or not positive(args.supplement_pr) or args.pr == args.supplement_pr:
             parser.invalid("补充验收只适用于 reg 联合检查，须指定不同的后继 PR")

@@ -1,8 +1,10 @@
 """main PR 来源门禁：迁移期隔离旧 reg 证据与任务级 CI 证据。"""
 
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -14,6 +16,11 @@ from delivery_check import pages, positive, sha
 from issue_check import NetworkError, RequestDenied, read_api
 from check_pr_body import Blocked, check_remote, refs, require
 from task_evidence import Identity, READ_ERRORS, matches_repositories, matches_side, verify_attempt
+
+
+ROOT = Path(__file__).resolve().parents[1]
+UPGRADE_PATH = ".github/task-ci-upgrade.json"
+UPGRADE = ROOT / UPGRADE_PATH
 
 
 class Pending(Exception):
@@ -185,10 +192,10 @@ def confirm_task(get, pr, identity, history):
     history.observe("任务 CI", final)
 
 
-def task_binding(identity, jobs, get, *, edited):
-    if not edited and identity.event != "merge_group":
+def pr_binding(identity, jobs, get, *, edited):
+    if not edited:
         return task_ci.binding_from_jobs(jobs)
-    # 元数据复用和队列放行均从可信基线核对工作流。
+    # 编辑正文时只复用与可信基线完全一致的工作流。
     path = f"repos/{identity.repository}/actions/runs/{identity.run_id}/attempts/{identity.run_attempt}"
 
     def snapshot(endpoint, *options):
@@ -259,7 +266,7 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                 jobs = pages(f"{path}/jobs?per_page=100", "jobs", get)
                 require(run.get("display_title") == latest["display_title"] and run.get("head_sha") == latest["head_sha"],
                         "任务 CI 轮次与候选标记不符，请更新任务分支并完整重测")
-                binding = task_binding(identity, jobs, get, edited=edited)
+                binding = pr_binding(identity, jobs, get, edited=edited)
                 result = verify_attempt(identity, task_ci.candidate_jobs(), binding=binding, run=run, jobs=jobs)
                 require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过，请保留失败记录并排查后完整重测")
                 verify_scope(jobs, scope)
@@ -325,6 +332,37 @@ def queue_scope(pr, repository, base):
     return check_remote(pr, repository), recorded
 
 
+def verify_queue_workflow(identity, commit, get):
+    """只读基线授权。候选必须在切换工作流的同一次合并中删除授权。"""
+    current = (ROOT / task_ci.WORKFLOW).read_bytes()
+    target = task_ci.workflow_bytes(identity.repository, identity.candidate_sha, get)
+    if current == target:
+        return None
+
+    require(UPGRADE.is_file() and not UPGRADE.is_symlink(), "工作流升级缺少可信主线授权")
+    raw = UPGRADE.read_bytes()
+    expires = json.loads(raw)["expires"]
+    expected = dict(repository=identity.repository, task=identity.head_ref, current=sha256(current).hexdigest(),
+                    target=sha256(target).hexdigest(), expires=expires)
+    # 唯一序列化格式同时拒绝重复键、多余字段和含混的授权记录。
+    require(raw == (json.dumps(expected, indent=2) + "\n").encode(), "工作流升级授权与任务或版本不符")
+    expiry = datetime.strptime(expires, "%Y-%m-%dT%H:%M:%SZ")
+    require(expiry.isoformat() + "Z" == expires, "工作流升级授权时间格式无效")
+    deadline = expiry.replace(tzinfo=timezone.utc).timestamp()
+    require(time.time() < deadline, "工作流升级授权已过期")
+
+    tree_sha = commit["tree"]["sha"]
+    require(sha(tree_sha), "队列候选缺少文件树")
+    tree = get(f"repos/{identity.repository}/git/trees/{tree_sha}?recursive=1")
+    require(tree["sha"] == tree_sha and tree["truncated"] is False and isinstance(tree["tree"], list),
+            "无法完整核实升级候选文件树")
+    files = [item for item in tree["tree"] if item["path"] in (UPGRADE_PATH, task_ci.WORKFLOW)]
+    require(len(files) == 1 and files[0]["path"] == task_ci.WORKFLOW
+            and files[0]["type"] == "blob" and files[0]["mode"] == "100644",
+            "升级候选必须保留常规工作流文件并删除授权")
+    return deadline
+
+
 def verify_queue(event, repository, get, sleep, timeout=540):
     """一次只合入一个任务。以平台队列引用和双亲独立确定候选身份。"""
     group = event["merge_group"]
@@ -362,9 +400,9 @@ def verify_queue(event, repository, get, sleep, timeout=540):
     def linked(run):
         pulls = run.get("pull_requests")
         return pulls == [] or (isinstance(pulls, list) and len(pulls) == 1
-                and pulls[0]["number"] == number and matches_side(pulls[0]["head"], frozen[0], parents[1], run["head_repository"])
+                and pulls[0]["number"] == number and matches_side(pulls[0]["head"], task_ref, parents[1], run["head_repository"])
                 and any(matches_side(pulls[0]["base"], "main", value, run["repository"])
-                        for value in (base, frozen[4])))
+                        for value in (base, recorded_base)))
 
     def latest():
         url = f"{root}/actions/workflows/task-ci.yml/runs?event=merge_group&head_sha={candidate}&per_page=100"
@@ -381,6 +419,7 @@ def verify_queue(event, repository, get, sleep, timeout=540):
         return row
 
     frozen = current()
+    task_ref, title, body, scope, recorded_base = frozen
     while True:
         row = latest()
         if row:
@@ -392,23 +431,25 @@ def verify_queue(event, repository, get, sleep, timeout=540):
         require(remaining > 0, "等待队列 CI 超时")
         sleep(min(remaining, poll_delay(timeout - remaining)))
 
-    identity = Identity(repository, number, frozen[0], "main", parents[1], base, candidate,
+    identity = Identity(repository, number, task_ref, "main", parents[1], base, candidate,
                         "task", "merge_group", task_ci.WORKFLOW, row["id"], row["run_attempt"])
     path = f"{root}/actions/runs/{identity.run_id}/attempts/{identity.run_attempt}"
     run = get(path)
     history.observe_repositories(run["repository"], run["head_repository"])
     jobs = pages(f"{path}/jobs?per_page=100", "jobs", get)
-    evidence = verify_attempt(identity, task_ci.candidate_jobs(), binding=task_binding(identity, jobs, get, edited=False),
+    evidence = verify_attempt(identity, task_ci.candidate_jobs(), binding=task_ci.binding_from_jobs(jobs),
                               run=run, jobs=jobs)
     require(linked(run) and run["head_branch"] == branch and run["display_title"] == row["display_title"]
             and evidence.state == "passed", "队列候选缺少完整同轮任务证据")
-    verify_scope(jobs, frozen[3])
+    verify_scope(jobs, scope)
+    expiry = verify_queue_workflow(identity, commit, get)
     require(current() == frozen, "队列来源或声明已变化")
     final = latest()
     require(final and (final["id"], final["run_attempt"]) == (identity.run_id, identity.run_attempt)
             and delivery_check.verified_outcome(final, "队列 CI") == "success"
             and time.monotonic() < deadline, "队列 CI 轮次或结论已变化")
-    return identity, dict(title=frozen[1], body=frozen[2])
+    require(expiry is None or time.time() < expiry, "复核期间工作流升级授权已过期")
+    return identity, dict(title=title, body=body)
 
 
 def verify(event, phase, repository, *, get=read_api, output=None, sleep=time.sleep):

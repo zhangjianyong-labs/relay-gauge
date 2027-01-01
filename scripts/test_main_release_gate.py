@@ -1,6 +1,8 @@
 """main 发布门禁的阶段策略和候选选择测试。"""
 
 import base64
+from hashlib import sha256
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -432,6 +434,51 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
+    def test_authorized_queue_upgrade_requires_removing_the_grant(self):
+        old = self.workflow
+        self.workflow = b"reviewed version"
+        grant = dict(repository=REPO, task="task/42", current=sha256(old).hexdigest(),
+                     target=sha256(self.workflow).hexdigest(), expires="2030-01-01T00:00:00Z")
+        self.commit["tree"] = dict(sha="d" * 40)
+        tree = dict(sha="d" * 40, truncated=False, tree=[
+            dict(path=gate.task_ci.WORKFLOW, mode="100644", type="blob")])
+        original = self.get
+
+        def get(path, *args):
+            if path == f"repos/{REPO}/git/trees/{'d' * 40}?recursive=1":
+                return tree
+            return original(path, *args)
+
+        self.get = get
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "UPGRADE", Path(tmp) / "grant"), \
+                patch("time.time", return_value=1893455999):
+            gate.UPGRADE.write_text(json.dumps(grant, indent=2) + "\n")
+            self.assertEqual(self.verify(), "passed")
+            with patch("time.time", side_effect=[1893455999, 1893456000]), self.assertRaisesRegex(ValueError, "过期"):
+                self.verify()
+            for change in (dict(repository="other/project"), dict(task="task/43"), dict(current=grant["target"]),
+                           dict(target=grant["current"]), dict(expires="2029-12-31T23:59:59Z"),
+                           dict(expires="2030-1-1T0:0:0Z"), dict(extra="x")):
+                gate.UPGRADE.write_text(json.dumps(dict(grant, **change), indent=2) + "\n")
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    self.verify()
+            gate.UPGRADE.write_text(json.dumps(grant, indent=2) + "\n")
+            for obj, change in ((tree, dict(truncated=True)), (tree, dict(sha=BASE)),
+                                (tree["tree"][0], dict(mode="120000")), (self.jobs[-1], dict(conclusion="failure"))):
+                with patch.dict(obj, change), self.assertRaises(ValueError):
+                    self.verify()
+            with patch.object(self, "workflow", self.workflow + b" "), self.assertRaises(ValueError):
+                self.verify()
+            gate.UPGRADE.unlink()
+            with self.assertRaises(ValueError):
+                self.verify()
+            with patch.object(self, "workflow", old):
+                self.assertEqual(self.verify(), "passed")
+            gate.UPGRADE.write_text(json.dumps(grant, indent=2) + "\n")
+            tree["tree"].append(dict(path=".github/task-ci-upgrade.json", type="blob", mode="100644"))
+            with self.assertRaises(ValueError):
+                self.verify()
+
     def test_targeted_drift_requires_disjoint_plain_documents_and_unique_record(self):
         import check_pr_body as body
         old = "e" * 40
@@ -463,6 +510,21 @@ class QueueTests(unittest.TestCase):
             self.verify()
         with patch.dict(self.pr["base"], sha="d" * 40), self.assertRaises(ValueError):
             self.verify()
+        with patch.dict(self.row["pull_requests"][0]["base"], sha="d" * 40), \
+                patch("runner_evidence.git", side_effect=[old, old, raw, "go.mod\0"]), self.assertRaises(ValueError):
+            self.verify()
+        original = self.get
+
+        def refreshed(path, *args):
+            result = original(path, *args)
+            if result is self.pr and self.reads:
+                return dict(result, base=dict(result["base"], sha=BASE))
+            return result
+
+        self.reads = 0
+        with patch.object(self, "get", refreshed), \
+                patch("runner_evidence.git", side_effect=[old, old, raw, "go.mod\0"] * 2):
+            self.assertEqual(self.verify(), "passed")
         self.pr["body"] = self.pr["body"].replace(body.TARGETED, body.COMMAND)
         with self.assertRaisesRegex(ValueError, "正式验收"):
             self.verify()
