@@ -270,24 +270,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(rejected.decision, "stop")
 
     def freeze(self, queue=False, *, push=False, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD),
-               body="Refs #9\r\nRefs #12"):
+               pr_base=BASE, main=BASE, body="Refs #9\r\nRefs #12"):
         # 在只有合成事件和只读 gh 替身的空目录中执行 Actions 入口。
         text = (ROOT / WORKFLOW).read_text()
         script = textwrap.dedent(text.split("id: freeze", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0])
         pull = dict(number=42, state="open", body=body, head=dict(ref=head_ref, sha=HEAD, repo=dict(full_name=repository)),
-                    base=dict(ref="main", sha=BASE, repo=dict(full_name=PR.repository)))
+                    base=dict(ref="main", sha=pr_base, repo=dict(full_name=PR.repository)))
         if push:
             pull.update(state="closed", merged_at="2026-01-01T00:00:00Z", merge_commit_sha=CANDIDATE)
         group = dict(head_ref="refs/heads/" + QUEUE, base_ref="refs/heads/main",
                      head_sha=CANDIDATE, base_sha=BASE)
         event = dict(merge_group=group) if queue else dict(number=42, pull_request=pull)
         commit = dict(sha=CANDIDATE, parents=[dict(sha=sha) for sha in parents])
+        tip = dict(ref="refs/heads/main", object=dict(type="commit", sha=main))
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "event").write_text(json.dumps(event))
             gh = root / "gh"
             gh.write_text(f"#!{sys.executable} -I\nimport sys,json\n"
                           f"data = {{'repos/example/project/pulls/42': {pull!r}, "
+                          f"'repos/example/project/git/ref/heads/main': {tip!r}, "
                           f"'repos/example/project/commits/{CANDIDATE}/pulls': [{pull!r}], "
                           f"'repos/example/project/git/commits/{CANDIDATE}': {commit!r}}}\n"
                           "if '/git/commits/' in sys.argv[2]: open('commit-read', 'x').close()\n"
@@ -313,6 +315,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.freeze(body="Refs #12\n\nRefs #9\n\n说明")["scope"], self.freeze()["scope"])
         self.assertNotIn("scope", self.freeze(push=True))
         self.assertEqual(self.freeze(queue=True)["scope"], self.freeze()["scope"])
+
+    def test_queue_freezes_live_event_base_even_when_pull_snapshot_lags(self):
+        old = "e" * 40
+        self.assertEqual(self.freeze(queue=True, pr_base=old)["binding"], MARKER)
+        self.assertIsNone(self.freeze(queue=True, main=old))
+        self.assertIsNone(self.freeze(queue=True, pr_base=old, parents=(old, HEAD)))
+        self.assertIsNone(self.freeze(pr_base=old))
 
     def test_main_freezes_first_parent_from_one_verified_commit_read(self):
         self.assertEqual(self.freeze(push=True, parents=[BASE])["binding"], MARKER)

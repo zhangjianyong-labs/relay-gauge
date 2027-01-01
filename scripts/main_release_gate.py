@@ -301,7 +301,7 @@ def verify_scope(jobs, scope):
             "工单范围变化或首段声明不完整，请核对验收要求，在正文开头逐行声明 Refs 并更新任务分支完整重测")
 
 
-def queue_scope(pr, repository):
+def queue_scope(pr, repository, base):
     """正式报告仍绑定原基线。定向验收只允许已核实且互不重叠的普通文档前移。"""
     import check_pr_body
     from runner_docs import DOCUMENTS
@@ -313,7 +313,9 @@ def queue_scope(pr, repository):
                      + r"\n\n- 主线基线 `([a-f0-9]{40})`\n", body)
     require(match and body.count(header) == 1, "入队需要唯一的本机验证记录和基线")
     recorded = match[1]
-    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    # PR 快照有时仍显示入队时的基线。复用判断始终以已核对的队列基线为准。
+    require(pr["base"]["sha"] in (base, recorded), "PR 基线与主线和验收记录均不符")
+    head = pr["head"]["sha"]
     if recorded != base:
         block = header + "\n\n" + check_pr_body.versions(recorded, head) + "\n" + check_pr_body.TARGETED + "\n"
         require(body.startswith(block, body.index(header)), "正式验收基线变化，请重新验收")
@@ -327,7 +329,7 @@ def queue_scope(pr, repository):
                         for info, path in zip(changed[::2], changed[1::2])),
                 "主线改动影响不明，请重新验收")
         pr = dict(pr, base=dict(pr["base"], sha=recorded))
-    return check_remote(pr, repository)
+    return check_remote(pr, repository), recorded
 
 
 def verify_queue_workflow(identity, commit, get):
@@ -389,17 +391,18 @@ def verify_queue(event, repository, get, sleep, timeout=540):
         require(pr["number"] == number and pr["state"] == "open" and pr["draft"] is False
                 and head["repo"]["full_name"] == target["repo"]["full_name"] == repository
                 and re.fullmatch(r"task/[1-9][0-9]*", head["ref"]) and head["sha"] == parents[1]
-                and target["ref"] == "main" and target["sha"] == base, "队列任务来源或版本不符")
+                and target["ref"] == "main", "队列任务来源或版本不符")
         history.observe_repositories(head["repo"], target["repo"])
-        declared = queue_scope(pr, repository)
+        declared, recorded = queue_scope(pr, repository, base)
         require(refs(pr["body"]) == declared, "队列任务的可见工单范围不符")
-        return head["ref"], pr["title"], pr["body"], scope_marker(declared)
+        return head["ref"], pr["title"], pr["body"], scope_marker(declared), recorded
 
     def linked(run):
         pulls = run.get("pull_requests")
         return pulls == [] or (isinstance(pulls, list) and len(pulls) == 1
-                and pulls[0]["number"] == number and matches_side(pulls[0]["head"], frozen[0], parents[1], run["head_repository"])
-                and matches_side(pulls[0]["base"], "main", base, run["repository"]))
+                and pulls[0]["number"] == number and matches_side(pulls[0]["head"], task_ref, parents[1], run["head_repository"])
+                and any(matches_side(pulls[0]["base"], "main", value, run["repository"])
+                        for value in (base, recorded_base)))
 
     def latest():
         url = f"{root}/actions/workflows/task-ci.yml/runs?event=merge_group&head_sha={candidate}&per_page=100"
@@ -416,6 +419,7 @@ def verify_queue(event, repository, get, sleep, timeout=540):
         return row
 
     frozen = current()
+    task_ref, title, body, scope, recorded_base = frozen
     while True:
         row = latest()
         if row:
@@ -427,7 +431,7 @@ def verify_queue(event, repository, get, sleep, timeout=540):
         require(remaining > 0, "等待队列 CI 超时")
         sleep(min(remaining, poll_delay(timeout - remaining)))
 
-    identity = Identity(repository, number, frozen[0], "main", parents[1], base, candidate,
+    identity = Identity(repository, number, task_ref, "main", parents[1], base, candidate,
                         "task", "merge_group", task_ci.WORKFLOW, row["id"], row["run_attempt"])
     path = f"{root}/actions/runs/{identity.run_id}/attempts/{identity.run_attempt}"
     run = get(path)
@@ -437,7 +441,7 @@ def verify_queue(event, repository, get, sleep, timeout=540):
                               run=run, jobs=jobs)
     require(linked(run) and run["head_branch"] == branch and run["display_title"] == row["display_title"]
             and evidence.state == "passed", "队列候选缺少完整同轮任务证据")
-    verify_scope(jobs, frozen[3])
+    verify_scope(jobs, scope)
     expiry = verify_queue_workflow(identity, commit, get)
     require(current() == frozen, "队列来源或声明已变化")
     final = latest()
@@ -445,7 +449,7 @@ def verify_queue(event, repository, get, sleep, timeout=540):
             and delivery_check.verified_outcome(final, "队列 CI") == "success"
             and time.monotonic() < deadline, "队列 CI 轮次或结论已变化")
     require(expiry is None or time.time() < expiry, "复核期间工作流升级授权已过期")
-    return identity, dict(title=frozen[1], body=frozen[2])
+    return identity, dict(title=title, body=body)
 
 
 def verify(event, phase, repository, *, get=read_api, output=None, sleep=time.sleep):

@@ -496,6 +496,39 @@ class QueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "正式验收"):
             self.verify()
 
+    def test_lagging_pr_base_must_match_proven_targeted_baseline(self):
+        import check_pr_body as body
+        old = "e" * 40
+        self.pr["base"]["sha"] = old
+        self.row["pull_requests"] = run(102)["pull_requests"]
+        self.row["pull_requests"][0]["base"]["sha"] = old
+        self.pr["body"] = body.prefix([42], old, HEAD, None) + "说明"
+        raw = ":100644 100644 aaaa bbbb M\0README.md\0"
+        with patch("runner_evidence.git", side_effect=[old, old, raw, "go.mod\0"] * 2):
+            self.assertEqual(self.verify(), "passed")
+        with patch("runner_evidence.git", side_effect=[old, old, raw, "README.md\0"]), self.assertRaises(ValueError):
+            self.verify()
+        with patch.dict(self.pr["base"], sha="d" * 40), self.assertRaises(ValueError):
+            self.verify()
+        with patch.dict(self.row["pull_requests"][0]["base"], sha="d" * 40), \
+                patch("runner_evidence.git", side_effect=[old, old, raw, "go.mod\0"]), self.assertRaises(ValueError):
+            self.verify()
+        original = self.get
+
+        def refreshed(path, *args):
+            result = original(path, *args)
+            if result is self.pr and self.reads:
+                return dict(result, base=dict(result["base"], sha=BASE))
+            return result
+
+        self.reads = 0
+        with patch.object(self, "get", refreshed), \
+                patch("runner_evidence.git", side_effect=[old, old, raw, "go.mod\0"] * 2):
+            self.assertEqual(self.verify(), "passed")
+        self.pr["body"] = self.pr["body"].replace(body.TARGETED, body.COMMAND)
+        with self.assertRaisesRegex(ValueError, "正式验收"):
+            self.verify()
+
     def test_new_attempt_during_final_check_blocks(self):
         original = self.get
         def changed(path, *args):
