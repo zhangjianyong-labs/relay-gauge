@@ -244,6 +244,23 @@ chmod 0700 "$2"
 
 	env := []string{"TZ=UTC", "PATH=" + fixture + ":" + os.Getenv("PATH"), "FIXTURE=" + fixture, "SHELL=/bin/bash", "HOME=" + fixture,
 		"RELAYGAUGE_DEPLOY_CONFIG=" + deployConfig, "RELAYGAUGE_DB_MIGRATION_CNF=" + cnf}
+	// MySQL 8.0 lacks --no-login-paths. Match the test runner's login
+	// file isolation on that client, forwarding all SQL to the real CLI.
+	client := exec.Command("mysql", "--no-defaults", "--version")
+	client.Env = append(env, "MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf")
+	version, err := client.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(version, []byte("Ver 8.0.")) {
+		env = append(env, "FIXTURE_MYSQL="+client.Path)
+		writeFixture(t, fixture, "mysql", `#!/usr/bin/env bash
+set -eu
+[[ $1 == "--defaults-file=$RELAYGAUGE_DB_MIGRATION_CNF" && $2 == --no-login-paths ]]
+export MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf
+exec "$FIXTURE_MYSQL" "$1" "${@:3}"
+`)
+	}
 	runUpgrade := func() ([]byte, error) {
 		command := exec.Command("script", "-qec", `[[ $(command -v systemctl) == "$FIXTURE/systemctl" ]] && exec ./deploy/deploy-local.sh --upgrade`, "/dev/null")
 		command.Dir, command.Env = root, env
