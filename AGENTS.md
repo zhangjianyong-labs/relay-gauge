@@ -32,12 +32,12 @@ Managed by mini-trellis. Edits outside this block are preserved.
 - 不公开个人域名和工作目录、真实主机/IP、SSH 别名、DNS 目标、实际端口、部署及凭据路径、库名、部署拓扑、内部系统地址和私有仓库引用。真实参数只从环境变量或仓库外私有配置读取；模板用占位符、回环地址或保留示例值。允许 Git 作者邮箱、支持的第三方站点和公开 API、协议适配与导入逻辑。
 - 上述边界同样适用于代码、测试、提示词、README、文档、mini-trellis 的 spec/research/workspace、CI、截图、日志、验收报告、提交信息、Issue 和 PR。保密优先于自动记忆、同步文档和保留原始证据：只记录脱敏结论和变量名，不复制原始对话、终端输出或配置；必要的私有记录留在仓库外。
 - 测试使用合成数据，不输出完整环境变量、请求响应或浏览器存储。新增本地文件时检查忽略规则，已跟踪的文件仍须复核。
-- 每次提交前先独立预检当前工作树的安全钩子；未通过即停止并查阅[安全检查说明](docs/deployment.md#敏感信息检查)，不自动修复或降级。通过后核对待提交文件、暂存区差异和提交信息，运行 `./scripts/check-sensitive.sh staged`；推送前检查全部待推送提交并运行 `range`。不能跳过检查或用宽泛例外掩盖命中。
+- 每次提交前按[安全检查说明](docs/deployment.md#每次提交前独立预检)独立预检当前工作树，通过后人工核对文件、暂存差异和提交说明。由 `pre-commit` 扫描最终暂存内容，`commit-msg` 检查提交说明，手动扫描仅供诊断。推送前检查全部待推送提交并运行 `range`。检查失败或无法核实时停止，不自动修复、降级、跳过检查或用宽泛例外掩盖命中。
 - 发现疑似泄露或扫描异常时停止提交和推送，先核实并脱敏。真实凭据若已进入历史，提醒立即吊销或轮换，删除当前文件不等于清理历史。未经明确授权不得公开私有仓库、改写远端历史或外传私有配置。
 
 ## Agent skills
 
-按需查[初始化](docs/agents/setup.md)、[技能选择](docs/agents/skills.md)、[知识交接](docs/agents/knowledge.md)和[协作验收](docs/agents/agent-acceptance.md)。尊重用户指定方法，调用技能不扩大授权。个人配置留在仓库外。
+详细规则由对应文档或规范维护。技能说明按需操作，脚本和测试核对可重复判定的行为，具体验收条件留在工单。按需查[初始化](docs/agents/setup.md)、[技能选择](docs/agents/skills.md)、[知识交接](docs/agents/knowledge.md)、[协作验收](docs/agents/agent-acceptance.md#任务走查)、[失败诊断](.agents/skills/diagnosing-bugs/SKILL.md)和[中断恢复](.agents/skills/handoff/SKILL.md)。尊重用户指定方法，调用技能不扩大授权。个人配置留在仓库外。
 
 ### Issue tracker
 
@@ -55,5 +55,5 @@ Managed by mini-trellis. Edits outside this block are preserved.
 
 - 优先复用，解决根因，保护无关修改。扩大范围、新增运行时依赖、付费资源、外部服务、重大许可证或安全策略变化须先确认。见[审查规范](CODING_STANDARDS.md)。
 - 所有分支在[本机隔离环境](docs/test-environment.md)用[私有临时 MySQL](docs/mysql-test-environment.md)验证，不为测试部署或复用常驻服务、账号及数据库。模型只走模拟上游，常规回归清除 `RELAYGAUGE_LIVE_PRICE_TEST`。外站手动验收和指定在线价格用例按[外部访问边界](docs/test-environment.md#外部访问边界)分别授权。
-- 优先定向验证。扩大范围前用 `./scripts/test.sh affected --dry-run` 预览，排除异常后运行 `./scripts/test.sh affected`。按需查[验证分工与正式验收](docs/test-framework.md#推荐执行分工)、[浏览器验收](docs/test-environment.md#浏览器自动验收)、[临时工作台与清理](docs/test-environment.md#临时工作台)和[重型回归协调](docs/test-environment.md#重型回归协调)。
+- 优先定向验证。按需查[选测、验证分工与正式验收](docs/test-framework.md#推荐执行分工)、[浏览器验收](docs/test-environment.md#浏览器自动验收)、[临时工作台与清理](docs/test-environment.md#临时工作台)和[重型回归协调](docs/test-environment.md#重型回归协调)。
 - 见[合并门禁](docs/test-framework.md#持续集成)和[关单前后核验](docs/issue-check.md)。
