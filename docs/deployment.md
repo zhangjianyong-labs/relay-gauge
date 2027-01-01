@@ -161,7 +161,7 @@ RelayGauge 的部署服务名、程序名、默认配置目录、环境变量和
 
 `deploy-local.sh` 和 `deploy-ecs2.sh` 的 `--check`、`--deploy`、`--rollback` 都向标准错误输出当前阶段、各阶段耗时和总耗时（毫秒，使用 GNU date）。失败时可查看失败阶段和自动回滚耗时。ECS2 本地总耗时已包含上传和远端执行，远端另列接收解包耗时与升级脚本明细，排查时无需相加。
 
-已配置好 Linux amd64 本地入口时，可使用[本地部署脚本](../deploy/deploy-local.sh)。`--check` 要求当前用户的 `relaygauge.service` 和 `${RELAYGAUGE_LOCAL_TUNNEL_SERVICE}` 正在运行。部署和回滚期间保持数据库隧道运行。脚本需要 Go、Bash、curl、flock、systemctl、ss、pgrep、sha256sum 和 install，无需 sudo。
+已配置好 Linux amd64 本地入口后，本机服务的停服、重启及版本切换统一由[本地部署脚本](../deploy/deploy-local.sh)管理。不要直接用 `systemctl` 停止或重启服务。按下表区分开发发布、主线发布、结构升级和回滚，各自的前置检查与授权仍适用。`--check` 要求当前用户的 `relaygauge.service` 和 `${RELAYGAUGE_LOCAL_TUNNEL_SERVICE}` 正在运行。部署和回滚期间保持数据库隧道运行。脚本需要 Go、Bash、curl、flock、systemctl、ss、pgrep、sha256sum 和 install，无需 sudo。
 
 脚本从服务单元配置定位程序，并核对配置指定的数据库。程序可以安装在 `~/.local/bin/relaygauge` 等位置。部署锁、临时构建目录和旧程序留存副本放在程序所在目录。
 

@@ -1,5 +1,9 @@
 # New API 单次请求的本机扣费
 
+## 当前结论
+
+[项目费用口径](../../docs/request-billing.md)仅使用估算。以下区分上游回报、站点记账和实际结算，供协议核对使用。
+
 核对官方 `v1.0.0-rc.52`（`04dfcbb7128982d78b63a2ecb15f6d20c7305f44`）。`POST /v1/responses` 和 `POST /v1/chat/completions` 的常规成功响应没有回传本机最终扣费的字段、SSE 事件或 HTTP 头。中转先写出推理结果，再用处理器返回的用量按本机定价结算；文本消费日志的 `quota` 与提交给 `SettleBilling` 的额度相同。结算出错时也可能留下该日志，应以结算是否成功判断余额是否已经扣减。[版本](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.52) · [Responses 处理与结算](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/relay/responses_handler.go#L74-L111) · [Chat 处理与结算](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/relay/compatible_handler.go#L181-L196) · [结算与日志](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/service/text_quota.go#L458-L468) · [日志额度](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/service/text_quota.go#L543-L558)
 
 ## 推理响应能否校验分组倍率
@@ -19,7 +23,7 @@
 
 启用带 `report` 钩子的请求插件后，服务端可异步读取 `record.requestId`、`record.cost.quota` 和 `record.cost.usd`。金额取消费日志参数里的 `quota`，`usd` 由额度除以 `QuotaPerUnit`。消费日志开关关闭时也会把参数放进请求上下文供钩子读取。钩子在请求响应和结算之后运行，队列满或停机可能丢失报告。[插件协议](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/pluginkit/v1.md#L2737-L2775) · [报告字段](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/relay/requestplugin/report.go#L281-L321) · [日志开关](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/model/log.go#L340-L345)
 
-## 用上游请求编号核对单笔费用
+## 固定版本的请求编号与消费日志关联
 
 1. RelayGauge 收到站点响应时保存该站的 `X-Oneapi-Request-Id`。New API 在请求中间件生成这个编号、写入响应头，并在消费日志写入同一个 `request_id`。多层中转时使用向 RelayGauge 收费的那一层的编号。[编号常量](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/common/constants.go#L197-L198) · [响应头](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/middleware/request-id.go#L10-L18) · [消费日志字段](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/model/log.go#L340-L383)
 2. 只有分组调用 Key 时，`GET /api/log/token` 使用该站的 Bearer Key 查询此 Key 的近期日志，在结果中按 `request_id` 与消费类型匹配。这个接口按条数限制返回列表；不能依赖 URL 里的 request_id 筛选。若已有该站用户会话/用户鉴权，可以用 `GET /api/log/self?type=2&request_id=...` 在自己的消费日志中查这一笔。需站点开启消费日志并允许相应访问。[路由](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/router/api-router.go#L332-L371) · [Key 近期日志](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/model/log.go#L139-L146) · [查询参数](https://github.com/QuantumNous/new-api/blob/04dfcbb7128982d78b63a2ecb15f6d20c7305f44/controller/log.go#L17-L35)

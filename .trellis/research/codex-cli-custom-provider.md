@@ -86,7 +86,7 @@ HTTP 响应应返回成功状态和 `Content-Type: text/event-stream`。事件�
 
 RelayGauge 的 Responses 中转保留原始请求体、查询参数和安全的非鉴权请求头，仍由服务端覆盖上游 Authorization、Content-Type 和 Accept，并排除 Cookie、Host、转发身份头及逐跳头。鹈鹕检测使用 Responses 消息数组、流式配置及动态请求 ID，模拟 CLI 请求形态；它不伪造 CLI 安装元数据、会话环境或本地工具能力。该仿真不代表 Codex CLI 完整协议兼容，也不覆盖 WebSocket、远端压缩或独立搜索端点。
 
-2026-12-28 复核。用本机 CLI 0.180.0 在 `TestAstraCLI/high` 临时比对入口和模拟上游，业务请求的 `User-Agent` 与 `Originator` 均原样保留。此前 `df7d5ac` 验证了检测消息结构，仍要求独立的来源标识。截至 `a141271`，鹈鹕生成和[模型指纹采样](../../internal/relaygauge/fingerprint_sampling.go)共用的[检测客户端](../../internal/openai/completion.go)都发送 `relaygauge-pelican/1`。
+2026-12-28 复核。用本机 CLI 0.180.0 在 `TestAstraCLI/high` 临时比对入口和模拟上游，业务请求的 `User-Agent` 与 `Originator` 均原样保留。此前 `df7d5ac` 验证检测消息结构时仍要求独立的来源标识。截至 `a141271`，鹈鹕生成和[模型指纹采样](../../internal/relaygauge/fingerprint_sampling.go)共用的[检测客户端](../../internal/openai/completion.go)当时都发送 `relaygauge-pelican/1`。现行标识见[流式生成与超时](../../docs/relay-stations.md#流式生成与超时)。
 
 本次按[流式检测约定](../spec/guides/relay-detection.md#responses-流式检测2026-12-13-用户确认)对齐本地 `codex exec` 实测的 UA 产品及版本、来源和两项排除头。单次请求的客户端、会话和线程编号共用新 UUIDv7，窗口编号追加 `:0`。不复制平台后缀、轮次元数据或实验能力。模拟上游回归见 `TestDetectionRequestsUseCodexExecHeaders`。
 
@@ -128,7 +128,7 @@ New API 的该版本在标准 `/v1` 路由中注册 `POST /responses/compact` �
 
 在 HTTPS 模型目录验收中，真实 Codex CLI 0.175.0 使用临时可信 CA 和客户端 Key 读取目录。CLI 首次读到两个不同分组中各自已保存路由的模型，其中一个支持图像输入。为第三个模型保存路由后，用独立 CLI 缓存再次读取，返回三个模型。测试使用隔离 MySQL 和模拟上游。模拟上游还验证了图像输入转发，以及改绑后旧流和新请求分别使用各自的分组。[HTTPS 目录和路由用例](../../internal/relaygauge/responses_catalog_test.go)
 
-当前两端从共享数据库读取客户端 Key 状态和逐模型路由。一端改绑后，两端的新请求使用指定分组及其专用 Key。目录列出已保存路由且分组可用的模型。轮换和撤销会更新两端对新请求的鉴权结果，已经开始的流可自然结束。[双入口集成用例](../../internal/relaygauge/shared_credentials_integration_test.go)
+**共库配置同步更正。** 旧版双入口即时生效的结论已失效。客户端 Key 和模型路由保存后只在本节点立即生效，其他节点在手动同步成功或重启加载后采用。撤权延迟没有固定上限，详见[节点配置与手动同步](../../docs/db-traffic.md#节点配置与手动同步)及[双入口集成用例](../../internal/relaygauge/shared_credentials_integration_test.go)。
 
 独立 API 的 `POST /v1/responses` 和 `POST /v1/chat/completions` 为每次通过入口客户端 Key 鉴权的模型调用写入独立的 `codex_relay_requests` 记录。单笔明细关联协议、处理节点、请求时的站点及分组、首字时间和上游回报的用量与费用。两种协议的流式与非流式请求共用受保护的 `/api/codex/requests`，「请求记录」展示最近 100 笔。凭据、请求体和上游回复正文均不入账。`GET /v1/models` 目录查询和鹈鹕检测不计入中转请求。 [查看单笔中转请求](../../docs/codex-cli.md#查看单笔中转请求)
 
@@ -136,7 +136,7 @@ New API 的该版本在标准 `/v1` 路由中注册 `POST /responses/compact` �
 
 ## 常驻进程切换地址后的 401 复验
 
-在独立 `CODEX_HOME` 下使用两个本地模拟入口，各自只接受对应的测试凭据。通过同一个 `app-server` 创建会话，首次请求成功。改写两个文件后，两个新会话的 8 次请求均到达新入口并携带旧测试凭据，全部返回 401。保持文件不变，重新启动测试进程后，新入口收到新测试凭据并返回 200。另用独立的 `codex exec` 读取工作台客户端 Key，通过本地 `8769/v1/responses` 成功调用真实模型。历史 401 日志只能确认目标地址和状态码，不能确认当时发送的具体凭据。
+在独立 `CODEX_HOME` 下使用两个本地模拟入口，各自只接受对应的测试凭据。通过同一个 `app-server` 创建会话，首次请求成功。改写两个文件后，两个新会话的 8 次请求均到达新入口并携带旧测试凭据，全部返回 401。保持文件不变，重新启动测试进程后，新入口收到新测试凭据并返回 200。另用独立的 `codex exec` 读取工作台客户端 Key，通过本地 Responses 入口成功调用真实模型。历史 401 日志只能确认目标地址和状态码，不能确认当时发送的具体凭据。
 
 ## 来源
 

@@ -1,4 +1,4 @@
-# 自动批量生成鹈鹕测试图
+# 自动鹈鹕测试与评审通知
 
 ## 按组合触发策略
 
@@ -28,7 +28,7 @@
 
 ### 评审通知
 
-[站内评审中心、共享事件和独立订阅设置](relay-detection.md#站内通知2026-12-25评审中心已实现)及[补提醒](../../../docs/relay-stations.md#站内通知)已实现。质量暂停通知及旧版恢复额度耗尽通知按模型定位「模型与接入」，生成失败或超时仍定位检测记录。双渠道同一事件和跨入口评审的旧版验证见[历史验收清单](../../../docs/pelican-acceptance.md)。
+[站内评审中心](relay-detection.md#站内通知2026-12-25评审中心已实现)和[补提醒](../../../docs/relay-stations.md#站内通知)已实现。质量暂停按模型定位「模型与接入」，生成失败或超时定位检测记录。旧版通知与选路用例见[历史验收清单](../../../docs/pelican-acceptance.md)。
 
 2026-12-25 [评审提醒决策](https://github.com/zhangjianyong66/relay-gauge/issues/345#issuecomment-8063247722)：保留站内铃铛，浏览器扩展桌面通知与服务端飞书群自定义机器人 Webhook 可同时启用。工作台提供独立通知设置，两种推送默认关闭，可分别启用和选择事件。推送失败不影响中转请求或鹈鹕检测。
 
@@ -68,6 +68,6 @@
 
 ## 本机调度接入
 
-自动需求由本机 `observeAutomaticDetection` 观察选定渠道和唯一成功请求，使用内存合并原因。任务开始时固定覆盖次数，仅确认成功生成终态提交后抵扣。自动恢复计划及扫描已取消，旧记录只读。
+本机 `observeAutomaticDetection` 合并渠道选定和唯一成功事件。自动恢复计划及扫描已取消，旧记录只读。恢复条件统一见[质量关闭与手动恢复](relay-workspace.md#质量关闭与手动恢复)。
 
 请求筛选、开关、待测复核与本机执行见 `internal/relaygauge/` 下的 `recent_codex_targets_test.go`、`automatic_detection_test.go`、`automatic_detection_pending_test.go` 和 `detection_executor_test.go`。操作说明见[自动鹈鹕测试](../../../docs/relay-stations.md#自动鹈鹕测试)。
