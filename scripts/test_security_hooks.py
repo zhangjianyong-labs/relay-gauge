@@ -103,7 +103,36 @@ class HookTests(HookFixture):
         self.preflight('commit-msg=missing')
 
     def test_checkout_without_installation(self):
-        self.diagnose('owner=none', 'config=not-installed', '安装')
+        self.preflight('owner=none', 'config=not-installed', '安装', 'docs/deployment.md')
+
+    def test_preflight_does_not_replace_checks_at_commit_time(self):
+        self.install()
+        sample = self.repo / 'example.txt'
+        sample.write_text('safe')
+        self.git('add', sample)
+        self.preflight(status=0)
+        self.git('commit', '-qm', 'baseline')
+
+        def head():
+            return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, env=self.env)
+
+        baseline = head()
+        marker = 'sk-' + 'x' * 24
+        for content, message, location in [(marker, 'safe', 'example.txt'),
+                                           ('updated', marker, 'commit-message')]:
+            with self.subTest(location=location):
+                self.preflight(status=0)
+                sample.write_text(content)
+                self.git('add', sample)
+                result = subprocess.run(['git', 'commit', '-m', message], cwd=self.repo, env=self.env,
+                                        text=True, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'"{location}":1 [literal-api-token]', result.stderr)
+                self.assertEqual(head(), baseline)
+
+        self.preflight(status=0)
+        self.git('commit', '-qm', 'safe update')
+        self.assertNotEqual(head(), baseline)
 
     def test_preflight_reports_incomplete_diagnosis_without_raw_errors(self):
         self.metadata.rename(self.home / 'marker.invalid')
