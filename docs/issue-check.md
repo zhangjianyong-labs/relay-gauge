@@ -13,6 +13,16 @@
 
 由 `task start` 创建的任务，整组关单后从树外用[任务收尾命令](resource-management.md#任务工作树自动收尾)一次完成联合复核和本地回收。单独运行 `delivery_check.py` 仍然只读。关单后 `--branch main --json` 联合检查通过且任务分支编号在声明范围内时，结果附带 `task`，包含仓库、父单、PR、任务分支、头提交和合并提交。收尾命令自行执行检查，不读取用户传入的报告。
 
+### 本机验收与回执核对
+
+在任务工作树根目录使用 python3 -I -B scripts/delivery_session.py，下面列出子命令。计划放在仓库外本人独占的私有目录，每次写入使用新文件。命令负责本机协调与只读核验。推送、PR 写入和入队仍按原有权限、检查和工具执行。
+
+1. 高成本最终验收通过 `accept --main "$BASE" -- ./scripts/test.sh affected` 启动。同仓库共享验收锁，等待超时后让出机会，重新排队时再次核实主线。只把已就绪的验收命令放到锁内，开发、审查、独立测试和长期等待放在锁外。验收退出即释放锁，GitHub 决定最终合并顺序。
+2. 写入前用 `prepare push "$PLAN"` 登记推送。操作名也可用 create、update 或 merge，三者都追加 `--title "$TITLE" --body-file "$BODY"`，后两者还需 `--pr "$PR"`。先核实目录、仓库、授权、目标和候选，再发一次对应操作。合并前运行 `guard --main "$BASE"` 核验上一项的合入后 CI。合并登记还会复查，失败或未通过时停止新的合并。
+3. 操作结束或中断后先执行 `recover "$PLAN"`。核实账号、版本及远端结果后才能继续。不得因超时、暂未查到、用户同意或重建计划重复发送。结果未知时保留记录，说明风险，继续独立工作。仅有独立证据证明请求根本未发送时可用 `cancel-unsent "$PLAN" --verified-not-sent` 解除对应合并登记。已发出但结果未知时不能使用。
+4. 其他会话验收前也会核实待定合并。合并已生效且主线包含该提交即可开始后续验收，上一项继续独立追踪主线 CI、部署适用性和收尾。共享部署资源另行协调。
+5. 普通定向专项可用 `targeted --main "$BASE" test_task_pr` 执行。先获取最新主线。支持 test_task_pr、test_delivery_check、test_delivery_batch、test_delivery_transport 和 test_resource_worktrees。仅当原基线为双方祖先、主线变化局限于无交集的普通文档且任务头、测试、依赖工具、环境和配置证据一致时沿用。否则重跑，输出原因、次数与耗时。正式验收、候选与合入后 CI 仍各自按版本验证。
+
 ### 主线合并队列
 
 先确认 main 的实际规则。按下文复核任务 PR 后，只有获得该 PR 的合入授权才可用 GitHub 的 Merge when ready 入队，或用 GraphQL 的 `enqueuePullRequest` 绑定 `expectedHeadOid`。入队后检查通过即可合入。保留本机资源协调，不再另排最终合并顺序。不要开启自动合并或使用管理员绕过。
@@ -445,6 +455,6 @@ python3 -I -B scripts/run_python_suite.py scripts/test_delivery_batch.py
 
 写入不自动重发。评论、勾选或关单响应丢失时先回读核对，只有目标状态和交付证据吻合才继续，`recovered` 记录这种确认次数。无法确认时停止，保留原计划，在其同目录新建私有 `delivery-pending-*.json`，只记计划指纹、工单号、待核对步骤和本次已确认写入数。`reason=write_unverified` 表示需核对；`write_unverified_hint_failed` 表示线索也未能保存。先核实远端再按原计划重新预览，不能把线索当作授权或完成凭据。
 
-若远端仍精确匹配已确认前缀，且待核对写入未收到成功响应，原计划文本预览会列出工单、步骤及本次尝试的“未生效确认摘要”。**先人工确认请求确未生效且不会稍后生效**，核实原审批仍有效，才可用原 `--apply "$DIGEST"` 加 `--confirm-not-applied "$ATTEMPT_DIGEST"` 续办。仅远端暂未显示不算确认；仍不确定时保持暂停。每次尝试需独立确认，原审批或远端前缀不符、已确认步骤回退、已获成功响应但结果缺失时不能使用此参数。旧进度无法区分待核对步骤，仍要求精确匹配。
+若远端仍精确匹配已确认前缀，且待核对写入未收到成功响应，原计划文本预览会列出工单、步骤及本次尝试的“未生效确认摘要”。**先人工确认请求确未生效且不会稍后生效**，核实原审批仍有效，才可用原 `--apply "$DIGEST"` 加 `--confirm-not-applied "$ATTEMPT_DIGEST" --verified-no-late-write` 续办。仅远端暂未显示不算确认；仍不确定时保持暂停。每次尝试需独立确认，原审批或远端前缀不符、已确认步骤回退、已获成功响应但结果缺失时不能使用此参数。旧进度无法区分待核对步骤，仍要求精确匹配。
 
 离线复现：`python3 -I -B scripts/run_python_suite.py scripts/test_delivery_transport.py`。

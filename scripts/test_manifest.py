@@ -446,6 +446,7 @@ PYTHON_SUITES = {
     "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md", ".github/actions/browser/action.yml"},
     "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
     "scripts/test_task_pr.py": MAIN_RELEASE_INPUTS | {
+        "scripts/delivery_session.py",
         "scripts/retry_source_gate.py", "scripts/reg_push.py", "scripts/check_task_pr.py",
         "scripts/test_main_release_gate.py", "scripts/runner_evidence.py",
         "scripts/run_tests.py", "scripts/test_manifest.py", "scripts/check-sensitive.sh", "scripts/check_sensitive.py"},

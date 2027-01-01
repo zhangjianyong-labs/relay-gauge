@@ -618,5 +618,132 @@ class ReviewTests(unittest.TestCase):
             self.check(lambda _: self.pr.update(merge_commit_sha="d" * 40))
 
 
+class RecoveryTests(unittest.TestCase):
+    def test_remote_postconditions(self):
+        from delivery_session import reconcile
+        plan = dict(repository=REPO, head=HEAD, base=BASE, branch="task/123",
+                    title="测试任务", body="Refs #123", pr=123)
+        pr = dict(number=123, title=plan["title"], body=plan["body"], state="open", merged=False,
+                  head=dict(ref=plan["branch"], sha=HEAD, repo=dict(full_name=REPO)),
+                  base=dict(ref="main", sha=BASE, repo=dict(full_name=REPO)))
+        for op in ("push", "create", "update", "merge"):
+            with self.subTest(op=op):
+                plan["operation"] = op
+                self.assertFalse(reconcile(plan, None, None, BASE))
+                self.assertEqual(reconcile(plan, HEAD, pr, BASE), op != "merge")
+                self.assertFalse(reconcile(plan, BASE, pr, BASE))
+        pr.update(state="closed", merged=True, merge_commit_sha=CANDIDATE)
+        self.assertTrue(reconcile(plan, HEAD, pr, CANDIDATE))
+        self.assertFalse(reconcile(plan, HEAD, pr, BASE))
+        self.assertFalse(reconcile(plan, HEAD, dict(pr, body="其他"), CANDIDATE))
+
+    def test_local_admission_and_expired_wait(self):
+        from delivery_session import exclusive
+        with tempfile.TemporaryDirectory() as folder:
+            with exclusive(Path(folder), "admission"):
+                with self.assertRaises(BlockingIOError):
+                    with exclusive(Path(folder), "admission"):
+                        self.fail("同一仓库重复进入")
+            with exclusive(Path(folder), "admission"):
+                pass
+
+    def test_only_unchanged_targeted_inputs(self):
+        from delivery_session import reusable
+        record = dict(head=HEAD, inputs="original", tests=["unit"], base=BASE)
+        self.assertTrue(reusable(record, record, {"README.md"}, {"source.py"}))
+        for change in (dict(head=BASE), dict(inputs="different"), dict(tests=[])):
+            self.assertFalse(reusable(record, dict(record, **change), {"README.md"}, {"source.py"}))
+        self.assertFalse(reusable(record, record, {"source.py"}, {"test.py"}))
+        self.assertFalse(reusable(record, record, {"README.md"}, {"README.md"}))
+
+    def test_dead_holder_releases_local_admission(self):
+        import sys
+        from delivery_session import exclusive
+        with tempfile.TemporaryDirectory() as folder:
+            code = ("from delivery_session import exclusive; import sys, time; from pathlib import Path\n"
+                    "with exclusive(Path(sys.argv[1]), 'acceptance.lock'):\n"
+                    " print('entered', flush=True)\n time.sleep(20)")
+            with subprocess.Popen([sys.executable, "-B", "-c", code, folder], cwd=Path(__file__).parent,
+                                  stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline().strip(), "entered")
+                    with self.assertRaises(BlockingIOError):
+                        with exclusive(Path(folder), "acceptance.lock"):
+                            self.fail()
+                finally:
+                    proc.terminate()
+            with exclusive(Path(folder), "acceptance.lock"):
+                pass
+
+    def test_pending_merge_stops_next_admission_until_verified(self):
+        import delivery_session as session
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            plan = folder / "merge-pending"
+            plan.write_text(json.dumps(dict(operation="merge", pr=123)))
+            with patch.object(session, "remote", side_effect=ValueError):
+                with self.assertRaises(ValueError):
+                    session.resolve_pending(folder)
+            self.assertTrue(plan.exists())
+            with patch.object(session, "remote", return_value=dict(merge=CANDIDATE, pr=123)):
+                session.resolve_pending(folder)
+            self.assertFalse(plan.exists())
+            with patch.object(session.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "ci")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    session.verify_previous(folder, folder, CANDIDATE)
+
+    def test_no_automatic_release_when_request_is_unknown(self):
+        import delivery_session as session
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pending = folder / "merge-pending"
+            plan = dict(operation="merge", pr=123, head=HEAD)
+            session.write_private(pending, plan)
+            with self.assertRaises(ValueError):
+                session.cancel_unsent(folder, dict(plan, head=BASE))
+            self.assertTrue(pending.exists())
+            session.cancel_unsent(folder, plan)
+            self.assertFalse(pending.exists())
+
+    def test_targeted_command_reuses_only_disjoint_docs_on_same_inputs(self):
+        import shutil
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            scripts = repo / "scripts"
+            scripts.mkdir(parents=True)
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="")
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Test", "-c",
+                        "user.email=test@example.org", *args], cwd=repo, env=env, text=True).strip()
+            git("init", "--template=", "-q", "-b", "main")
+            for name in ("delivery_session", "delivery_check", "delivery_stats", "issue_check",
+                         "resource_worktrees", "run_python_suite", "runner_docs"):
+                shutil.copy(Path(__file__).with_name(name + ".py"), scripts)
+            (scripts / "test_task_pr.py").write_text(
+                "import unittest, os\nfrom pathlib import Path\nclass Example(unittest.TestCase):\n"
+                " def test_run(self):\n  with (Path.home() / 'runs').open('a') as f: f.write('x')\n")
+            git("add", ".")
+            git("commit", "-qm", "initial")
+            old = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", old)
+            def execute(base):
+                return subprocess.check_output([sys.executable, "-I", "-B", "scripts/delivery_session.py",
+                        "targeted", "--main", base, "test_task_pr"], cwd=repo, env=env, text=True)
+            execute(old)
+            (repo / "README.md").write_text("documentation")
+            git("add", "README.md")
+            git("commit", "-qm", "documentation")
+            new = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", new)
+            git("switch", "--quiet", "--detach", old)
+            self.assertIn('"reused": true', execute(new))
+            self.assertEqual((root / "runs").read_text(), "x")
+            env["LANG"] = "C"
+            execute(new)
+            self.assertEqual((root / "runs").read_text(), "xx")
+
+
 if __name__ == "__main__":
     unittest.main()

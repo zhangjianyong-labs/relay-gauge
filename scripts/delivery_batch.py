@@ -515,7 +515,7 @@ def execute(scope, plan, args):
             stage="已合入，核对交付进度", delivery="已核实合入和 CI",
             comments="已核实本地草稿及远端进度",
             ci=scope.ci, verified_steps=len(done), remaining=len(todo),
-            next="待定写入须先人工核实" if confirmation else todo[0] if todo else PARENT_NEXT if state.waiting_parent else "复核关单和清理",
+            next="暂缓重发，保留计划，须核实未生效并排除延迟生效" if confirmation else todo[0] if todo else PARENT_NEXT if state.waiting_parent else "复核关单和清理",
             pending_confirmation=bool(confirmation),
             **local_status(scope, args),
             issues={str(n): dict(state=item.state, unchecked=len(item.missing)) for n, item in scope.issues.items()})
@@ -533,12 +533,16 @@ def execute(scope, plan, args):
             print(text)
         if confirmation:
             number, step = todo[0]
-            print(f'#{number} {step} 结果待核对，仅在人工确认未生效后使用 --confirm-not-applied')
+            print(f'#{number} {step} 结果待核对，仅凭回读为空或用户同意仍有重复风险。仅凭独立证据排除延迟生效后使用 --confirm-not-applied 和 --verified-no-late-write')
             print('未生效确认摘要：' + confirmation)
         print('计划摘要：' + approval)
         return
     require(args.apply == approval, '预览摘要不匹配，请重新预览')
+    if confirmation:
+        state.recovery = "写入结果未知，重复写入风险。保留计划，继续独立工作，用 --status 回读。须有原请求未生效且排除延迟生效的证据。"
+        require(args.verified_no_late_write, state.recovery)
     require(args.confirm_not_applied == confirmation, '待核对步骤或确认摘要不符，请重新预览并人工核对未生效步骤')
+    state.recovery = None
     state.resumed = len(done)
     refresh(scope)
     require(verify(scope, plan, drafts)[0] == done and receipts(scope, done) == notes, '扫描期间工单进度变化')
@@ -816,6 +820,8 @@ def main():
     actions.add_argument('--status', action='store_true', help='只读核实远端交付状态与下一步')
     actions.add_argument('--init', nargs=2, type=int, metavar=('PARENT', 'PR'))
     actions.add_argument('--apply', metavar='PREVIEW_DIGEST')
+    parser.add_argument('--verified-no-late-write', action='store_true',
+                        help='声明已取得原请求未生效且不能延迟生效的独立证据，不能仅凭等待或用户许可')
     parser.add_argument('--confirm-not-applied', metavar='DIGEST', help='仅限已人工核实待定步骤未生效后随 --apply 指定')
     parser.add_argument('--verified-release-pr', type=int, metavar='PR', help='同仓库 reg 合入 main 的发布 PR 号')
     parser.add_argument('--verified-local-main', metavar='SHA', help='声明本地部署成功，已核实 main 运行版本和健康检查')
@@ -837,6 +843,8 @@ def main():
     if args.init and any(value is not None for value in
                          (args.no_deploy_reason, args.verified_local_main, args.verified_release_pr)):
         parser.invalid('部署声明仅用于预览和执行')
+    if args.verified_no_late_write and not args.confirm_not_applied:
+        parser.invalid("须绑定本次未生效确认摘要")
     if args.confirm_not_applied is not None and args.apply is None:
         parser.invalid('--confirm-not-applied 仅用于执行原计划')
     phase = 'init' if args.init else 'preview' if args.apply is None else 'apply'
@@ -862,6 +870,7 @@ def main():
         if not args.json:
             print(json.dumps(status, ensure_ascii=False))
     if args.progress.pending:
+        args.progress.recovery = "保留计划，用 --status 核对远端，避免延迟生效导致重复写入。仅继续独立工作。"
         reason = 'write_unverified'
         error = '写入结果无法核实，先核对远端，禁止盲目重试：' + error
         try:
@@ -875,7 +884,7 @@ def main():
                               recovered=args.progress.recovered, confirmed=args.progress.confirmed,
                               resumed=args.progress.resumed, before_parent=args.progress.before_parent,
                               waiting_parent=args.progress.waiting_parent,
-                              next_step=PARENT_NEXT if args.progress.waiting_parent and not error else None,
+                              next_step=getattr(args.progress, "recovery", None) or (PARENT_NEXT if args.progress.waiting_parent and not error else None),
                               delivery_status=getattr(args.progress, 'delivery_status', None),
                               stats=stats.snapshot())))
     else:

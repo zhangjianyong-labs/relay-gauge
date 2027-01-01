@@ -700,6 +700,9 @@ atexit.register(event, 'end')
 
         first = confirmation()
         self.apply(1, '--confirm-not-applied', first)
+        self.assertFalse(self.writes())
+        self.assertIn("延迟", self.report["next_step"])
+        self.apply(1, '--confirm-not-applied', first, '--verified-no-late-write')
         self.assertEqual(self.writes(), ['checklist 322'])  # 第二次仍未生效，不能沿用本次确认。
         latest = confirmation()
         self.assertNotEqual(first, latest)
@@ -714,7 +717,7 @@ atexit.register(event, 'end')
         self.apply(1, '--confirm-not-applied', latest)
         self.assertFalse(self.writes())
         del self.data['graph_changes']
-        self.apply(0, '--confirm-not-applied', latest)
+        self.apply(0, '--confirm-not-applied', latest, '--verified-no-late-write')
         self.assertEqual(self.report['resumed'], 1)
         self.assertEqual(self.writes(), ['checklist 322', 'close 322'])
         self.assertNotIn(latest, self.stdout)
