@@ -24,6 +24,7 @@ import time
 
 import db_traffic
 import mysql_repeat
+import resource_go
 import resource_manager
 import runner_coordination
 import runner_docs
@@ -680,7 +681,9 @@ def local_upstream(env, mode):
     root = Path(env["TMPDIR"])
     binary = root / "test-upstream"
     child_env = {k: v for k, v in env.items() if not k.startswith(("PELICAN_", "RELAYGAUGE_"))}
-    subprocess.run(["go", "build", "-trimpath", "-o", binary, "./cmd/test-upstream"], env=child_env, check=True)
+    with resource_go.use(Path.cwd(), child_env) as fds:
+        subprocess.run(["go", "build", "-trimpath", "-o", binary, "./cmd/test-upstream"],
+                       env=child_env, pass_fds=fds, check=True)
     log = root / "upstream.log"
     with log.open("x") as stream:
         proc = subprocess.Popen([binary, "-listen", "127.0.0.1:0"], env=child_env, stderr=stream, start_new_session=True)
@@ -882,9 +885,10 @@ def go_command_events(commands, args, env, report, compiled_test, compiled_cwd, 
             child_env = env.copy()
             child_env.pop("RELAYGAUGE_TEST_SESSION", None)
         start = processes.start if processes is not None else subprocess.Popen
-        proc = start(command, env=child_env, stdout=subprocess.PIPE, text=True, start_new_session=True,
-                     stderr=subprocess.DEVNULL if diagnostic else None,
-                     cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
+        with resource_go.use(Path.cwd(), child_env, "ci" not in report) as fds:
+            proc = start(command, env=child_env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                         pass_fds=fds, stderr=subprocess.DEVNULL if diagnostic else None,
+                         cwd=(compiled_cwd or TRAFFIC_PACKAGE) if compiled_test else None)
         try:
             if "go_commands" in report:
                 report["go_commands"].append(command)
@@ -1098,8 +1102,8 @@ def run_cli_smoke(binary, report):
     try:
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile(mode="w+", dir=root) as events:
             env.update(TMPDIR=root, GOTMPDIR=root)
-            with child_scope(report, independent=True):
-                subprocess.run(command, env=env, stdout=events, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            with resource_go.use(Path.cwd(), env, "ci" not in report) as fds, child_scope(report, independent=True):
+                subprocess.run(command, env=env, pass_fds=fds, stdout=events, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                timeout=CLI_SMOKE_TIMEOUT, start_new_session=True, check=True)
             events.seek(0)
             verify_cli_smoke(events)
@@ -1295,8 +1299,9 @@ def main():
         announce_selection(select_tests(args, report))
         return
     if getattr(args, "reuse_report", None):
-        _, _, env = prepare(args, report)
-        return evidence.reuse(args, report, env, selected_files)
+        _, plan, env = prepare(args, report)
+        with resource_go.use(Path.cwd(), env, plan["go"]):
+            return evidence.reuse(args, report, env, selected_files)
     try:
         selection, plan, env = prepare(args, report)
         selected = plan['accept']
@@ -1304,6 +1309,7 @@ def main():
         report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight, ci=ci,
                                                    local_workers=report.get("local_workers", 1))
         with runner_coordination.coordinate(args, report, select_tests), \
+                resource_go.use(Path.cwd(), env, plan["go"] and not ci and not args.preflight), \
                 resource_manager.local_run(args, plan, env, report), child_scope(report):
             if args.mode == "affected":
                 announce_selection(selection)

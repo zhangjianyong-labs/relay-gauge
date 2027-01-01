@@ -157,7 +157,11 @@ def evidence(window, attempt):
 
 
 def compile_test(path, env, source='.', *, flags=(), **options):
-    subprocess.run(['go', 'test', *flags, '-c', '-o', path, TRAFFIC_PACKAGE], cwd=source, env=env, check=True, **options)
+    import resource_go
+    child = env.copy()
+    with resource_go.use(Path.cwd(), child) as fds:
+        subprocess.run(['go', 'test', *flags, '-c', '-o', path, TRAFFIC_PACKAGE],
+                       cwd=source, env=child, pass_fds=fds, check=True, **options)
 
 
 def workload_digest(source):

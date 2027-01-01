@@ -14,27 +14,8 @@ if __name__ == "__main__":
 
 import resource_capacity
 import resource_cleanup
+import resource_go
 import resource_inventory
-
-
-def _go_paths(env):
-    # 与 Go 的用户配置优先级一致，显式环境覆盖 GOENV。不运行可能下载工具链的命令。
-    config = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    settings = Path(env.get("GOENV") or config / "go/env")
-    options = {}
-    if settings != Path("off") and settings.is_file():
-        for line in settings.read_text().splitlines():
-            key, _, value = line.partition("=")
-            if key in ("GOCACHE", "GOPATH", "GOMODCACHE", "GOTMPDIR"):
-                options[key] = value
-    options.update({k: v for k, v in env.items() if v})
-    cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    modules = (options.get("GOPATH") or str(Path.home() / "go")).split(os.pathsep)[0]
-    paths = dict(go_cache=options.get("GOCACHE") or cache / "go-build",
-                 module_cache=options.get("GOMODCACHE") or Path(modules) / "pkg/mod")
-    if options.get("GOTMPDIR"):
-        paths["go_temp"] = options["GOTMPDIR"]
-    return paths
 
 
 def _targets(repo, args, plan, env):
@@ -47,7 +28,7 @@ def _targets(repo, args, plan, env):
         paths["report"] = args.report.parent
         refs["report"] = args.report
     if plan["go"]:
-        paths.update(_go_paths(env))
+        paths.update(resource_go.paths(env))
         refs.update({"build-cache": paths["go_cache"], "module-cache": paths["module_cache"]})
     if plan["needs_mysql"]:
         from exec_test_mysql import storage_root

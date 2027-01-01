@@ -404,6 +404,11 @@ RESOURCE_TASK_INPUTS = TASK_HOOK_INPUTS | HOOK_INPUTS | {
     "scripts/resource_capacity.py", "scripts/delivery_check.py",
 }
 RESOURCE_SUITES = {
+    "scripts/test_resource_go.py": {
+        "scripts/resource_go.py", "scripts/resource_go_baseline.py", "scripts/resource_inventory.py",
+        "scripts/resource_manager.py", "scripts/resource_legacy.py", "scripts/run_tests.py", "scripts/dev.py",
+        "scripts/test.sh", "scripts/db_traffic.py",
+    },
     "scripts/test_resource_lifecycle.py": RESOURCE_ENTRY | RESOURCE_TASK_INPUTS,
     "scripts/test_resource_manager.py": RESOURCE_ENTRY,
     "scripts/test_resource_worktrees.py": RESOURCE_TASK_INPUTS,
