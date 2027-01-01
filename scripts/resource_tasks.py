@@ -26,12 +26,108 @@ MAIN = trees.MAIN
 LOCAL_ERRORS = (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError)
 
 
+HOOK_FILES = (
+    "scripts/install-security-hooks.sh", "scripts/reg_push.py", "scripts/check-sensitive.sh",
+    "scripts/check_sensitive.py", "scripts/security_hooks.py", "scripts/commit_preflight.py",
+    ".gitleaks.toml", "scripts/reviewed-lines.json", *(".githooks/" + hook for hook in security_hooks.HOOKS),
+)
+UPGRADE = ".github/task-ci-upgrade.json"
+# 交付脚本通过 run_tests 和 runner_evidence 加载的本机模块，包括按验证路径延迟导入的组件。
+EVIDENCE_FILES = tuple(f"scripts/{name}.py" for name in (
+    "run_tests", "test_manifest", "runner_evidence", "runner_docs", "runner_preflight", "runner_frontend",
+    "runner_node", "runner_legacy", "runner_coordination", "check_mysql_faults", "exec_test_mysql", "mysql_repeat",
+    "check_db_traffic", "db_traffic", "db_traffic_pools", "db_traffic_reads", "resource_dependencies",
+    "resource_go", "resource_go_baseline", "resource_manager", "resource_admission", "resource_legacy",
+    "ci_delivery", "ci_evidence", "ci_go", "ci_quick", "run_python_suite",
+))
+COORDINATOR_STEPS = {
+    "安全钩子与提交预检": HOOK_FILES,
+    "task start 创建与登记": ("scripts/test.sh", "scripts/resource_tasks.py", "scripts/resource_capacity.py",
+                              "scripts/repair_security_hooks.py"),
+    "task finish 占用诊断与回收": ("scripts/resource_tasks.py", "scripts/resource_worktrees.py",
+                                    "scripts/resource_inventory.py", "scripts/resource_cleanup.py"),
+    "交付复核": ("scripts/delivery_check.py", "scripts/issue_check.py", "scripts/delivery_stats.py",
+                 "scripts/delivery_graph.py", "scripts/task_evidence.py", "scripts/task_ci.py"),
+    "批量交付": ("scripts/delivery_batch.py", "scripts/delivery_decisions.py", "scripts/delivery_history.py",
+                 *EVIDENCE_FILES),
+    "任务 PR 与队列跟踪": (*EVIDENCE_FILES,
+                           "scripts/check_task_pr.py", "scripts/check_pr_body.py", "scripts/main_release_gate.py",
+                           "scripts/delivery_session.py", "scripts/delivery_queue.py", "scripts/delivery_retry.py"),
+    "任务 CI 与来源门禁": (".github/workflows/task-ci.yml", ".github/workflows/main-source-branch.yml", UPGRADE),
+}
+
+
+def _matches_component(root, name, expected):
+    path = root / name
+    if name == UPGRADE and name not in expected:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return True
+        return False
+    info = trees._owned(path)
+    mode, kind, oid = expected[name]
+    return (kind == b"blob" and mode in (b"100644", b"100755")
+            and bool(info.st_mode & stat.S_IXUSR) == (mode == b"100755")
+            and (mode != b"100755" or os.access(path, os.X_OK))
+            and trees._saved(path, info, oid))
+
+
+def check_coordinator(repo, candidate):
+    """按本机已核实的主线快照逐项比对，不从候选树加载模块或调用命令。"""
+    if any(key in os.environ for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG",
+                                         "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")):
+        raise ValueError
+    common = trees._common(repo)
+    if candidate != common.parent or common.name != ".git":
+        trees._admin(common, candidate)
+    if (trees._common(candidate) != common or _origin(candidate) != _origin(repo)
+            or not any(record["worktree"] == str(candidate) for record in trees._records(repo))):
+        raise ValueError
+    _check_main_ref(repo)
+    base = trees._git(repo, "show-ref", "--verify", "--hash", MAIN).strip().decode()
+    expected = {}
+    files = sorted({name for names in COORDINATOR_STEPS.values() for name in names})
+    for entry in trees._git(repo, "ls-tree", "-rz", base, "--", *files).split(b"\0"):
+        if entry:
+            metadata, name = entry.split(b"\t", 1)
+            expected[os.fsdecode(name)] = metadata.split()
+    issues = {}
+    for root in dict.fromkeys((candidate, repo)):
+        prefix = "" if root == candidate else "检查入口 "
+        mismatches = set()
+        for name in files:
+            try:
+                if _matches_component(root, name, expected):
+                    continue
+            except LOCAL_ERRORS:
+                pass
+            mismatches.add(name)
+        for step, names in COORDINATOR_STEPS.items():
+            if mismatches.intersection(names):
+                issues[prefix + step] = sorted(mismatches.intersection(names))
+    # 仅在可信入口运行标准诊断。候选的钩子、扫描器和规则须与该入口一致。
+    config = security_hooks.inspect_config(candidate)
+    diagnosis = security_hooks.diagnose()
+    if not diagnosis.healthy:
+        issues["检查入口安全钩子"] = ["请核对 docs/deployment.md 中的独立预检"]
+    if config.owner != "managed" or config.state != "active":
+        issues["候选树安全钩子"] = [config.state]
+    elif config.mode != diagnosis.config.mode:
+        issues["安全模式"] = ["与可信入口不一致，禁止降级"]
+    _check_main_ref(repo)
+    if trees._git(repo, "show-ref", "--verify", "--hash", MAIN).strip().decode() != base:
+        raise ValueError
+    return dict(status="incompatible" if issues else "compatible", baseline=base, mode=config.mode, issues=issues,
+                next_step="保留原树和配置，核实检查入口与主线快照，另选匹配的可信协调树复查。" if issues else
+                          "核对协调树来源和安全模式，提交前仍须独立预检。")
+
+
 def _origin(repo):
     return reg_push.repository(trees._git(repo, "config", "--get", "remote.origin.url").decode().strip())
 
 
-def _fetch(repo):
-    # 只更新远端跟踪引用，不切换当前分支，不改写并行任务的 FETCH_HEAD。
+def _check_main_ref(repo):
     try:
         trees._git(repo, "symbolic-ref", "-q", "--no-recurse", MAIN)
     except subprocess.CalledProcessError as error:
@@ -39,6 +135,11 @@ def _fetch(repo):
             raise
     else:
         raise ValueError
+
+
+def _fetch(repo):
+    # 只更新远端跟踪引用，不切换当前分支，不改写并行任务的 FETCH_HEAD。
+    _check_main_ref(repo)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k == "GIT_ALLOW_PROTOCOL"}
     subprocess.run(["git", "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
                     "--refmap=", "--no-write-fetch-head", "--no-auto-maintenance", "origin", "refs/heads/main:" + MAIN],
@@ -91,9 +192,7 @@ def _attach_hooks(repo, root, mode):
 
 def _install_hooks(repo, root, mode):
     # 仅在安装器和检查入口与可信协调树一致时，按标准格式配置并运行检查。
-    for name in ("scripts/install-security-hooks.sh", "scripts/reg_push.py", "scripts/check-sensitive.sh", "scripts/check_sensitive.py",
-                 "scripts/security_hooks.py", "scripts/commit_preflight.py", ".gitleaks.toml",
-                 "scripts/reviewed-lines.json", *(".githooks/" + hook for hook in security_hooks.HOOKS)):
+    for name in HOOK_FILES:
         source, target = repo / name, root / name
         if trees._owned(source).st_size != trees._owned(target).st_size or source.read_bytes() != target.read_bytes():
             raise ValueError
@@ -465,6 +564,8 @@ def _finish_local(repo, number, pr, parent, task, branch, origin, returned, proo
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("check-coordinator", help="只读核对候选协调树与本地主线快照")
+    check.add_argument("candidate", type=Path, help="同仓候选工作树根目录")
     commands.add_parser("start").add_argument("issue")
     end = commands.add_parser("finish", allow_abbrev=False)
     end.add_argument("issue")
@@ -474,11 +575,20 @@ def main():
     mode.add_argument("--independent", action="store_true", help="父单开放，已独立验收并明确交还该子任务")
     mode.add_argument("--group-pr", help="另行核实整组交付的任务 PR")
     args = parser.parse_args()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        parser.error("仅供本机使用")
+    if args.command == "check-coordinator":
+        try:
+            report = check_coordinator(Path.cwd(), args.candidate.absolute())
+        except LOCAL_ERRORS:
+            report = dict(status="unverified", next_step="核对同仓工作树登记、origin 与本地 origin/main 快照，保留原树和配置。")
+        print(json.dumps(report, ensure_ascii=False))
+        return {"compatible": 0, "incompatible": 1, "unverified": 2}[report["status"]]
     if args.command == "finish" and (args.independent or args.group_pr is not None) and not args.parent:
         parser.error("独立子任务必须指定 --parent")
-    if (os.environ.get("GITHUB_ACTIONS") == "true" or any(
+    if any(
             not re.fullmatch(r"[1-9][0-9]{0,15}", value)
-            for key, value in vars(args).items() if key not in ("command", "independent") and value is not None)):
+            for key, value in vars(args).items() if key not in ("command", "independent") and value is not None):
         parser.error("仅供本机使用，请指定有效的工单编号")
     if args.command == "finish":
         result = finish(Path.cwd(), args.issue, args.pr, args.parent or args.issue,

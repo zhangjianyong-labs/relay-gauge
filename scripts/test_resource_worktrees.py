@@ -313,6 +313,37 @@ class WorktreeTests(unittest.TestCase):
         self.pids.remove(str(child.pid))
         self.assertEqual(self.finish()["status"], "removed")
 
+    def test_finish_keeps_delivery_and_reports_process_changes_even_during_cleanup(self):
+        import resource_tasks as tasks
+        root = self.managed_task()
+        original = os.readlink
+        scans = 0
+
+        def change(path, *args, **kwargs):
+            nonlocal scans
+            if path == Path("/proc") / str(os.getpid()) / "cwd":
+                scans += 1
+                if scans >= first_change:
+                    raise ProcessLookupError("private detail")
+            return original(path, *args, **kwargs)
+
+        with patch.dict(os.environ, GITHUB_ACTIONS="false"), patch.object(Path, "cwd", return_value=self.repo), \
+                patch("sys.argv", ["resource_tasks.py", "finish", "321", "456"]), \
+                patch("resource_tasks._audit", return_value=self.receipt):
+            for first_change in (1, 2, 3, 4):
+                scans = 0
+                with self.subTest(first_change=first_change), patch("os.readlink", change), \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(tasks.main(), 0)
+                    data = json.loads(out.getvalue())
+                    self.assertEqual(data["delivery"], "accepted_closed")
+                    self.assertEqual(data["worktree"]["status"], "retained")
+                    self.assertEqual(data["worktree"]["reason"], "usage_unverified")
+                    self.assertEqual(data["worktree"].get("usage_detail"), "process_changed")
+                    self.assertNotIn("private detail", out.getvalue())
+                    self.assertTrue(root.exists())
+        self.assertEqual(self.finish()["status"], "removed")
+
     def test_child_return_requires_direct_membership_and_separate_proof(self):
         import resource_tasks
         root = self.managed_task()

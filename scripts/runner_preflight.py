@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from exec_test_mysql import child_scope, defer_interrupts, pidfd_call, storage_root, wait_for_children
-from test_manifest import GITLEAKS_SUITES, TRAFFIC_CALIBRATIONS, TRAFFIC_WINDOW
+from test_manifest import GITLEAKS_SUITES, TRAFFIC_CALIBRATIONS, TRAFFIC_PACKAGE, TRAFFIC_WINDOW
 
 WORKBENCHES = ("A", "B", "C", "LEGACY", "PRE_STREAMING", "PRE_RETIREMENT")
 
@@ -224,6 +224,85 @@ def mysql_version(tool):
     return dict(version=version[1])
 
 
+UPGRADE_TEST = "TestDeployLocalUpgradeMySQL"
+UPGRADE_FIXTURE = "internal/relaygauge/deploy_local_upgrade_mysql_test.go"
+UPGRADE_CASES = {UPGRADE_TEST: UPGRADE_FIXTURE,
+                 "TestDeployLocalUpgradeGrantsMySQL": "internal/relaygauge/deploy_local_grants_mysql_test.go"}
+
+
+def upgrade_tests(args, selection, ci, source):
+    if args.mode == "mysql-repeat":
+        return UPGRADE_CASES.keys() & {args.test}
+    if ci:
+        return UPGRADE_CASES.keys() & set(ci.get("test_filters", {}).get(TRAFFIC_PACKAGE, ()))
+    if args.mode == "affected":
+        pattern = selection.get("go_filters", {}).get(TRAFFIC_PACKAGE)
+        if pattern is None:
+            return set()
+    elif args.mode in ("full", "disk", "race"):
+        pattern = ""
+    else:
+        return set()
+    return {name for name, path in UPGRADE_CASES.items()
+            if re.search(pattern, name) and (path in source if source is not None else Path(path).is_file())}
+
+
+def upgrade_path(version, source=None):
+    # 与被测版本一起判定。旧测试只在 8.0 转接，生产入口迁移后两版直接执行。
+    def read(path):
+        return source.read(path) if source is not None else Path(path).read_text()
+    deploy = read("deploy/deploy-local.sh")
+    isolated = "MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf" in deploy
+    if version.startswith("8.0.") and "FIXTURE_MYSQL=" in read(UPGRADE_FIXTURE):
+        return "test_adapter", False, False
+    return "direct", not (isolated and version.startswith("8.0.")), isolated
+
+
+def mysql_upgrade():
+    # 空配置和隔离环境。--version 在解析选项后退出，不读取本机登录文件或建立连接。
+    offline = dict(HOME="/dev/null", MYSQL_TEST_LOGIN_FILE="/dev/null/.mylogin.cnf")
+    client = shutil.which("mysql")
+    if not client:
+        return dict(reason="client_missing")
+
+    def check(*flags):
+        return subprocess.run([client, *flags, "--version"], env=offline, capture_output=True)
+
+    probe = check("--no-defaults")
+    version = re.search(rb"(?:^|/)mysql\s+Ver\s+([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})\b", probe.stdout)
+    if probe.returncode or not version or b"MariaDB" in probe.stdout:
+        return dict(reason="client_unverified", exit_code=probe.returncode)
+    version = version[1].decode()
+    path, login_flag, isolated = upgrade_path(version)
+    details = dict(version=version, path=path)
+    if isolated and not version.startswith(("8.0.", "8.4.")):
+        return dict(details, reason="client_incompatible")
+    flags = ["--no-login-paths"] if login_flag else []
+    if isolated and flags:
+        probe = check("--no-defaults", *flags)
+        if probe.returncode:
+            return dict(details, reason="client_incompatible", exit_code=probe.returncode)
+    probe = check("--defaults-file=/dev/null", *flags, "--batch", "--skip-column-names", "--silent")
+    details["exit_code"] = probe.returncode
+    if probe.returncode or version.encode() not in probe.stdout:
+        details["reason"] = "client_incompatible"
+    return details
+
+
+def mysql_editor(root):
+    editor = shutil.which("mysql_config_editor")
+    if not editor:
+        return dict(reason="editor_missing")
+    login = Path(root) / ".mylogin.cnf"
+    probe = subprocess.run([editor, "set", "--login-path=client", "--user=upgrade_fixture"],
+                           env=dict(HOME=root, MYSQL_TEST_LOGIN_FILE=str(login)), capture_output=True)
+    if probe.returncode:
+        return dict(reason="editor_set_failed", exit_code=probe.returncode)
+    if login.is_symlink() or not login.is_file() or not login.stat().st_size:
+        return dict(reason="editor_file_unverified", exit_code=0)
+    return dict(exit_code=0)
+
+
 def mysql_storage(disk):
     parent, storage = storage_root(disk)
     with tempfile.TemporaryDirectory(dir=parent) as directory:
@@ -319,7 +398,7 @@ def deploy_tools():
     return {}
 
 
-def probes(args, selection, env):
+def probes(args, selection, env, *, ci=None, source=None):
     plan = scope(args.mode, selection)
     yield "python", python_version, "请使用 Python 3.9+ 并补齐标准库"
     yield "git", git_version, "请在 PATH 中准备 Git（选测和编排器自测）"
@@ -339,6 +418,13 @@ def probes(args, selection, env):
     if plan["needs_mysql"]:
         for tool in ("mysqld", "mysql"):
             yield tool, partial(mysql_version, tool), f"请在 PATH 中准备 MySQL 8+ 的 {tool}"
+        selected = upgrade_tests(args, selection, ci, source)
+        if selected:
+            yield "mysql_upgrade", mysql_upgrade, "请核对本机升级测试所需的 MySQL 客户端版本和登录隔离参数"
+        if UPGRADE_TEST in selected:
+            fixture = source.read(UPGRADE_FIXTURE) if source is not None else Path(UPGRADE_FIXTURE).read_text()
+            if 'exec.Command("mysql_config_editor"' in fixture:
+                yield "mysql_config_editor", mysql_editor, "请准备登录文件冲突测试所需的 mysql_config_editor"
         storage_hint = "请核对 stat、可写可执行且空闲 ≥ 1 GiB 的本地临时目录；disk 必须有磁盘"
         yield "mysql_storage", partial(mysql_storage, args.mode == "disk"), storage_hint
         yield "mysql_identity", mysql_identity, "请以普通用户运行，核对 Linux pidfd、/proc 和 SO_PEERCRED 支持"
@@ -359,13 +445,13 @@ def check(args, selection, env, report, cli_smoke):
 
 def run_probes(args, selection, env, report, cli_smoke):
     results = report["preflight"] = {}
-    for name, probe, hint in probes(args, selection, env):
+    for name, probe, hint in probes(args, selection, env, ci=report.get("ci")):
         started = time.monotonic()
-        if name == "chromium":
+        if name in ("chromium", "mysql_config_editor"):
             with tempfile.TemporaryDirectory(prefix="rg-preflight-") as root:
-                details = isolated(lambda: probe(root), 15, env)
+                details = isolated(lambda: probe(root), 15 if name == "chromium" else 5, env)
             if os.path.lexists(root):
-                details = dict(reason="未确认临时浏览器配置清理")
+                details = dict(reason="未确认临时预检配置清理")
             else:
                 details["cleanup"] = "pass"
         else:
@@ -384,6 +470,14 @@ def run_probes(args, selection, env, report, cli_smoke):
         reason = details.pop("reason", "可用")
         duration = round(time.monotonic() - started, 3)
         results[name] = dict(status=status, reason=reason, hint=hint, duration_seconds=duration, **details)
-        print(f"预检 {name}: {status} ({duration:.3f}s) {reason}" + (f"；{hint}" if status == "fail" else ""), flush=True)
+        message = f"预检 {name}: {status} ({duration:.3f}s) {reason}"
+        if name == "mysql_config_editor":
+            message += f" exit_code={results[name].setdefault('exit_code', 'unknown')}"
+        if name == "mysql_upgrade":
+            entry = results[name]
+            entry["phase"] = "client_preflight"
+            for key in ("phase", "version", "path", "exit_code"):
+                message += f" {key}={entry.setdefault(key, 'unknown')}"
+        print(message + (f"；{hint}" if status == "fail" else ""), flush=True)
     if any(item["status"] != "pass" for item in results.values()):
         raise RuntimeError("环境预检失败，未进入正式测试阶段")

@@ -178,6 +178,20 @@ def _usage(root, admin, guard=None, *, denied=None):
     return uncertain or "idle"
 
 
+def _usage_blocker(root, admin, guard=None):
+    """每次都从本次检查生成诊断，避免沿用上一次的受阻阶段。"""
+    denied = {}
+    usage = _usage(root, admin, guard, denied=denied)
+    if usage == "idle":
+        return None
+    if usage == "busy":
+        return dict(reason="active")
+    blocker = dict(reason="usage_unverified", usage_detail=usage)
+    if denied:
+        blocker["usage_denied"] = denied
+    return blocker
+
+
 def _task_settings(root, admin):
     """只认安装器的原始内容及当前工作树的唯一引用，文件名本身不构成授权。"""
     import security_hooks
@@ -475,14 +489,9 @@ def _inspect(repo, common, record, base, selected):
              record["HEAD"], "--") or
             any(line and not line.startswith(b"H ") for line in _git(root, "ls-files", "-v", "-z").split(b"\0"))):
         return dict(item, status="protected", reason="unsaved")
-    denied = {}
-    usage = _usage(root, admin, denied=denied)
-    if usage == "busy":
-        return dict(item, status="busy", reason="active")
-    if usage != "idle":
-        if denied:
-            item["usage_denied"] = denied
-        return dict(item, status="unknown", reason="usage_unverified", usage_detail=usage)
+    blocker = _usage_blocker(root, admin)
+    if blocker:
+        return dict(item, status="busy" if blocker["reason"] == "active" else "unknown", **blocker)
     snapshot = _snapshot(root, record["HEAD"])
     if snapshot is None:
         return dict(item, status="protected", reason="extra_content")
@@ -539,7 +548,8 @@ def _remove(repo, base, item, stack):
     result["reason"] = "changed"
     for root, current in _scan(repo, base, key):
         if current["resource_id"] == key and current["status"] != "eligible":
-            return dict(result, reason=current["reason"])
+            return dict(result, **{key: current[key] for key in ("reason", "usage_detail", "usage_denied")
+                                   if key in current})
         if current != item:
             continue
         try:
@@ -549,7 +559,10 @@ def _remove(repo, base, item, stack):
             admin = _admin(_common(repo), root)
             marker = admin / (TASK_MARKER if isinstance(base, TaskDelivery) else _RELEASE)
             head = _git(root, "rev-parse", "--verify", "HEAD")
-            if _usage(root, admin, guard) != "idle" or not _admin_safe(admin, marker):
+            blocker = _usage_blocker(root, admin, guard)
+            if blocker:
+                return dict(result, **blocker)
+            if not _admin_safe(admin, marker):
                 return dict(result, reason="usage_or_admin_changed")
             if isinstance(base, TaskDelivery):
                 from resource_inventory import task_items
@@ -580,8 +593,11 @@ def _remove(repo, base, item, stack):
                     except _ERRORS:
                         result["reason"] = "hook_config_unverified"
                         return False
-                return (_usage(root, admin, guard) == "idle" and _mount_safe(root, admin)
-                        and os.path.samestat(root.lstat(), os.fstat(guard)))
+                blocker = _usage_blocker(root, admin, guard)
+                if blocker:
+                    result.update(blocker)
+                    return False
+                return _mount_safe(root, admin) and os.path.samestat(root.lstat(), os.fstat(guard))
 
             snapshot = _snapshot(root, head.strip().decode(), final_check)
             if snapshot is None:

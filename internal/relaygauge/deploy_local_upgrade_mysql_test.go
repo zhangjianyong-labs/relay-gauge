@@ -12,10 +12,89 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
 )
+
+const refusalClientVersion = "mysql  Ver 8.4.0"
+
+func TestLocalUpgradeFailureRedaction(t *testing.T) {
+	const raw = "private-marker mysql --defaults-file=private-fixture MYSQL_PWD=private-value"
+	for _, tc := range []struct {
+		line, version, want string
+	}{
+		{"无法确认 MySQL 客户端登录文件隔离", refusalClientVersion, "phase=client version=8.4.0 reason=client_incompatible"},
+		{"mysql: [ERROR] unknown option '--no-login-paths'", "mysql  Ver 8.0.46", "phase=client version=8.0.46 reason=client_incompatible"},
+		{"无法确认迁移账号在目标库的直接库级权限：ALTER。", "mysql  Ver 8.4.1", "phase=grants version=8.4.1 reason=insufficient_grants"},
+		{"旧排名表 codex_relay_request_stations 的标记列删除失败；", "mysql  Ver 8.4.1", "phase=ddl version=8.4.1 reason=ddl_failed"},
+		{"[本机] 核验数据库身份失败，耗时 38 ms", "mysql  Ver 8.4.1", "phase=identity version=8.4.1 reason=unknown"},
+		{"", "unverified", "phase=unknown version=unknown reason=unknown"},
+	} {
+		err := exec.Command("/bin/sh", "-c", "exit 23").Run()
+		got := localUpgradeFailure([]byte(raw+"\n"+tc.line+"\r\n"), []byte(tc.version+" "+raw), err)
+		if got != "mysql_upgrade "+tc.want+" exit_code=23" {
+			t.Error("expected only the fixed failure category, version and exit status")
+		}
+	}
+	if got := localUpgradeFailure(nil, nil, errors.New(raw)); got != "mysql_upgrade phase=unknown version=unknown reason=unknown exit_code=unknown" {
+		t.Error("missing process evidence must remain unknown")
+	}
+}
+
+// The deployment transcript may contain private paths and client errors.
+// Emit only fixed categories and numeric evidence, even on startup failure.
+func localUpgradeFailure(output, version []byte, err error) string {
+	client, status := "unknown", "unknown"
+	if match := regexp.MustCompile(`(?:^|/)mysql\s+Ver\s+([0-9]+\.[0-9]+\.[0-9]+)\b`).FindSubmatch(version); match != nil {
+		client = string(match[1])
+	}
+	var exit *exec.ExitError
+	if err == nil {
+		status = "0"
+	} else if errors.As(err, &exit) && exit.ExitCode() >= 0 {
+		status = fmt.Sprint(exit.ExitCode())
+	}
+	phase, reason := "unknown", "unknown"
+	text := string(output)
+	switch {
+	case strings.Contains(text, "unknown option '--no-login-paths'"), strings.Contains(text, "无法确认 MySQL 客户端登录文件隔离"):
+		phase, reason = "client", "client_incompatible"
+	case strings.Contains(text, "无法确认迁移账号在目标库的直接库级权限"), strings.Contains(text, "ERROR 1142 "):
+		phase, reason = "grants", "insufficient_grants"
+	case strings.Contains(text, "请求表 DDL 失败"), strings.Contains(text, "旧排名退役前置语句失败"),
+		strings.Contains(text, "的标记列删除失败"), strings.Contains(text, "日统计 DDL 失败"):
+		phase, reason = "ddl", "ddl_failed"
+	case strings.Contains(text, "版本留存文件校验失败"):
+		phase, reason = "backup", "incompatible_backup"
+	default:
+		for label, name := range map[string]string{
+			"核验环境": "environment", "构建升级候选": "build", "核验数据库身份": "identity", "核验迁移目标身份": "identity",
+			"核验客户端登录文件隔离": "client", "核验迁移账号权限": "grants", "检查本机服务": "service",
+			"停止本机旧服务": "stop", "升级请求表结构": "ddl", "退役旧排名结构": "ddl",
+			"升级日统计结构": "ddl", "复核数据库结构": "verify", "安装新版程序": "install",
+			"启动新版服务": "start", "等待新版健康检查": "health",
+		} {
+			if strings.Contains(text, "[本机] "+label+"失败，耗时 ") {
+				phase = name
+				break
+			}
+		}
+	}
+	return fmt.Sprintf("mysql_upgrade phase=%s version=%s reason=%s exit_code=%s", phase, client, reason, status)
+}
+
+func reportLocalUpgradeFailure(t *testing.T, output []byte, err error) {
+	t.Helper()
+	cmd := exec.Command("mysql", "--no-defaults", "--version")
+	cmd.Env = []string{"HOME=/dev/null", "MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf"}
+	version, versionErr := cmd.Output()
+	if versionErr != nil {
+		version = nil
+	}
+	t.Fatal(localUpgradeFailure(output, version, err))
+}
 
 // Exercises the real deploy-local mysql CLI/DDL path against the runner's
 // disposable MySQL. Service management and candidate build are fixtures.
@@ -50,7 +129,7 @@ func testDeployLocalUpgrade(t *testing.T, resume, compatibleBackup bool) {
 		// Never forward arguments or SQL to another client.
 		unavailable := filepath.Join(fixture, "mysql")
 		writeFixture(t, fixture, "mysql", `#!/bin/sh
-if [ "$*" = "--no-defaults --version" ]; then echo 'mysql  Ver 8.4.0'; exit 0; fi
+if [ "$*" = "--no-defaults --version" ]; then echo '`+refusalClientVersion+`'; exit 0; fi
 echo private-diagnostic >&2
 exit 1
 `)
@@ -62,7 +141,7 @@ exit 1
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||
 			!bytes.Contains(output, []byte("无法确认 MySQL 客户端登录文件隔离")) ||
 			bytes.Contains(output, []byte("private-diagnostic")) {
-			t.Fatal("expected sanitized client isolation refusal before grant checks")
+			t.Fatal(localUpgradeFailure(output, []byte(refusalClientVersion), err))
 		}
 	}
 	if !resume {
@@ -87,7 +166,7 @@ exit 1
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||
 			!bytes.Contains(output, []byte("旧排名表 codex_relay_request_stations 的标记列删除失败")) {
-			t.Fatalf("expected failure dropping the second ranking column, got %v", err)
+			reportLocalUpgradeFailure(t, output, err)
 		}
 		var upgraded, dropped, blocked int
 		if err := db.QueryRow(`SELECT
@@ -117,7 +196,7 @@ exit 1
 			}
 			output, err := runUpgrade()
 			if err == nil || !bytes.Contains(output, []byte("数据库节点切换标记与当前目标不符")) {
-				t.Fatal("expected changed database identity to block resume")
+				reportLocalUpgradeFailure(t, output, err)
 			}
 			assertStopped()
 			if _, err := db.Exec("UPDATE independent_node_cutover SET database_id=? WHERE id=1", databaseID); err != nil {
@@ -136,14 +215,14 @@ exit 1
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||
 			!bytes.Contains(output, []byte("版本留存文件校验失败")) {
-			t.Fatalf("expected explicit refusal of incompatible release, got %v", err)
+			reportLocalUpgradeFailure(t, output, err)
 		}
 		assertStopped()
 		assertLoginIsolation(2)
 		return
 	}
 	if err != nil || !bytes.Contains(output, []byte("数据库升级和新版部署成功")) {
-		t.Fatalf("upgrade did not complete (resume=%t): %v", resume, err)
+		reportLocalUpgradeFailure(t, output, err)
 	}
 	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected upgrade marker to be removed, got %v", err)

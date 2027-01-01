@@ -53,7 +53,13 @@
 
 ### 静态预检
 
-`./scripts/test.sh full --preflight` 与实际执行共用[预检规则](test-environment.md#环境预检)。仅在选中数据库时核对 MySQL 8+ 的 `mysqld`、`mysql`（只运行 `--no-defaults --version`，禁用登录文件），以及普通用户、`stat`、临时目录权限、执行条件、容量、介质、pidfd、`/proc` 和 Unix socket 对端身份核验能力。不会连接常驻实例，也不创建预检实例。`mysql_storage.storage` 是当时可选的介质，不是最终实际介质；执行时仍须完成隔离启动、身份核验、适用的故障注入和清理。
+`./scripts/test.sh full --preflight` 与实际执行共用[预检规则](test-environment.md#环境预检)。仅在选中数据库时核对 MySQL 8+ 的 `mysqld`、`mysql`（版本探测使用 `--no-defaults --version`，禁用登录文件），以及普通用户、`stat`、临时目录权限、执行条件、容量、介质、pidfd、`/proc` 和 Unix socket 对端身份核验能力。不会连接常驻实例，也不创建预检实例。`mysql_storage.storage` 是当时可选的介质，不是最终实际介质；执行时仍须完成隔离启动、身份核验、适用的故障注入和清理。
+
+选中本机部署升级测试时，显式预检和实际运行都会在建库前用空配置、禁用登录文件和 `--version` 离线检查升级参数。可用 `./scripts/test.sh mysql-repeat TestDeployLocalUpgradeMySQL --preflight` 单独检查，去掉 `--preflight` 后再验证隔离升级。按本轮 Go 过滤器、CI 分片及被测版本选取检查。涉及登录文件冲突的用例会在独立临时目录用合成用户名离线执行 `mysql_config_editor set`，确认该目录生成非空登录文件并清理。可在 `preflight.mysql_config_editor` 核对退出码和清理结果。单独验证授权时无需此工具。
+
+`preflight.mysql_upgrade` 记录 `phase`、`version`、`path`、`reason` 和 `exit_code`。旧夹具对 MySQL 8.0 的参数转接记为 `test_adapter`，直接调用客户端记为 `direct`。生产入口自行隔离登录文件的版本仅接受 8.0 和 8.4，后者还需支持 `--no-login-paths`。预检通过只表明离线参数检查通过，只有实际走 `direct` 的隔离升级才验证对应版本的生产入口。
+
+升级命令异常时，查看 `mysql_upgrade_failure`，单例诊断见 `diagnostic.rounds[].mysql_upgrade_failure`。常见原因包括客户端不兼容（`client_incompatible`）、直接授权不足（`insufficient_grants`）和结构变更失败（`ddl_failed`）。预检退出码来自客户端探测，执行时来自升级命令。无法核实的字段写为 `unknown`，不保存命令、原始响应或登录配置。
 
 只有 `full` 接受 `PELICAN_TEST_WORKBENCH_` 前缀的本地程序，建议使用绝对路径。预检只检查文件可读、可执行，不运行历史工作台。`A` 和 `B` 须成对指定；`C`、`PRE_STREAMING`、`PRE_RETIREMENT` 可分别指定。启用 `LEGACY` 的[升级恢复演练](shared-database-rehearsal.md#复验)还需要显式 `A`、`B`、`mysqldump`；`PELICAN_TEST_BACKUP_DIR` 如指定，须是仓库外已有的私有可读写目录（如权限 `0700`），省略则用本轮临时目录。未启用 `LEGACY` 时不要求备份目录和 `mysqldump`。
 

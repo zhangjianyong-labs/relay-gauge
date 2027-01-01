@@ -618,6 +618,249 @@ class ReviewTests(unittest.TestCase):
             self.check(lambda _: self.pr.update(merge_commit_sha="d" * 40))
 
 
+class QueueTrackingTests(unittest.TestCase):
+    """使用真实的会话入口、临时仓库和只接受查询的模拟 GitHub。"""
+
+    def setUp(self):
+        import shutil
+        import sys
+        from gh_fixture import FAKE_GH
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.plan = self.root / "plan"
+        self.pending = self.repo / ".git/relay-delivery/merge-pending"
+        self.env = dict(PATH=tmp.name + os.pathsep + os.environ["PATH"], HOME=tmp.name,
+                        GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="")
+        (self.repo / "scripts").mkdir(parents=True)
+        for script in Path("scripts").glob("*.py"):
+            shutil.copy(script, self.repo / "scripts")
+        workflow = Path(gate.task_ci.WORKFLOW)
+        (self.repo / workflow).parent.mkdir(parents=True)
+        shutil.copy(workflow, self.repo / workflow)
+        gh = self.root / "gh"
+        gh.write_text(f"#!{sys.executable} -IS\n" + FAKE_GH)
+        gh.chmod(0o700)
+        (self.root / "requests").touch()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                            *args], cwd=self.repo, env=self.env, text=True).strip()
+
+        git("init", "--template=", "-q", "-b", "task/42")
+        git("commit", "--allow-empty", "-qm", "initial")
+        self.head = git("rev-parse", "HEAD")
+        self.pr = dict(current_pr(), merged=False, merged_at=None,
+                       body=draft.prefix([42], BASE, self.head, None) + "说明")
+        self.pr["head"]["sha"] = self.head
+        body = self.root / "body"
+        body.write_text(self.pr["body"])
+        self.tip = dict(sha=BASE)
+        self.data = {review.ROOT: dict(full_name=REPO), "user": dict(login="test"),
+                     review.ROOT + "/branches/main": dict(name="main", commit=self.tip),
+                     review.ROOT + "/pulls/42": self.pr}
+        self.call(0, "prepare", "merge", self.plan, "--title", self.pr["title"],
+                  "--body-file", body, "--pr", "42")
+
+    def call(self, expected, *args):
+        import sys
+        from gh_fixture import CONTROLLED_TIME
+        (self.root / "fixtures.json").write_text(json.dumps(self.data))
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", CONTROLLED_TIME,
+                               "scripts/delivery_session.py", *args], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, expected, proc.stderr + proc.stdout)
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertFalse((self.root / "write-order").exists())
+        self.assertNotIn("private-", proc.stdout + proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines()] if args[0] == "recover" else []
+
+    def follow(self, expected, minutes=1):
+        records = self.call(expected, "recover", self.plan, "--wait", "--timeout-minutes", str(minutes))
+        self.assertTrue(records[-1]["next_step"])
+        return records
+
+    def entry(self, entry, events=()):
+        pr = dict(number=42, headRefOid=self.head, baseRefName="main", mergeQueueEntry=entry,
+                  timelineItems=dict(nodes=events))
+        return dict(data=dict(repository=dict(nameWithOwner=REPO, pullRequest=pr)))
+
+    def merge(self, commit):
+        import base64
+        self.pr.update(state="closed", merged=True, merge_commit_sha=commit)
+        self.tip.update(sha=commit)
+        path = gate.task_ci.WORKFLOW
+        push = dict(run(300), path=path, event="push", head_branch="main", head_sha=commit)
+        exact = review.ROOT + f"/actions/workflows/task-ci.yml/runs?branch=main&event=push&head_sha={commit}&per_page=100"
+        self.data[exact] = [dict(total_count=1, workflow_runs=[push])]
+        jobs = [dict(id=i, run_id=300, run_attempt=1, head_sha=commit, head_branch="main",
+                     name=name, status="completed", conclusion="success",
+                     url=f"https://api.github.com/repos/{REPO}/actions/jobs/{i}")
+                for i, name in enumerate(gate.task_ci.REQUIRED_JOBS, 1)]
+        jobs[0]["steps"] = [dict(name=f"task-v1 42 task/42 {self.head} {BASE} {commit} 300 1",
+                                 status="completed", conclusion="success")]
+        self.data[review.ROOT + "/actions/runs/300/attempts/1/jobs?per_page=100"] = [
+            dict(total_count=len(jobs), jobs=jobs)]
+        self.data[f"repos/{REPO}/contents/{path}?ref={commit}"] = dict(
+            type="file", path=path, encoding="base64", content=base64.b64encode(Path(path).read_bytes()).decode())
+        return push, jobs
+
+    def test_resume_after_merge_hands_off_before_checking_actual_push(self):
+        commit = "d" * 40
+        push, jobs = self.merge(commit)
+        with patch.dict(push, conclusion="failure"):
+            result = self.follow(1)
+            self.assertEqual([row["state"] for row in result], ["merged", "main_failed"])
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(json.loads(self.pending.with_name("last-merge").read_text()),
+                             dict(pr=42, merge=commit))
+        with patch.dict(jobs[-1], run_attempt=2):
+            self.assertEqual(self.follow(2)[-1]["state"], "unverified")
+        result = self.follow(0)
+        self.assertEqual(result[-1]["state"], "main_passed")
+        self.assertEqual(result[-1]["merge"], commit)
+        self.assertEqual(result[-1]["run"], [300, 1])
+
+    def candidate(self, candidate, base=BASE, attempt=1):
+        import base64
+        branch = "gh-readonly-queue/main/pr-42-abc"
+        task = gate.task_ci.WORKFLOW
+        source = review.WORKFLOW
+        identity = gate.Identity(REPO, 42, "task/42", "main", self.head, base, candidate,
+                                 "task", "merge_group", task, 102, attempt)
+        entry = dict(id="entry", state="AWAITING_CHECKS", position=1, headCommit=dict(oid=candidate))
+        self.data["graphql"] = self.entry(entry)
+        self.data[review.ROOT + f"/git/commits/{candidate}"] = dict(
+            sha=candidate, parents=[dict(sha=base), dict(sha=self.head)])
+        self.data[review.ROOT + "/git/ref/heads/" + branch] = dict(
+            ref="refs/heads/" + branch, object=dict(type="commit", sha=candidate))
+        self.data[f"repos/{REPO}/contents/{task}?ref={candidate}"] = dict(
+            type="file", path=task, encoding="base64", content=base64.b64encode(Path(task).read_bytes()).decode())
+        result = []
+        for path, rid, title, names, markers in (
+                (task, 102, f"Task CI merge_group {candidate} candidate", gate.task_ci.candidate_jobs(),
+                 [gate.task_ci.marker(identity), gate.scope_marker([42])]),
+                (source, 103, f"Main queue {candidate}", [review.SOURCE_JOB],
+                 ["Verified " + gate.source_marker(identity, self.pr)])):
+            row = dict(run(rid), path=path, event="merge_group", head_branch=branch, head_sha=candidate,
+                       run_attempt=attempt, display_title=title, pull_requests=[])
+            jobs = [dict(id=i, run_id=rid, run_attempt=attempt, head_branch=branch, head_sha=candidate,
+                         name=name, status="completed", conclusion="success",
+                         url=f"https://api.github.com/repos/{REPO}/actions/jobs/{i}")
+                    for i, name in enumerate(names, rid * 100)]
+            jobs[0]["steps"] = [dict(name=name, status="completed", conclusion="success") for name in markers]
+            url = review.ROOT + f"/actions/workflows/{Path(path).name}/runs?event=merge_group&head_sha={candidate}&per_page=100"
+            self.data[url] = [dict(total_count=1, workflow_runs=[row])]
+            self.data[review.ROOT + f"/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100"] = [
+                dict(total_count=len(jobs), jobs=jobs)]
+            result.append((row, jobs))
+        return result
+
+    def test_candidate_is_rechecked_and_never_counts_as_merge(self):
+        queue = "e" * 40
+        (task, jobs), (source, checks) = self.candidate(queue, attempt=2)
+        records = self.follow(1)
+        self.assertEqual([row["state"] for row in records], ["candidate_passed", "timeout"])
+        self.assertEqual(records[0]["candidate"], queue)
+        self.assertEqual(records[0]["task"], [102, 2])
+        self.assertEqual(records[0]["source"], [103, 2])
+        for obj, change in ((task, dict(event="pull_request")), (jobs[-1], dict(run_attempt=1)),
+                            (checks[0], dict(run_id=104)), (source, dict(head_sha=CANDIDATE)),
+                            (checks[0]["steps"][0], dict(name="Verified task-v1 wrong"))):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertEqual(self.follow(2)[-1]["state"], "unverified")
+        self.assertTrue(self.pending.exists())
+
+    def test_exit_missing_and_query_failure_preserve_pending_without_writes(self):
+        for response, code, expected in (
+                (self.entry(None, [dict(__typename="RemovedFromMergeQueueEvent", createdAt="2035-01-01T00:00:00Z")]), 1, "dequeued"),
+                (self.entry(None), 2, "entry_missing"), ("denied", 2, "query_error"),
+                ("eof", 2, "query_error")):
+            with self.subTest(expected=expected):
+                self.data["graphql"] = response
+                self.assertEqual(self.follow(code)[-1]["state"], expected)
+                self.assertTrue(self.pending.exists())
+
+    def test_rebuild_and_new_round_through_actual_merge_and_main_ci(self):
+        old = "7" * 40
+        new = "8" * 40
+        merged = "9" * 40
+        self.candidate(old, base="6" * 40)
+        obsolete = self.data["graphql"]
+        (task, _), _ = self.candidate(new, attempt=2)
+        valid = self.data["graphql"]
+        self.data["graphql"] = dict(sequence=[
+            self.entry(dict(id="entry", state="QUEUED", position=1, headCommit=None)),
+            obsolete, valid, valid, valid, self.entry(None)])
+        opened = self.pr.copy()
+        self.merge(merged)
+        self.data[review.ROOT + "/pulls/42"] = dict(sequence=[opened] * 6 + [self.pr])
+        original = dict(name="main", commit=dict(sha=BASE))
+        self.data[review.ROOT + "/branches/main"] = dict(sequence=[
+            *([original] * 6), dict(name="main", commit=self.tip)])
+        for path, rows in list(self.data.items()):
+            if "/workflows/task-ci.yml/runs?" not in path or old in path:
+                continue
+            if "merge_group" in path:
+                rows[0] = dict(sequence=[dict(total_count=1, workflow_runs=[
+                    dict(task, run_attempt=1, status="in_progress", conclusion=None)]), rows[0]])
+            else:
+                rows[0] = dict(sequence=[dict(total_count=0, workflow_runs=[]), rows[0]])
+        result = self.follow(0, 5)
+        self.assertEqual([row["state"] for row in result], [
+            "queued", "rebuilding", "candidate_running", "candidate_passed",
+            "merged", "main_pending", "main_passed"])
+        self.assertEqual(result[2]["task"], [102, 1])
+        self.assertEqual(result[3]["task"], [102, 2])
+        self.assertEqual(result[3]["candidate"], new)
+        self.assertEqual(result[-1]["merge"], merged)
+        self.assertFalse(self.pending.exists())
+
+    def test_failed_and_conflicting_queue_checks(self):
+        (task, _), _ = self.candidate("e" * 40)
+        with patch.dict(task, conclusion="failure"):
+            self.assertEqual(self.follow(1)[-1]["state"], "candidate_failed")
+        with patch.dict(task, pull_requests=[dict(number=43)]):
+            self.assertEqual(self.follow(2)[-1]["state"], "unverified")
+        self.assertTrue(self.pending.exists())
+
+    def test_completed_plan_can_resume_during_another_pending_merge(self):
+        self.merge("d" * 40)
+        self.follow(0)
+        self.pending.write_text(json.dumps(dict(operation="merge", branch="task/53", pr=53)))
+        before = [file.read_bytes() for file in (self.pending, self.pending.with_name("last-merge"))]
+        self.assertEqual(self.follow(0)[-1]["state"], "main_passed")
+        self.assertEqual([file.read_bytes() for file in (self.pending, self.pending.with_name("last-merge"))], before)
+
+    def test_old_failure_cannot_stop_a_new_round_or_rebuilt_candidate(self):
+        candidate = "e" * 40
+        (task, _), _ = self.candidate(candidate, attempt=2)
+        path = next(key for key in self.data if "/workflows/task-ci.yml/runs?" in key)
+        page = self.data[path][0]
+        failed = dict(total_count=1, workflow_runs=[dict(task, run_attempt=1, conclusion="failure")])
+        self.data[path] = [dict(sequence=[failed, page])]
+        records = self.follow(1)
+        self.assertEqual([r["state"] for r in records], ["candidate_running", "candidate_passed", "timeout"])
+        self.assertEqual(records[1]["task"], [102, 2])
+        self.data[path] = [failed]
+        old = self.data["graphql"]
+        self.candidate("6" * 40)
+        self.data["graphql"] = dict(sequence=[old, self.data["graphql"]])
+        records = self.follow(1)
+        self.assertEqual([r["state"] for r in records], ["rebuilding", "candidate_passed", "timeout"])
+        self.assertEqual(records[1]["candidate"], "6" * 40)
+        self.assertTrue(self.pending.exists())
+
+    def test_wait_budget_keeps_queued_operation_pending(self):
+        self.data["graphql"] = self.entry(dict(id="entry", state="QUEUED", position=2, headCommit=None))
+        records = self.follow(1)
+        self.assertEqual([row["state"] for row in records], ["queued", "timeout"])
+        self.assertEqual(records[0]["position"], 2)
+        self.assertTrue(self.pending.exists())
+
+
 class RecoveryTests(unittest.TestCase):
     def test_remote_postconditions(self):
         from delivery_session import reconcile

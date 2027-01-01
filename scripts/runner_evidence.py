@@ -366,7 +366,11 @@ def verify_preflight(report, selection, source):
                                                 for key in inputs), "可选程序不适用于该模式")
     args = SimpleNamespace(mode=report["mode"], baseline=report["baseline"])
     checks = report["preflight"]
-    require(set(checks) == {name for name, *_ in runner_preflight.probes(args, selection, env)}, "预检项目不符")
+    probes = runner_preflight.probes(args, selection, env, ci=report.get("ci"), source=source)
+    required = {name for name, *_ in probes}
+    if report["format_version"] == 1:
+        required.discard("mysql_upgrade")
+    require(set(checks) == required, "预检项目不符")
     for name, item in checks.items():
         require(item["status"] == "pass" and duration(item["duration_seconds"]) and item["reason"] == "可用"
                 and item["hint"], "预检未通过")
@@ -384,6 +388,15 @@ def verify_preflight(report, selection, source):
                 require(item.get("smoke") == "pass", "缺少 CLI 窄测通过凭证")
                 require(type(item["prerelease"]) is bool and (release > (0, 179, 0) or
                         (release == (0, 179, 0) and not item["prerelease"])), "CLI 版本不符")
+        if name == "mysql_config_editor":
+            require(type(item.get("exit_code")) is int and item["exit_code"] == 0 and item.get("cleanup") == "pass",
+                    "本机升级登录文件预检凭证不符")
+        if name == "mysql_upgrade":
+            version = checks["mysql"]["version"]
+            path, _, isolated = runner_preflight.upgrade_path(version, source)
+            require(not isolated or version.startswith(("8.0.", "8.4.")), "本机升级客户端版本不符")
+            require(item["phase"] == "client_preflight" and item["version"] == version and item["path"] == path
+                    and type(item["exit_code"]) is int and item["exit_code"] == 0, "本机升级客户端预检凭证不符")
         if name == "node":
             require(re.fullmatch(r"v\d+\.\d+\.\d+", item["version"]), "Node 版本不符")
     require(checks["python"]["version"] == report["python_version"], "Python 版本不一致")
@@ -722,7 +735,7 @@ def environment_digest(report, env):
         keys += "CC CXX FC PKG_CONFIG CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH".split()
     if "node" in checks or "chromium" in checks:
         keys += ["NODE_OPTIONS", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH"]
-    tools = {"git", "go", "node", "gitleaks", "mysql", "mysqld", "mysqldump"} & checks.keys()
+    tools = {"git", "go", "node", "gitleaks", "mysql", "mysqld", "mysqldump", "mysql_config_editor"} & checks.keys()
     if "deploy_tools" in checks:
         tools.update(runner_preflight.DEPLOY_TOOLS)
     files = [Path(sys.executable)]

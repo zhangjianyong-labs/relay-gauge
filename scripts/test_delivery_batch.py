@@ -357,6 +357,82 @@ atexit.register(event, 'end')
         self.assertNotIn('GET ' + EXACT, self.requests())
         self.assertEqual(self.requests().count('GET ' + JOBS), 2)
 
+    def test_mock_deployment_upgrade_needs_no_deployment(self):
+        self.direct_plan()
+        self.pr.update(changed_files=2)
+        self.data[ROOT + '/pulls/325/files?per_page=100'] = [
+            [dict(filename='deploy/test-deploy-local.sh', status='modified')],
+            [dict(filename='internal/relaygauge/deploy_local_upgrade_mysql_test.go', status='modified')]]
+        declaration = ('--no-deploy-reason', '仅改模拟部署和升级测试')
+        self.preview(*declaration)
+        self.assertIn('无需部署', self.stdout)
+        self.apply(0, *declaration)
+        self.assertEqual(self.writes(), [f'{step} {n}' for n in (322, 320) for step in STEPS])
+        self.assertIn('final', self.report['stats']['phases'])
+
+    def test_preview_explains_deployment_paths_and_rename_sources(self):
+        self.direct_plan()
+        self.pr.update(changed_files=5)
+        self.data[ROOT + '/pulls/325/files?per_page=100'] = [[
+            dict(filename='deploy/test-deploy-local.sh', status='modified'),
+            dict(filename='deploy/deploy-local.sh', status='modified'),
+            dict(filename='web/example-test.js', status='added'),
+            dict(filename='internal/foo_test.go', status='renamed', previous_filename='internal/foo.go'),
+            dict(filename='deploy/test-deploy-extra.sh', status='added')]]
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *DIRECT)
+        self.assertFalse(self.writes())
+        self.assertNotIn('计划摘要', self.stdout)
+        self.assertIn('deploy/deploy-local.sh（生产部署', self.stdout)
+        self.assertIn('web/example-test.js（运行时嵌入', self.stdout)
+        self.assertIn('internal/foo.go → internal/foo_test.go（原路径，Go 源码', self.stdout)
+        self.assertIn('deploy/test-deploy-extra.sh（用途不明', self.stdout)
+        self.assertNotIn('deploy/test-deploy-local.sh', self.stdout)
+        self.assertIn('--verified-local-main', self.stderr)
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *DIRECT, '--json')
+        self.assertNotIn('test-deploy-extra.sh', self.stdout)
+        self.assertIn('--verified-local-main', self.stdout)
+
+    def test_changed_non_runtime_scope_invalidates_approval(self):
+        self.direct_plan()
+        entry = self.data[ROOT + '/pulls/325/files?per_page=100'][0][0]
+        entry.update(status='renamed', previous_filename='docs/original.md')
+        self.preview(*DIRECT)
+        entry.update(previous_filename='docs/other.md')
+        self.apply(1, *DIRECT)
+        self.assertIn('重新预览', self.report['diagnostics'][0]['reason'])
+        self.assertFalse(self.writes())
+
+    def test_exemption_rechecked_before_first_write(self):
+        self.direct_plan()
+        self.preview(*DIRECT)
+        self.data['graph_changes'] = [{}, {
+            ROOT + '/pulls/325/files?per_page=100': [[dict(filename='deploy/deploy-local.sh', status='modified')]]}]
+        self.apply(1, *DIRECT)
+        self.assertIn('部署范围', self.report['diagnostics'][0]['reason'])
+        self.assertFalse(self.writes())
+
+    def test_final_review_rejects_changed_deployment_scope(self):
+        self.direct_plan()
+        self.preview(*DIRECT)
+        # 初查、写前复查和六次写后回读均保持原状，最终整组核验时才更换同数路径。
+        self.data['graph_changes'] = [{}] * 8 + [{
+            ROOT + '/pulls/325/files?per_page=100': [[dict(filename='web/app.js', status='modified')]]}]
+        self.apply(1, *DIRECT)
+        self.assertEqual(self.report['confirmed'], 6)
+        self.assertIn('部署范围', self.report['diagnostics'][0]['reason'])
+        self.assertIn('重新预览', self.report['diagnostics'][0]['reason'])
+
+    def test_offline_declaration_cannot_replace_complete_online_manifest(self):
+        self.direct_plan()
+        self.pr.update(changed_files=2)
+        self.run_check(0, self.prepare_gh({}), self.script, self.plan, '--offline', *DIRECT)
+        self.assertFalse(self.requests())
+        self.assertIn('部署范围须在线核实', self.stdout)
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, *DIRECT)
+        self.assertFalse(self.writes())
+        self.assertIn('PR #325 文件清单', self.stderr)
+        self.assertIn('重新预览', self.stderr)
+
     def test_direct_requires_open_parent_for_new_plan(self):
         self.direct_fixture()
         self.closed_at_reg(CHILD, 322)

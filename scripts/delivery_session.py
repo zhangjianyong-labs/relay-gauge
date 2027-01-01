@@ -24,8 +24,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def reconcile(plan, tip, pr, main):
-    """只比较一次操作的后置条件，不能用作合并授权或 CI 证据。"""
+def matches_plan(plan, tip, pr, main):
+    """只核对操作目标，不能用作合并授权或 CI 证据。"""
     op = plan["operation"]
     if not sha(tip) or tip != plan["head"] or not sha(main):
         return False
@@ -41,6 +41,15 @@ def reconcile(plan, tip, pr, main):
     if (pr["head"]["sha"] != tip or pr["title"] != plan["title"]
             or (pr["body"] or "").replace("\r\n", "\n").rstrip("\n") != plan["body"]):
         return False
+    return True
+
+
+def reconcile(plan, tip, pr, main):
+    if not matches_plan(plan, tip, pr, main):
+        return False
+    op = plan["operation"]
+    if op == "push":
+        return True
     if op == "merge":
         return (pr["state"] == "closed" and pr["merged"] is True
                 and sha(pr["merge_commit_sha"]) and pr["merge_commit_sha"] == main)
@@ -113,11 +122,34 @@ def cancel_unsent(folder, plan):
     pending.rename(folder / ("cancelled-" + str(time.time_ns())))
 
 
+def check_local(repo, plan, get):
+    require(plan["actor"] == get("user")["login"] and
+            plan["head"] == _git(repo, "rev-parse", "HEAD").decode().strip() and
+            plan["branch"] == _git(repo, "symbolic-ref", "--short", "HEAD").decode().strip(),
+            "账号、版本或分支变化")
+
+
+def finish_intent(folder, plan, result):
+    intent = intent_path(folder, plan)
+    if intent.exists():
+        require(json.loads(intent.read_bytes()) == plan, "登记已变化")
+        if plan["operation"] == "merge":
+            write_private(folder / "last-merge", result)
+        intent.unlink()
+
+
 def recover(args, folder, repo):
     path = args.plan.absolute()
     require(not path.is_symlink() and not path.resolve().is_relative_to(repo)
             and path.parent.stat().st_uid == os.getuid() and not path.parent.stat().st_mode & 0o077,
             "须使用仓库外私有目录")
+    if args.command != "prepare":
+        require(not _owned(path).st_mode & 0o077, "进度文件必须私有")
+        plan = json.loads(path.read_bytes())
+        if args.command == "recover" and args.wait:
+            from delivery_queue import track
+            require(plan["operation"] == "merge", "仅合并可等待")
+            return track(plan, repo, folder, args.timeout_minutes or 60)
     with ExitStack() as stack:
         if args.command == "prepare" and args.operation == "merge":
             stack.enter_context(queued(folder, args.wait, 0))
@@ -143,6 +175,7 @@ def recover(args, folder, repo):
                 plan.update(title=args.title, body=args.body_file.read_text().rstrip("\n"))
             if args.operation == "merge":
                 verify_previous(repo, folder, plan["base"])
+                plan["prepared_at"] = int(time.time())
                 require(not intent.exists(), "有合并结果待核实")
             with path.open("x") as out:
                 json.dump(plan, out)
@@ -151,13 +184,7 @@ def recover(args, folder, repo):
             write_private(intent, plan)
             print("已登记，操作须另行核实授权及门禁")
             return
-        info = _owned(path)
-        require(not info.st_mode & 0o077, "进度文件必须私有")
-        plan = json.loads(path.read_bytes())
-        require(plan["actor"] == read_api("user")["login"] and
-                plan["head"] == _git(repo, "rev-parse", "HEAD").decode().strip() and
-                plan["branch"] == _git(repo, "symbolic-ref", "--short", "HEAD").decode().strip(),
-                "账号、版本或分支变化")
+        check_local(repo, plan, read_api)
         if args.command == "cancel-unsent":
             require(args.verified_not_sent and plan["repository"] == read_api(ROOT)["full_name"],
                     "仅限有证据确定从未发送的操作")
@@ -168,10 +195,7 @@ def recover(args, folder, repo):
         if intent.exists():
             require(json.loads(intent.read_bytes()) == plan, "登记已变化")
         result = remote(plan)
-        if intent.exists():
-            if plan["operation"] == "merge":
-                write_private(folder / "last-merge", result)
-            intent.unlink()
+        finish_intent(folder, plan, result)
         print(json.dumps(dict(verified=True, **result)))
 
 
@@ -355,7 +379,10 @@ def main():
     prepare.add_argument("--pr", type=int)
     cancel = commands.add_parser("cancel-unsent", allow_abbrev=False)
     cancel.add_argument("--verified-not-sent", action="store_true", required=True)
-    for sub in (prepare, commands.add_parser("recover"), cancel):
+    resume = commands.add_parser("recover", allow_abbrev=False)
+    resume.add_argument("--wait", action="store_true", help="只读跟踪队列与实际合并提交的主线 CI")
+    resume.add_argument("--timeout-minutes", type=int, help="等待总分钟数，默认 60")
+    for sub in (prepare, resume, cancel):
         sub.add_argument("plan", type=Path)
     for name in ("guard", "accept", "targeted"):
         sub = commands.add_parser(name)
@@ -377,6 +404,9 @@ def main():
     retry.add_argument("--timeout-minutes", type=int, default=60)
     retry.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    if args.command == "recover" and args.timeout_minutes is not None and (
+            not args.wait or not positive(args.timeout_minutes)):
+        parser.error("--timeout-minutes 需与 --wait 一起使用，须为正整数")
     repo = Path.cwd()
     require(repo == Path(__file__).resolve().parents[1], "请在仓库根目录执行")
     folder = _common(repo) / "relay-delivery"
