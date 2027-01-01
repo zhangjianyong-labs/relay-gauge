@@ -281,7 +281,7 @@ class MainReleaseGateTests(unittest.TestCase):
         self.assertIn("Wait expired ${{ steps.source.outputs.timeout }}", workflow)
         self.assertIn("failure() && steps.source.outputs.timeout != ''", workflow)
         self.assertNotIn(": write", workflow)
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+        self.assertIn("ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}", workflow)
 
     def test_timeout_proof_excludes_unavailable_drifting_and_terminal_tasks(self):
         queued = dict(run(102), status="queued", conclusion=None)
@@ -348,6 +348,116 @@ class MainReleaseGateTests(unittest.TestCase):
                 patch.object(gate.delivery_check, "verified_outcome", side_effect=["success", "failure", "success", "success"]):
             with self.assertRaisesRegex(ValueError, "未全部通过"):
                 gate.verify_reg(legacy, REPO, get=get, sleep=lambda _: self.fail("unexpected wait"))
+
+
+
+class QueueTests(unittest.TestCase):
+    branch = "gh-readonly-queue/main/pr-42-abc"
+
+    def setUp(self):
+        self.group = dict(base_ref="refs/heads/main", head_ref="refs/heads/" + self.branch,
+                          head_sha=CANDIDATE, base_sha=BASE)
+        import check_pr_body
+        self.pr = current_pr()
+        self.pr["body"] = check_pr_body.prefix([42], BASE, HEAD, None) + "说明"
+        self.pr["merge_commit_sha"] = "f" * 40
+        self.commit = dict(sha=CANDIDATE, parents=[dict(sha=BASE), dict(sha=HEAD)])
+        self.row = dict(run(102), event="merge_group", head_branch=self.branch, head_sha=CANDIDATE,
+                        display_title=f"Task CI merge_group {CANDIDATE} candidate", pull_requests=[])
+        self.jobs = [dict(id=i, run_id=102, run_attempt=1, head_branch=self.branch, head_sha=CANDIDATE,
+                          name=name, status="completed", conclusion="success",
+                          url=f"https://api.github.com/repos/{REPO}/actions/jobs/{i}")
+                     for i, name in enumerate(gate.task_ci.candidate_jobs(), 1)]
+        identity = Identity(REPO, 42, "task/42", "main", HEAD, BASE, CANDIDATE,
+                            "task", "merge_group", gate.task_ci.WORKFLOW, 102, 1)
+        self.jobs[0]["steps"] = [dict(name=name, status="completed", conclusion="success")
+                                 for name in (gate.task_ci.marker(identity), gate.scope_marker([42]))]
+        self.workflow = Path(gate.task_ci.WORKFLOW).read_bytes()
+        self.tip = CANDIDATE
+        self.reads = 0
+
+    def get(self, path, *args):
+        root = f"repos/{REPO}"
+        if path == root + "/pulls/42":
+            return self.pr
+        if path == root + f"/contents/{gate.task_ci.WORKFLOW}?ref={CANDIDATE}":
+            return dict(type="file", path=gate.task_ci.WORKFLOW, encoding="base64",
+                        content=base64.b64encode(self.workflow).decode())
+        if path == root + "/git/ref/heads/" + self.branch:
+            return dict(ref=self.group["head_ref"], object=dict(type="commit", sha=self.tip))
+        if path == root + "/git/commits/" + CANDIDATE:
+            return self.commit
+        if path == root + "/branches/main":
+            return dict(name="main", commit=dict(sha=BASE))
+        if path == root + f"/actions/workflows/task-ci.yml/runs?event=merge_group&head_sha={CANDIDATE}&per_page=100":
+            self.reads += 1
+            return [dict(total_count=1, workflow_runs=[self.row.copy()])]
+        if path == root + "/actions/runs/102/attempts/1":
+            return self.row.copy()
+        if path == root + "/actions/runs/102/attempts/1/jobs?per_page=100":
+            return [dict(total_count=len(self.jobs), jobs=self.jobs)]
+        self.fail(path)
+
+    def verify(self):
+        payload = dict(action="checks_requested", repository=dict(full_name=REPO), merge_group=self.group)
+        return gate.verify(payload, "task-only", REPO, get=self.get, sleep=lambda _: self.fail("unexpected wait"))
+
+    def test_queue_checks_the_actual_group_not_the_pr_merge_sha(self):
+        self.assertEqual(self.verify(), "passed")
+        self.assertEqual(self.reads, 2)
+        workflow = Path(".github/workflows/main-source-branch.yml").read_text()
+        self.assertIn("  merge_group:\n    types: [checks_requested]", workflow)
+        self.assertIn("github.event.merge_group.base_sha", workflow)
+        self.assertIn("github.event.merge_group.head_ref", workflow)
+        self.assertNotIn(": write", workflow)
+
+    def test_wrong_source_stale_ref_or_incomplete_round_blocks(self):
+        for obj, change in [(self.row, dict(event="pull_request")),
+                            (self.row, dict(pull_requests=[dict(number=43)])), (self.row, dict(head_sha=HEAD)),
+                            (self.pr, dict(draft=True)), (self.pr, dict(body="Refs #43")),
+                            (self.pr["head"], dict(repo=dict(full_name="other/project"))),
+                            (self.commit["parents"][1], dict(sha="e" * 40)),
+                            (self.group, dict(base_ref="refs/heads/reg")),
+                            (self.jobs[-1], dict(run_attempt=2)), (self.jobs[-1], dict(conclusion="skipped")),
+                            (self.jobs[0]["steps"][1], dict(name=gate.scope_marker([43])))]:
+            with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
+                self.verify()
+        with patch.object(self, "workflow", b"changed"), self.assertRaises(ValueError):
+            self.verify()
+        self.tip = BASE
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.tip = CANDIDATE
+        self.jobs.pop()
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_targeted_drift_requires_disjoint_plain_documents_and_unique_record(self):
+        import check_pr_body as body
+        old = "e" * 40
+        targeted = body.prefix([42], old, HEAD, None) + "说明"
+        self.pr["body"] = targeted
+        raw = ":100644 100644 aaaa bbbb M\0README.md\0"
+        with patch("runner_evidence.git", side_effect=[old, old, raw, "go.mod\0"] * 2):
+            self.assertEqual(self.verify(), "passed")
+        for data in ([old, old, raw, "README.md\0"], [old, old, raw.replace("100644", "100755"), "x\0"],
+                     [BASE, old], [old, old, raw.replace("README.md", "go.mod"), "x\0"]):
+            with self.subTest(data=data), patch("runner_evidence.git", side_effect=data), self.assertRaises(ValueError):
+                self.verify()
+        example = "\n```\n" + body.versions(old, HEAD) + "\n" + body.TARGETED + "\n```"
+        self.pr["body"] = targeted.replace(body.TARGETED, body.COMMAND) + example
+        with self.assertRaisesRegex(ValueError, "正式验收"):
+            self.verify()
+
+    def test_new_attempt_during_final_check_blocks(self):
+        original = self.get
+        def changed(path, *args):
+            if self.reads and "/workflows/" in path:
+                self.row["run_attempt"] += 1
+            return original(path, *args)
+        self.get = changed
+        with self.assertRaises(ValueError):
+            self.verify()
 
 
 if __name__ == "__main__":

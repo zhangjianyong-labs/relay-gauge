@@ -186,9 +186,9 @@ def confirm_task(get, pr, identity, history):
 
 
 def task_binding(identity, jobs, get, *, edited):
-    if not edited:
+    if not edited and identity.event != "merge_group":
         return task_ci.binding_from_jobs(jobs)
-    # 仅元数据编辑没有对应的新任务运行。沿用旧运行前，从可信基线核对其工作流。
+    # 元数据复用和队列放行均从可信基线核对工作流。
     path = f"repos/{identity.repository}/actions/runs/{identity.run_id}/attempts/{identity.run_attempt}"
 
     def snapshot(endpoint, *options):
@@ -197,7 +197,7 @@ def task_binding(identity, jobs, get, *, edited):
         return get(endpoint, *options)
 
     binding = task_ci.load_binding(identity.repository, identity.run_id, identity.run_attempt, get=snapshot)
-    require(binding, "编辑后无法核实可信任务工作流，请以最新声明更新任务分支并完整重测")
+    require(binding, "无法核实可信任务工作流，请以最新声明更新任务分支并完整重测")
     return binding
 
 
@@ -262,12 +262,7 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                 binding = task_binding(identity, jobs, get, edited=edited)
                 result = verify_attempt(identity, task_ci.candidate_jobs(), binding=binding, run=run, jobs=jobs)
                 require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过，请保留失败记录并排查后完整重测")
-                markers = [step for job in jobs if job["name"] == "Task identity"
-                           for step in job["steps"] if step["name"].startswith("scope-v1 ")]
-                require(len(markers) == 1 and delivery_check.verified_outcome(markers[0], "工单范围") == "success",
-                        "缺少唯一的工单范围凭证，请以最新主线创建新候选完整重测")
-                require(scope == markers[0]["name"],
-                        "工单范围变化或首段声明不完整，请核对验收要求，在正文开头逐行声明 Refs 并更新任务分支完整重测")
+                verify_scope(jobs, scope)
                 if not once:
                     # 交付端在来源检查后另查主线。Actions 自身也须对照当前主线顶端。
                     require(delivery_check.branch_tip("main", get) == base["sha"], "主线基线已变化，请同步主线并完整重测")
@@ -290,7 +285,138 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
         require(current_candidate() == (candidate, scope), "等待期间任务合并候选或工单范围已变化")
 
 
+def verify_scope(jobs, scope):
+    markers = [step for job in jobs if job["name"] == "Task identity"
+               for step in job["steps"] if step["name"].startswith("scope-v1 ")]
+    require(len(markers) == 1 and delivery_check.verified_outcome(markers[0], "工单范围") == "success",
+            "缺少唯一的工单范围凭证，请以最新主线创建新候选完整重测")
+    require(scope == markers[0]["name"],
+            "工单范围变化或首段声明不完整，请核对验收要求，在正文开头逐行声明 Refs 并更新任务分支完整重测")
+
+
+def queue_scope(pr, repository):
+    """正式报告仍绑定原基线。定向验收只允许已核实且互不重叠的普通文档前移。"""
+    import check_pr_body
+    from runner_docs import DOCUMENTS
+    from runner_evidence import git
+
+    body = pr["body"].replace("\r\n", "\n")
+    header = check_pr_body.HEADER
+    match = re.match(r"(?:Refs #[1-9][0-9]*\n\n)+" + re.escape(header)
+                     + r"\n\n- 主线基线 `([a-f0-9]{40})`\n", body)
+    require(match and body.count(header) == 1, "入队需要唯一的本机验证记录和基线")
+    recorded = match[1]
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    if recorded != base:
+        block = header + "\n\n" + check_pr_body.versions(recorded, head) + "\n" + check_pr_body.TARGETED + "\n"
+        require(body.startswith(block, body.index(header)), "正式验收基线变化，请重新验收")
+        require(git("merge-base", recorded, base) == git("merge-base", recorded, head) == recorded,
+                "无法确认原基线属于主线和任务历史")
+        changed = git("diff", "--raw", "-z", "--no-renames", recorded, base).split("\0")
+        task = set(git("diff", "--name-only", "-z", "--no-renames", recorded, head).split("\0"))
+        require(len(changed) > 1 and len(changed) % 2 == 1 and changed[-1] == ""
+                and all(info.startswith(":100644 100644 ") and info.endswith(" M")
+                        and path in DOCUMENTS and path not in task
+                        for info, path in zip(changed[::2], changed[1::2])),
+                "主线改动影响不明，请重新验收")
+        pr = dict(pr, base=dict(pr["base"], sha=recorded))
+    return check_remote(pr, repository)
+
+
+def verify_queue(event, repository, get, sleep, timeout=540):
+    """一次只合入一个任务。以平台队列引用和双亲独立确定候选身份。"""
+    group = event["merge_group"]
+    candidate, base = group["head_sha"], group["base_sha"]
+    match = re.fullmatch(r"refs/heads/(gh-readonly-queue/main/pr-([1-9][0-9]*)(?:-[\w-]+)?)", group["head_ref"])
+    require(event.get("action") == "checks_requested" and match and group["base_ref"] == "refs/heads/main"
+            and sha(candidate) and sha(base) and candidate != base, "队列事件、引用或目标无效")
+    branch, number = match[1], int(match[2])
+    root = f"repos/{repository}"
+    deadline = time.monotonic() + timeout
+    get = bounded_reader(get, deadline)
+    commit = get(f"{root}/git/commits/{candidate}")
+    parents = [parent["sha"] for parent in commit["parents"]]
+    require(commit["sha"] == candidate and len(parents) == 2 and parents[0] == base and sha(parents[1]) and parents[1] != base,
+            "需要单个 PR 的双亲合并候选")
+    history = RunHistory()
+    history.observe_repositories(event["repository"])
+
+    def current():
+        ref = get(f"{root}/git/ref/heads/{branch}")
+        require(ref["ref"] == group["head_ref"] and ref["object"]["type"] == "commit"
+                and ref["object"]["sha"] == candidate
+                and get(f"{root}/branches/main")["commit"]["sha"] == base, "队列引用或主线已变化")
+        pr = get(f"{root}/pulls/{number}")
+        head, target = pr["head"], pr["base"]
+        require(pr["number"] == number and pr["state"] == "open" and pr["draft"] is False
+                and head["repo"]["full_name"] == target["repo"]["full_name"] == repository
+                and re.fullmatch(r"task/[1-9][0-9]*", head["ref"]) and head["sha"] == parents[1]
+                and target["ref"] == "main" and target["sha"] == base, "队列任务来源或版本不符")
+        history.observe_repositories(head["repo"], target["repo"])
+        declared = queue_scope(pr, repository)
+        require(refs(pr["body"]) == declared, "队列任务的可见工单范围不符")
+        return head["ref"], pr["title"], pr["body"], scope_marker(declared)
+
+    def linked(run):
+        pulls = run.get("pull_requests")
+        return pulls == [] or (isinstance(pulls, list) and len(pulls) == 1
+                and pulls[0]["number"] == number and matches_side(pulls[0]["head"], frozen[0], parents[1], run["head_repository"])
+                and matches_side(pulls[0]["base"], "main", base, run["repository"]))
+
+    def latest():
+        url = f"{root}/actions/workflows/task-ci.yml/runs?event=merge_group&head_sha={candidate}&per_page=100"
+        rows = pages(url, "workflow_runs", get)
+        require(all(positive(row["id"]) and positive(row["run_attempt"]) for row in rows), "队列运行编号无效")
+        row = max(rows, key=lambda item: item["id"], default=None)
+        if row:
+            require(sum(item["id"] == row["id"] for item in rows) == 1
+                    and row["path"] == task_ci.WORKFLOW and row["event"] == "merge_group"
+                    and row["head_sha"] == candidate and row["head_branch"] == branch
+                    and row["display_title"] == f"Task CI merge_group {candidate} candidate"
+                    and matches_repositories(row, repository) and linked(row), "队列 CI 与候选不符")
+        history.observe("队列 CI", row)
+        return row
+
+    frozen = current()
+    while True:
+        row = latest()
+        if row:
+            state = delivery_check.verified_outcome(row, "队列 CI")
+            if state == "success":
+                break
+            require(state in ("waiting", "in_progress"), "队列 CI 未通过")
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "等待队列 CI 超时")
+        sleep(min(remaining, poll_delay(timeout - remaining)))
+
+    identity = Identity(repository, number, frozen[0], "main", parents[1], base, candidate,
+                        "task", "merge_group", task_ci.WORKFLOW, row["id"], row["run_attempt"])
+    path = f"{root}/actions/runs/{identity.run_id}/attempts/{identity.run_attempt}"
+    run = get(path)
+    history.observe_repositories(run["repository"], run["head_repository"])
+    jobs = pages(f"{path}/jobs?per_page=100", "jobs", get)
+    evidence = verify_attempt(identity, task_ci.candidate_jobs(), binding=task_binding(identity, jobs, get, edited=False),
+                              run=run, jobs=jobs)
+    require(linked(run) and run["head_branch"] == branch and run["display_title"] == row["display_title"]
+            and evidence.state == "passed", "队列候选缺少完整同轮任务证据")
+    verify_scope(jobs, frozen[3])
+    require(current() == frozen, "队列来源或声明已变化")
+    final = latest()
+    require(final and (final["id"], final["run_attempt"]) == (identity.run_id, identity.run_attempt)
+            and delivery_check.verified_outcome(final, "队列 CI") == "success"
+            and time.monotonic() < deadline, "队列 CI 轮次或结论已变化")
+    return identity, dict(title=frozen[1], body=frozen[2])
+
+
 def verify(event, phase, repository, *, get=read_api, output=None, sleep=time.sleep):
+    if isinstance(event, dict) and "merge_group" in event:
+        require(phase == "task-only" and event.get("repository", {}).get("full_name") == repository,
+                "队列仅支持当前仓库的独立任务发布")
+        identity, pr = verify_queue(event, repository, get, sleep)
+        if output:
+            with open(output, "a", encoding="utf-8") as stream:
+                print("binding=" + source_marker(identity, pr), file=stream)
+        return "passed"
     require(isinstance(event, dict) and event.get("repository", {}).get("full_name") == repository
             and positive(event.get("number")) and isinstance(event.get("pull_request"), dict), "PR 事件无法核实")
     require(phase in ("shadow", "dual", "task", "task-only"), "发布阶段配置无效")
@@ -315,6 +441,10 @@ def verify(event, phase, repository, *, get=read_api, output=None, sleep=time.sl
 
 def main():
     event = json.loads(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8").read())
+    if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+        group = event["merge_group"]
+        require(group["head_sha"] == os.environ["GITHUB_SHA"] and group["head_ref"] == os.environ["GITHUB_REF"],
+                "队列上下文与平台候选不符")
     verify(event, os.environ.get("RELAYGAUGE_RELEASE_PHASE", ""), os.environ["GITHUB_REPOSITORY"],
            output=os.environ.get("GITHUB_OUTPUT"))
     print("main release source and evidence verified")

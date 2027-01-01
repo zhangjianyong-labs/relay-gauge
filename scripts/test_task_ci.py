@@ -284,23 +284,21 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIsNone(self.freeze(body="Refs #9\n\n" + sample))
         self.assertEqual(self.freeze(body="Refs #12\n\nRefs #9\n\n说明")["scope"], self.freeze()["scope"])
         self.assertNotIn("scope", self.freeze(push=True))
-        self.assertNotIn("scope", self.freeze(queue=True))
+        self.assertEqual(self.freeze(queue=True)["scope"], self.freeze()["scope"])
 
     def test_main_freezes_first_parent_from_one_verified_commit_read(self):
         self.assertEqual(self.freeze(push=True, parents=[BASE])["binding"], MARKER)
         self.assertIsNone(self.freeze(push=True, parents=[]))
         self.assertEqual(self.freeze(push=True, repository="fork/project"), {"eligible": "false"})
 
-    def test_pr_and_queue_candidates_are_bound_without_rejecting_grouped_queue_commits(self):
+    def test_pr_and_queue_require_single_task_parents(self):
         import hashlib
         self.assertEqual(self.freeze()["scope"], hashlib.sha256(b"[9, 12]").hexdigest())
         for queue in (False, True):
             self.assertEqual(self.freeze(queue)["binding"], MARKER)
             self.assertIsNone(self.freeze(queue, repository="fork/project"))
             self.assertIsNone(self.freeze(queue, head_ref="task/01"))
-        # The documented queue ref has no suffix, and grouped candidates may
-        # use an accumulated queue head as their second parent.
-        self.assertEqual(self.freeze(True, parents=[BASE, "d" * 40])["binding"], MARKER)
+        self.assertIsNone(self.freeze(True, parents=[BASE, "d" * 40]))
         self.assertIsNone(self.freeze(False, parents=[BASE, "d" * 40]))
         self.assertIsNone(self.freeze(True, parents=["d" * 40, HEAD]))
 
