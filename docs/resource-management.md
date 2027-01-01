@@ -29,8 +29,15 @@ task_dir=$(./scripts/test.sh task start "$ISSUE") || exit 1
 - 输出分别记录交付结果 `delivery` 和工作树 `worktree`。交付证据无法核实会非零退出并保留资源。交付通过后，`removed` 表示已移除，`absent` 表示未发现目标目录和关联登记，`retained` 表示安全保留。登记区无法核实（`inventory_unverified`）或 Git 管理记录残缺（`registration_remaining`）时保留现场。清理失败返回非零，不改写交付结论。核实原因后可重跑同一条 `finish`，不强删、不批量修剪登记。
 - 联合检查及同仓任务证据通过后，主线同步失败（`fetch_failed`）、交还记录发布未确认（`return_unconfirmed`）或其他本机清理异常（`cleanup_unverified`）均单独报告为 `worktree.status=failed`，保留 `delivery=accepted_closed`。已有交还记录无法核实时，`return_changed` 表示安全保留。
 - 进程信息不完整时，先按租约回收可确认的独占临时资源，再对同一任务树完整复查一次。仍为 `usage_unverified` 时保留工作树和钩子。`usage_detail` 可区分权限不足（`permission_denied`）、进程变化（`process_changed`）和进程目录不可用、不完整或读取失败（`proc_unavailable`、`proc_incomplete`、`proc_unreadable`）。等待相关进程退出或恢复可见性后重试。
+- 若复查仍因权限不足保留工作树，`task finish` 的 `usage_denied` 按进程首次读取受阻的阶段计数，包括进程属性和状态（`stat`）、当前目录（`cwd`）、打开的文件（`fd`）和内存映射（`maps`）。只报告最后一次检查的非零计数，不记录进程身份、路径或错误原文。计数表示无法核实的进程数，不能据此认定这些进程正在使用目标。
 - 仅已登记任务树可一并回收安装器生成的独立配置。脚本锁定共享 Git 配置，核对标准内容、权限和唯一条件引用，复查外部引用文件有无变动，确认工作树已移除后才删除该引用。共享、扩展、损坏或被锁定的配置会让脚本保留工作树（`hook_config_unverified`）。若移除后仍有引用（`hook_reference_remaining`），请人工对照 Git 工作树登记和本地条件引用核实归属。重试不会自动删除失去登记的引用。其他工作树、私有规则文件均保留。
 - 脚本按调用运行，不安装后台服务。已存在的工作树、集成树和历史缓存沿用[显式移交](#显式范围历史资源与工作树)。只读查看仍用 `resources`。CI 不执行上述本机任务命令。
+
+### 工作树交还与独占租约的边界
+
+2027-01-01 已确认评估受管工作树的租约方案，保留现有回收条件。独占租约只覆盖参与登记的资源。即使已交还、受管租约全部释放、文件内容与提交一致，未参与登记的终端仍可能在目标目录中。进程信息不可读时，无法区分这个场景与真正闲置的工作树。不能用租约或交还记录代替占用核验，也不能按进程名豁免。
+
+隔离用例 `test_returned_tree_with_unobservable_external_user_stays_protected` 用子进程保持目标目录，模拟读取权限不足。重复收尾应保留副本，恢复可见性后应识别为占用，进程退出且其他检查通过后才能回收。后续若要改变判断依据，须先验证如何排除未登记的使用者，涉及放宽安全条件时另行确认。
 
 ## 测试预检与按轮收尾
 

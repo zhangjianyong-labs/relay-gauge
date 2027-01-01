@@ -289,6 +289,30 @@ class WorktreeTests(unittest.TestCase):
         self.assertTrue(settings.exists())
         self.assertEqual(self.finish()["status"], "removed")
 
+    def test_returned_tree_with_unobservable_external_user_stays_protected(self):
+        root = self.managed_task()
+        # 外部进程不持有受管租约，也不改动文件。权限恢复后才能看出它正在使用工作树。
+        with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE, cwd=root) as child:
+            self.pids.append(str(child.pid))
+            original = os.readlink
+
+            def deny(path, *args, **kwargs):
+                if path == Path("/proc") / str(child.pid) / "cwd":
+                    raise PermissionError("private detail")
+                return original(path, *args, **kwargs)
+
+            with patch("os.readlink", deny):
+                for _ in range(2):
+                    result = self.finish()
+                    self.assertEqual(result["status"], "retained")
+                    self.assertEqual(result["usage_detail"], "permission_denied")
+                    self.assertEqual(result["usage_denied"], {"cwd": 1})
+                    self.assertNotIn("private detail", json.dumps(result))
+            self.assertEqual(self.finish()["reason"], "active")
+        self.pids.remove(str(child.pid))
+        self.assertEqual(self.finish()["status"], "removed")
+
     def test_child_return_requires_direct_membership_and_separate_proof(self):
         import resource_tasks
         root = self.managed_task()

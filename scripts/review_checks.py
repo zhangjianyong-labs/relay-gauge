@@ -27,7 +27,7 @@ class ReviewRead:
     preview: Preview
     work: int | None
     path: str
-    pending: bool = True
+    completed_at: float | None = None
     leaving: bool = False
     checked: bool = False
 
@@ -60,14 +60,14 @@ class ReviewReads:
         def complete(request):
             read = self.requests.get(request)
             if read:
-                read.pending = False
+                read.completed_at = monotonic()
                 self.completed.append(read)
 
         def clicked(next_work):
             previous = self.previews[page]
             if previous.work is not None:
                 for read in self.requests.values():
-                    if read.preview is previous and read.pending and read.work == previous.work:
+                    if read.preview is previous and read.completed_at is None and read.work == previous.work:
                         read.leaving = True
             if next_work is not None:
                 self.begin(page, int(next_work))
@@ -120,11 +120,27 @@ class ReviewReads:
                     deadline = monotonic()
                 self._validate_completed()
 
-    def finish(self):
-        self._validate_completed()
+    def finish(self, timeout=2000):
+        # 通知列表归零时，另一窗口的详情刷新可能尚在传输。所有页面共用一个期限。
+        deadline = monotonic() + timeout / 1000
+        while True:
+            self._validate_completed(deadline)
+            pending = next((r for r in self.requests.values() if r.completed_at is None), None)
+            remaining = deadline - monotonic()
+            if pending is None or remaining <= 0:
+                break
+            try:
+                pending.preview.page.wait_for_event(
+                    "requestfinished", predicate=lambda req: req is pending.request,
+                    timeout=remaining * 1000)
+            except PlaywrightTimeoutError:
+                # 失败和取消只触发 requestfailed。按最终状态复核，沿用取消规则。
+                self._validate_completed(deadline)
+                break
+
         reads = list(self.requests.values())
         for index, read in enumerate(reads):
-            if read.pending:
+            if read.completed_at is None:
                 raise AssertionError("评审或指纹状态刷新未完成")
             if read.request.failure != "net::ERR_ABORTED" or read.leaving:
                 continue
@@ -132,11 +148,13 @@ class ReviewReads:
                        and later.work == read.work and later.path == read.path for later in reads[index + 1:]):
                 raise AssertionError("评审或指纹状态刷新意外中止")
 
-    def _validate_completed(self):
+    def _validate_completed(self, deadline=None):
         # Playwright 在 response() 和 body() 期间会分派其他请求的完成事件。
         # 每次取队首校验，直到没有新完成的读取，避免遗漏先发后到的响应。
         while self.completed:
             read = self.completed[0]
+            if deadline is not None and read.completed_at > deadline:
+                raise AssertionError("评审或指纹状态刷新未完成")
             if read.work is None or not 0 < read.work < 2**63:
                 raise AssertionError("评审请求作品编号无效")
             if read.preview.work is not None and read.work != read.preview.work:

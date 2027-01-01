@@ -1,5 +1,5 @@
 """用隔离页面和合成响应检查评审验收能否识别故障。"""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -91,8 +91,14 @@ def preview(browser):
 
 def delay_detail(page):
     delayed = []
-    page.route(BASE[:-1] + DETAIL, delayed.append)
-    with page.expect_request(BASE[:-1] + DETAIL):
+
+    # request 事件可能早于路由回调，等到确实持有响应再交给用例。
+    def hold(route):
+        delayed.append(route)
+        page.evaluate("console.debug('detail held')")
+
+    page.route(BASE[:-1] + DETAIL, hold)
+    with page.expect_event("console", predicate=lambda msg: msg.text == "detail held"):
         page.evaluate("u => { void fetch(u).then(r => r.text()) }", DETAIL)
 
     def finish(status=200):
@@ -102,8 +108,9 @@ def delay_detail(page):
     return finish
 
 
-def check_interleaving(browser, status):
-    with reading_page(browser) as (page, _):
+def check_interleaving(browser, status, *, elapsed=None):
+    timer = nullcontext() if elapsed is None else patch("review_checks.monotonic", return_value=100.0)
+    with reading_page(browser) as (page, _), timer as clock:
         reads = ReviewReads(BASE)
         reads.watch(page)
         reads.begin(page, 42)
@@ -114,11 +121,18 @@ def check_interleaving(browser, status):
 
         # 固定事件交错顺序，仍由 Chromium 传输两份正文。
         def body_after_detail():
+            if elapsed is not None:
+                clock.return_value += elapsed
             finish_detail(status)
             return body()
 
         with patch.object(fingerprint.value, "body", body_after_detail):
-            if status == 200:
+            if elapsed is not None and elapsed > 2:
+                with rejected("未完成"):
+                    reads.finish()
+            elif elapsed is not None:
+                reads.finish()
+            elif status == 200:
                 reads.wait(timeout=1000)
                 reads.finish()
             else:
@@ -155,6 +169,31 @@ def check_late_refresh(browser):
         reads.finish()
 
 
+def check_final_refresh(browser):
+    # 待评数归零时，最后一份作品的详情刷新可能才刚发出。
+    for extra_failure in (False, True):
+        with preview(browser) as (reads, page, _), reading_page(browser) as (other, responses):
+            finish_detail = delay_detail(page)
+            reads.watch(other)
+            reads.begin(other, 42)
+
+            def release_during_wait(event, **kwargs):
+                with page.expect_event(event, **kwargs) as done:
+                    if extra_failure:
+                        # 归零后到达的另一条刷新也必须校验。
+                        responses[STATUS] = 503
+                        fetch(other, STATUS)
+                    finish_detail()
+                return done.value
+
+            with patch.object(page, "wait_for_event", release_during_wait):
+                if extra_failure:
+                    with rejected("HTTP 503"):
+                        reads.finish()
+                else:
+                    reads.finish()
+
+
 def check_refresh_owner(browser):
     with preview(browser) as (reads, page, responses):
         path = "/api/workbench/review?id=43"
@@ -183,8 +222,11 @@ def check_id_limit(browser):
 def check_reads(browser):
     check_interleaving(browser, 503)
     check_interleaving(browser, 200)
+    for elapsed in (1.9, 2.0, 2.1):
+        check_interleaving(browser, 200, elapsed=elapsed)
     check_preview_boundary(browser)
     check_late_refresh(browser)
+    check_final_refresh(browser)
     check_refresh_owner(browser)
     check_id_limit(browser)
     for path, value, reason in [
@@ -220,7 +262,7 @@ def check_reads(browser):
     with preview(browser) as (reads, page, responses):
         start_refresh(page, responses)
         with rejected("未完成"):
-            reads.finish()
+            reads.finish(timeout=150)
 
     for before in (True, False):
         with preview(browser) as (reads, page, responses):

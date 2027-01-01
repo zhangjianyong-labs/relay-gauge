@@ -123,7 +123,7 @@ def _admin(common, root):
     return admin
 
 
-def _usage(root, admin, guard=None):
+def _usage(root, admin, guard=None, *, denied=None):
     """同用户进程：不能读取活动进程时不证明闲置，仍继续找确定的占用。"""
     roots = (os.fsencode(root), os.fsencode(admin))
     prefixes = tuple(path + b"/" for path in roots)
@@ -141,13 +141,16 @@ def _usage(root, admin, guard=None):
         if not pid.isdigit():
             continue
         proc = Path("/proc") / pid
+        stage = "stat"
         try:
             if proc.stat().st_uid != os.getuid():
                 continue
             if (proc / "stat").read_bytes().rpartition(b") ")[2].startswith(b"Z "):
                 continue
+            stage = "cwd"
             if inside(os.fsencode(os.readlink(proc / "cwd"))):
                 return "busy"
+            stage = "fd"
             for fd in os.listdir(proc / "fd"):
                 if pid == str(os.getpid()) and fd == str(guard):
                     continue
@@ -156,6 +159,7 @@ def _usage(root, admin, guard=None):
                         return "busy"
                 except FileNotFoundError:
                     continue
+            stage = "maps"
             with (proc / "maps").open("rb") as maps:
                 for line in maps:
                     fields = line.rstrip(b"\n").split(None, 5)
@@ -165,6 +169,9 @@ def _usage(root, admin, guard=None):
             if proc.exists():
                 uncertain = uncertain or "process_changed"
         except PermissionError:
+            # 仅统计每个进程首次受阻的检查阶段，不记录进程身份或路径。
+            if denied is not None:
+                denied[stage] = denied.get(stage, 0) + 1
             uncertain = "permission_denied"
         except OSError:
             uncertain = uncertain or "proc_unreadable"
@@ -468,10 +475,13 @@ def _inspect(repo, common, record, base, selected):
              record["HEAD"], "--") or
             any(line and not line.startswith(b"H ") for line in _git(root, "ls-files", "-v", "-z").split(b"\0"))):
         return dict(item, status="protected", reason="unsaved")
-    usage = _usage(root, admin)
+    denied = {}
+    usage = _usage(root, admin, denied=denied)
     if usage == "busy":
         return dict(item, status="busy", reason="active")
     if usage != "idle":
+        if denied:
+            item["usage_denied"] = denied
         return dict(item, status="unknown", reason="usage_unverified", usage_detail=usage)
     snapshot = _snapshot(root, record["HEAD"])
     if snapshot is None:
