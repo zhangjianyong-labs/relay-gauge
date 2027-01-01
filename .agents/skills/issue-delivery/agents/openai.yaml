@@ -1,3 +1,3 @@
 interface:
   display_name: "Issue Delivery"
-  short_description: "按授权阶段持续跟进工单、验收和交付"
+  short_description: "验收工单并合入 main，按需部署到本机服务后关单"
