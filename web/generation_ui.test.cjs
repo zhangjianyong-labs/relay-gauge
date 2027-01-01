@@ -3159,6 +3159,10 @@ test("旁证先显示前三外的所测模型概率和主要候选，完整排�
   const sampling = result.querySelectorAll("details").find(item => item.textContent.includes("采样详情"));
   sampling.open = true;
   assert.match(visibleFingerprintText(result), /fixture-41.*store=false.*解析 296/);
+  await page.finishFingerprint();
+  assert.equal(result.hidden, false);
+  assert.equal(result.querySelector(".fp-result-sampling"), sampling);
+  assert.equal(sampling.open, true);
   assert.equal(page.fingerprintSubmissions.length, 0);
 });
 
@@ -3335,6 +3339,38 @@ test("旁证终态补读失败保持未核实，后续刷新可恢复", async ()
   assert.equal(historyReads, 3);
   assert.match(page.node("preview-fingerprint-status").textContent, /检测失败/);
   assert.equal(page.node("preview-fingerprint-start").disabled, false);
+});
+
+test("旁证核对期间禁用旧结果，补读失败只随本作品进度恢复并保留新轮次", async () => {
+  const page = await fingerprintPreview([savedFingerprint()]);
+  const start = page.node("preview-fingerprint-start");
+  const status = page.node("preview-fingerprint-status");
+  const original = page.context.fetch;
+  const held = deferred();
+  const reads = [];
+  page.context.fetch = async (path, options) => {
+    if (path.startsWith("/api/model-fingerprint/")) reads.push(path);
+    if (path === "/api/model-fingerprint/runs?work_id=8") {
+      return reads.length === 1 ? held.promise : Response.json([savedFingerprint(), fpRun(42, primary, "error", { work_id: 8 })]);
+    }
+    return original(path, options);
+  };
+  assert.equal(start.disabled, false);
+  await page.fingerprintEvent(10, [], 1);
+  assert.equal(start.disabled, true);
+  assert.match(status.textContent, /尚未核实/);
+  held.resolve(Response.json({ error: "暂时不可用" }, { status: 503 }));
+  await settle();
+  await page.fingerprintEvent(11, [fpRun(43, primary, "running", { work_id: 7 })], 1);
+  assert.equal(reads.length, 1);
+  assert.match(status.textContent, /尚未核实/);
+  const live = fpRun(44, primary, "running", { work_id: 8 });
+  await page.fingerprintEvent(12, [live], 1);
+  assert.deepEqual(reads, Array(2).fill("/api/model-fingerprint/runs?work_id=8"));
+  assert.match(status.textContent, /采样中/);
+  assert.match(page.node("preview-fingerprint-history").textContent, /检测失败.*采样中/);
+  assert.equal(start.disabled, true);
+  assert.equal(page.fingerprintSubmissions.length, 0);
 });
 
 test("旁证迟到提交不覆盖另一作品或触发另一作品重读", async () => {
@@ -4176,10 +4212,82 @@ test("指纹历史：重连合并跨窗终态与新进度，旧页没有活动�
 
 test("指纹历史：整批均已归档，其他任务终态不重读该批", async () => {
   const page = await fingerprintPage({ hash: "#fingerprint=" + fpBatch, records: [fpRun(1, primary, "success")] });
-  assert.match(page.fp("progress").textContent, /已结束 1 \/ 1 轮/);
+  assert.match(page.fp("progress").textContent, /历史已核实.*已结束 1 \/ 1 轮/);
   const start = page.requests.length;
   await page.fingerprintEvent(1, [], 1);
   assert.deepEqual(page.requests.slice(start), ["/api/workbench/changes"]);
+});
+
+test("独立指纹历史：终态补读失败显示尚未核实，手动刷新恢复且无定时轮询", async () => {
+  let current = fpRun(11, primary, "running");
+  let failNext = false;
+  const historyReads = [];
+  const page = await fingerprintPage({ records: [current], respond(route, query) {
+    if (route !== "history" || query.get("view") !== "summary") return;
+    historyReads.push(Object.fromEntries(query));
+    if (failNext) {
+      failNext = false;
+      throw new Error("读取终态历史失败");
+    }
+    return Response.json({ ids: [current.id], runs: [current], has_more: false });
+  } });
+  await page.enter();
+  page.fp("records").click();
+  await settle();
+  assert.equal(historyReads.length, 1);
+  assert.match(page.fp("runs").textContent, /采样中/);
+
+  current = { ...current, status: "success" };
+  failNext = true;
+  await page.finishFingerprint();
+  assert.equal(historyReads.length, 2);
+  assert.match(page.fp("progress").textContent, /尚未核实/);
+  assert.equal(page.fp("runs").children.length, 0);
+
+  page.fp("refresh").click();
+  await settle();
+  assert.equal(historyReads.length, 3);
+  assert.match(page.fp("progress").textContent, /历史已核实.*已结束 1 \/ 1 轮/);
+  assert.match(page.fp("runs").textContent, /已完成/);
+  assert.equal(page.timers.size, 0);
+});
+
+test("独立指纹历史：失败后按当前筛选恢复，补读期间不展示旧操作，迟到响应不覆盖更新的轮次", async () => {
+  const held = deferred();
+  const reads = [];
+  const page = await fingerprintPage({ respond(route, query) {
+    if (route !== "history" || !query.has("model")) return;
+    reads.push(Object.fromEntries(query));
+    if (reads.length === 2) throw new Error("暂时不可用");
+    if (reads.length === 3) return held.promise;
+    const run = reads.length === 1 ? fpRun(1, primary, "running") : fpRun(2, primary, "error");
+    return Response.json({ ids: [run.id], runs: [run], version: "current" });
+  } });
+  const { fp } = page;
+  await page.enter();
+  fp("records").click();
+  fp("history-model").value = primary.model;
+  fp("filter").click();
+  await settle();
+  const active = fpRun(1, primary, "running");
+  await page.fingerprintEvent(10, [active], 1);
+  assert.match(fp("progress").textContent, /尚未核实/);
+  await page.fingerprintEvent(11, [active, fpRun(3, secondary, "running")], 1);
+  assert.equal(reads.length, 2);
+  await page.fingerprintEvent(12, [fpRun(2, primary, "queued")], 1);
+  await page.fingerprintEvent(13, [fpRun(2, primary, "running")], 1);
+  assert.equal(reads.length, 3);
+  assert.equal(fp("runs").hidden, true);
+  assert.equal(fp("batch-actions").children.length, 0);
+  await page.fingerprintEvent(14, [], 2);
+  held.resolve(Response.json({ ids: [1], runs: [fpRun(1, primary, "success")] }));
+  await settle();
+  assert.equal(reads.length, 4);
+  for (const read of reads.slice(1)) assert.deepEqual(read, { view: "summary", model: primary.model, known: "current" });
+  assert.equal(fp("runs").hidden, false);
+  assert.deepEqual(fp("runs").children.map(row => row.dataset.runId), ["2"]);
+  assert.match(fp("progress").textContent, /历史已核实.*失败 1 轮/);
+  assert.equal(page.writes.length, 0);
 });
 
 test("指纹历史：每轮先读所测模型及其名次，另列不同的首位，不为列表加载明细", async () => {

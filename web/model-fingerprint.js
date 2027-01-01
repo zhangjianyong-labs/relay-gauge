@@ -22,8 +22,7 @@ function createModelFingerprint() {
   let busy = false;
   let hasDraft = false;
   let useDefault = true;
-  let visit, presetRead, historyRead, historySnapshot, filter, management;
-  let resumeHistory = false;
+  let visit, presetRead, historySnapshot, filter, management;
   const policyView = createFingerprintPolicyView({ fp, api, get, key, groupName, button, message, showHistory, historyPage, runSummary, renderRunDetail, appendScore, showManagement, openWork,
     renderLibrary, retest: target => open({ target }) });
   let cursors = [];
@@ -299,14 +298,9 @@ function createModelFingerprint() {
     }
   }
 
-  function stopHistory() {
-    historyRead?.abort();
-  }
-
   function clearHistory() {
-    stopHistory();
+    historyReader.reset();
     historySnapshot = null;
-    resumeHistory = false;
     for (const row of fp("runs").children) row.detailRead?.abort();
   }
 
@@ -358,11 +352,8 @@ function createModelFingerprint() {
     fp("history-title").textContent = params.batch_id ? `批次进度 · ${params.batch_id}` :
       [params.group_id && options.get(params.group_id), params.model, params.source && detectionView.fingerprintSourceLabel(params.source),
         params.before_id ? `截至 #${params.before_id - 1} 的历史` : "检测历史"].filter(Boolean).join(" · ");
-    fp("progress").textContent = "正在读取历史…";
-    fp("batch-actions").replaceChildren();
-    fp("pages").replaceChildren();
     fp("runs").replaceChildren();
-    void refreshHistory();
+    void historyReader.refresh();
   }
 
   let workSequence = 0;
@@ -390,7 +381,7 @@ function createModelFingerprint() {
     if (!window.confirm(`取消${scope}？已发送的请求仍可能计费。`)) return;
     try {
       await request(api + "batches/cancel", data);
-      if (origin === filter && visit) void refreshHistory();
+      if (origin === filter && visit) void historyReader.refresh();
     } catch (error) {
       if (origin === filter && visit) message(error.message, true);
     }
@@ -507,8 +498,8 @@ function createModelFingerprint() {
     const failures = new Map(records.filter(failed).map(run => [key(run), run]));
     const batch = filter.batch_id;
     const ended = records.length - running.length;
-    fp("progress").textContent = !records.length ? "暂无检测记录" :
-      `${batch ? "本批" : "本页"}已结束 ${ended} / ${records.length} 轮 · 失败 ${records.filter(failed).length} 轮 · 已取消 ${records.filter(run => run.status === "cancelled").length} 轮`;
+    fp("progress").textContent = !records.length ? "历史已核实 · 暂无检测记录" :
+      `历史已核实 · ${batch ? "本批" : "本页"}已结束 ${ended} / ${records.length} 轮 · 失败 ${records.filter(failed).length} 轮 · 已取消 ${records.filter(run => run.status === "cancelled").length} 轮`;
     const actions = fp("batch-actions");
     actions.replaceChildren();
     if (batch && running.some(run => !run.cancel_requested)) actions.append(button("取消整批", () => cancel(batch), "outline"));
@@ -551,23 +542,46 @@ function createModelFingerprint() {
     return running.length > 0;
   }
 
+  const historyReader = detectionView.createFingerprintHistory({
+    read: signal => historyPage(filter, cursors.at(-1), signal, historySnapshot),
+    apply(page) {
+      historySnapshot = page;
+      fp("runs").hidden = false;
+    },
+    unverified(error) {
+      // Preserve open details for a successful delta, but hide stale actions.
+      fp("runs").hidden = true;
+      fp("batch-actions").replaceChildren();
+      fp("pages").replaceChildren();
+      fp("progress").textContent = error ? `结果尚未核实：${error.message} 请刷新。` : "结果尚未核实，正在读取历史…";
+      if (error) {
+        for (const row of fp("runs").children) row.detailRead?.abort();
+        fp("runs").replaceChildren();
+      }
+    },
+    matches(run) {
+      const before = cursors.at(-1) ?? filter.before_id;
+      const source = run.work_id ? "work" : run.source;
+      return (!before || run.id < before) && (!filter.group_id || run.group_id === filter.group_id) &&
+        (!filter.model || run.model === filter.model) && (!filter.source || source === filter.source) &&
+        (!filter.batch_id || run.batch_id === filter.batch_id.toLowerCase());
+    },
+    render: renderProgress,
+  });
+
   function progress(runs, finished) {
     if (!visit || !filter) return;
-    // A reconnect can skip every live event. Only a batch has fixed
-    // membership: all of its rounds are created together and read in one page.
-    if (finished) {
-      if (filter.batch_id && historySnapshot?.records.length && !historySnapshot.records.some(active)) return;
-      return void refreshHistory();
-    }
+    // Only a batch has fixed membership and can be known to be complete.
+    if (finished && filter.batch_id && historySnapshot?.records.length && !historySnapshot.records.some(active)) return;
+    historyReader.progress(runs, finished);
+  }
+
+  function renderProgress(runs) {
     if (!historySnapshot) return;
     // Keep the persisted records paired with their version for the next delta.
     const byID = new Map(historySnapshot.records.map(run => [run.id, run]));
-    const before = cursors.at(-1) ?? filter.before_id;
     for (const run of runs) {
-      if (before && run.id >= before) continue;
       const source = run.work_id ? "work" : run.source;
-      if (filter.group_id && run.group_id !== filter.group_id || filter.model && run.model !== filter.model ||
-          filter.source && source !== filter.source || filter.batch_id && run.batch_id !== filter.batch_id.toLowerCase()) continue;
       const stored = byID.get(run.id);
       // The queue carries the initiator, not the history source or a work availability check.
       byID.set(run.id, stored ? detectionView.withFingerprintProgress(stored, run) :
@@ -577,27 +591,6 @@ function createModelFingerprint() {
     const page = filter.batch_id ? records : records.slice(0, 100);
     const next = historySnapshot.next || records.length > page.length ? page.at(-1).id : undefined;
     renderHistory(page, next);
-  }
-
-  async function refreshHistory() {
-    stopHistory();
-    if (!visit || !filter) return;
-    if (document.visibilityState === "hidden") {
-      resumeHistory = true;
-      return;
-    }
-    resumeHistory = false;
-    const { signal } = historyRead = new AbortController();
-    try {
-      const page = await historyPage(filter, cursors.at(-1), signal, historySnapshot);
-      if (signal.aborted) return;
-      historySnapshot = page;
-      // A response already in flight can finish after the tab is hidden.
-      progress(workbenchSnapshot?.fingerprints ?? [], false);
-    } catch (error) {
-      if (signal.aborted) return;
-      fp("progress").textContent = `历史读取失败，进度可能过期：${error.message} 请刷新。`;
-    }
   }
 
   function leave() {
@@ -713,7 +706,7 @@ function createModelFingerprint() {
     if (event.key === "Enter" && !event.isComposing) fp("filter").click();
   });
   document.addEventListener("visibilitychange", () => {
-    if (resumeHistory && document.visibilityState === "visible") void refreshHistory();
+    if (document.visibilityState === "visible") historyReader.resume();
   });
   return { open, leave, progress, openSettings: policyView.openSettings };
 }
