@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   require-release-source:
-    name: PR source branch is reg
+    name: Main release gate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
