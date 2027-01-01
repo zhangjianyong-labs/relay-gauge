@@ -155,15 +155,17 @@ time = WaitClock
         output = waiter.events / "output"
         self.until(lambda: waiter.poll() is not None or "等待重型回归" in output.read_text())
         self.assertIn("已等待 0 秒，剩余等待预算 90 秒", output.read_text())
+        # 先在单个等待者下核对精确的周期提示。另一个等待者抢占登记锁时，
+        # 同一时刻可能先提示持锁者未知，随后再报告恢复可见的持锁者。
+        (waiter.events / "advance").touch()
+        self.until(lambda: waiter.poll() is not None or "已等待 30 秒" in output.read_text())
+        self.assertIn("已等待 30 秒，剩余等待预算 60 秒", output.read_text())
         exhausted = self.start(tree, "race", "--wait-seconds", "90")
         self.addCleanup(exhausted.terminate)
         trace = exhausted.events / "output"
         self.until(lambda: "等待重型回归：full" in trace.read_text())
         (exhausted.events / "advance").touch()
         self.until(lambda: "已等待 30 秒" in trace.read_text())
-        (waiter.events / "advance").touch()
-        self.until(lambda: waiter.poll() is not None or "已等待 30 秒" in output.read_text())
-        self.assertIn("已等待 30 秒，剩余等待预算 60 秒", output.read_text())
         second = self.hold(self.trees[1], "disk", "--parallel-verification")
         self.release(first)
         self.until(lambda: waiter.poll() is not None or "等待重型回归：disk" in output.read_text())
