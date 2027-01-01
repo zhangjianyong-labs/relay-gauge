@@ -15,6 +15,7 @@ import time
 import db_traffic
 import runner_coordination
 import runner_evidence as evidence
+from runner_preflight import UPGRADE_CASES
 from exec_test_mysql import child_scope
 from test_manifest import OPTIONAL_TESTS, TRAFFIC_PACKAGE
 
@@ -113,6 +114,32 @@ def assertion_sites():
     return set(re.findall(r'^internal/relaygauge/([A-Za-z0-9_]+_test\.go:[1-9][0-9]*):', matches, re.MULTILINE))
 
 
+# The runner never copies free-form Go output into a report. Accept only
+# the fixture's complete, bounded diagnostic and reconstruct its fields.
+UPGRADE_FAILURE = re.compile(
+    r" +deploy_local_(?:upgrade|grants)_mysql_test\.go:[0-9]+: mysql_upgrade "
+    r"phase=(environment|build|identity|client|grants|service|stop|ddl|verify|install|start|health|backup|unknown) "
+    r"version=([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown) "
+    r"reason=(client_incompatible|insufficient_grants|ddl_failed|incompatible_backup|unknown) "
+    r"exit_code=([0-9]{1,3}|unknown)"
+)
+
+
+def observe_upgrade(events, event):
+    if (event.get("Test", "").partition("/")[0] not in UPGRADE_CASES
+            or event.get("Package") != evidence.GO_PREFIX.rstrip("/") or event["Action"] != "output"):
+        return
+    match = UPGRADE_FAILURE.fullmatch(event.get("Output", "").rstrip("\r\n"))
+    if match:
+        phase, version, reason, code = match.groups()
+        events.setdefault("mysql_upgrade_failure", dict(phase=phase, version=version, reason=reason,
+                                                         exit_code=code if code == "unknown" else int(code)))
+
+
+def upgrade_summary(details):
+    return "mysql_upgrade " + " ".join(f"{key}={value}" for key, value in details.items())
+
+
 def observe(events, event):
     output = event.get('Output', '').strip()
     test = event.get('Test')
@@ -195,6 +222,8 @@ def sample(run, inventory, execute_go, timestamp):
             entry.update(failure='process_error', summary='测试进程异常或事件解析失败')
         finally:
             name = evidence.GO_PREFIX + args.test
+            if 'mysql_upgrade_failure' in events:
+                entry['mysql_upgrade_failure'] = events['mysql_upgrade_failure']
             if 'assertion_site' in events:
                 entry['assertion_site'] = events['assertion_site']
             entry.update(executed=name in events.get('go_started', []), completed=name in events.get('tests', {}),
@@ -258,3 +287,5 @@ def summarize(report):
         if entry['failure']:
             site = f"，断言位置 {entry['assertion_site']}" if 'assertion_site' in entry else ''
             print(f"第 {entry['number']} 轮：{entry['failure']}，{entry['summary']}{site}")
+            if 'mysql_upgrade_failure' in entry:
+                print(upgrade_summary(entry['mysql_upgrade_failure']))

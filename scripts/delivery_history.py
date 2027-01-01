@@ -14,29 +14,33 @@ def require(condition, reason):
 
 def changes(pr):
     number = pr["number"]
-    error = f"PR #{number} 文件清单缺失、重复或不完整，无法判定部署范围"
+    error = f"PR #{number} 文件清单缺失、重复或不完整，请核实全部分页及重命名前后路径后重新预览"
     require(audit.positive(pr.get("changed_files")), error)
     rows = list_rows(f"{audit.ROOT}/pulls/{number}/files?per_page=100", "PR 文件")
     require(len(rows) == pr["changed_files"], error)
     names = set()
-    paths = set()
+    manifest = []
     for row in rows:
         require(isinstance(row, dict) and isinstance(row.get("filename"), str)
                 and row["filename"] not in names and row.get("status") in
                 ("added", "removed", "modified", "changed", "copied", "renamed"), error)
         names.add(row["filename"])
+        previous = row.get("previous_filename")
         if row["status"] == "renamed" or "previous_filename" in row:
-            require(isinstance(row.get("previous_filename"), str), error)
-            paths.add(row["previous_filename"])
-    paths.update(names)
-    for name in paths:
-        path = PurePosixPath(name)
-        require(path.parts and not path.is_absolute() and ".." not in path.parts
-                and name == str(path) and name.isprintable() and "\\" not in name, error)
-    return paths
+            require(isinstance(previous, str) and previous != row["filename"], error)
+        for name in (row["filename"], previous):
+            if name is None:
+                continue
+            path = PurePosixPath(name)
+            require(path.parts and not path.is_absolute() and ".." not in path.parts
+                    and name == str(path) and name.isprintable() and "\\" not in name, error)
+        manifest.append((row["filename"], row["status"], previous))
+    return sorted(manifest)
 
 
 def non_runtime(path):
+    if path == "deploy/test-deploy-local.sh":
+        return True
     # web/*.js 等会嵌入程序，不能仅凭文件名含 test 或说明字样放行。
     return bool(re.fullmatch(
         r"(?:README|AGENTS|GLOSSARY|CODING_STANDARDS|CONTRIBUTING|CHANGELOG)\.md"
@@ -44,11 +48,39 @@ def non_runtime(path):
         r"|scripts/[^/]+\.(?:py|sh)|(?:.*/)?[^/]+_test\.go", path))
 
 
-def deployment_scope(pulls):
+def deployment_reason(path):
+    if non_runtime(path):
+        return None
+    if path in {"deploy/deploy-local.sh", "deploy/deploy-ecs2.sh", "deploy/ecs2-upgrade.sh"}:
+        return "生产部署脚本"
+    if (re.fullmatch(r"web/[^/]+\.(?:html|css|js)", path)
+            or path == "internal/relaygauge/quality_closure_preview.sql"
+            or path.startswith(("browser-extension/", "internal/dubiaspackage/builtin/", "internal/responses/catalog/"))):
+        return "运行时嵌入内容或相关资源"
+    if path.endswith(".go"):
+        return "Go 源码可能进入运行版本"
+    return "用途不明，无法排除运行影响"
+
+
+def deployment_scope(pulls, *, preview=False):
+    manifest = {}
     files = set()
+    triggers = []
     for pr in pulls:
-        files.update(changes(pr))
-    return dict(files=len(files), requires_deployment=any(not non_runtime(path) for path in files))
+        manifest[pr["number"]] = changes(pr)
+        for name, _, previous in manifest[pr["number"]]:
+            label = f"{previous} → {name}" if previous else name
+            for path, side in ((previous, "原路径，"), (name, "新路径，" if previous else "")):
+                if path is None:
+                    continue
+                files.add(path)
+                reason = deployment_reason(path)
+                if reason:
+                    triggers.append(f"PR #{pr['number']} 需部署 {label}（{side}{reason}）")
+    if preview:
+        for line in triggers:
+            print(line)
+    return dict(files=len(files), requires_deployment=bool(triggers)), manifest
 
 
 def discover_pr(repository, parent):

@@ -81,7 +81,12 @@
 
 任务、集成及 `reg` 推送 CI 按固定角色生成[待汇总分片](test-framework.md#持续集成)。普通 Go 和 Node 由 quick 实跑，full 核对同轮 quick 的逐项 Node 引用。各 Go 角色按当前提交枚举归属和逐包核对编译结果。本机无需指定角色，`quick` 和 `full` 各自执行全部 Node 单元测试，开发态 `quick` 仍允许 Go 结果缓存。CI 分片不能用于 `verify-report`、`--historical` 或 `--reuse-report`。
 
-本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。需要数据库凭证时加 `--require-mysql`。局部 MySQL 专项不含全仓故障注入。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。PR 合并前用原 `BASE` 和 `TARGET` 做 `--pre-merge` 复查；[直接推送 reg](issue-check.md#直接推送-reg) 由钩子检查实际提交范围，无需基线 CI 报告。
+本机正式报告统一用 `verify-report`，通过时会显示 MySQL 故障凭证是“已核验”还是“未选中”。需要数据库凭证时加 `--require-mysql`。局部 MySQL 专项不含全仓故障注入。`scripts/check_mysql_faults.py` 的独立入口仅接收 `full`，不要再对 `affected` 调用。
+
+合并前按目标分支使用独立入口，沿用已冻结的 `BASE` 与 `TARGET`。本机报告只证明对应版本与选测范围。
+
+- **任务 PR → main** 按[生成和复核任务 PR 正文](issue-check.md#生成和复核任务-pr-正文)运行 `check_task_pr.py`，核实 PR 候选、任务 CI 和来源门禁。入队后[跟踪队列和实际合并提交](issue-check.md#主线合并队列)。
+- **功能 PR → reg** 按[集成基线检查](issue-check.md#集成基线检查)运行 `delivery_check.py --pre-merge`，核实开放 PR 和冻结基线的 CI。该选项仅用于此入口。[直接推送 reg](issue-check.md#直接推送-reg) 由钩子检查实际提交范围。
 
 `--formal` 不扩大选测。`affected` 必须显式给出可以解析成提交且不同于本次 HEAD 的 `--base`；未命中实际检查时不可空跑通过。允许干净的 detached HEAD 和正常忽略的缓存、虚拟环境；暂存、跟踪文件变化、未跟踪文件、冲突、合并或变基中、无法可靠读取的版本都不放行，文档和项目知识也无例外。工具不会替你提交、暂存、隐藏或删除改动。发现漂移时停止启动后续测试，保留清理流程；核对残留和版本后重新发起。
 

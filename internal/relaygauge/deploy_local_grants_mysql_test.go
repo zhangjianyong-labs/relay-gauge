@@ -203,7 +203,7 @@ func assertUpgradeRefused(t *testing.T, output []byte, err error, reason string)
 	t.Helper()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !bytes.Contains(output, []byte(reason)) {
-		t.Fatalf("expected upgrade refusal %q, got %v", reason, err)
+		reportLocalUpgradeFailure(t, output, err)
 	}
 }
 
@@ -212,7 +212,7 @@ func assertUpgradeSucceeded(t *testing.T, fixture, dir string, run func() ([]byt
 	output, err := run()
 	if err != nil || !bytes.Contains(output, []byte("数据库升级和新版部署成功")) ||
 		strings.TrimSpace(mustRead(t, filepath.Join(fixture, "state"))) != "active" {
-		t.Fatalf("upgrade did not complete: %v", err)
+		reportLocalUpgradeFailure(t, output, err)
 	}
 	if _, err := os.Lstat(filepath.Join(dir, ".relaygauge-upgrade-in-progress")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("successful upgrade left a marker")

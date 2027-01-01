@@ -951,6 +951,8 @@ def execute_go(command, args, env, selection, report, *, remaining=(), compiled_
         for event in events:
             if diagnostic:
                 mysql_repeat.observe(report, event)
+            if "mysql_upgrade phase=" in event.get("Output", ""):
+                mysql_repeat.observe_upgrade(report, event)
             package = event.get("Package", "")
             test = event.get("Test", "")
             name = package + "/" + test

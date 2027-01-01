@@ -471,6 +471,150 @@ def observe(events, event):
         self.assertEqual(report['cleanup'], 'not_started')
         self.assertFalse((self.repo / '.git/started').exists())
 
+    def test_local_upgrade_client_checked_before_database_only_when_selected(self):
+        self.mysql_tools()
+        package = self.repo / 'internal/relaygauge'
+        package.mkdir(parents=True)
+        case = package / 'deploy_local_upgrade_mysql_test.go'
+        (self.repo / 'deploy').mkdir()
+        (self.repo / 'deploy/deploy-local.sh').write_text(
+            'mysql --defaults-file="$migration_cnf" --no-login-paths --batch\n')
+        self.commit()
+        case.write_text('package relaygauge\nfunc TestDeployLocalUpgradeMySQL(t *testing.T) {}\n')
+        self.tool('mysql', """test "$MYSQL_TEST_LOGIN_FILE" = /dev/null/.mylogin.cnf || exit 9
+case "$*" in
+  '--no-defaults --version') echo 'mysql  Ver 8.4.0 private-marker';;
+  '--defaults-file=/dev/null --no-login-paths --batch --skip-column-names --silent --version')
+    echo "private-marker $*" >&2; exit 2;;
+  *) echo unsafe >.git/started; exit 1;;
+esac""")
+        for command in (('mysql-repeat', 'TestDeployLocalUpgradeMySQL'), ('affected',)):
+            for flags in (('--preflight',), ()):
+                with self.subTest(command=command, flags=flags):
+                    result, report = self.reported(*command, *flags)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(report['cleanup'], 'not_started')
+                    probe = report['preflight']['mysql_upgrade']
+                    self.assertEqual(probe['status'], 'fail')
+                    self.assertEqual((probe['version'], probe['path'], probe['exit_code']),
+                                     ('8.4.0', 'direct', 2))
+                    self.assertIn('client_incompatible', result.stdout)
+                    self.assertNotIn('private-marker', result.stdout + json.dumps(report))
+                    self.assertNotIn('--defaults-file=', result.stdout + json.dumps(report))
+        case.write_text('package relaygauge\nfunc TestAnotherMySQL(t *testing.T) {}\n')
+        for command in (('mysql-repeat', 'TestAnotherMySQL'), ('affected',), ('billing',)):
+            result, report = self.reported(*command, '--preflight')
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn('mysql_upgrade', report['preflight'])
+        self.assertFalse((self.repo / '.git/started').exists())
+
+    def test_local_upgrade_distinguishes_fixture_and_direct_client(self):
+        self.mysql_tools()
+        case = self.repo / 'internal/relaygauge/deploy_local_upgrade_mysql_test.go'
+        case.parent.mkdir(parents=True)
+        script = self.repo / 'deploy/deploy-local.sh'
+        script.parent.mkdir()
+        script.write_text('mysql --defaults-file="$migration_cnf" --no-login-paths --batch\n')
+        self.tool('mysql', """test "$MYSQL_TEST_LOGIN_FILE" = /dev/null/.mylogin.cnf || exit 9
+case "$*" in
+  '--no-defaults --version'|'--defaults-file=/dev/null --batch --skip-column-names --silent --version')
+    echo 'mysql  Ver 8.0.46';;
+  *) exit 2;;
+esac""")
+        for adapter, direct, expected in ((True, False, 'test_adapter'), (False, False, 'fail'), (False, True, 'direct')):
+            with self.subTest(expected=expected):
+                case.write_text('func TestDeployLocalUpgradeMySQL(t *testing.T) {}\n' +
+                                ('env = append(env, "FIXTURE_MYSQL="+client.Path)\n' if adapter else ''))
+                if direct:
+                    script.write_text('mysql_cmd=(env -i HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf "$client")\n')
+                result, report = self.reported('mysql-repeat', 'TestDeployLocalUpgradeMySQL', '--preflight')
+                probe = report['preflight']['mysql_upgrade']
+                self.assertEqual(result.returncode == 0, expected != 'fail', result.stdout)
+                self.assertEqual(probe['version'], '8.0.46')
+                if expected != 'fail':
+                    self.assertEqual(probe['path'], expected)
+                    self.assertIn(expected, result.stdout)
+        self.tool('mysql', 'echo private-marker; exit 17')
+        result, report = self.reported('mysql-repeat', 'TestDeployLocalUpgradeMySQL', '--preflight')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('private-marker', result.stdout + json.dumps(report))
+        probe = report['preflight']['mysql_upgrade']
+        self.assertEqual((probe['version'], probe['exit_code']), ('unknown', 17))
+
+    def test_mysql_repeat_keeps_only_safe_upgrade_fields(self):
+        self.repeat_tools('fail')
+        deploy = self.repo / 'deploy'
+        deploy.mkdir()
+        (deploy / 'deploy-local.sh').write_text('mysql --defaults-file="$migration_cnf" --no-login-paths --batch\n')
+        (self.repo / 'internal/relaygauge/deploy_local_upgrade_mysql_test.go').write_text(
+            'func TestDeployLocalUpgradeMySQL(t *testing.T) {}\n')
+        binary = self.tools / 'binary'
+        binary.write_text(binary.read_text().replace('TestFixtureMySQL', 'TestDeployLocalUpgradeMySQL').replace(
+            "emit('run', name+'/child')", """emit('run', name+'/child')
+emit('output', name+'/child', '    deploy_local_upgrade_mysql_test.go:59: mysql_upgrade phase=private-marker version=8.4.0 reason=unknown exit_code=1')
+emit('output', name+'/child', '    deploy_local_upgrade_mysql_test.go:60: mysql_upgrade phase=ddl version=8.4.0 reason=ddl_failed exit_code=1 private-marker')
+emit('output', name+'/child', '    deploy_local_upgrade_mysql_test.go:61: mysql_upgrade phase=grants version=8.4.0 reason=insufficient_grants exit_code=1')"""))
+        result, report = self.reported('mysql-repeat', 'TestDeployLocalUpgradeMySQL')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('private-marker', result.stdout + json.dumps(report))
+        self.assertIn('phase=grants version=8.4.0 reason=insufficient_grants exit_code=1', result.stdout)
+        entry = report['diagnostic']['rounds'][0]
+        self.assertEqual(entry['mysql_upgrade_failure'], dict(phase='grants', version='8.4.0',
+                                                                reason='insufficient_grants', exit_code=1))
+
+    def test_upgrade_direct_client_limits_editor_to_login_fixture(self):
+        self.mysql_tools()
+        package = self.repo / 'internal/relaygauge'
+        package.mkdir(parents=True)
+        (package / 'deploy_local_upgrade_mysql_test.go').write_text(
+            'func TestDeployLocalUpgradeMySQL(t *testing.T) { exec.Command("mysql_config_editor", "set") }\n')
+        (package / 'deploy_local_grants_mysql_test.go').write_text(
+            'func TestDeployLocalUpgradeGrantsMySQL(t *testing.T) {}\n')
+        (self.repo / 'deploy').mkdir()
+        (self.repo / 'deploy/deploy-local.sh').write_text(
+            'mysql_cmd=(env -i HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/.mylogin.cnf "$client")\n')
+        self.tool('mysql', """case "$*" in
+  '--no-defaults --version'|'--no-defaults --no-login-paths --version'|'--defaults-file=/dev/null --no-login-paths --batch --skip-column-names --silent --version')
+    echo 'mysql  Ver 8.4.0';;
+  *) echo unsafe >.git/started; exit 1;;
+esac""")
+        grants = ('mysql-repeat', 'TestDeployLocalUpgradeGrantsMySQL', '--preflight')
+        login = ('mysql-repeat', 'TestDeployLocalUpgradeMySQL', '--preflight')
+        result, report = self.reported(*grants)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(report['preflight']['mysql_upgrade']['path'], 'direct')
+        result, report = self.reported(*login)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('mysql_config_editor', result.stdout)
+        for body, code in (('test "$*" = --version || exit 17', 17), ('exit 0', 0)):
+            with self.subTest(code=code):
+                self.tool('mysql_config_editor', 'echo "private-marker $* $HOME" >&2; ' + body)
+                result, report = self.reported(*login)
+                self.assertNotEqual(result.returncode, 0)
+                probe = report['preflight']['mysql_config_editor']
+                self.assertEqual(probe['exit_code'], code)
+                self.assertEqual(probe['cleanup'], 'pass')
+                self.assertNotIn('private-marker', result.stdout + json.dumps(report))
+        self.python_tool('mysql_config_editor', """
+from pathlib import Path
+home = Path(os.environ['HOME'])
+target = Path(os.environ['MYSQL_TEST_LOGIN_FILE'])
+assert home.is_dir() and target == home / '.mylogin.cnf' and not target.exists()
+assert sys.argv[1:3] == ['set', '--login-path=client'] and sys.argv[3].startswith('--user=')
+Path(__file__).with_name('editor-home').write_text(str(home))
+target.write_text('private-marker')
+print('private-marker', file=sys.stderr)
+""")
+        result, report = self.reported(*login)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn('private-marker', result.stdout + json.dumps(report))
+        self.assertFalse(Path((self.tools / 'editor-home').read_text()).exists())
+        self.tool('mysql', 'echo "mysql  Ver 8.2.0"')
+        result, report = self.reported(*grants)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(report['preflight']['mysql_upgrade']['reason'], 'client_incompatible')
+        self.assertFalse((self.repo / '.git/started').exists())
+
     def test_mysql_repeat_preflight_limits_scope_and_arguments(self):
         self.mysql_tools()
         command = ('mysql-repeat', 'TestFixtureMySQL')

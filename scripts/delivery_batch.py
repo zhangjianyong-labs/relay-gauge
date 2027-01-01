@@ -598,19 +598,31 @@ def task_history(number, repository, ci, deployment):
             f'https://github.com/{repository}/{ci}')
 
 
+def deployment_review(scope, *, preview=False):
+    pulls = [scope.pr_info, *(item.pr_info for item in scope.children.values())]
+    if scope.previous is not None:
+        pulls.append(pr_info(scope.previous, scope.repository)[0])
+    return delivery_history.deployment_scope(pulls, preview=preview)
+
+
+def recheck_exemption(scope, expected):
+    coverage, manifest = deployment_review(scope)
+    require(not coverage['requires_deployment'] and manifest == expected,
+            '部署范围与审批不符，请核对整组文件清单及已完成步骤后重新预览')
+
+
 def execute(scope, plan, args, targets):
     tickets, state = plan['tickets'], args.progress
     require(set(tickets) <= set(map(str, set(scope.numbers) - set(scope.children))), '计划范围不符，请重新预览')
     deployed, release_pr = args.verified_local_main, args.verified_release_pr
     history = scope.history
     coverage = {}
-    if args.no_deploy_reason is not None or args.status:
-        pulls = [scope.pr_info, *(item.pr_info for item in scope.children.values())]
-        if scope.previous is not None:
-            pulls.append(pr_info(scope.previous, scope.repository)[0])
-        coverage = delivery_history.deployment_scope(pulls)
-        require(args.no_deploy_reason is None or not coverage['requires_deployment'],
-                '整组包含运行版本或范围不明，必须核实部署版本、健康及回滚状态')
+    exempt = args.no_deploy_reason is not None
+    preview = args.apply is None and not args.status
+    if exempt or args.status or (preview and scope.branch == 'main'):
+        coverage, manifest = deployment_review(scope, preview=preview)
+        require(not exempt or not coverage['requires_deployment'],
+                '整组包含运行版本或范围不明，请核实部署版本、健康及回滚状态后改用 --verified-local-main 重新预览')
     if scope.branch == 'main':
         require(str(scope.parent) in tickets, '任务计划缺少父单，请人工核实交付记录')
         require(release_pr is None, '任务直发不能指定发布 PR')
@@ -655,6 +667,9 @@ def execute(scope, plan, args, targets):
     check_plan(args)
     # 保持子单进度绑定不变，父单审批另绑定发布 PR 和部署版本。
     approval = digest([token, release_pr, release_sha, deployed, drafts]) if release_pr is not None else token
+    if exempt:
+        # 只绑定本阶段审批，保留历史 reg 子单交付的进度绑定。
+        approval = digest([approval, manifest])
     path = args.plan.with_name(f'delivery-progress-{digest(args.plan.name)}.json')
     notes = receipts(scope, done)
     closed = closed_receipts(scope)
@@ -710,7 +725,7 @@ def execute(scope, plan, args, targets):
             print('未生效确认摘要：' + confirmation)
         print('计划摘要：' + approval)
         return
-    require(args.apply == approval, '预览摘要不匹配，请重新预览')
+    require(args.apply == approval, '预览摘要不匹配，请核对计划、部署声明及文件清单后重新预览')
     if confirmation:
         state.recovery = "写入结果未知，重复写入风险。保留计划，继续独立工作，用 --status 回读。须有原请求未生效且排除延迟生效的证据。"
         require(args.verified_no_late_write, state.recovery)
@@ -720,6 +735,8 @@ def execute(scope, plan, args, targets):
     refresh(scope)
     require(verify(scope, plan, drafts)[0] == done and receipts(scope, done) == notes, '扫描期间工单进度变化')
     if todo and todo[0][0] != state.waiting_parent:
+        if exempt:
+            recheck_exemption(scope, manifest)
         recheck_ci(scope)
     for n in resolved:
         checkpoint(path, approval, len(done), notes, shared=targets[n], closed=closed[str(n)])
@@ -771,6 +788,8 @@ def execute(scope, plan, args, targets):
     with stats.phase('final'):
         final = snapshot(scope.parent, scope.pr, scope.previous, plan, branch=scope.branch,
                          deployed=deployed)
+        if exempt:
+            recheck_exemption(final, manifest)
         if final.branch == 'main':
             final.deployment = scope.deployment
         require(verify(final, plan, drafts)[0] == done and receipts(final, done) == notes, '关单后进度不符')
@@ -857,7 +876,7 @@ def merged_status(args, state, issues, pr):
     else:
         require(release_pr is None, '任务直发不能指定发布 PR')
     state.update(in_main=True, next='核实整组文件清单与部署依据')
-    coverage = delivery_history.deployment_scope([pr, *(item.pr_info for item in scope.children.values())])
+    coverage, _ = deployment_review(scope)
     state['deployment'] = dict(coverage, deployed=deployed, reason_provided=args.no_deploy_reason is not None)
     if coverage['requires_deployment']:
         state.update(next='核实本机运行版本、健康和未回滚证据')
@@ -975,7 +994,7 @@ def offline(plan, args):
         subprocess.run(["./scripts/check-sensitive.sh", "snapshot", folder], check=True, capture_output=True)
     for key, text in drafts.items():
         print(f"#{key}\n{text}")
-    print("离线预检通过，未核实远端、提交归属、人工验收要求或写入授权")
+    print("离线预检通过，部署范围须在线核实。未核实远端、提交归属、人工验收要求或写入授权")
 
 
 def run(args):

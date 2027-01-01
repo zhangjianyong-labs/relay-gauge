@@ -1,4 +1,5 @@
 """Exercise the hook doctor only in disposable Git repositories."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -339,6 +340,102 @@ class HookTests(HookFixture):
         self.preflight('config=missing-file')
         self.git('config', self.key, str(self.home / 'marker.invalid/relaygauge-security.config'))
         self.diagnose('owner=unknown', 'config=broken-reference')
+
+    def coordinator_pair(self):
+        # 主线与候选副本共用 Git 仓库，测试只使用本地快照。
+        for source in (ROOT / 'scripts').glob('*.py'):
+            if not source.name.startswith('test_') or source.name == 'test_manifest.py':
+                shutil.copy2(source, self.repo / 'scripts')
+        shutil.copy2(ROOT / 'scripts/test.sh', self.repo / 'scripts')
+        shutil.copytree(ROOT / '.github/workflows', self.repo / '.github/workflows')
+        self.git('remote', 'add', 'origin', 'https://github.com/example/project.git')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'trusted baseline')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        linked = self.home / 'candidate'
+        self.git('worktree', 'add', '-q', '--detach', linked)
+        self.install()
+        primary, self.repo = self.repo, linked
+        self.install()
+        self.repo = primary
+        return linked
+
+    def coordinator_check(self, linked, status):
+        before = self.snapshot()
+        result = subprocess.run(['./scripts/test.sh', 'task', 'check-coordinator', str(linked)],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertTrue(before == self.snapshot(), '检查改写了仓库或工作树')
+        self.assertNotIn(str(self.home), result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_coordinator_checks_capabilities_without_running_the_candidate(self):
+        linked = self.coordinator_pair()
+        (linked / 'notes').write_text('unsaved')
+        self.assertEqual(self.coordinator_check(linked, 0)['status'], 'compatible')
+        (linked / 'scripts/resource_worktrees.py').write_text('open("executed", "w").close()')
+        (linked / 'scripts/delivery_check.py').unlink()
+        (linked / '.github/workflows/task-ci.yml').write_text('old')
+        report = self.coordinator_check(linked, 1)
+        self.assertIn('scripts/resource_worktrees.py', report['issues']['task finish 占用诊断与回收'])
+        self.assertIn('scripts/delivery_check.py', report['issues']['交付复核'])
+        self.assertIn('.github/workflows/task-ci.yml', report['issues']['任务 CI 与来源门禁'])
+        self.assertIn('可信协调树', report['next_step'])
+
+    def test_coordinator_requires_indirect_pr_dependencies(self):
+        linked = self.coordinator_pair()
+        for name in ('runner_preflight.py', 'check_mysql_faults.py', 'runner_frontend.py'):
+            with self.subTest(name=name):
+                relative = 'scripts/' + name
+                (linked / relative).unlink()
+                try:
+                    report = self.coordinator_check(linked, 1)
+                    self.assertEqual(report['status'], 'incompatible')
+                    self.assertEqual(report['issues']['任务 PR 与队列跟踪'], [relative])
+                    self.assertEqual(report['issues']['批量交付'], [relative])
+                finally:
+                    shutil.copy2(self.repo / relative, linked / relative)
+
+    def test_coordinator_protects_hook_mode_and_workflow_trust(self):
+        linked = self.coordinator_pair()
+        admin = Path(subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'],
+                                             cwd=linked, env=self.env, text=True).strip())
+        settings = admin / 'relaygauge-security.config'
+        private = self.home / '.config/relaygauge/sensitive-patterns.json'
+        private.parent.mkdir(parents=True)
+        private.write_text('["marker.invalid"]')
+        private.chmod(0o600)
+        self.git('config', '--file', settings, 'relaygauge.sensitivePatterns', private)
+        report = self.coordinator_check(linked, 1)
+        self.assertEqual(report['mode'], 'private')
+        self.assertIn('安全模式', report['issues'])
+        self.git('config', '--file', self.settings, 'relaygauge.sensitivePatterns', private)
+        self.assertEqual(self.coordinator_check(linked, 0)['mode'], 'private')
+        (linked / '.githooks/pre-commit').chmod(0o644)
+        (linked / '.github/task-ci-upgrade.json').write_text('marker.invalid')
+        report = self.coordinator_check(linked, 1)
+        self.assertIn('.githooks/pre-commit', report['issues']['安全钩子与提交预检'])
+        self.assertIn('.github/task-ci-upgrade.json', report['issues']['任务 CI 与来源门禁'])
+        self.assertNotIn('marker.invalid', json.dumps(report))
+        (linked / '.github/task-ci-upgrade.json').unlink()
+        (linked / '.github/task-ci-upgrade.json').symlink_to('missing')
+        report = self.coordinator_check(linked, 1)
+        self.assertIn('.github/task-ci-upgrade.json', report['issues']['任务 CI 与来源门禁'])
+
+    def test_coordinator_never_substitutes_a_redirected_or_stale_baseline(self):
+        linked = self.coordinator_pair()
+        self.git('branch', 'redirect', 'HEAD')
+        self.git('symbolic-ref', 'refs/remotes/origin/main', 'refs/heads/redirect')
+        self.assertEqual(self.coordinator_check(linked, 2)['status'], 'unverified')
+        self.git('symbolic-ref', '--delete', 'refs/remotes/origin/main')
+        self.assertEqual(self.coordinator_check(linked, 2)['status'], 'unverified')
+        # 旧树和本地跟踪快照一致，但都缺少新版入口要求的占用诊断。
+        self.git('-C', linked, 'checkout', '-qb', 'old')
+        (linked / 'scripts/resource_worktrees.py').write_text('# old')
+        self.git('-C', linked, 'commit', '-qam', 'old release')
+        self.git('update-ref', 'refs/remotes/origin/main', 'refs/heads/old')
+        report = self.coordinator_check(linked, 1)
+        self.assertIn('scripts/resource_worktrees.py', report['issues']['检查入口 task finish 占用诊断与回收'])
 
     def test_task_start_inherits_private_hooks_and_supports_a_real_commit(self):
         private = self.home / '.config/relaygauge/sensitive-patterns.json'
