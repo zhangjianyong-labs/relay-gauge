@@ -1032,7 +1032,8 @@ def task_merge_jobs(repository, pr, run, path, jobs, api):
             return [dict(total_count=len(jobs), jobs=jobs)]
         return api(endpoint, *options)
 
-    binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=snapshot)
+    binding = task_ci.load_binding(repository, run["id"], run["run_attempt"], get=snapshot,
+                                   merged_sha=pr["merge_commit_sha"])
     # load_binding 会把 TimeoutError 当作 OSError 捕获，须先区分总时限耗尽和身份读取失败。
     api.remaining()
     if not binding:

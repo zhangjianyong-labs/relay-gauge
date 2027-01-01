@@ -390,6 +390,7 @@ INTEGRATION_CI_INPUTS = TASK_CI_INPUTS | {
     "scripts/integration_ci.py", "scripts/reg_push.py", ".github/workflows/integration-ci.yml",
 }
 MAIN_RELEASE_INPUTS = TASK_CI_INPUTS | {
+    ".github/task-ci-upgrade.json",
     "scripts/main_release_gate.py", "scripts/check_pr_body.py", ".github/workflows/main-source-branch.yml",
     "scripts/test_manifest.py",
 }
