@@ -289,6 +289,47 @@ class WorktreeTests(unittest.TestCase):
         self.assertTrue(settings.exists())
         self.assertEqual(self.finish()["status"], "removed")
 
+    def test_child_return_requires_direct_membership_and_separate_proof(self):
+        import resource_tasks
+        root = self.managed_task()
+        with patch.object(resource_tasks, "_audit", return_value=self.receipt), \
+                patch("issue_check.check_issues", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                resource_tasks.finish(self.repo, "321", "456", "320", independent=True)
+            self.assertTrue(root.exists())
+
+    def test_independent_and_group_proof(self):
+        from issue_check import Issue
+        import resource_tasks as tasks
+        root = self.managed_task()
+        parent = Issue("example/project", 320, "open", None, 0, ["pending"])
+        child = Issue("example/project", 321, "closed", "completed", 1, [])
+        with patch("issue_check.check_issues", return_value=[parent, child]), \
+                patch.object(tasks, "_audit", return_value=self.receipt) as audit:
+            with patch("resource_worktrees._usage", return_value="busy"):
+                self.assertEqual(tasks.finish(self.repo, "321", "456", "320", independent=True)["status"], "retained")
+            audit.assert_called_once_with(self.repo, "321", "456")
+            parent.state = "closed"
+            with self.assertRaises(RuntimeError):
+                tasks.finish(self.repo, "321", "456", "320", independent=True)
+            self.assertTrue(root.exists())
+            tasks.recheck_returns(self.repo, "123")
+            self.assertTrue(root.exists())
+            audit.return_value = dict(self.receipt, parent=320, pr=789, child=self.receipt)
+            with patch("resource_worktrees._usage", return_value="busy"):
+                self.assertEqual(tasks.finish(self.repo, "321", "456", "320", group_pr="789")["status"], "retained")
+            tasks.recheck_returns(self.repo, "123")
+            self.assertFalse(root.exists())
+            self.assertEqual(tasks.finish(self.repo, "321", "456", "320", group_pr="789")["status"], "absent")
+
+    def test_retention_thresholds(self):
+        from resource_tasks import retention_notice
+        rows = [("a", "unregistered", 5_000_000_000, 7 * 86400)]
+        self.assertIsNone(retention_notice(rows, True))
+        for record in [("b", "busy", 1, 0), ("b", "busy", 0, 604801)]:
+            self.assertEqual(retention_notice(rows + [record], True)["count"], 2)
+        self.assertIn("capacity", retention_notice(rows, False)["triggers"])
+
     def test_managed_task_retires_only_its_own_copy_after_squash(self):
         root = self.managed_task()
         self.assertNotEqual(self.receipt["merge"], self.receipt["head"])
@@ -893,6 +934,18 @@ class WorktreeTests(unittest.TestCase):
             result = cleanup(self.repo, "main", [item])
         self.assertEqual(result[0]["status"], "retained")
         self.assertEqual(late.read_text(), "unsaved")
+
+
+class InventoryTests(unittest.TestCase):
+    def test_repeat_capacity_notice(self):
+        import resource_tasks
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", "--template=", str(repo)], check=True)
+            with patch("sys.stderr", new_callable=io.StringIO) as messages:
+                resource_tasks.notify_retained(repo, "", False)
+                resource_tasks.notify_retained(repo, "", False)
+                self.assertEqual(messages.getvalue().count("capacity"), 1)
 
 
 if __name__ == "__main__":

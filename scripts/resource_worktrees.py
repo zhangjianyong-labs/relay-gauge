@@ -56,6 +56,7 @@ class TaskDelivery:
     head: str
     merge: str
     returned: str = ""
+    proof: str = ""
 
 
 def task_binding(task_id, admin, branch, origin):
