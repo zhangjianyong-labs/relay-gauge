@@ -3,6 +3,7 @@
 - README.md — 查看中转站分组导入、Codex 首次接入和降智检测的用法。
 - docs/agents/feature-map.md — 复现工作台交互或选浏览器场景时，按用户说法查找导入、生成、评审、路由和指纹检测的入口、操作与结果。
 - docs/agents/issue-tracker.md — 按风险决定提问与拆单，核对草稿、并行契约、审查与交付顺序。数据库、并发和异步配置写入见文内的 CODING_STANDARDS.md 链接。
+- docs/web-verification.md — 复跑评审中心浏览器自检、视觉诊断与 API 联调，查阅工具选型对照和试点限制。
 - docs/test-environment.md — 区分保留数据的日常开发服务和临时工作台，选择本机回归与浏览器验收入口，需求变化时调整后台任务，核对外部访问与在线价格授权边界。
 - docs/resource-management.md — 用 task start 和 finish 管理新任务工作树，预检容量、复用依赖、回收独占临时资源，核对保留条件及中断恢复。
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
