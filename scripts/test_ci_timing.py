@@ -52,7 +52,7 @@ def candidate():
 
 class TimingTests(unittest.TestCase):
     def test_queue_and_finalization_count_towards_inclusive_30_second_budget(self):
-        run, jobs = sample("main-source-branch", "pull_request_target", [("PR source branch is reg", 44, 74)])
+        run, jobs = sample("main-source-branch", "pull_request_target", [("Main release gate", 44, 74)])
         result = ci_timing.measure(run, jobs)
         self.assertEqual(result["queue_seconds"], 44)
         self.assertEqual(result["execution_seconds"], 30)
@@ -109,7 +109,7 @@ class TimingTests(unittest.TestCase):
 
     def test_pair_requires_same_pr_head_base_and_latest_attempt_and_counts_both_workflows(self):
         task, jobs = candidate()
-        gate, checks = sample("main-source-branch", "pull_request_target", [("PR source branch is reg", 2, 33)],
+        gate, checks = sample("main-source-branch", "pull_request_target", [("Main release gate", 2, 33)],
                               run_id=102)
         gate.update(head_branch=task["head_branch"], updated_at=stamp(83))
         proof = dict(name="Verified " + jobs[0]["steps"][0]["name"], status="completed", conclusion="success")
@@ -130,6 +130,11 @@ class TimingTests(unittest.TestCase):
             report(2)
         checks[0]["steps"] = [proof]
         result = report(1)
+        checks[0]["name"] = "PR source branch is reg"
+        self.assertEqual(report(1), result)
+        checks[0]["name"] = "Integration gate"
+        report(2)
+        checks[0]["name"] = "Main release gate"
         self.assertEqual(result["execution_seconds"], 31)
         self.assertEqual(result["queue_seconds"], 2)
         self.assertEqual(result["end_to_end_seconds"], 83)
@@ -205,7 +210,7 @@ class TimingTests(unittest.TestCase):
                 ci_timing.measure(run, [j for j in jobs if j["name"] != "MySQL / full-2"])
 
     def test_failed_cancelled_or_empty_and_malformed_durations_never_qualify(self):
-        run, jobs = sample("main-source-branch", "pull_request_target", [("PR source branch is reg", 4, 24)])
+        run, jobs = sample("main-source-branch", "pull_request_target", [("Main release gate", 4, 24)])
         for result in ("failure", "cancelled", "skipped"):
             with self.subTest(result=result), self.assertRaises(ci_timing.VerificationError):
                 ci_timing.measure(dict(run, conclusion=result), jobs)
@@ -218,7 +223,7 @@ class TimingTests(unittest.TestCase):
             ci_timing.measure(run, [])
 
     def test_cli_uses_attempt_pages_and_rechecks_latest_attempt_after_fetching_jobs(self):
-        run, jobs = sample("main-source-branch", "pull_request_target", [("PR source branch is reg", 4, 24)])
+        run, jobs = sample("main-source-branch", "pull_request_target", [("Main release gate", 4, 24)])
         run.update(updated_at=stamp(30))
         page = dict(total_count=1, jobs=jobs)
         url = "repos/{owner}/{repo}/actions/runs/101"

@@ -16,6 +16,8 @@ from task_evidence import READ_ERRORS
 
 
 WORKFLOW = ".github/workflows/main-source-branch.yml"
+SOURCE_JOB = "Main release gate"
+TIMING_SOURCE_JOBS = (SOURCE_JOB, "PR source branch is reg")
 
 
 def source_runs(get, repository, args, history, validate=None):
@@ -56,14 +58,14 @@ def source_job(get, identity, source):
     return source_job_record(identity, source, jobs)
 
 
-def source_job_record(identity, source, jobs):
+def source_job_record(identity, source, jobs, *, names=(SOURCE_JOB,)):
     run, attempt = source
     require(run != identity.run_id, "来源门禁与任务 CI 运行编号冲突")
     require(len(jobs) == 1, "来源门禁任务数量不符")
     job = jobs[0]
     require(all(positive(job.get(key)) for key in ("id", "run_id", "run_attempt"))
             and job.get("url") == f"https://api.github.com/repos/{identity.repository}/actions/jobs/{job['id']}"
-            and job["name"] == "PR source branch is reg" and job["run_id"] == run
+            and job["name"] in names and job["run_id"] == run
             and job["run_attempt"] == attempt and job["head_sha"] == identity.head_sha
             and job["head_branch"] == identity.head_ref, "来源门禁任务或轮次不符")
     return job
@@ -74,7 +76,8 @@ def check_source_job(get, identity, source, pr):
 
 
 def verify_source_jobs(identity, source, jobs):
-    verify_success(identity, source_job_record(identity, source, jobs))
+    """仅用于历史计时，合入和补跑只认当前检查名。"""
+    verify_success(identity, source_job_record(identity, source, jobs, names=TIMING_SOURCE_JOBS))
 
 
 def verify_success(identity, job, pr=None):
