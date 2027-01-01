@@ -31,6 +31,7 @@ def source_runs(get, repository, args, history, validate=None):
     require(sum(row["id"] == latest["id"] for row in rows) == 1
             and positive(latest.get("run_attempt")) and latest["path"] == WORKFLOW
             and latest["head_sha"] == args.head_sha
+            and latest.get("display_title") == f"Main source branch PR {args.pr} {args.head_sha} {args.base_sha}"
             and gate.same_pr_run(latest, args.pr, repository, branch, args.head_sha,
                                  args.base_sha, event="pull_request_target"), "最新来源门禁与当前任务不符")
     history.observe("来源门禁", latest)
@@ -57,6 +58,7 @@ def source_job(get, identity, source):
 
 def source_job_record(identity, source, jobs):
     run, attempt = source
+    require(run != identity.run_id, "来源门禁与任务 CI 运行编号冲突")
     require(len(jobs) == 1, "来源门禁任务数量不符")
     job = jobs[0]
     require(all(positive(job.get(key)) for key in ("id", "run_id", "run_attempt"))
@@ -67,22 +69,27 @@ def source_job_record(identity, source, jobs):
     return job
 
 
-def check_source_job(get, identity, source):
-    verify_success(identity, source_job(get, identity, source))
+def check_source_job(get, identity, source, pr):
+    verify_success(identity, source_job(get, identity, source), pr)
 
 
 def verify_source_jobs(identity, source, jobs):
     verify_success(identity, source_job_record(identity, source, jobs))
 
 
-def verify_success(identity, job):
+def verify_success(identity, job, pr=None):
     require(verified_outcome(job, "门禁任务") == "success", "来源门禁任务未通过")
     for step in job["steps"]:
         state = verified_outcome(step, "来源步骤")
         require(state == "skipped" or (state == "success" and not step["name"].startswith("Wait expired")),
                 "来源门禁成功结论与步骤状态冲突")
     markers = [step for step in job["steps"] if step["name"].startswith("Verified task-v1 ")]
-    require(len(markers) == 1 and markers[0]["name"] == "Verified " + task_ci.marker(identity)
+    # 历史计时只绑定任务轮次。合入前另须核对当前标题及正文摘要。
+    if pr is None:
+        pattern = re.escape("Verified " + task_ci.marker(identity)) + r"(?: [a-f0-9]{64})?"
+    else:
+        pattern = re.escape("Verified " + gate.source_marker(identity, pr))
+    require(len(markers) == 1 and re.fullmatch(pattern, markers[0]["name"])
             and verified_outcome(markers[0], "门禁凭证") == "success",
             "来源门禁缺少当前任务轮次凭证，请核对可信主线版本和最近一次门禁")
 
@@ -108,11 +115,12 @@ def current_pr(get, repository, args, body, candidate, history):
 
 
 def verify_final(get, repository, args, body, pr, identity, source, history, deadline, *, validate_sources=None):
-    check_source_job(get, identity, source)
+    check_source_job(get, identity, source, pr)
     require(source_run(get, repository, args, history, validate_sources) == source, "来源门禁轮次已变化")
     require(branch_tip("main", get) == args.base_sha, "主线已前移，请重新核实基线")
     candidate = identity.candidate_sha
     current = current_pr(get, repository, args, body, candidate, history)
+    require(current.get("title") == pr.get("title") and current["body"] == pr["body"], "PR 声明已变化")
     require(current["mergeable_state"] == "clean", "平台尚未确认可合并，请检查保护规则及审批")
     gate.confirm_task(get, pr, identity, history)
     require(time.monotonic() < deadline, "核实任务 PR 超时")

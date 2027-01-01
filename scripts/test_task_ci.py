@@ -241,11 +241,12 @@ class WorkflowTests(unittest.TestCase):
                 delivery_check.inspect_ci(args, rejected, delivery_check.CIQuery(None))
             self.assertEqual(rejected.decision, "stop")
 
-    def freeze(self, queue=False, *, push=False, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD)):
+    def freeze(self, queue=False, *, push=False, head_ref="task/9", repository=PR.repository, parents=(BASE, HEAD),
+               body="Refs #9\r\nRefs #12"):
         # 在只有合成事件和只读 gh 替身的空目录中执行 Actions 入口。
         text = (ROOT / WORKFLOW).read_text()
         script = textwrap.dedent(text.split("id: freeze", 1)[1].split("run: |\n", 1)[1].split("\n      - ", 1)[0])
-        pull = dict(number=42, state="open", head=dict(ref=head_ref, sha=HEAD, repo=dict(full_name=repository)),
+        pull = dict(number=42, state="open", body=body, head=dict(ref=head_ref, sha=HEAD, repo=dict(full_name=repository)),
                     base=dict(ref="main", sha=BASE, repo=dict(full_name=PR.repository)))
         if push:
             pull.update(state="closed", merged_at="2026-01-01T00:00:00Z", merge_commit_sha=CANDIDATE)
@@ -275,12 +276,24 @@ class WorkflowTests(unittest.TestCase):
                 return None
             return dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
 
+    def test_initial_scope_is_limited_to_plain_declarations(self):
+        self.assertIsNone(self.freeze(body="Refs #42\n\n变更说明\n\nRefs #43"))
+        self.assertIsNotNone(self.freeze(body="Refs #42\n\n变更说明")["scope"])
+        for sample in ("<!--\nRefs #12\n-->", "```\nRefs #12\n```", "> Refs #12", "    Refs #12"):
+            with self.subTest(sample=sample):
+                self.assertIsNone(self.freeze(body="Refs #9\n\n" + sample))
+        self.assertEqual(self.freeze(body="Refs #12\n\nRefs #9\n\n说明")["scope"], self.freeze()["scope"])
+        self.assertNotIn("scope", self.freeze(push=True))
+        self.assertNotIn("scope", self.freeze(queue=True))
+
     def test_main_freezes_first_parent_from_one_verified_commit_read(self):
         self.assertEqual(self.freeze(push=True, parents=[BASE])["binding"], MARKER)
         self.assertIsNone(self.freeze(push=True, parents=[]))
         self.assertEqual(self.freeze(push=True, repository="fork/project"), {"eligible": "false"})
 
     def test_pr_and_queue_candidates_are_bound_without_rejecting_grouped_queue_commits(self):
+        import hashlib
+        self.assertEqual(self.freeze()["scope"], hashlib.sha256(b"[9, 12]").hexdigest())
         for queue in (False, True):
             self.assertEqual(self.freeze(queue)["binding"], MARKER)
             self.assertIsNone(self.freeze(queue, repository="fork/project"))

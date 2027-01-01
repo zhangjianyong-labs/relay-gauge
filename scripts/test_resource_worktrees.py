@@ -1,6 +1,7 @@
 """只在隔离仓库验证工作树预览和执行，不使用外部仓库配置或远端。"""
 
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -314,6 +315,113 @@ class WorktreeTests(unittest.TestCase):
         self.assertFalse(stale.path.exists())
         self.assertTrue(other.path.exists())
 
+    def test_later_start_rechecks_explicit_return_only(self):
+        import resource_tasks
+        root = self.managed_task()
+        with patch("resource_capacity.probe", return_value={"ok": True}):
+            resource_tasks.start(self.repo, "322")
+            self.assertTrue(root.exists())
+            with (root / "source").open():
+                self.assertEqual(self.finish()["reason"], "active")
+            keep = root / ".relay-gauge-keep"
+            keep.touch()
+            resource_tasks.start(self.repo, "323")
+            self.assertTrue(keep.exists())
+            keep.unlink()
+            resource_tasks.start(self.repo, "324")
+            self.assertFalse(root.exists())
+
+    def test_automatic_cleanup_cannot_reuse_changed_return(self):
+        import resource_tasks
+        import resource_worktrees as trees
+        root = self.managed_task()
+        with (root / "source").open():
+            self.assertEqual(self.finish()["reason"], "active")
+        receipt = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root)) / trees.RETURN_MARKER
+        original = receipt.read_text()
+        receipt.write_text(original.replace(self.receipt["head"], "e" * 40))
+        resource_tasks.recheck_returns(self.repo, "300")
+        self.assertTrue(root.exists())
+        receipt.write_text(original)
+        (root / "notes.ignored").write_text("keep")
+        resource_tasks.recheck_returns(self.repo, "300")
+        self.assertEqual((root / "notes.ignored").read_text(), "keep")
+        receipt.unlink()
+        (root / "notes.ignored").unlink()
+        resource_tasks.recheck_returns(self.repo, "300")
+        self.assertTrue(root.exists())
+
+    def test_return_must_match_registration_and_delivery_even_on_manual_retry(self):
+        import resource_tasks as tasks
+        import resource_worktrees as trees
+        root = self.managed_task()
+        args = (self.repo, root, "321", "321", "456", self.receipt["head"], self.receipt["merge"])
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root))
+        record = admin / trees.RETURN_MARKER
+        self.assertFalse(tasks.valid_return(*args))
+        with (root / "source").open():
+            self.assertEqual(self.finish()["reason"], "active")
+        self.assertTrue(tasks.valid_return(*args))
+        for index, replacement in ((2, "322"), (3, "322"), (4, "457"), (5, "a" * 40), (6, "b" * 40)):
+            self.assertFalse(tasks.valid_return(*args[:index], replacement, *args[index+1:]))
+        original = record.read_bytes()
+        for data in (b"", b"{", b"{}", b"x" * 1025, original + b"\n"):
+            record.write_bytes(data)
+            self.assertFalse(tasks.valid_return(*args))
+            with patch("resource_tasks._audit") as audit:
+                tasks.recheck_returns(self.repo, "300")
+                audit.assert_not_called()
+            self.assertEqual(self.finish()["reason"], "return_changed")
+            self.assertEqual(record.read_bytes(), data)
+        record.write_bytes(original)
+        record.chmod(0o644)
+        self.assertFalse(tasks.valid_return(*args))
+        self.assertEqual(self.finish()["reason"], "return_changed")
+        record.chmod(0o600)
+        (admin / trees.TASK_MARKER).write_text("changed")
+        self.assertFalse(tasks.valid_return(*args))
+        self.assertEqual(self.finish()["status"], "retained")
+        self.assertTrue(root.exists())
+
+    def test_return_publication_sync_and_exclusive_link_failures(self):
+        import resource_worktrees as trees
+        root = self.managed_task()
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root))
+        record = admin / trees.RETURN_MARKER
+
+        def compete(temporary, target):
+            self.assertEqual(target, record)
+            self.assertEqual(json.loads(temporary.read_bytes())["head"], self.receipt["head"])
+            record.write_bytes(b"keep")
+            raise FileExistsError
+
+        with (root / "source").open():
+            with patch("os.fsync", side_effect=OSError):
+                self.assertEqual(self.finish()["reason"], "return_unconfirmed")
+            self.assertFalse(record.exists())
+            with patch("os.link", compete):
+                self.assertEqual(self.finish()["reason"], "return_unconfirmed")
+            self.assertEqual(record.read_bytes(), b"keep")
+            record.unlink()
+            self.assertEqual(self.finish()["reason"], "active")
+        self.assertEqual(self.finish()["status"], "removed")
+
+    def test_finish_reports_post_delivery_errors_separately(self):
+        import resource_tasks as tasks
+        root = self.managed_task()
+        with patch("sys.argv", ["resource_tasks.py", "finish", "321", "456"]), \
+                patch("resource_tasks._audit", return_value=self.receipt), patch.object(Path, "cwd", return_value=self.repo):
+            for target, reason in (("resource_tasks._fetch", "fetch_failed"),
+                                   ("resource_worktrees._admin", "cleanup_unverified"),
+                                   ("repair_security_hooks.publish", "return_unconfirmed")):
+                with self.subTest(target=target), (root / "source").open(), \
+                        patch(target, side_effect=PermissionError("private detail")), \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(tasks.main(), 1)
+                    self.assertEqual(json.loads(out.getvalue()), dict(delivery="accepted_closed",
+                                                                     worktree=dict(status="failed", reason=reason)))
+                    self.assertTrue(root.exists())
+
     def test_task_finish_retains_unverified_history_and_drift(self):
         root = self.managed_task()
         for key, value in (("head", self.receipt["merge"]), ("merge", self.git("rev-parse", "main~")),
@@ -386,6 +494,7 @@ class WorktreeTests(unittest.TestCase):
     def test_task_finish_does_not_follow_redirected_cache_owner(self):
         import resource_inventory as inv
         root = self.managed_task()
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=root))
         with inv.managed_run(self.tree) as other:
             (other.path / "scratch").touch()
         original = os.listdir
@@ -402,6 +511,7 @@ class WorktreeTests(unittest.TestCase):
             self.assertEqual(self.finish()["status"], "retained")
         self.assertTrue(other.path.is_dir())
         self.assertTrue(replaced.is_dir())
+        self.assertFalse((admin / "relay-gauge-return.json").exists())
 
     def test_task_finish_retains_missing_tree_with_admin_record(self):
         root = self.managed_task()

@@ -70,7 +70,7 @@ def reserve(identity, source):
 
 def check_timeout(get, pr, identity, source, attempt=1):
     job = review.source_job(get, identity, (source, attempt))
-    expected = "Wait expired " + gate.timeout_marker(identity, pr["body"])
+    expected = "Wait expired " + gate.timeout_marker(identity, pr)
     states = [(step["name"], verified_outcome(step, "来源步骤")) for step in job["steps"]]
     require(verified_outcome(job, "来源门禁") == "failure"
             and len({name for name, _ in states}) == len(states)
@@ -137,7 +137,8 @@ def recover(args, body, *, get=read_api, post=post_rerun, sleep=time.sleep):
                 check_timeout(get, pr, identity, source)
                 require(branch_tip("main", get) == args.base_sha, "主线已前移，请重新核实基线")
                 current = review.current_pr(get, repository, args, body, args.candidate_sha, history)
-                require(current["body"] == pr["body"], "来源核验期间 PR 正文已变化")
+                require(current.get("title") == pr.get("title") and current["body"] == pr["body"],
+                        "来源核验期间 PR 标题或正文已变化")
                 gate.confirm_task(get, pr, identity, history)
                 read_source()
                 print(f"来源门禁 {source}/1 等待超时，同轮任务已通过", flush=True)

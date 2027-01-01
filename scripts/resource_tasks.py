@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import security_hooks
 
 
 MAIN = trees.MAIN
+LOCAL_ERRORS = (ValueError, TypeError, KeyError, OSError, RuntimeError, subprocess.SubprocessError)
 
 
 def _origin(repo):
@@ -133,6 +135,7 @@ def start(repo, number):
             _install_hooks(repo, root, mode)
         except (ValueError, OSError, subprocess.SubprocessError):
             raise RuntimeError("任务树已登记并保留，安全钩子未确认。用 git worktree list 核对并按 docs/deployment.md 诊断。") from None
+    recheck_returns(repo, number)
     return root
 
 
@@ -148,7 +151,80 @@ def _audit(repo, parent, pr):
     return report["task"]
 
 
-def finish(repo, number, pr, parent):
+def _expected_return(admin, delivery, number, parent, pr, item=None):
+    root = delivery.root
+    binding = trees.task_binding(resource_inventory.worktree_id(root), admin, delivery.branch, delivery.origin)
+    marker = admin / trees.TASK_MARKER
+    info = trees._owned(marker)
+    if (info.st_size != len(binding) or stat.S_IMODE(info.st_mode) != 0o600
+            or marker.read_bytes() != binding.encode()):
+        raise ValueError
+    ref = "refs/heads/" + delivery.branch
+    resource = trees.resource_id(root, admin, delivery.head, ref)
+    if item is not None and resource != item["resource_id"]:
+        raise ValueError
+    return json.dumps(dict(number=number, parent=parent, pr=pr, binding=binding, resource=resource,
+                           head=delivery.head, merge=delivery.merge), sort_keys=True)
+
+
+def valid_return(repo, root, number, parent, pr, head, merge):
+    """只核对当前受管工作树的交还记录，交付证据与闲置情况须另行复核。"""
+    try:
+        if (not all(re.fullmatch("[1-9][0-9]{0,15}", n) for n in (number, parent, pr))
+                or not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in (head, merge))):
+            return False
+        common = trees._common(repo)
+        if root != _location(common, number):
+            return False
+        admin = trees._admin(common, root)
+        delivery = trees.TaskDelivery(root, f"task/{number}", _origin(repo), head, merge)
+        return (trees._git(root, "symbolic-ref", "--no-recurse", "HEAD") == f"refs/heads/task/{number}\n".encode()
+                and trees._git(root, "rev-parse", "--verify", "HEAD") == head.encode() + b"\n"
+                and trees.return_record(admin) == _expected_return(admin, delivery, number, parent, pr))
+    except LOCAL_ERRORS:
+        return False
+
+
+def recheck_returns(repo, exclude):
+    # 仅使用本仓库的受管登记。每次最多移除一棵，避免拖慢新的开工。
+    try:
+        common = trees._common(repo)
+        admins = common / "worktrees"
+        trees._owned(admins, directory=True)
+        entries = sorted(admins.iterdir())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    for admin in entries:
+        if not os.path.lexists(admin / trees.RETURN_MARKER):
+            continue
+        try:
+            trees._owned(admin, directory=True)
+            record = trees.return_record(admin)
+            details = json.loads(record)
+            number, pr, parent = (details[key] for key in ("number", "pr", "parent"))
+            if number == exclude:
+                continue
+            if not all(isinstance(n, str) and re.fullmatch("[1-9][0-9]{0,15}", n) for n in (number, pr, parent)):
+                raise ValueError
+            root = _location(common, number)
+            if (trees._admin(common, root) != admin
+                    or not valid_return(repo, root, number, parent, pr, details["head"], details["merge"])):
+                raise ValueError
+            if os.path.lexists(root / ".relay-gauge-keep") or os.path.lexists(admin / "locked"):
+                print("已交还任务", number, "标记保留", file=sys.stderr)
+                continue
+            if trees._usage(root, admin) != "idle":
+                print("已交还任务", number, "仍有占用或无法核实，保留", file=sys.stderr)
+                continue
+            result = finish(repo, number, pr, parent, returned=record)
+            print("已交还任务复查", number, result["status"], result["reason"], file=sys.stderr)
+            if result["status"] != "retained":
+                break
+        except LOCAL_ERRORS:
+            print("已交还任务无法复核，保留原资源。", file=sys.stderr)
+
+
+def finish(repo, number, pr, parent, *, returned=None):
     try:
         task = _audit(repo, parent, pr)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -162,6 +238,13 @@ def finish(repo, number, pr, parent):
             or not all(isinstance(task.get(k), str) and re.fullmatch("[0-9a-f]{40}", task[k])
                        for k in ("merge", "head"))):
         raise RuntimeError("交付证据与仓库、任务或 PR 不匹配，已保留资源。")
+    try:
+        return _finish_local(repo, number, pr, parent, task, branch, origin, returned)
+    except LOCAL_ERRORS:
+        return dict(status="failed", reason="cleanup_unverified")
+
+
+def _finish_local(repo, number, pr, parent, task, branch, origin, returned):
     common = trees._common(repo)
     root = _location(common, number)
     try:
@@ -188,13 +271,44 @@ def finish(repo, number, pr, parent):
                     and not os.path.lexists(admin)):
                 return dict(status="failed", reason="hook_reference_remaining")
         return dict(status="absent", reason="no_task_directory")
-    _fetch(repo)
+    try:
+        _fetch(repo)
+    except LOCAL_ERRORS:
+        return dict(status="failed", reason="fetch_failed")
+    admin = trees._admin(common, root)
+    marker = admin / trees.TASK_MARKER
+    receipt = admin / trees.RETURN_MARKER
+    if returned is not None and not os.path.lexists(marker):
+        return dict(status="retained", reason="unregistered")
     delivery = trees.TaskDelivery(root, branch, origin, task["head"], task["merge"])
+    if returned is not None or os.path.lexists(receipt):
+        try:
+            expected = _expected_return(admin, delivery, number, parent, pr)
+            if (returned is not None and returned != expected) or trees.return_record(admin) != expected:
+                raise ValueError
+        except LOCAL_ERRORS:
+            return dict(status="retained", reason="return_changed")
+        delivery = replace(delivery, returned=expected)
     rows = trees.preview(repo, delivery)
     if len(rows) != 1:
         return dict(status="retained", reason="unregistered")
     item = rows[0]
     retained = dict(status="retained", reason=item["reason"])
+    if returned is not None and item["status"] != "eligible":
+        return retained
+    if item["reason"] in ("active", "usage_unverified") and not delivery.returned:
+        try:
+            expected = _expected_return(admin, delivery, number, parent, pr, item)
+        except LOCAL_ERRORS:
+            return dict(status="retained", reason="task_changed")
+        try:
+            from repair_security_hooks import publish
+            publish(receipt, expected.encode(), 0o600)
+            if trees.return_record(admin) != expected:
+                raise ValueError
+        except LOCAL_ERRORS:
+            return dict(status="failed", reason="return_unconfirmed")
+        delivery = replace(delivery, returned=expected)
     # 仅在任务身份和合入证据都已核对时收尾。进程不可见时仍可按独立租约回收临时缓存。
     if item["status"] != "eligible" and item["reason"] != "usage_unverified":
         return retained
@@ -237,6 +351,8 @@ def main():
         parser.error("仅供本机使用，请指定有效的工单编号")
     if args.command == "finish":
         result = finish(Path.cwd(), args.issue, args.pr, args.parent or args.issue)
+        if result["status"] != "failed":
+            recheck_returns(Path.cwd(), args.issue)
         print(json.dumps(dict(delivery="accepted_closed", worktree=result), ensure_ascii=False))
         return int(result["status"] == "failed")
     print(start(Path.cwd(), args.issue))

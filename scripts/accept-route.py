@@ -6,10 +6,11 @@ from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 BASE = "http://127.0.0.1:" + str(int(os.environ["RELAYGAUGE_TEST_PORT"])) + "/"
 CONFIG = Path(os.environ["RELAYGAUGE_TEST_WORKSPACE"])
+CHANNELS = {"gpt-5.5": ("alpha", "未评审"), "gpt-5.6-sol": ("sol", "过关")}
 
 
 def fail(message):
@@ -24,11 +25,153 @@ def read_fixture(path):
     return data
 
 
+def model_row(page, model, *, selected=False):
+    selector = "#codex-relay-models tr" + ('[aria-current="true"]' if selected else "")
+    return page.locator(selector).filter(
+        has=page.get_by_role("button", name=f"修改 {model} 的路由", exact=True))
+
+
+def channel_detail(page, model, *, selected=False):
+    group, judgment = CHANNELS[model]
+    row = model_row(page, model, selected=selected)
+    position = f"1. {station_name} / {station_name} {group}"
+    return row.locator(".route-channel-details .route-channel-line").filter(
+        has=page.get_by_text(position, exact=True)).filter(
+        has=page.get_by_text(f"人工：{judgment}", exact=True))
+
+
+def wait_channels(page, selected=None):
+    # 等本轮读取结束，避免沿用上一轮内容相同的缓存详情。
+    page.locator("#codex-relay-message[hidden]").wait_for(state="attached")
+    for model, (group, judgment) in CHANNELS.items():
+        try:
+            expect(channel_detail(page, model, selected=model == selected)).to_be_visible(timeout=10000)
+        except AssertionError:
+            # 工作台入口只保留异常行号，标准输出仅记录合成夹具的预期值。
+            print(f"{model} 渠道详情缺失或错配，预期分组 {group}、人工：{judgment}", flush=True)
+            raise
+
+
 def load_models(page):
     page.get_by_role("button", name="模型与接入").click()
     page.locator("#page-models:not([hidden])").wait_for()
-    # 缓存的路由行先显示，人工评审随渠道详情异步渲染。
-    page.locator("#codex-relay-models tr").nth(1).locator(".route-channel-details").wait_for()
+    wait_channels(page)
+
+
+def exercise_channel_delay(page):
+    # 等概览缓存两条路由，走通知直达的入口选择模型，暂扣本轮渠道详情。
+    page.locator("#route-key-status:not([hidden])").wait_for(state="attached")
+    target = "gpt-5.6-sol"
+    pattern = BASE + "api/codex/routes"
+    pending = []
+    page.route(pattern, lambda route: pending.append(route), times=1)
+    with page.expect_request(pattern):
+        page.evaluate("openWorkspaceRoute('gpt-5.5')")
+    model_row(page, "gpt-5.5", selected=True).wait_for()
+    # 两条渠道共用一次读取。响应在途时切换，返回后选中行仍须属于最后一个模型。
+    page.evaluate("model => openWorkspaceRoute(model)", target)
+    row = model_row(page, target, selected=True)
+    row.wait_for()
+    assert not row.locator(".route-channel-details").count(), "未复现缓存行早于渠道详情"
+    held, = pending
+    held.continue_()
+    wait_channels(page, selected=target)
+
+    # 负例沿用正式断言的定位条件，分别保留正确评审、保留正确站点或移除详情。
+    for fault in ("站点错配", "评审过期", "缺失"):
+        def inject(route):
+            payload = route.fetch().json()
+            item = next(item for item in payload["routes"] if item["model"] == target)
+            if fault == "站点错配":
+                item["channels"][0]["station_name"] = "过期渠道样本"
+            elif fault == "评审过期":
+                item["channels"][0]["judgment"] = "fail"
+            else:
+                item["channels"] = []
+            route.fulfill(json=payload)
+
+        page.get_by_role("button", name="中转概览").click()
+        page.locator("#codex-relay-message[hidden]").wait_for(state="attached")
+        page.route(pattern, inject, times=1)
+        with page.expect_response(pattern):
+            page.evaluate("model => openWorkspaceRoute(model)", target)
+        page.locator("#codex-relay-message[hidden]").wait_for(state="attached")
+        row.wait_for()
+        if fault == "站点错配":
+            row.locator(".route-channel-position").filter(has_text="过期渠道样本").wait_for()
+        elif fault == "评审过期":
+            row.locator(".route-channel-details").get_by_text("人工：不过关", exact=True).wait_for()
+        else:
+            assert not row.locator(".route-channel-details").count()
+        assert not channel_detail(page, target, selected=True).count(), f"未检出 {target} 渠道详情{fault}"
+    page.reload()
+    page.locator("#route-key-status:not([hidden])").wait_for(state="attached")
+    page.evaluate("model => openWorkspaceRoute(model)", target)
+    wait_channels(page, selected=target)
+
+
+def exercise_model_switch(page):
+    # 请求完成后暂扣已解析的旧结果，模拟切换目标时已来不及取消传输。
+    page.evaluate("""() => {
+        const read = Response.prototype.json;
+        Response.prototype.json = async function () {
+            const data = await read.call(this);
+            const url = new URL(this.url);
+            if (url.pathname === "/api/group-rankings" && url.searchParams.get("model") === "gpt-5.5") {
+                Response.prototype.json = read;
+                await new Promise(resolve => { window.releaseRanking = resolve; });
+            }
+            return data;
+        };
+    }""")
+    model_row(page, "gpt-5.5").get_by_role("button", name="修改 gpt-5.5 的路由").click()
+    page.wait_for_function("() => !!window.releaseRanking")
+    cancel = page.locator("#route-cancel")
+    cancel.click()
+    for index, model in enumerate(("gpt-5.6-sol", "gpt-5.5", "gpt-5.6-sol")):
+        group, judgment = CHANNELS[model]
+        model_row(page, model).get_by_role("button", name=f"修改 {model} 的路由").click()
+        expect(page.locator("#route-target-model")).to_have_text(model)
+        name = f"{station_name} / {station_name} {group}"
+        expect(page.locator("#route-draft-list")).to_contain_text(name)
+        choices = page.locator("#route-candidates .route-choice")
+        expect(choices).to_have_count(1)
+        expect(choices).to_contain_text(name)
+        choices.get_by_text(judgment, exact=True).wait_for()
+        if index == 0:
+            page.evaluate("""async () => {
+                window.releaseRanking();
+                delete window.releaseRanking;
+                await new Promise(requestAnimationFrame);
+            }""")
+            assert page.locator("#route-target-model").inner_text() == model
+            assert choices.count() == 1 and name in choices.inner_text(), "迟到的渠道候选覆盖当前模型"
+        cancel.click()
+
+
+def exercise_late_response(page):
+    # 在真实页面控制两次读取的完成顺序，旧响应带有可见的错误站点名称。
+    pattern = BASE + "api/site-egress"
+    pending = []
+    page.route(pattern, lambda route: pending.append(route), times=1)
+    with page.expect_request(pattern):
+        page.locator("#egress-refresh").click()
+    page.get_by_role("button", name="全部分组").click()
+    held, = pending
+    payload = held.fetch().json()
+    assert payload["sites"]
+    for site in payload["sites"]:
+        site["station_name"] = "过期站点样本"
+    with page.expect_response(pattern) as current:
+        load_models(page)
+    assert current.value.ok
+    current.value.finished()
+    with page.expect_response(pattern) as old:
+        held.fulfill(json=payload)
+    old.value.finished()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    if page.locator('[aria-label*="过期站点样本"]').count():
+        fail("迟到的站点详情覆盖当前出口")
 
 
 def site_data(page, station_id):
@@ -51,6 +194,7 @@ def post_and_json(page, action):
 def check_workspace_guidance(page, station_name):
     page.get_by_role("button", name="修改 gpt-5.5 的路由", exact=True).click()
     route = page.locator("#route-dialog")
+    route.locator("#route-candidates").get_by_text("未评审", exact=True).wait_for()
     for width in (375, 1440):
         page.set_viewport_size({"width": width, "height": 850})
         assert route.evaluate("el => el.scrollWidth <= el.clientWidth")
@@ -145,11 +289,13 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     page = context.new_page()
     page.goto(BASE)
     page.locator("#workspace-nav:not([hidden])").wait_for()
-    load_models(page)
+    exercise_channel_delay(page)
+    exercise_model_switch(page)
 
     rows = page.locator("#codex-relay-models tr")
     if rows.count() != 2:
         fail(f"夹具模型路由行数为 {rows.count()}，预期 2")
+    rows.nth(1).get_by_text("与 gpt-5.5 共用", exact=False).wait_for()
     first_text = rows.nth(0).inner_text()
     second_text = rows.nth(1).inner_text()
     if "人工：未评审" not in first_text or "人工：过关" not in second_text:
@@ -157,7 +303,9 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     if "gpt-5.5" not in first_text or "gpt-5.6-sol" not in second_text:
         fail(f"模型路由未按夹具显示: {first_text!r} / {second_text!r}")
 
+    exercise_late_response(page)
     shared_button = page.get_by_role("button", name=f"查看共享设置 {station_name} 的路由")
+    shared_button.wait_for()
     if shared_button.count() != 1:
         fail("第二条模型路由没有显示唯一的共享设置入口")
     if f"与 gpt-5.5 共用" not in second_text:
@@ -205,7 +353,7 @@ with TemporaryDirectory(prefix="relaygauge-route-browser-") as tmp, sync_playwri
     final_state = api.get("api/state").json()
     if len(final_state.get("runs") or []) != initial_runs:
         fail("页面验收期间运行作品数量发生变化")
-    print("本地页面验收通过：两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线、桌面及窄屏工作台提示；未生成作品")
+    print("本地页面验收通过：渠道延迟、错配与缺失、快速切换后的迟到响应、两模型同站共享出口、候选排名空样本提示、关闭探测保留当前路线、桌面及窄屏工作台提示；未生成作品")
     chromium_version = context.browser.version
     context.close()
     api.dispose()

@@ -4,7 +4,7 @@ run-name: Task CI ${{ github.event_name }} ${{ github.sha }} ${{ github.event.pu
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -49,7 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -I -B - <<'PY'
-          import json, os, re, subprocess, sys
+          import hashlib, json, os, re, subprocess, sys
           env = os.environ
           repo, sha = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"]
 
@@ -122,9 +122,29 @@ jobs:
               for key, value in fields.items():
                   print(f"{key}={value}", file=out)
               print("binding=task-v1", *fields.values(), file=out)
+              if env["GITHUB_EVENT_NAME"] == "pull_request":
+                  # Only the initial plain declaration block can attest scope.
+                  # Quoted examples, code and hidden text cannot add issues.
+                  refs = []
+                  in_header = True
+                  for line in (pull.get("body") or "").splitlines():
+                      if not line.strip():
+                          continue
+                      match = re.fullmatch(r"Refs #([1-9][0-9]{0,15})", line.rstrip())
+                      if in_header and match:
+                          refs.append(int(match[1]))
+                          continue
+                      in_header = False
+                      # A later declaration could disappear in an edit.
+                      require(not re.search(r"(?:refs?|close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b.*(?:#|/issues/)\s*\d", line, re.I))
+                  require(refs and len(refs) == len(set(refs)))
+                  print("scope=" + hashlib.sha256(json.dumps(sorted(refs)).encode()).hexdigest(), file=out)
           PY
       - name: ${{ steps.freeze.outputs.binding }}
         run: echo "Task candidate verified"
+      - name: scope-v1 ${{ steps.freeze.outputs.scope }}
+        if: steps.freeze.outputs.scope != ''
+        run: echo "Task scope recorded"
 
   security:
     name: Task security

@@ -42,6 +42,7 @@ def _inventory(repo):
 
 
 _RELEASE = "relay-gauge-release.json"
+RETURN_MARKER = "relay-gauge-return.json"
 TASK_MARKER = "relay-gauge-task.json"
 MAIN = "refs/remotes/origin/main"
 
@@ -54,11 +55,26 @@ class TaskDelivery:
     origin: str
     head: str
     merge: str
+    returned: str = ""
 
 
 def task_binding(task_id, admin, branch, origin):
     info = admin.lstat()
     return _id(task_id, admin, info.st_dev, info.st_ino, branch, origin)
+
+
+def return_record(admin):
+    path = admin / RETURN_MARKER
+    info = _owned(path)
+    if not 0 < info.st_size <= 1024 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError
+    return path.read_bytes().decode("utf-8")
+
+
+def _return_matches(admin, expected):
+    if expected:
+        return return_record(admin) == expected
+    return not os.path.lexists(admin / RETURN_MARKER)
 
 
 def _reference(base):
@@ -269,7 +285,7 @@ def _admin_safe(admin, marker):
     allowed = {"HEAD", "ORIG_HEAD", "gitdir", "commondir", "index", "COMMIT_EDITMSG",
                "FETCH_HEAD", "logs/HEAD", marker.name}
     if marker.name == TASK_MARKER:
-        allowed.add("relaygauge-security.config")
+        allowed.update(("relaygauge-security.config", RETURN_MARKER))
     if not os.access(admin.parent, os.W_OK | os.X_OK):
         return False
     pending = [admin]
@@ -372,11 +388,15 @@ def _revision(root, admin, ref, oid, stamp, marker):
                (admin / "HEAD").stat().st_ctime_ns)
 
 
+def resource_id(root, admin, head, branch):
+    return _id(str(root), root.stat().st_dev, root.stat().st_ino, str(admin), admin.stat().st_dev,
+               admin.stat().st_ino, (root / ".git").stat().st_ctime_ns, head, branch)
+
+
 def _inspect(repo, common, record, base, selected):
     root = Path(record["worktree"])
     admin = _admin(common, root)
-    identity = _id(str(root), root.stat().st_dev, root.stat().st_ino, str(admin), admin.stat().st_dev,
-                   admin.stat().st_ino, (root / ".git").stat().st_ctime_ns, record["HEAD"], record.get("branch"))
+    identity = resource_id(root, admin, record["HEAD"], record.get("branch"))
     if selected is not None and identity != selected:
         return None
     item = dict(resource_id=identity, status="unknown", reason="no_release", estimated_bytes=None)
@@ -407,6 +427,8 @@ def _inspect(repo, common, record, base, selected):
     if task:
         from resource_inventory import worktree_id
         item["task_id"] = worktree_id(root)
+        if not _return_matches(admin, base.returned):
+            return dict(item, reason="return_changed")
         if (root != base.root or branch != "refs/heads/" + base.branch or record["HEAD"] != base.head
                 or marker.read_text() != task_binding(item["task_id"], admin, base.branch, base.origin)):
             return dict(item, status="protected", reason="task_changed")
@@ -556,6 +578,8 @@ def _remove(repo, base, item, stack):
             _, stamp = snapshot
             if settings:
                 check_config()
+            if isinstance(base, TaskDelivery) and not _return_matches(admin, base.returned):
+                return dict(result, reason="return_changed")
             if item["revision"] != _revision(root, admin, ref, oid, stamp, marker):
                 return result
         except _ERRORS:

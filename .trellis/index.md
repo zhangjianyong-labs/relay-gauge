@@ -7,7 +7,7 @@
 - docs/resource-management.md — 用 task start 和 finish 管理新任务工作树，预检容量、复用依赖、回收独占临时资源，核对保留条件及中断恢复。
 - docs/db-traffic.md — 复跑双节点数据库流量基线，核对两张贡献表、服务端差值与不可判定条件。
 - docs/test-framework.md — 区分业务回归与性能实验，核对 affected 和 delivery 共享的 Python 专项归属、选测与 CI 分工，审计 quick、full、disk、race、accept、serve 的覆盖边界。
-- .trellis/spec/guides/delivery-assurance.md — 核对 B1–B4 的预检、验收证据、重型回归协调和隔离诊断，以及 T1–T5 的交付效率约定与验收目标。
+- .trellis/spec/guides/delivery-assurance.md — 核对 B1–B4 的预检、验收证据、重型回归协调和隔离诊断，以及 T1–T5 的交付效率约定与 #666 并行交付验收目标。
 - docs/relay-stations.md — 核对中转站导入、分组模型验证及站点/渠道共享代理路线、分组等权探测规则。
 - docs/pelican-acceptance.md — 复核按组合自动检测、评审、质量选路与恢复的 26 项验收证据及外部送达边界。
 - docs/browser-extension-import-acceptance.md — 核对扩展正式包模拟导入、接口故障注入和独立授权的官网手动检查与 Key 清理。

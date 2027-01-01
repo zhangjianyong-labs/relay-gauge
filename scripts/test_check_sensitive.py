@@ -52,6 +52,64 @@ class SensitiveTests(unittest.TestCase):
         self.cmd('git', 'commit', '-qm', msg)
         return self.cmd('git', 'rev-parse', 'HEAD')
 
+    def task_upstream(self):
+        for script in ("reg_push.py", "security_hooks.py"):
+            shutil.copy2(ROOT / "scripts" / script, self.repo / "scripts")
+        remote = self.home / "upstream"
+        self.cmd("git", "init", "--bare", "-q", str(remote))
+        self.cmd("git", "remote", "add", "origin", str(remote))
+        self.fixture.write_text("ok")
+        self.commit()
+        self.cmd("git", "push", "-q", "origin", "main")
+        self.cmd("git", "checkout", "-qb", "task/321")
+        self.cmd(INSTALL, "--private")
+        self.fixture.write_text("first")
+        self.commit()
+
+    def test_task_push_checks_intermediate_history(self):
+        self.task_upstream()
+        self.cmd("git", "push", "-q", "origin", "task/321")
+        self.fixture.write_text("increment")
+        head = self.commit()
+        self.cmd("git", "push", "-q", "origin", "task/321")
+        self.assertEqual(self.cmd("git", "ls-remote", "origin", "refs/heads/task/321").split()[0], head)
+        self.cmd(INSTALL, "--uninstall")
+        self.fixture.write_text(self.secret)
+        self.commit()
+        self.fixture.write_text("removed")
+        self.commit()
+        self.cmd(INSTALL, "--private")
+        for target in ("task/321", "task/322"):
+            output = self.cmd("git", "push", "-q", "origin", "HEAD:" + target, status=1)
+            self.assertIn("private-1", output)
+
+    def test_task_push_rejects_conflicting_config_and_broken_diagnosis(self):
+        self.task_upstream()
+        self.cmd("git", "config", "--add", "core.hooksPath", ".githooks")
+        args = ("git", "push", "-q", "origin", "task/321")
+        self.assertIn("任务推送预检未通过", self.cmd(*args, status=1))
+        self.cmd("git", "config", "--unset", "core.hooksPath")
+        self.private.chmod(0o644)
+        self.assertIn("任务推送预检未通过", self.cmd(*args, status=1))
+        self.private.chmod(0o600)
+        doctor = self.repo / "scripts/security_hooks.py"
+        doctor.write_text('raise RuntimeError(' + repr(self.secret) + ')')
+        output = self.cmd(*args, status=1)
+        self.assertNotIn("Traceback", output)
+        self.assertIn("任务推送预检未通过", output)
+        self.assertFalse(self.cmd("git", "ls-remote", "origin", "refs/heads/task/*"))
+
+    def test_task_push_rejects_unknown_base_and_incomplete_history(self):
+        self.task_upstream()
+        args = ("git", "push", "-q", "origin", "task/321")
+        remote = self.home / "upstream"
+        self.cmd("git", "-C", remote, "update-ref", "-d", "refs/heads/main")
+        self.assertIn("无法核实推送目标", self.cmd(*args, status=1))
+        self.cmd("git", "push", "-q", "origin", "main")
+        (self.repo / ".git/shallow").write_text(self.cmd("git", "rev-parse", "main") + "\n")
+        self.assertIn("检查未完成", self.cmd(*args, status=1))
+        self.assertFalse(self.cmd("git", "ls-remote", "origin", "refs/heads/task/*"))
+
     def test_public_rules_and_no_raw_findings(self):
         self.fixture.write_text('\n'.join([
             'sk-' + self.secret, 'Authorization: Bearer ' + self.secret,
