@@ -302,6 +302,7 @@ class TrafficTests(unittest.TestCase):
         with (redirect_stdout(None), patch.object(run_tests, 'temporary_mysql', mysql),
               patch.object(run_tests, 'snapshot', return_value=()), patch.object(run_tests, 'create_table_seconds', return_value=0),
               patch.object(subprocess, 'Popen', launch), patch.object(os, 'killpg'),
+              patch.object(run_tests.resource_go, 'use', return_value=nullcontext(())),
               patch.object(run_tests.evidence, 'checkpoint'),
               patch.object(run_tests, 'run_framework_tests', return_value=source['orchestrator_passed']),
               patch.object(db_traffic, 'freeze', return_value=frozen),
