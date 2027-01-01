@@ -628,7 +628,7 @@ def browser_passed(report, selection, *, historical=False):
     if historical:
         return True
     for name, child in (("quality-override", "QualityOverride"), ("service-nodes", "ServiceNodes")):
-        result = report["tests"].get(GO_PREFIX + WORKSPACE + "/" + child)
+        result = report["tests"].get(GO_PREFIX + WORKSPACE + "/Workbenches/Routing/" + child)
         if name in names:
             if not result or result["status"] != "pass":
                 return False

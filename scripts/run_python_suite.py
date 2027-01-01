@@ -75,4 +75,8 @@ def run(suite, names):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve(), sys.argv[2:])
+    suite = Path(sys.argv[1]).resolve()
+    if sys.argv[2:] == ["--list-cases"]:
+        print(json.dumps(sorted(load_cases(suite))))
+    else:
+        run(suite, sys.argv[2:])

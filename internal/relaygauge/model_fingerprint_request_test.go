@@ -18,6 +18,10 @@ func TestFingerprintRequestUnactivatedCatalogMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFingerprintStatus(t, db, batch.RunIDs[0], "success")
+	// The SQL status becomes visible before commitConfig publishes the
+	// owner's in-memory progress. Wait for that writer to finish.
+	one.config.mu.Lock()
+	one.config.mu.Unlock()
 	before := fpOverview(t, one).Targets[0]
 	if before.Mismatches != 1 || before.LastValidMS == 0 {
 		t.Fatal("missing valid first mismatch")

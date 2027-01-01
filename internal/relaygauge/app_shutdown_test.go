@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"relaygauge/internal/responses"
 )
 
 func TestShutdownHTTPServer(t *testing.T) {
@@ -35,11 +37,16 @@ func TestShutdownHTTPServer(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		start := time.Now()
-		err = new(relayDrain).shutdown(server.Config, func(error) {}, 3*time.Second)
+		const grace = 150 * time.Millisecond
+		var cause error
+		err = new(relayDrain).shutdown(server.Config, func(err error) { cause = err }, grace)
+		if !errors.Is(cause, responses.ErrServiceStopping) {
+			t.Fatalf("shutdown cause = %v", cause)
+		}
 		if err != nil {
 			t.Fatalf("shutdown error = %v", err)
 		}
-		if elapsed := time.Since(start); elapsed < 3*time.Second || elapsed > 5*time.Second {
+		if elapsed := time.Since(start); elapsed < grace || elapsed > grace+2*time.Second {
 			t.Fatalf("active shutdown took %v", elapsed)
 		}
 		if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {

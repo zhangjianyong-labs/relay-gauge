@@ -350,6 +350,8 @@ jobs:
     needs: security
     strategy:
       fail-fast: false
+      # 完整矩阵为长耗时回归和来源门禁留出并发名额。
+      max-parallel: 6
       matrix:
         executor: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     runs-on: ubuntu-24.04

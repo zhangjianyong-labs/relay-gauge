@@ -198,8 +198,9 @@ def check_workspace_guidance(page, station_name):
     for width in (375, 1440):
         page.set_viewport_size({"width": width, "height": 850})
         assert route.evaluate("el => el.scrollWidth <= el.clientWidth")
+        summary = route.inner_text()
         for text in ("按配置顺序", "未评审", "已关闭", "跳过冻结", "暂停转发并提醒", "新请求"):
-            assert text in route.inner_text(), text
+            assert text in summary, text
     page.locator("#route-cancel").click()
 
     page.get_by_role("button", name="全部分组").click()
@@ -223,8 +224,9 @@ def check_workspace_guidance(page, station_name):
 
     groups.get_by_role("button", name=f"检测 · {station_name} · {station_name} alpha", exact=True).tap()
     groups.get_by_role("button", name="生成动画").first.wait_for()
+    summary = groups.inner_text()
     for text in ("最多 1 次请求", "费用未知", "可能收费"):
-        assert text in groups.inner_text(), text
+        assert text in summary, text
 
     page.locator("#menu").tap()
     page.get_by_role("button", name="中转站", exact=True).tap()
@@ -246,8 +248,9 @@ def check_workspace_guidance(page, station_name):
     dialog.wait_for()
     for width in (375, 1440):
         page.set_viewport_size({"width": width, "height": 850})
+        summary = dialog.inner_text()
         for text in (review["origin"], review["base_url"], "跨域", "专用 Key", "模型目录", "共库", "默认端点", "中转"):
-            assert text in dialog.inner_text(), text
+            assert text in summary, text
         assert not dialog.get_by_role("checkbox").is_checked()
         assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
     dialog.get_by_role("button", name="取消").click()

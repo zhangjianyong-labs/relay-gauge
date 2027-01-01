@@ -55,14 +55,8 @@ def bounded_reader(get, deadline):
 
 
 def poll_delay(elapsed):
-    # 首个 30 秒内避免一次长等待跨过预算，超出后退避以控制 API 请求量。
-    if elapsed < 30:
-        return 2
-    if elapsed < 34:
-        return 4
-    if elapsed < 42:
-        return 8
-    return 15
+    # 整轮超过预算后仍需等待同轮证据，限制最后一次轮询引入的额外等待。
+    return 2 if elapsed < 30 else 6
 
 
 def verify_reg(event, repository, get, *, sleep=time.sleep, timeout=9 * 60):
