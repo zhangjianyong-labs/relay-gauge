@@ -16,7 +16,8 @@ BROWSER_INPUTS = {
         "web/browser-relay.js", "internal/relaygauge/workspace_auth.go", "internal/relaygauge/browser_download.go",
         "browser-extension/embed.go", "browser-extension/request-control.js",
     },
-    "review": {"scripts/seed-codex-overview-fixture.py", "web/notifications.js", "web/review-reminders.js",
+    "review": {"scripts/review_checks.py", "scripts/review_controls.py", "scripts/review_probe.py",
+               "scripts/seed-codex-overview-fixture.py", "web/notifications.js", "web/review-reminders.js",
                "internal/relaygauge/notification_events.go"},
     "desktop": {
         "scripts/accept-desktop-fixture.py", "scripts/seed-codex-overview-fixture.py",

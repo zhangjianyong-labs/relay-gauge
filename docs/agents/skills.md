@@ -14,6 +14,7 @@
 | `grill-with-docs` | 显式 | 访谈并维护术语与决策，结合 `grilling`、`domain-modeling` | 改造，遵守指定保存范围 |
 | `domain-modeling` | 按需 | 澄清术语与 ADR，服务领域讨论 | 改造，区分讨论和确认记录 |
 | `research` | 按需 | 调查一手资料，交付可核实来源 | 改造，独立选择是否并行、落盘 |
+| `web-verification` | 按需 | [评审中心与确认弹窗隔离验收](../web-verification.md) | 项目试点，含浏览器自检、故障对照和清理复核 |
 | `diagnosing-bugs` | 按需 | 难复现故障、性能回归，给实施提供证据 | 改造，缺少复现仍能分析 |
 | `to-questionnaire` | 显式 | 为其他决策者拟问卷 | 改造，保留起草与发送边界 |
 | `wayfinder` | 显式 | 梳理大型未知决策，按需用 `research`、`grilling`，再考虑 `to-spec` | 改造，独立保留探索阶段 |
@@ -53,4 +54,4 @@
 
 ## 来源和维护
 
-`issue-delivery` 和 `report-for-me` 按本项目需求维护。三项 `mini-trellis-*` 由 [mini-trellis](https://github.com/Tiger-zzZ/mini-trellis) 管理，工具 0.5.0 声明 [AGPL-3.0-only](https://github.com/Tiger-zzZ/mini-trellis/blob/main/LICENSE)，更新遵循托管流程。其余入口沿用或改编自 [Matt Pocock 的技能集](https://github.com/mattpocock/skills/tree/dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf/skills)，保留 [MIT 声明](../../.agents/skills/LICENSE.mattpocock) 与 [PR 素材归属](../../.agents/skills/pr/CREDITS.md)。链接指向可对照同名技能与许可的快照，原始导入的精确上游版本未记录。上游变动按具体收益选择性吸收，核对来源、许可、触发、引用和授权差异，保留仓库内适配。重大许可变化先确认。
+`issue-delivery`、`web-verification` 和 `report-for-me` 按本项目需求维护。三项 `mini-trellis-*` 由 [mini-trellis](https://github.com/Tiger-zzZ/mini-trellis) 管理，工具 0.5.0 声明 [AGPL-3.0-only](https://github.com/Tiger-zzZ/mini-trellis/blob/main/LICENSE)，更新遵循托管流程。其余入口沿用或改编自 [Matt Pocock 的技能集](https://github.com/mattpocock/skills/tree/dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf/skills)，保留 [MIT 声明](../../.agents/skills/LICENSE.mattpocock) 与 [PR 素材归属](../../.agents/skills/pr/CREDITS.md)。链接指向可对照同名技能与许可的快照，原始导入的精确上游版本未记录。上游变动按具体收益选择性吸收，核对来源、许可、触发、引用和授权差异，保留仓库内适配。重大许可变化先确认。
