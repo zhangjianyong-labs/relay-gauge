@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import delivery_check as audit
+import delivery_decisions as decisions
+import delivery_history
 from delivery_graph import read_group
 from delivery_stats import stats
 from issue_check import (RequestDenied, VerificationError, check_issues, parse_issue,
@@ -77,6 +79,7 @@ def draft(issue, data, merge, commits, history):
         fields.extend(["历史：" + prior, "当前结论：通过"])
     if manual:
         fields.append('人工验收：' + ('已' if manual.startswith('通过') else '') + manual)
+    fields.extend(decisions.statements(issue.number, data))
     text = '\n\n'.join(filter(None, fields))
     result = audit.AuditResult()
     audit.check_explanation(issue, text, result)
@@ -84,9 +87,9 @@ def draft(issue, data, merge, commits, history):
     return text
 
 
-def pr_info(number, repository, branch='reg'):
+def pr_info(number, repository, branch='reg', *, known=None):
     require(audit.positive(number), 'PR 号无效')
-    pr = read_api(f'{audit.ROOT}/pulls/{number}')
+    pr = known if known is not None else read_api(f'{audit.ROOT}/pulls/{number}')
     result = audit.AuditResult()
     merge = audit.check_pr(pr, SimpleNamespace(pr=number, branch=branch, ci_only=False), repository, result)
     require(merge, f'PR 未合并到目标仓库 {branch}')
@@ -119,7 +122,7 @@ def refresh(scope):
     load_issues(scope, actor, body, rows)
 
 
-def load_issues(scope, actor, body, rows):
+def load_issues(scope, actor, body, rows, *, readonly=False):
     scope.actor, scope.rows = actor, rows
     scope.issues = {n: parse_issue(rows[n][0]) for n in scope.numbers}
     result = audit.AuditResult()
@@ -129,7 +132,7 @@ def load_issues(scope, actor, body, rows):
     for n, issue in scope.issues.items():
         raw, _, blockers = rows[n]
         require(issue.has_checklist and isinstance(raw['body'], str), f'#{n} 工单或清单异常')
-        require(completed(issue) and issue.complete or issue.state == 'open' and
+        require(readonly or completed(issue) and issue.complete or issue.state == 'open' and
                 any(user['login'] == actor for user in raw['assignees']), f'#{n} 未领取或关闭状态不符')
         for dep in blockers:
             key = dep['number']
@@ -154,16 +157,49 @@ def task_version(repository, pr, merge):
     require(audit.task_source(repository, pr, report), '仅支持同仓库任务 PR 直接合入 main')
     pending = audit.inspect_run(repository, report, audit.CIQuery(None), task_pr=pr)
     require(not pending and not report.reasons and report.run.conclusion == 'success'
-            and all(state == 'success' for state in report.jobs.values()), '任务合并提交 CI 未通过')
+            and all(state == 'success' for state in report.jobs.values()), f"任务合并提交 CI 未通过（PR #{pr['number']}）")
     return audit.attempt_path(report.run.run_id, report.run.run_attempt)
 
 
-def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None, joint=False):
+def child_tasks(scope, pairs):
+    """沿用独立任务的来源、合并轮次与评论归属核验，保留每个子任务自己的提交集合。"""
+    scope.children = {}
+    scope.allowed = dict.fromkeys(scope.numbers, scope.commits)
+    seen = {scope.pr}
+    for child, number in pairs:
+        require(scope.branch == 'main' and child in scope.numbers and child != scope.parent
+                and child not in scope.children and number not in seen and number not in scope.numbers,
+                '独立任务须为主线整组已声明的直接子单、编号唯一、PR 独立')
+        issue = scope.issues[child]
+        require(completed(issue) and issue.complete, f'#{child} 独立任务尚未验收关闭或已重开')
+        pr, merge = pr_info(number, scope.repository, 'main')
+        result = audit.AuditResult()
+        audit.check_scope(pr, [issue], result, quiet=True)
+        require(not result.blockers and not result.pending and pr['head']['ref'] == f'task/{child}',
+                f'#{child} 原任务 PR 来源或声明范围不符')
+        commits = audit.pr_commits(pr)
+        head = pr['head']['sha']
+        require(audit.sha(head) and head in commits, f'#{child} 原任务提交归属不符')
+        audit.check_record(issue, commits, result, comments=scope.rows[child][1])
+        require(not result.diagnostics, f'#{child} 原任务交付记录未通过')
+        ci = task_version(scope.repository, pr, merge)
+        require(ancestor_or_same(merge, scope.merge),
+                f'#{child} 整组交付版本未包含原任务合并提交')
+        scope.children[child] = SimpleNamespace(pr=number, pr_info=pr, merge=merge, ci=ci,
+                                              repository=scope.repository, branch='main',
+                                              commits_digest=digest([head, pr['merged_at'], sorted(commits)]))
+        scope.allowed[child] = commits
+        seen.add(number)
+        print(f'独立子单 #{child} PR #{number} 合并 {merge}，CI {ci}')
+
+
+def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None, joint=False, child_pr=(),
+             discovered=None):
     require(branch in ('reg', 'main') and (branch == 'reg' or previous is None),
             '仅支持 reg 或 main，原 PR 补修仅适用于 reg')
     require(previous is None or audit.positive(previous) and previous != number, '原 PR 号无效或与补修重复')
     if plan is None:
-        issues = check_issues(parent)
+        issues = discovered[0] if discovered else check_issues(parent)
         repo = issues[0].repository
         require(all(item.repository == repo for item in issues), '跨仓库范围须人工处理')
         numbers = [item.number for item in issues]
@@ -173,7 +209,7 @@ def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None
         numbers = [int(key) for key in plan['dependencies']]
         require(parent in numbers, '计划缺少父单，请重新预览')
     numbers = [parent, *sorted(n for n in numbers if n != parent)]
-    pr, merge = pr_info(number, repo, branch)
+    pr, merge = pr_info(number, repo, branch, known=discovered[1] if discovered else None)
     result = audit.AuditResult()
     actor, body, tips, rows = read_group(repo, parent, numbers, number, branch)
     required_commit = merge
@@ -186,7 +222,7 @@ def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None
         ci = task_version(repo, pr, merge)
     else:
         run = audit.check_ci(repo, branch, merge, pr.get('merged_at'), result, tips=tips, strict=True,
-                             include_candidates=joint)
+                             recheck=joint)
         require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
         ci = run_version(run, repo, merge)
     commits = audit.pr_commits(pr)
@@ -196,9 +232,12 @@ def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None
                             history=history_note(previous, repo, merge), numbers=numbers,
                             commits=commits, commits_digest=digest([head, pr['merged_at'], sorted(commits)]),
                             ci=ci, branch=branch, required_commit=required_commit)
-    load_issues(scope, actor, body, rows)
+    load_issues(scope, actor, body, rows, readonly=bool(discovered))
     audit.check_scope(pr, list(scope.issues.values()), result)
     require(not result.blockers and not result.pending, '；'.join(result.blockers + result.pending))
+    if plan is not None:
+        child_pr = [(int(key), data['pr']) for key, data in plan.get('child_prs', {}).items()]
+    child_tasks(scope, child_pr)
     scope.order = order(parent, {n: [d for d in deps if d in scope.graph] for n, deps in scope.graph.items()})
     return scope
 
@@ -206,6 +245,9 @@ def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None
 def header(scope, tickets):
     # 保留旧 reg 计划及其审批摘要。
     target = {'branch': 'main'} if scope.branch == 'main' else {}
+    if scope.children:
+        target['child_prs'] = {str(n): dict(pr=item.pr, merge=item.merge, ci=item.ci, commits_digest=item.commits_digest)
+                               for n, item in scope.children.items()}
     return dict(**target, repository=scope.repository, actor=scope.actor, parent=scope.parent, pr=scope.pr, merge=scope.merge,
                 previous=scope.previous, history=scope.history, dependencies={str(n): v for n, v in scope.graph.items()},
                 ci=scope.ci, commits_digest=scope.commits_digest,
@@ -222,8 +264,9 @@ def ticket_template(scope, number):
     body = raw['body']
     lines = pending_lines(body)
     require(len(lines) == len(issue.missing), f'#{number} 正文与渲染清单不符，需人工处理')
-    check_notes(issue, notes)
-    return dict(before=digest(body), after=digest(checked_body(body, lines)),
+    check_notes(issue, notes, scope.commits)
+    origin = {'state_reason': issue.state_reason} if issue.state_reason else {}
+    return dict(**origin, before=digest(body), after=digest(checked_body(body, lines)),
                 comments=digest_notes(notes), pending=lines, verified=[],
                 summary='', verification='', manual='', commits=[])
 
@@ -238,17 +281,36 @@ def digest_notes(notes):
                    for item in notes])
 
 
-def check_notes(issue, notes):
-    record, correction = audit.review_comments(issue, notes)
+class CommentError(VerificationError):
+    def __init__(self, problem):
+        super().__init__(problem["reason"])
+        self.problem = problem
+
+
+def check_notes(issue, notes, commits):
+    record, correction = audit.review_comments(issue, notes, commits)
     require(not correction and not (record and audit.has_unresolved(record[1].text)),
             f'#{issue.number} 现有评论含否定或待办，须先人工复核')
+    if record and record[1].render_difference:
+        raise CommentError(audit.render_problem(issue.number, *record))
     return record
+
+
+def revision_target(scope, number, ident, record):
+    notes = scope.rows[number][1]
+    require(audit.positive(ident) and notes and notes[-1]['id'] == ident
+            and notes[-1]['user']['login'] == scope.actor and record and record[0] == ident
+            and scope.merge in record[1].commits,
+            f'#{number} 仅能修订本人最后一条可信且属于本次合并的交付评论')
+    return dict(id=ident, earlier=digest_notes(notes[:-1]))
 
 
 def check_target(scope, number, data, text):
     issue = scope.issues[number]
     raw, notes, _ = scope.rows[number]
     body = raw['body']
+    require(completed(issue) or issue.state_reason == data.get('state_reason'),
+            f'#{number} 已重开或状态原因变化，请核实原计划及后续操作')
     lines = data['verified']
     require(isinstance(lines, list) and all(map(audit.positive, lines)) and lines == data['pending'],
             f'#{number} 尚有未确认的清单行')
@@ -265,14 +327,22 @@ def check_target(scope, number, data, text):
         require(issue.complete and digest(before) == data['before'] and checked_body(before, lines) == body,
                 '正文或清单已变化')
     require(digest(body) == data['after'], '正文或清单已变化')
-    record = check_notes(issue, notes)
+    record = check_notes(issue, notes, scope.commits)
     posted = bool(notes and notes[-1]['body'] == text and notes[-1]['user']['login'] == scope.actor)
-    require(digest_notes(notes[:-1] if posted else notes) == data['comments'], '评论已变化，需重新审阅')
+    if 'revision' in data:
+        revision = data['revision']
+        require(revision_target(scope, number, revision['id'], record) == revision,
+                f'#{number} 原评论或其他评论已变化，需重新审阅')
+        require(posted or digest_notes(notes) == data['comments'], f'#{number} 原评论已变化，需重新审阅')
+    else:
+        require(digest_notes(notes[:-1] if posted else notes) == data['comments'], '评论已变化，需重新审阅')
     if posted or completed(issue):
         require(posted and record and record[0] == notes[-1]['id'] and scope.merge in record[1].commits,
                 '未确认本次账号、评论与合并提交')
         result = audit.AuditResult()
         visible = record[1].text
+        for statement in decisions.statements(number, data):
+            require(statement in visible, f'#{number} 替代依据或逐项实测结果与预览不符')
         if scope.branch == 'main':
             # 自动附加的 CI 和部署结论不能替代逐单填写的实测证据。
             # GitHub 可把正文中的完整 SHA 渲染成短链接，原文已在 posted 中逐字比对。
@@ -293,17 +363,23 @@ def check_target(scope, number, data, text):
     return body, posted
 
 
-def write(scope, number, payload, *, comment=False):
+def write(scope, number, payload, *, comment=False, revision=None):
     """只写一次。False 表示响应不确定，调用方必须验证远端后置条件。"""
     endpoint = f'repos/{scope.repository}/issues/{number}' + ('/comments' if comment else '')
+    if revision is not None:
+        endpoint = f'repos/{scope.repository}/issues/comments/{revision}'
     command = ['gh', 'api', '--method', 'POST' if comment else 'PATCH', endpoint, '--input', '-', '--silent']
     try:
         with stats.request():
             subprocess.run(command, input=json.dumps(payload).encode(), capture_output=True, check=True, timeout=60)
     except subprocess.CalledProcessError as error:
-        if rejected(error.stderr or b''):
+        diagnostic = error.stderr or b''
+        # 请求超时也可能由代理返回 408，不能像明确拒绝那样撤销本次登记。
+        if re.search(rb'http(?:/[\d.]+)? 408\b|returned error: 408\b', diagnostic, re.I):
+            return False
+        if re.search(rb'http(?:/[\d.]+)? (?:401|403|404|422)\b|returned error: (?:401|403|404|422)\b|secondary rate limit', diagnostic, re.I):
             stats.stopped.set()
-            raise RequestDenied(f'#{number} 写入被拒绝，请核对权限和限流状态') from None
+            raise RequestDenied(f'#{number} 写入被明确拒绝，请核对权限和限流状态') from None
         return False
     except subprocess.TimeoutExpired:
         return False
@@ -313,6 +389,12 @@ def write(scope, number, payload, *, comment=False):
 
 
 def recheck_ci(scope):
+    for n, item in getattr(scope, 'children', {}).items():
+        pr, merge = pr_info(item.pr, scope.repository, 'main')
+        require(merge == item.merge and pr['head']['sha'] == item.pr_info['head']['sha']
+                and pr['head']['ref'] == f'task/{n}' and pr['head']['repo']['full_name'] == scope.repository
+                and pr['body_html'] == item.pr_info['body_html'], f'#{n} 原任务 PR 已变化')
+        recheck_ci(item)
     if scope.branch == 'main':
         report = audit.CIReport(scope.pr, 'main', merge_sha=scope.merge)
         current = audit.read_run(scope.repository, report, audit.CIQuery(None), task=True)
@@ -335,7 +417,7 @@ def joint_check(scope, closing=None, *, children_only=False):
     for issue in issues:
         n = issue.number
         if closing in (None, scope.parent, n):
-            audit.check_record(issue, scope.commits, result, comments=scope.rows[n][1])
+            audit.check_record(issue, scope.allowed[n], result, comments=scope.rows[n][1])
     require(result.report(options.phase) == 0, '联合检查未通过')
 
 
@@ -347,7 +429,7 @@ def verify(scope, plan, drafts):
         issue = scope.issues[number]
         if str(number) not in tickets:
             result = audit.AuditResult()
-            audit.check_record(issue, scope.commits, result, comments=scope.rows[number][1])
+            audit.check_record(issue, scope.allowed[number], result, comments=scope.rows[number][1])
             require(completed(issue) and not result.pending, f'#{number} 不在计划且无完整交付证据')
             continue
         data = tickets[str(number)]
@@ -356,7 +438,7 @@ def verify(scope, plan, drafts):
                     '待发布父单或计划已变化，须重新核对')
             continue
         bodies[number], posted = check_target(scope, number, data, drafts[number])
-        actions = [('comment', posted)]
+        actions = [('revise' if 'revision' in data else 'comment', posted)]
         if data['pending']:
             actions.append(('checklist', issue.complete))
         actions.append(('close', completed(issue)))
@@ -380,10 +462,10 @@ def check_plan(args):
 
 
 def receipts(scope, done):
-    return {str(n): digest_notes(scope.rows[n][1]) for n, step in done if step == 'comment'}
+    return {str(n): digest_notes(scope.rows[n][1]) for n, step in done if step in ('comment', 'revise')}
 
 
-def validate_checkpoint(path, token, approval, done, todo, notes):
+def validate_checkpoint(path, token, approval, done, todo, notes, *, member=None, completed_members=None, closed_members=None):
     # 只作否决条件。完成步骤、评论和验收证据均由本次远端数据独立得出。
     require(not path.is_symlink(), '进度文件异常')
     if not path.exists():
@@ -392,6 +474,10 @@ def validate_checkpoint(path, token, approval, done, todo, notes):
     require(path.is_file() and info.st_uid == os.getuid() and not info.st_mode & 0o077, '进度文件须私有')
     saved = json.loads(path.read_bytes())
     error = '原审批计划、已发评论或远端步骤与进度不符，须人工核对后重新预览'
+    # 父单新计划可复核已完成的独立子单。原单的正文和全部评论仍须符合关单回读。
+    if member is not None and saved.get('closed') is not None:
+        require(saved['closed'] == completed_members.get(str(member)), error)
+        return
     # 可在已核实的子单进度上追加授权；发布阶段写入后只认同一发布 PR、合并提交和部署版本。
     require(saved['binding'] in (digest(token), digest(approval))
             and all(notes.get(n) == value for n, value in saved['comments'].items()), error)
@@ -401,9 +487,12 @@ def validate_checkpoint(path, token, approval, done, todo, notes):
         return
     count, pending = saved['confirmed'], saved['pending']
     require(type(count) is int and 0 <= count <= len(done), error)
-    require(set(saved['comments']) == {str(n) for n, step in done[:count] if step == 'comment'}, error)
+    require(set(saved['comments']) == {str(n) for n, step in done[:count] if step in ('comment', 'revise')}, error)
+    if closed_members and count < len(done) and all(n in closed_members for n, _ in done[count:]):
+        require(pending is None or done[count] == (pending['number'], pending['step']), error)
+        return
     if pending is None:
-        require(count == len(done), error)
+        require(member is not None or count == len(done), error)
         return
     step = (pending['number'], pending['step'])
     if len(done) == count + 1 and done[-1] == step:
@@ -439,16 +528,22 @@ def shared_targets(stack, scope):
     return paths
 
 
-def checkpoint(path, token, confirmed, notes, pending=None, *, shared):
+def checkpoint(path, token, confirmed, notes, pending=None, *, shared, closed=None):
     # 共享记录先落盘，即使换目录或在写入时中断，其他会话也必须回读。
     for target in (shared, path):
         with tempfile.NamedTemporaryFile(mode='w', dir=target.parent, delete=False) as stream:
-            json.dump(dict(binding=digest(token), confirmed=confirmed, comments=notes, pending=pending), stream)
+            saved = dict(binding=digest(token), confirmed=confirmed, comments=notes, pending=pending)
+            if target == shared and closed is not None:
+                saved['closed'] = closed
+            json.dump(saved, stream)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(stream.name, target)
-    if pending is None:
-        shared.unlink()
+
+
+def closed_receipts(scope):
+    return {str(n): digest([raw['body'], digest_notes(notes)])
+            for n, (raw, notes, _) in scope.rows.items() if completed(scope.issues[n])}
 
 
 def ancestor_or_same(base, tip):
@@ -458,16 +553,20 @@ def ancestor_or_same(base, tip):
 def check_release(scope, number, deployed, expected=None):
     pr, merge = pr_info(number, scope.repository, branch='main')
     head = pr['head']
-    require(head['ref'] == 'reg' and head['repo']['full_name'] == scope.repository,
+    require(head['ref'] == 'reg' and head['repo']['full_name'] == scope.repository and audit.sha(head.get('sha'))
+            and number not in (scope.pr, scope.previous, *scope.numbers),
             '发布 PR 来源不是同仓库 reg')
     if expected is None:
-        require(ancestor_or_same(scope.merge, merge), '无法证明发布 PR 包含 reg 合并提交')
-        require(ancestor_or_same(merge, deployed), '无法证明已部署提交包含发布 PR 合并提交')
+        require(ancestor_or_same(scope.merge, head['sha']),
+                '无法证明发布 PR 源提交包含 reg 合并提交')
+        require(ancestor_or_same(head['sha'], merge), '无法证明发布 PR 源提交进入发布合并提交')
+        if deployed is not None:
+            require(ancestor_or_same(merge, deployed), '无法证明已部署提交包含发布 PR 合并提交')
     else:
         # 固定 SHA 间的包含关系不变，写入前和最终复核只重查发布 PR 与 main。
-        require(merge == expected, '发布 PR 合并提交已变化')
-    require(ancestor_or_same(deployed, audit.branch_tip('main')), '无法证明已部署提交属于 main')
-    return merge
+        require(merge == expected[0] and head['sha'] == expected[1], '发布 PR 合并提交已变化或源提交不符')
+    require(ancestor_or_same(deployed or merge, audit.branch_tip('main')), '无法证明发布或部署提交属于 main')
+    return merge, head['sha']
 
 
 def defer_parent(scope, state):
@@ -479,12 +578,12 @@ def defer_parent(scope, state):
 
 def deployment_statement(args):
     reason, deployed = args.no_deploy_reason, args.verified_local_main
-    require(args.verified_release_pr is None and (deployed is None) != (reason is None),
-            '任务直发须声明已核实的部署版本或无需部署的理由')
+    require((deployed is None) != (reason is None), '须声明已核实的部署版本或无需部署的理由')
     if deployed is not None:
         require(audit.sha(deployed), "部署版本须为完整提交")
     if deployed is None:
-        require(reason.isprintable() and len(reason.strip()) >= 3 and not re.search(r'[<>`~\[\]]', reason),
+        require(reason.isprintable() and len(reason.strip()) >= 3 and not re.search(r'[<>`~\[\]]', reason)
+                and not audit.has_unresolved(reason),
                 '须用单行纯文本填写无需部署理由')
         deployment = f'无需部署，{reason.strip()}'
     else:
@@ -501,11 +600,20 @@ def task_history(number, repository, ci, deployment):
 
 def execute(scope, plan, args, targets):
     tickets, state = plan['tickets'], args.progress
-    require(set(tickets) <= set(map(str, scope.numbers)), '计划范围不符，请重新预览')
+    require(set(tickets) <= set(map(str, set(scope.numbers) - set(scope.children))), '计划范围不符，请重新预览')
     deployed, release_pr = args.verified_local_main, args.verified_release_pr
     history = scope.history
+    coverage = {}
+    if args.no_deploy_reason is not None or args.status:
+        pulls = [scope.pr_info, *(item.pr_info for item in scope.children.values())]
+        if scope.previous is not None:
+            pulls.append(pr_info(scope.previous, scope.repository)[0])
+        coverage = delivery_history.deployment_scope(pulls)
+        require(args.no_deploy_reason is None or not coverage['requires_deployment'],
+                '整组包含运行版本或范围不明，必须核实部署版本、健康及回滚状态')
     if scope.branch == 'main':
         require(str(scope.parent) in tickets, '任务计划缺少父单，请人工核实交付记录')
+        require(release_pr is None, '任务直发不能指定发布 PR')
         scope.deployment = deployment_statement(args)
         history = task_history(scope.pr, scope.repository, scope.ci, scope.deployment)
         for ticket in tickets.values():
@@ -514,22 +622,31 @@ def execute(scope, plan, args, targets):
     elif deployed is None and release_pr is None:
         defer_parent(scope, state)
     else:
-        require(len(scope.numbers) > 1 and audit.sha(deployed), '父单续办须声明成功部署的 main 完整 SHA')
+        require(len(scope.numbers) > 1, '发布续办仅适用于父单')
+        declaration = deployment_statement(args)
         require(str(scope.parent) in tickets, '原计划缺少父单，请人工核实发布与部署')
         require(audit.positive(release_pr) and release_pr not in (scope.pr, scope.previous, *scope.numbers),
                 '须声明已核实的独立发布 PR 号')
         require(all(completed(scope.issues[n]) for n in scope.numbers if n != scope.parent),
                 '发布阶段只交付父单，请先完成子单验收关单')
-        release_sha = check_release(scope, release_pr, deployed)
-        print(f'发布 PR #{release_pr}（合并 {release_sha}）；执行者声明本地运行版本 {deployed}，健康检查通过')
+        release_sha, release_head = check_release(scope, release_pr, deployed)
+        if deployed is None:
+            require(scope.pr_info['head'].get('repo', {}).get('full_name') == scope.repository,
+                    '无需部署前须核实原集成 PR 的来源仓库')
+        print(f'发布 PR #{release_pr}（合并 {release_sha}），部署依据见父单预览')
     # 保留旧计划已填写的草稿和进度绑定；新计划的空白父单只核对原始指纹。
     drafts = {n: draft(scope.issues[n], tickets[str(n)], scope.merge, scope.commits, history)
               for n in scope.order if str(n) in tickets and
               (n != state.waiting_parent or tickets[str(n)]['summary'])}
-    token = digest([plan, drafts, state.plan_digest])
+    evidence = decisions.sources(scope, tickets)
+    binding = [plan, drafts, state.plan_digest]
+    if evidence:
+        binding.append(evidence)
+    token = digest(binding)
     if release_pr is not None:
-        drafts[scope.parent] += (f'\n\n发布 PR #{release_pr}（合并 {release_sha}）；'
-                                 f'本地部署核验通过（main） {deployed}，健康检查通过')
+        drafts[scope.parent] += f'\n\n发布 PR #{release_pr}（合并 {release_sha}）；{declaration}'
+        if deployed is None:
+            drafts[scope.parent] += f'。整组核对 {coverage["files"]} 个路径，均不进入运行版本。'
     done, todo, bodies = verify(scope, plan, drafts)
     with tempfile.TemporaryDirectory() as folder:
         for n, text in drafts.items():
@@ -540,17 +657,24 @@ def execute(scope, plan, args, targets):
     approval = digest([token, release_pr, release_sha, deployed, drafts]) if release_pr is not None else token
     path = args.plan.with_name(f'delivery-progress-{digest(args.plan.name)}.json')
     notes = receipts(scope, done)
-    confirmation = validate_checkpoint(path, token, approval, done, todo, notes)
+    closed = closed_receipts(scope)
+    confirmation = None
     resolved = []
     for n, shared in targets.items():
         if not os.path.lexists(shared):
             continue
-        attempt = validate_checkpoint(shared, token, approval, done, todo, notes)
+        attempt = validate_checkpoint(shared, token, approval, done, todo, notes,
+                                      member=n, completed_members=closed)
         if attempt:
             require(confirmation in (None, attempt), "共享进度与原计划不符，暂停重发")
             confirmation = attempt
-        else:
-            resolved.append(shared)
+        elif str(n) in tickets and (n, 'close') in done:
+            resolved.append(n)
+    # 另一入口已逐单确认关单时，仍核对旧审批及已发评论，仅接受远端已证实的完整前缀。
+    local = validate_checkpoint(path, token, approval, done, todo, notes,
+                                closed_members=set(resolved))
+    require(local is None or confirmation in (None, local), "共享进度与原计划不符，暂停重发")
+    confirmation = local or confirmation
     if args.status:
         state.delivery_status = dict(
             parent=scope.parent, pr=scope.pr, branch=scope.branch, merge=scope.merge,
@@ -560,7 +684,10 @@ def execute(scope, plan, args, targets):
             next="暂缓重发，保留计划，须核实未生效并排除延迟生效" if confirmation else todo[0] if todo else PARENT_NEXT if state.waiting_parent else "复核关单和清理",
             pending_confirmation=bool(confirmation),
             **local_status(scope, args),
-            issues={str(n): dict(state=item.state, unchecked=len(item.missing)) for n, item in scope.issues.items()})
+            in_main=scope.branch == 'main' or release_pr is not None,
+            release=dict(pr=release_pr, merge=release_sha) if release_pr is not None else None,
+            deployment=dict(coverage, deployed=deployed, reason_provided=args.no_deploy_reason is not None),
+            issues=delivery_history.issue_status(scope))
         print(json.dumps(state.delivery_status, ensure_ascii=False))
         return
     if args.apply is None:
@@ -568,10 +695,14 @@ def execute(scope, plan, args, targets):
         print(f'{scope.repository} PR #{scope.pr}，执行账号 {scope.actor}，交付顺序 {targets}')
         for n in targets:
             text = drafts[n]
+            if 'revision' in tickets[str(n)]:
+                ident = tickets[str(n)]['revision']['id']
+                print(f'修订本人原评论 https://github.com/{scope.repository}/issues/{n}#issuecomment-{ident}')
             print(f'#{n} 依赖 {scope.graph[n]}；确认行 [ ] → [x]：')
             lines = bodies[n].splitlines()
             for index in tickets[str(n)]['verified']:
-                print(f'  {index}: {lines[index - 1]}')
+                label = '正式取代并验证通过' if any(row['line'] == index for row in tickets[str(n)].get('decisions', [])) else '原要求已满足'
+                print(f'  {index}: {lines[index - 1]}（{label}）')
             print(text)
         if confirmation:
             number, step = todo[0]
@@ -588,17 +719,17 @@ def execute(scope, plan, args, targets):
     state.resumed = len(done)
     refresh(scope)
     require(verify(scope, plan, drafts)[0] == done and receipts(scope, done) == notes, '扫描期间工单进度变化')
-    for shared in resolved:
-        shared.unlink()
-    if scope.branch == 'main' and todo:
+    if todo and todo[0][0] != state.waiting_parent:
         recheck_ci(scope)
+    for n in resolved:
+        checkpoint(path, approval, len(done), notes, shared=targets[n], closed=closed[str(n)])
     for number, step in todo:
         if number == state.waiting_parent:
             break  # 父单始终排在最后，原计划的剩余步骤不在本次授权内。
         require(all(completed(scope.issues[d]) for d in scope.graph[number] if d in scope.issues),
                 f'#{number} 依赖尚未完成')
         if number == scope.parent and release_pr is not None:
-            check_release(scope, release_pr, deployed, release_sha)
+            check_release(scope, release_pr, deployed, (release_sha, release_head))
         if step == 'close':
             recheck_ci(scope)
             joint_check(scope, number)
@@ -610,12 +741,14 @@ def execute(scope, plan, args, targets):
                       f'续办跳过 {state.resumed} 步，响应丢失回读确认 {state.recovered} 次；{stats.summary()}', flush=True)
             payload = dict(state='closed', state_reason='completed')
         else:
-            payload = dict(body=drafts[number] if step == 'comment' else bodies[number])
+            payload = dict(body=bodies[number] if step == 'checklist' else drafts[number])
         check_plan(args)
+        require(decisions.sources(scope, tickets) == evidence, '替代依据变动，请重新核验')
         pending = dict(number=number, step=step, attempt=os.urandom(16).hex(), acknowledged=False)
         checkpoint(path, approval, len(done), notes, pending, shared=targets[number])
         try:
-            acknowledged = write(scope, number, payload, comment=step == 'comment')
+            revision = tickets[str(number)]['revision']['id'] if step == 'revise' else None
+            acknowledged = write(scope, number, payload, comment=step == 'comment', revision=revision)
         except VerificationError:
             # 明确拒绝或无法执行，不是结果未知。
             checkpoint(path, approval, len(done), notes, shared=targets[number])
@@ -629,21 +762,23 @@ def execute(scope, plan, args, targets):
             done.append((number, step))
             require(verify(scope, plan, drafts)[0] == done, f'#{number} 写入结果未确认')
         notes = receipts(scope, done)
-        checkpoint(path, approval, len(done), notes, shared=targets[number])
+        checkpoint(path, approval, len(done), notes, shared=targets[number],
+                   closed=closed_receipts(scope)[str(number)] if step == 'close' else None)
         state.pending = None
         state.confirmed += 1
         if not acknowledged:
             state.recovered += 1
     with stats.phase('final'):
         final = snapshot(scope.parent, scope.pr, scope.previous, plan, branch=scope.branch,
-                         deployed=deployed, joint=True)
+                         deployed=deployed)
         if final.branch == 'main':
             final.deployment = scope.deployment
         require(verify(final, plan, drafts)[0] == done and receipts(final, done) == notes, '关单后进度不符')
         check_plan(args)
+        require(decisions.sources(final, tickets) == evidence, '关单后替代依据变动，请重新核验')
         recheck_ci(final)
         if release_pr is not None:
-            check_release(final, release_pr, deployed, release_sha)
+            check_release(final, release_pr, deployed, (release_sha, release_head))
         joint_check(final, children_only=state.waiting_parent is not None)
         if state.waiting_parent:
             print(f'子单复核通过；父单 #{state.waiting_parent} 保持开放，{PARENT_NEXT}')
@@ -706,6 +841,39 @@ def local_status(scope, args):
     return status
 
 
+def merged_status(args, state, issues, pr):
+    deployed, release_pr = args.verified_local_main, args.verified_release_pr
+    if deployed is not None or args.no_deploy_reason is not None:
+        deployment_statement(args)
+    scope = snapshot(args.task, state['pr'], None, branch=state['branch'], deployed=deployed,
+                     joint=True, child_pr=args.child_pr, discovered=(issues, pr))
+    state.update(merge=scope.merge, ci=scope.ci, issues=delivery_history.issue_status(scope),
+                 delivery='原合并提交 CI 通过', next='核实原任务到发布 PR 以及 main 的包含关系')
+    if scope.branch == 'reg':
+        if release_pr is None:
+            release_pr = delivery_history.discover_release(scope)
+        merge, _ = check_release(scope, release_pr, deployed)
+        state.update(release=dict(pr=release_pr, merge=merge))
+    else:
+        require(release_pr is None, '任务直发不能指定发布 PR')
+    state.update(in_main=True, next='核实整组文件清单与部署依据')
+    coverage = delivery_history.deployment_scope([pr, *(item.pr_info for item in scope.children.values())])
+    state['deployment'] = dict(coverage, deployed=deployed, reason_provided=args.no_deploy_reason is not None)
+    if coverage['requires_deployment']:
+        state.update(next='核实本机运行版本、健康和未回滚证据')
+        require(deployed is not None, '整组涉及运行版本或范围不明，缺少部署证据')
+    status = local_status(scope, args)
+    state.update(status, base=pr['base'].get('sha') if audit.sha(pr['base'].get('sha')) else None,
+                 delivery='已核实合入 main 及独立 CI', next='用原计划核对交付和清理状态')
+    if not deployed and args.no_deploy_reason is None:
+        state['next'] = '核对整组范围并填写无需部署的理由'
+    unresolved = [int(key) for key, row in state['issues'].items()
+                  if not row['accepted'] and (int(key) != scope.parent or row['state'] == 'closed')]
+    if unresolved:
+        state['next'] = f'先核实 {audit.numbers(unresolved)} 的独立交付、清单和关单状态，保留父单'
+        require(all(scope.issues[n].state == 'open' for n in unresolved), '已关闭工单缺少有效交付记录')
+
+
 def task_status(args):
     """没有计划时按工单发现同仓任务。查询不生成审批摘要或进度文件。"""
     parent = args.task
@@ -713,43 +881,52 @@ def task_status(args):
     repo = issues[0].repository
     require(all(item.repository == repo for item in issues), "跨仓库范围须人工处理")
     branch = f"task/{parent}"
-    owner = repo.split("/")[0]
-    rows = audit.list_rows(f"{audit.ROOT}/pulls?state=all&base=main&head={owner}:{branch}&per_page=100", "任务 PR")
-    require(len(rows) <= 1, "同一任务存在多个 PR，请核对实际版本和计划")
+
     state = dict(parent=parent, branch="main", pr=None, merge=None, ci="未核实", delivery="未核实",
                  issues={str(item.number): dict(state=item.state, unchecked=len(item.missing)) for item in issues})
     args.progress.delivery_status = state
-    if not rows:
+    state.update(next="核对工单关联及 PR 身份，必要时用 --pr 指定原任务或集成 PR")
+    number = args.pr if args.pr is not None else delivery_history.discover_pr(repo, parent)
+    if number is None:
+        require(not args.child_pr and args.verified_release_pr is None and args.verified_local_main is None
+                and args.no_deploy_reason is None, '未发现可供复核的合并 PR')
         head = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "--verify", "refs/heads/" + branch],
                                        text=True, timeout=10, stderr=subprocess.DEVNULL).strip()
         pr = dict(head=dict(sha=head, ref=branch), base=dict(sha=audit.branch_tip("main")))
         state.update(stage="开发中", ci="未找到任务 PR", next="核对本机验证、审查和提交授权")
     else:
-        number = rows[0]["number"]
         require(audit.positive(number), "任务 PR 编号无效")
         pr = read_api(f"{audit.ROOT}/pulls/{number}")
+        target = pr['base']['ref']
+        require(target in ('main', 'reg'), '目标分支异常')
         result = audit.AuditResult()
-        audit.check_target(pr, SimpleNamespace(pr=number, branch="main"), repo, result, strict=True)
+        audit.check_target(pr, SimpleNamespace(pr=number, branch=target), repo, result, strict=True)
+        if pr['merged']:
+            require(not result.blockers and pr['head']['repo']['full_name'] == repo
+                    and (target == 'reg' or pr['head']['ref'] in {f'task/{issue.number}' for issue in issues}),
+                    '合并 PR 来源不符')
+            require(pr['state'] == 'closed' and not pr['draft'] and audit.sha(pr['merge_commit_sha']),
+                    '合并版本异常')
+            state.update(pr=number, branch=target, merge=pr['merge_commit_sha'],
+                         in_main=False, stage='已合入，核对任务交付',
+                         next='核实 PR 声明、原合并提交及独立 CI 轮次和子单交付记录')
+            with redirect_stdout(None):
+                merged_status(args, state, issues, pr)
+            print(json.dumps(state, ensure_ascii=False))
+            return
+        require(target == 'main', '历史 PR 尚未合入 reg')
+        require(not args.child_pr and args.verified_release_pr is None and args.verified_local_main is None
+                and args.no_deploy_reason is None, '未合并 PR 不能核实整组交付')
         require(not result.blockers and pr["head"]["ref"] == branch and pr["head"]["repo"]["full_name"] == repo
                 and audit.sha(pr["head"]["sha"]) and audit.sha(pr["base"]["sha"]), "任务来源或版本异常")
         state.update(pr=number, stage="核对任务 PR", next="核对范围及候选，禁止依据摘要合入")
-        if pr["merged"]:
-            require(pr["state"] == "closed" and not pr["draft"] and audit.sha(pr["merge_commit_sha"]),
-                    "合并版本异常")
-            state.update(merge=pr["merge_commit_sha"], stage="已合入", next="核实主线 CI 和原交付计划")
-        elif pr["state"] == "closed":
+        if pr["state"] == "closed":
             state.update(stage="未合入已关闭", next="人工核对关闭原因")
         elif pr["draft"]:
             state.update(stage="草稿", next="完成验证和审查后核对转正式授权")
     scope = SimpleNamespace(pr_info=pr, parent=parent, pr=state["pr"], merge=state["merge"])
     state.update(local_status(scope, args), base=pr["base"]["sha"])
-    if state["merge"]:
-        result = audit.AuditResult()
-        audit.check_scope(pr, issues, result, quiet=True)
-        require(not result.blockers and not result.pending, "当前声明与工单范围不符")
-        state["ci"] = task_version(repo, pr, state["merge"])
-        state.update(delivery="主线 CI 通过，交付记录待核实", next="用原计划核对交付及清理状态")
-    elif state["pr"] and pr["state"] == "open" and not pr["draft"]:
+    if state["pr"] and pr["state"] == "open" and not pr["draft"]:
         import check_task_pr
         from task_evidence import READ_ERRORS
         inputs = SimpleNamespace(pr=state["pr"], issue=[item.number for item in issues],
@@ -772,6 +949,7 @@ def offline(plan, args):
             and plan.get("branch", "reg") in ("main", "reg"), "计划仓库或分支不符")
     history = plan.get("history", "")
     if plan.get("branch") == "main":
+        require(args.verified_release_pr is None, "任务直发不能指定发布 PR")
         history = task_history(plan["pr"], plan["repository"], plan["ci"], deployment_statement(args))
     else:
         require(args.verified_local_main is None and args.verified_release_pr is None,
@@ -808,12 +986,18 @@ def run(args):
     require(Path.cwd() == Path(__file__).resolve().parents[1] and not args.plan.resolve().is_relative_to(Path.cwd()),
             '在仓库根目录执行，使用仓库外私有计划文件')
     if args.init:
-        scope = snapshot(*args.init, args.previous_pr, branch=args.branch or 'reg')
+        scope = snapshot(*args.init, args.previous_pr, branch=args.branch or 'reg', child_pr=args.child_pr)
         if scope.branch == 'reg':
             defer_parent(scope, args.progress)
         else:
             require(not completed(scope.issues[scope.parent]), '父单已关闭，请用原任务计划复核')
+        require(args.single is None or scope.numbers == [args.single], '单工单编号或范围不符')
         plan = template(scope)
+        for number, ident in args.revise_comment:
+            ticket = plan['tickets'].get(str(number))
+            require(ticket and 'revision' not in ticket, '修订须指定未关闭的计划工单，每单限一次')
+            record = check_notes(scope.issues[number], scope.rows[number][1], scope.commits)
+            ticket['revision'] = revision_target(scope, number, ident, record)
         with args.plan.open('x') as stream:
             json.dump(plan, stream, ensure_ascii=False, indent=2)
         print('已生成本地模板；按依赖顺序核对：', [n for n in scope.order if n != args.progress.waiting_parent])
@@ -829,10 +1013,15 @@ def run(args):
             raise VerificationError('该计划正在使用') from None
         args.plan_stat = info
         plan = json.load(stream)
+        args.progress.pr = plan['pr'] if audit.positive(plan.get('pr')) else None
         args.progress.plan_digest = digest(plan)
+        if args.single is not None:
+            require(plan['parent'] == args.single and list(plan['dependencies']) == [str(args.single)]
+                    and list(plan['tickets']) == [str(args.single)], '单工单编号或范围不符')
         branch = plan.get('branch', 'reg')
         require(args.branch is None or args.branch == branch, '目标分支与计划不符')
-        require(branch == 'main' or args.no_deploy_reason is None, '仅任务直发可声明无需部署')
+        require(branch == 'main' or args.no_deploy_reason is None or args.verified_release_pr is not None,
+                '历史父单无需部署也须核实发布 PR')
         if args.offline:
             return offline(plan, args)
         scope = snapshot(plan['parent'], plan['pr'], plan['previous'], plan, branch=branch,
@@ -859,7 +1048,11 @@ def save_pending(args):
 def main():
     parser = audit.DeliveryParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('plan', type=Path, nargs='?')
-    parser.add_argument('--task', type=int, help='无计划时按父工单编号查询 main 任务')
+    parser.add_argument('--revise-comment', type=int, nargs=2, metavar=('ISSUE', 'COMMENT'),
+                        action='append', default=[], help='初始化时指定要修订的工单及原评论编号')
+    parser.add_argument('--single', type=int, metavar='ISSUE', help='限定计划只交付这一张工单，保留全部检查')
+    parser.add_argument('--task', type=int, help='无计划时按工单编号查询直发或历史交付')
+    parser.add_argument('--pr', type=int, help='无计划查询时指定原任务或集成 PR')
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--offline', action='store_true', help='仅离线检查计划与评论')
     actions.add_argument('--status', action='store_true', help='只读核实远端交付状态与下一步')
@@ -871,18 +1064,27 @@ def main():
     parser.add_argument('--verified-release-pr', type=int, metavar='PR', help='同仓库 reg 合入 main 的发布 PR 号')
     parser.add_argument('--verified-local-main', metavar='SHA', help='声明本地部署成功，已核实 main 运行版本和健康检查')
     parser.add_argument('--branch', choices=('reg', 'main'), help='初始化默认 reg；任务直发指定 main，后续默认沿用计划')
-    parser.add_argument('--no-deploy-reason', help='任务直发时声明本次无需部署的理由')
+    parser.add_argument('--no-deploy-reason', help='声明整组无需部署的理由，历史发布须同时核实发布 PR')
     parser.add_argument('--report', type=Path, help='状态查询时核验任务头的正式 affected 报告')
+    parser.add_argument('--child-pr', type=int, action='append', nargs=2, default=[], metavar=('CHILD', 'PR'),
+                        help='已完成子单与独立任务 PR，主线初始化或无计划查询时可重复指定')
     parser.add_argument('--previous-pr', type=int)
     parser.add_argument('--json', action='store_true', help='仅输出脱敏结果与请求统计')
     args = parser.parse_args()
+    if args.revise_comment and not args.init:
+        parser.invalid('--revise-comment 仅用于初始化计划')
+    if args.single is not None and (args.task is not None or not audit.positive(args.single)):
+        parser.invalid('--single 须提供单工单计划及其编号')
     if args.task is not None:
         if not args.status or not audit.positive(args.task) or any(value is not None for value in (
-                args.plan, args.branch, args.previous_pr, args.verified_release_pr, args.verified_local_main,
-                args.no_deploy_reason)):
+                args.plan, args.branch, args.previous_pr)):
             parser.invalid('--task 仅用于无计划的只读状态查询')
     elif args.plan is None:
         parser.invalid('须指定计划文件或用 --status --task 查询')
+    if args.pr is not None and not args.task:
+        parser.invalid('--pr 仅用于无计划的只读状态查询')
+    if args.child_pr and not (args.init or args.task):
+        parser.invalid('--child-pr 仅用于主线初始化或无计划查询，续办沿用计划')
     if args.report and not args.status:
         parser.invalid('报告仅用于状态核验')
     if args.init and any(value is not None for value in
@@ -902,14 +1104,26 @@ def main():
         with redirect_stdout(None if args.json else sys.stdout):
             run(args)
     except VerificationError as exc:
+        if isinstance(exc, CommentError):
+            result = audit.AuditResult(pr=getattr(args.progress, "pr", None))
+            result.add("blocked", **exc.problem)
+            args.progress.diagnostics = result.diagnostics
         error = str(exc)
         reason = 'denied' if isinstance(exc, RequestDenied) else 'verification_failed'
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, ImportError, subprocess.SubprocessError):
         error = '计划、远端数据或敏感信息检查异常，已停止；请核实后重新预览'
         reason = 'invalid_data_or_scan'
+    if error and not getattr(args.progress, "diagnostics", None):
+        args.progress.diagnostics = [dict(status="blocked", source="delivery", issue=None, pr=None,
+                                          field=None, line=None, comment_id=None, reason=error,
+                                          recoverable=False, next_step="核对远端、权限、版本和原计划后重新预览")]
     if error and phase == "status":
         status = getattr(args.progress, "delivery_status", {})
         status.update(blocked=True, reason=reason)
+        if args.task is not None:
+            status['gap'] = error
+            if reason == 'denied':
+                status['next'] = '停止操作，核对访问权限和限流状态'
         status.setdefault("next", "停止操作，复核远端、权限和本机证据")
         args.progress.delivery_status = status
         if not args.json:
@@ -931,6 +1145,7 @@ def main():
                               waiting_parent=args.progress.waiting_parent,
                               next_step=getattr(args.progress, "recovery", None) or (PARENT_NEXT if args.progress.waiting_parent and not error else None),
                               delivery_status=getattr(args.progress, 'delivery_status', None),
+                              diagnostics=getattr(args.progress, 'diagnostics', []),
                               stats=stats.snapshot())))
     else:
         print(stats.summary(), f"；响应不确定但回读确认 {args.progress.recovered} 次", file=sys.stderr)

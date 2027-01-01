@@ -1,4 +1,4 @@
-"""本机交付会话。只读核实远端，禁止凭进度自动重发。"""
+"""本机交付会话。核实远端回执，原提交 CI 仅按授权补跑一次。"""
 import argparse
 from contextlib import contextmanager, ExitStack
 import fcntl
@@ -367,12 +367,24 @@ def main():
             if name == "accept":
                 sub.add_argument("--timeout", type=int, default=3600)
                 sub.add_argument("run", nargs=argparse.REMAINDER)
+    retry = commands.add_parser("retry-ci", allow_abbrev=False, help="预览、执行或回查合并提交 CI 补跑")
+    retry.add_argument("--pr", type=int, required=True)
+    retry.add_argument("--branch", choices=("reg", "main"), required=True)
+    retry.add_argument("--merge-sha", required=True)
+    retry.add_argument("--apply", help="本批只读预览的摘要")
+    retry.add_argument("--authorized-exclusive", action="store_true", help="已获交付授权、满足专项限制且排除外部并发")
+    retry.add_argument("--wait", action="store_true", help="只读回查时等待已登记的补跑")
+    retry.add_argument("--timeout-minutes", type=int, default=60)
+    retry.add_argument("--json", action="store_true")
     args = parser.parse_args()
     repo = Path.cwd()
     require(repo == Path(__file__).resolve().parents[1], "请在仓库根目录执行")
     folder = _common(repo) / "relay-delivery"
     folder.mkdir(exist_ok=True, mode=0o700)
     require(not _owned(folder, directory=True).st_mode & 0o077, "目录权限不符")
+    if args.command == "retry-ci":
+        from delivery_retry import retry_ci
+        return retry_ci(args, folder, repo, exclusive)
     if args.command == "targeted":
         return targeted(args, folder, repo)
     if args.command in ("guard", "accept"):

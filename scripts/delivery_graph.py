@@ -107,7 +107,7 @@ class Group:
                 require(isinstance(cursor, str) and cursor and cursor not in cursors, error)
             rows.extend(items)
             if not info['hasNextPage']:
-                require(len(rows) == total, error)
+                require(len(rows) == total, f'#{number} 评论数量不符，分页不完整' if field == 'comments' else error)
                 return rows
             require(len(rows) < total, error)
             cursors.add(cursor)
@@ -192,3 +192,60 @@ def read_group(repository, parent, numbers, pr, branch='reg'):
         return group.actor, group.body, group.tips, rows
     except (KeyError, TypeError, ValueError):
         raise VerificationError('批量工单数据缺失或格式异常') from None
+
+
+class CommentWindow(Group):
+    """按联合检查已读的范围核对状态和全部评论。分页沿用同一预算和快照检查。"""
+
+    def fetch(self, numbers, field=None, cursor=None):
+        owner, name = self.repository.split('/')
+        variables = dict(owner=owner, name=name)
+        if field:
+            variables['cursor'] = cursor
+        details = connection('comments', ', after:$cursor' if field else '')
+        tickets = '\n'.join(f'i{n}:issue(number:{n}) {{ ...Ticket }}' for n in numbers)
+        params = ', '.join(f'${key}:String!' for key in variables)
+        query = f'''query({params}) {{
+          repository(owner:$owner, name:$name) {{ nameWithOwner {tickets} }}
+        }}
+        fragment Ticket on Issue {{ {STATUS} bodyHTML updatedAt {details} }}'''
+        data = read_graphql(query, variables, objects=len(numbers), page=True,
+                            timeout=self.deadline - time.monotonic(), backoff=self.backoff)
+        repo = data['repository']
+        require(repo['nameWithOwner'] == self.repository, '联合检查工单仓库不符')
+        return repo
+
+    def read(self, issue, node):
+        number = issue.number
+        raw = status(node, self.repository)
+        require(raw['number'] == number and raw['state'] == issue.state
+                and raw['state_reason'] == issue.state_reason and node['bodyHTML'] == issue.body_html
+                and isinstance(node['updatedAt'], str) and node['updatedAt'],
+                f'#{number} 工单状态、编号或正文已变化')
+        require(node['comments']['totalCount'] == issue.comment_count, f'#{number} 评论数量不符')
+        notes = []
+        for item in self.nodes(node, 'comments'):
+            ident = item['fullDatabaseId']
+            require(reference(item['issue'], self.repository) == number and isinstance(ident, str)
+                    and re.fullmatch('[1-9][0-9]*', ident) and isinstance(item['authorAssociation'], str)
+                    and item['authorAssociation'], f'#{number} 评论来源或编号异常')
+            notes.append(dict(id=int(ident), author_association=item['authorAssociation'],
+                              body=item['body'], body_html=item['bodyHTML'],
+                              issue_url=f'https://api.github.com/repos/{self.repository}/issues/{number}'))
+        return notes
+
+
+def read_comments(repository, issues):
+    """返回每单的评论或该单错误，整页读取失败不能推断其余工单通过。"""
+    window = CommentWindow(repository, None, None, None)
+    tickets = {issue.number: issue for issue in issues}
+    try:
+        for number, node in window.tickets(list(tickets)):
+            try:
+                yield tickets[number], window.read(tickets[number], node), None
+            except (KeyError, TypeError, ValueError):
+                yield tickets[number], None, f'#{number} 评论数据缺失或格式异常'
+            except VerificationError as error:
+                yield tickets[number], None, str(error)
+    except (KeyError, TypeError, ValueError):
+        raise VerificationError('联合检查工单数据缺失或格式异常') from None
