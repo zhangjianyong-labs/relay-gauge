@@ -23,7 +23,7 @@ HOOKS = {
     'pre-push': HEADER + 'exec python3 -I -B scripts/reg_push.py "$2" >&2\n',
 }
 ADVICE = {
-    'not-installed': '核对现有配置后按需安装。',
+    'not-installed': '请按 docs/deployment.md 核对原安全模式，使用 scripts/install-security-hooks.sh 安装对应配置。',
     'active': '当前工作树已加载项目配置。',
     'missing-reference': '配置文件未登记；先人工核实来源和原规则模式，不要覆盖。',
     'missing-file': '配置文件缺失；从可信备份核实原模式，禁止降级。',
@@ -53,7 +53,9 @@ class Diagnosis:
 
     @property
     def healthy(self):
-        if self.config.state != 'active':
+        if (self.config.owner != 'managed' or self.config.state != 'active'
+                or self.config.mode not in ('public', 'private')
+                or self.components.keys() != {'runtime', *HOOKS, 'runner', 'scanner', 'gitleaks', 'public', 'private'}):
             return False
         for component, status in self.components.items():
             expected = 'disabled' if component == 'private' and self.config.mode == 'public' else 'ok'

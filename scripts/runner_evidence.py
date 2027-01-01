@@ -170,6 +170,8 @@ def experiments(report):
     if "ci" in report:
         return None
     if mode == "affected" and not selection["go"]:
+        if report.get("local_workers", 1) > 1 and len(selection.get("python_tests", ())) > 1:
+            return []
         return [] if any(selection.get(key) for key in ("framework_tests", "node_all", "deploy_local")) else None
     if mode == "db-traffic":
         return ["db-traffic"]
@@ -203,7 +205,22 @@ def go_filter(mode, selection, package):
     return next((domain["regex"] for domain in TEST_DOMAINS if domain["name"] == mode), "")
 
 
-def stages(mode, selection, preflight_only=False, *, ci=None):
+# 按已知慢专项优先安排批次，其余保持选测顺序。选测集合和 CI 分片不变。
+LOCAL_PRIORITY = {
+    f"scripts/test_{name}.py": index for index, name in enumerate((
+        "security_hooks_repair", "security_hooks", "delivery_batch",
+        "delivery_check", "preflight_check", "check_sensitive",
+    ))
+}
+
+
+def scheduled_suites(suites, workers):
+    if workers == 1:
+        return suites
+    return sorted(suites, key=lambda name: LOCAL_PRIORITY.get(name, len(LOCAL_PRIORITY)))
+
+
+def stages(mode, selection, preflight_only=False, *, ci=None, local_workers=1):
     names = ["orchestrator", "preflight"]
     if preflight_only:
         return names
@@ -218,7 +235,7 @@ def stages(mode, selection, preflight_only=False, *, ci=None):
             names.append("deploy_local")
         if selection.get("tooling"):
             names.append("script_checks")
-        names.extend(selection["python_tests"])
+        names.extend(scheduled_suites(selection["python_tests"], local_workers))
         if selection.get("frontend_static"):
             names.append("frontend_static")
     plan = runner_preflight.scope(mode, selection)
@@ -238,7 +255,13 @@ def stages(mode, selection, preflight_only=False, *, ci=None):
 
 def verify_stages(report, selection, source, ci=None, *, historical=False):
     mode = report["mode"]
-    names = stages(mode, selection, ci=ci)
+    local = report.get("local_workers", 1)
+    limit = report.get("local_worker_limit", local)
+    require(type(local) is int and type(limit) is int and 1 <= local <= limit <= 4
+            and ("local_worker_limit" not in report or "local_workers" in report)
+            and (mode == "affected" and not ci and not historical or "local_workers" not in report),
+            "本机专项并发上限无效")
+    names = stages(mode, selection, ci=ci, local_workers=local)
     require(report["planned_stages"] == names == [stage["name"] for stage in report["stages"]]
             and report["not_run"] == [], "阶段缺失、重复或顺序错误")
     report_start, end = span(report, "seconds")
@@ -246,13 +269,22 @@ def verify_stages(report, selection, source, ci=None, *, historical=False):
     delivery_previous_end = report_start
     parallel_delivery_group = False
     parallel_delivery_end = None
-    parallel_delivery_python = set(selection.get("python_tests", [])) if mode == "delivery" and selection else set()
+    concurrent = mode == "delivery" or mode == "affected" and not ci and not historical
+    parallel_delivery_python = set(selection.get("python_tests", [])) if concurrent and selection else set()
+    batch_size = 0
     if mode == "delivery" and ci and ci.get("executor") is not None:
         parallel_delivery_python.add("orchestrator_tests")
     for stage in report["stages"]:
         first, last = span(stage, "duration_seconds")
         parallel_python = stage["name"] in parallel_delivery_python
         if parallel_python:
+            if mode == "affected":
+                require(abs((last - first).total_seconds() - stage["duration_seconds"]) <= 0.1,
+                        "Python 专项耗时与起止时间不符")
+            if mode == "affected" and batch_size == local:
+                delivery_previous_end = parallel_delivery_end
+                batch_size = 0
+            batch_size += 1
             ordered_start = start <= first and delivery_previous_end <= first
             parallel_delivery_end = max(parallel_delivery_end or last, last)
         elif parallel_delivery_group:
@@ -264,7 +296,7 @@ def verify_stages(report, selection, source, ci=None, *, historical=False):
                 "阶段未通过或时间异常")
         if not parallel_python:
             start = first
-            if mode == "delivery" and stage["name"] != "orchestrator":
+            if concurrent and stage["name"] != "orchestrator":
                 delivery_previous_end = last
         parallel_delivery_group = parallel_python
     points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
@@ -872,6 +904,9 @@ def reuse(args, current, env, select):
         data = args.reuse_report.read_bytes()
         saved = json.loads(data, object_pairs_hook=unique_fields)
         verify(saved, select)
+        if "local_worker_limit" in saved or args.local_workers is not None:
+            require(current.get("local_worker_limit") == saved.get("local_worker_limit", saved.get("local_workers", 1))
+                    or "local_worker_limit" not in current, "复用条件不符：local_worker_limit")
         for field in ("mode", "commit", "tree", "base", "selection", "parallel", "shuffle", "host_os",
                       "python_version", "optional_inputs", "ranking_rows", "mysql_environment"):
             require(same(current.get(field), saved.get(field)), f"复用条件不符：{field}")

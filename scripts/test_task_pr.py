@@ -89,11 +89,12 @@ class ReviewTests(unittest.TestCase):
         self.args = SimpleNamespace(issue=[42], head_sha=HEAD, base_sha=BASE, pr=42, timeout=90, wait=False)
         self.pr = dict(current_pr(), draft=False, merged=False, merged_at=None, mergeable=True, mergeable_state="clean")
         self.task = run(102)
-        self.source = dict(run(103), event="pull_request_target", path=review.WORKFLOW)
+        self.source = dict(run(103), event="pull_request_target", path=review.WORKFLOW,
+                           display_title=f"Main source branch PR 42 {HEAD} {BASE}")
         self.identity = gate.Identity(REPO, 42, "task/42", "main", HEAD, BASE, CANDIDATE,
                                       "task", "pull_request", gate.task_ci.WORKFLOW, 102, 1)
         self.marker = gate.task_ci.marker(self.identity)
-        self.source_job = self.job(103, 7, "PR source branch is reg", "Verified " + self.marker)
+        self.source_job = self.job(103, 7, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
         self.branch = BASE
         self.output = StringIO()
 
@@ -121,6 +122,7 @@ class ReviewTests(unittest.TestCase):
         if f"/runs/102/attempts/{self.task['run_attempt']}/jobs?" in path:
             jobs = [self.job(102, i, name, self.marker if i == 1 else "test")
                     for i, name in enumerate(gate.task_ci.candidate_jobs(), 1)]
+            jobs[0]["steps"].append(dict(name=gate.scope_marker([42]), status="completed", conclusion="success"))
             return [dict(total_count=len(jobs), jobs=jobs)]
         self.fail("未知请求")
 
@@ -128,11 +130,63 @@ class ReviewTests(unittest.TestCase):
         with redirect_stdout(self.output):
             return review.check(self.args, "Refs #42\n", get=self.api, sleep=sleep)
 
+    def test_edited_pr_must_refresh_source_but_not_task(self):
+        workflow = Path(gate.task_ci.WORKFLOW).read_text()
+        self.assertIn("types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]",
+                      workflow.split("merge_group:", 1)[0])
+        self.assertNotIn("edited", workflow.split("merge_group:", 1)[0])
+        self.assertIn("edited", Path(review.WORKFLOW).read_text())
+        self.pr.update(title="更正说明")
+        with self.assertRaises(draft.Blocked):
+            self.check()
+        self.source_job["steps"][0]["name"] = "Verified " + gate.source_marker(self.identity, self.pr)
+        self.assertEqual(self.check(), 0)
+        self.pr.update(body="Refs #42\n补充证据")
+        with self.assertRaises(draft.Blocked):
+            review.check(self.args, self.pr["body"], get=self.api)
+
+    def test_edited_body_uses_the_same_running_task_and_new_source_proof(self):
+        self.args.wait = True
+        self.pr.update(body="Refs #42\n补充证据")
+        self.task.update(status="in_progress", conclusion=None)
+        self.source.update(id=104, status="queued", conclusion=None)
+        steps = []
+
+        def advance(seconds):
+            steps.append(seconds)
+            if len(steps) == 1:
+                self.task.update(status="completed", conclusion="success")
+            else:
+                self.source.update(status="completed", conclusion="success")
+                self.source_job = self.job(104, 8, "PR source branch is reg",
+                                           "Verified " + gate.source_marker(self.identity, self.pr))
+
+        with redirect_stdout(self.output):
+            self.assertEqual(review.check(self.args, self.pr["body"], get=self.api, sleep=advance), 0)
+        self.assertEqual(len(steps), 2)
+        self.assertIn("102/1", self.output.getvalue())
+        self.assertIn("104/1", self.output.getvalue())
+
+    def test_conflicting_source_run_and_old_declaration_are_never_merge_proofs(self):
+        for change in (dict(display_title="unknown"), dict(id=102)):
+            with patch.dict(self.source, change), self.assertRaises(draft.Blocked):
+                self.check()
+        marker = self.source_job["steps"][0]
+        with patch.dict(marker, name="Verified " + self.marker):
+            review.verify_source_jobs(self.identity, (103, 1), [self.source_job])
+            with self.assertRaisesRegex(draft.Blocked, "门禁缺少"):
+                self.check()
+
+    def test_issue_change_requires_new_candidate(self):
+        self.pr.update(body="Refs #42\nRefs #43", body_html="<p>Refs #42</p><p>Refs #43</p>")
+        with self.assertRaisesRegex(draft.Blocked, "工单范围变化"):
+            gate.verify_task(dict(number=42, pull_request=self.pr), REPO, get=self.api)
+
     def test_proof_is_emitted_and_checked_for_same_task_attempt(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "result"
             gate.verify(event(), "task", REPO, get=self.api, output=path)
-            self.assertEqual(path.read_text().strip(), "binding=" + self.marker)
+            self.assertEqual(path.read_text().strip(), "binding=" + gate.source_marker(self.identity, self.pr))
         self.assertIn("Verified ${{ steps.source.outputs.binding }}", Path(review.WORKFLOW).read_text())
         self.assertEqual(self.check(), 0)
         self.assertIn("102/1", self.output.getvalue())
@@ -157,13 +211,32 @@ class ReviewTests(unittest.TestCase):
         self.source["conclusion"] = self.source_job["conclusion"] = "failure"
         self.source_job["steps"] = [
             dict(name="Verify release phase and source-specific evidence", status="completed", conclusion="failure"),
-            dict(name="Wait expired " + gate.timeout_marker(self.identity, self.pr["body"]),
+            dict(name="Wait expired " + gate.timeout_marker(self.identity, self.pr),
                  status="completed", conclusion="success")]
         self.posts = []
 
     def retry(self, post, sleep=None):
         with redirect_stdout(self.output):
             return retry.recover(self.args, self.pr["body"], get=self.api, post=post, sleep=sleep)
+
+    def test_retry_title_drift_never_consumes_reservation(self):
+        self.prepare_retry()
+        original = review.current_pr
+        reads = []
+
+        def change_title(*args):
+            pr = original(*args)
+            reads.append(pr)
+            return dict(pr, title="编辑后的标题") if len(reads) == 2 else pr
+
+        with patch.object(retry, "reserve") as reserve, patch.object(review, "current_pr", change_title):
+            with self.assertRaisesRegex(draft.Blocked, "标题"):
+                self.retry(lambda *_: self.fail("标题漂移后不得补跑"))
+            self.assertEqual(len(reads), 2)
+            self.pr["title"] = "新标题"
+            with self.assertRaises(draft.Blocked):
+                self.retry(lambda *_: self.fail("旧超时凭证不得用于新标题"))
+            reserve.assert_not_called()
 
     def test_authorized_retry_waits_for_the_same_task_and_checks_the_new_source_attempt(self):
         self.prepare_retry()
@@ -181,7 +254,7 @@ class ReviewTests(unittest.TestCase):
                 self.task.update(status="completed", conclusion="success")
             else:
                 self.source.update(status="completed", conclusion="success")
-                self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+                self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
                 self.source_job["run_attempt"] = 2
 
         self.assertEqual(self.retry(post, advance), 0)
@@ -195,7 +268,7 @@ class ReviewTests(unittest.TestCase):
         def post(endpoint, _):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
             self.source_job["steps"].append(timeout)
 
@@ -261,7 +334,7 @@ class ReviewTests(unittest.TestCase):
         def post(endpoint, timeout):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
 
         with patch.object(self, "api", api):
@@ -315,7 +388,7 @@ class ReviewTests(unittest.TestCase):
         def post(endpoint, timeout):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
             self.marker += "2"
             raise subprocess.TimeoutExpired("private-value", timeout)
@@ -382,7 +455,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(requests.read_text().splitlines(), [f"repos/{REPO}/actions/runs/103/rerun"])
         self.pr["body"] += "\n编辑"
         self.source["id"] = self.source_job["run_id"] = 104
-        self.source_job["steps"][1]["name"] = "Wait expired " + gate.timeout_marker(self.identity, self.pr["body"])
+        self.source_job["steps"][1]["name"] = "Wait expired " + gate.timeout_marker(self.identity, self.pr)
         with self.assertRaisesRegex(draft.Blocked, "已有补跑占用"):
             self.retry(lambda *_: self.fail("编辑正文不能重置"))
         record, = (self.root / ".git" / "relaygauge-source-retries").iterdir()
@@ -413,7 +486,7 @@ class ReviewTests(unittest.TestCase):
                 (self.source, dict(conclusion="cancelled")), (self.source, dict(event="pull_request")),
                 (self.source_job, dict(run_attempt=2)), (self.source_job, dict(steps=steps[:1])),
                 (self.source_job, dict(steps=steps + [dict(steps[0], name="checkout")])),
-                (self.source_job, dict(steps=steps + [dict(steps[1], name="Verified " + self.marker)])),
+                (self.source_job, dict(steps=steps + [dict(steps[1], name="Verified " + gate.source_marker(self.identity, self.pr))])),
                 (steps[1], dict(conclusion="skipped")), (steps[1], dict(name="Wait expired wait-v1 old")),
                 (self.pr, dict(merge_commit_sha="d" * 40)), (self.pr, dict(body="Refs #42\n编辑")),
                 (self.task, dict(conclusion="failure")), (self.task, dict(run_attempt=2))):
@@ -455,7 +528,7 @@ class ReviewTests(unittest.TestCase):
         def lose(endpoint, timeout):
             self.posts.append(endpoint)
             self.source.update(run_attempt=2, conclusion="success")
-            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + self.marker)
+            self.source_job = self.job(103, 8, "PR source branch is reg", "Verified " + gate.source_marker(self.identity, self.pr))
             self.source_job["run_attempt"] = 2
             raise subprocess.TimeoutExpired("private", timeout)
 

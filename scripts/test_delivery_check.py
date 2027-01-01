@@ -1527,6 +1527,17 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         self.offline(2, "--comment-draft", self.root / "private-missing")
         self.offline(2, "--comment-draft", self.root / "private-comment.md", "--ci-only", "--pr", "325")
 
+    def test_history_with_render_wait_and_current_correction(self):
+        text = (f"改动：现等待渠道详情渲染后再断言。\nhttps://github.com/{REPO}/commit/{MERGE}\n"
+                "历史：首次测试失败，已修复并复测通过。\n验证：隔离回归测试通过。")
+        self.draft(0, text)
+        for detail in ("仍有 1 个失败用例", "仍有一项待修复", "失败用例：2", "还有失败用例"):
+            self.draft(1, text.replace("复测通过。", "复测通过，" + detail + "。"))
+        for detail in ("失败用例数为 0", "0 个失败用例", "覆盖失败用例"):
+            self.draft(0, text + detail + "。")
+        for extra in ("仍在等待", "部署失败", "更正：实际 3/5 通过", "待部署"):
+            self.draft(1, text + extra)
+
     def test_comment_context_keeps_current_failures_in_any_field(self):
         history = "来源检查首轮等待超时，第二轮通过。"
         body = ("改动摘要：自动排除未通过组合。\n"

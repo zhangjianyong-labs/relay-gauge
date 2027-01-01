@@ -1,5 +1,6 @@
 """main 发布门禁的阶段策略和候选选择测试。"""
 
+import base64
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,14 +15,14 @@ HEAD, BASE, CANDIDATE = "a" * 40, "b" * 40, "c" * 40
 
 
 def event(branch="task/42"):
-    return dict(repository=dict(full_name=REPO), number=42, pull_request=dict(draft=False, body="Refs #42",
+    return dict(repository=dict(full_name=REPO), number=42, pull_request=dict(draft=False, title="任务", body="Refs #42",
         head=dict(repo=dict(full_name=REPO), ref=branch, sha=HEAD),
         base=dict(repo=dict(full_name=REPO), ref="main", sha=BASE)))
 
 
 def current_pr():
     value = event()["pull_request"]
-    return dict(number=42, draft=False, state="open", merge_commit_sha=CANDIDATE, body=value["body"],
+    return dict(number=42, draft=False, state="open", merge_commit_sha=CANDIDATE, title=value["title"], body=value["body"],
                 body_html="<p>Refs #42</p>", head=value["head"], base=value["base"])
 
 
@@ -66,6 +67,7 @@ class MainReleaseGateTests(unittest.TestCase):
                              "quick", "accept", "traffic", *(f"full-{i}" for i in range(5)),
                              *(f"race-{i}" for i in range(5)))), 1) if name != omit]
         jobs[0]["steps"] = [dict(name=gate.task_ci.marker(identity), status="completed", conclusion="success")]
+        jobs[0]["steps"].append(dict(name=gate.scope_marker([42]), status="completed", conclusion="success"))
         root = f"repos/{REPO}"
         attempt = f"{root}/actions/runs/102/attempts/1"
         endpoint = f"{root}/actions/workflows/task-ci.yml/runs?branch=task/42&event=pull_request&per_page=100"
@@ -75,6 +77,8 @@ class MainReleaseGateTests(unittest.TestCase):
             self.calls.append(path)
             if path == f"{root}/pulls/42":
                 return next(pulls)
+            if path == f"{gate.delivery_check.ROOT}/branches/main":
+                return dict(name="main", commit=dict(sha=BASE))
             if path == endpoint:
                 self.assertEqual(args, ("--paginate", "--slurp"))
                 batch = next(lists)
@@ -91,6 +95,80 @@ class MainReleaseGateTests(unittest.TestCase):
         gate.verify_task(event(), REPO, get=self.task_api())
         self.assertEqual(self.calls.count(f"repos/{REPO}/pulls/42"), 2)
         self.assertEqual(sum("/actions/workflows/" in path for path in self.calls), 2)
+
+    def test_edited_event_reuses_only_a_trusted_task_workflow(self):
+        edited = dict(event(), action="edited", changes={"title": {"from": "旧标题"}})
+        workflow = gate.task_ci.WORKFLOW
+        for contents in (b"changed", Path(workflow).read_bytes()):
+            request = self.task_api()
+            received = []
+
+            def get(path, *options):
+                if path == f"repos/{REPO}/contents/{workflow}?ref={CANDIDATE}":
+                    received.append(path)
+                    return dict(type="file", path=workflow, encoding="base64",
+                                content=base64.b64encode(contents).decode())
+                return request(path, *options)
+
+            if contents == b"changed":
+                with self.assertRaisesRegex(ValueError, "可信任务工作流"):
+                    gate.verify_task(edited, REPO, get=get)
+            else:
+                self.assertEqual(gate.verify_task(edited, REPO, get=get).run_id, 102)
+            self.assertEqual(len(received), 1)
+            self.assertEqual(sum("/jobs?" in path for path in self.calls), 1)
+
+    def test_retarget_and_changed_base_require_full_retest(self):
+        changed = dict(event(), action="edited", changes={"base": {"ref": {"from": "reg"}}})
+        with self.assertRaisesRegex(ValueError, "完整重测"):
+            gate.verify_task(changed, REPO, get=self.task_api())
+        old = run(102)
+        old["pull_requests"][0]["base"]["sha"] = "e" * 40
+        with self.assertRaisesRegex(ValueError, "完整重测"):
+            gate.verify_task(event(), REPO, get=self.task_api(first=[old]))
+        with patch.object(gate.delivery_check, "branch_tip", return_value="e" * 40), self.assertRaisesRegex(
+                ValueError, "主线基线已变化"):
+            gate.verify_task(event(), REPO, get=self.task_api())
+
+    def test_metadata_and_rendered_scope_must_be_stable(self):
+        for change in (dict(title="更新"), dict(title=None), dict(body="Refs #42\n修改"),
+                       dict(body_html="<p>Refs #42</p><p>Refs #43</p>")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                gate.verify_task(event(), REPO, get=self.task_api(final_pr=dict(current_pr(), **change)))
+
+    def test_conflicting_head_between_list_attempt_and_last_readback_is_rejected(self):
+        other = dict(run(102), head_sha=CANDIDATE)
+        with self.assertRaisesRegex(ValueError, "候选标记"):
+            gate.verify_task(event(), REPO, get=self.task_api(first=[other]))
+        with self.assertRaisesRegex(ValueError, "提交身份"):
+            gate.verify_task(event(), REPO, get=self.task_api(final=[other]))
+
+    def test_scope_step_must_be_unique_and_pass_in_the_same_attempt(self):
+        for mode in ("missing", "duplicate", "skipped", "cross-round"):
+            request = self.task_api()
+
+            def get(path, *options):
+                data = request(path, *options)
+                if "/jobs?" in path:
+                    jobs = data[0]["jobs"]
+                    steps = jobs[0]["steps"]
+                    if mode == "missing":
+                        steps.pop()
+                    elif mode == "duplicate":
+                        steps.append(steps[-1])
+                    elif mode == "skipped":
+                        steps[-1]["conclusion"] = "skipped"
+                    else:
+                        jobs[-1]["run_attempt"] = 2
+                return data
+
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "完整重测"):
+                gate.verify_task(event(), REPO, get=get)
+
+    def test_newer_identity_conflict_cannot_hide_behind_older_success(self):
+        conflict = dict(run(102), head_sha="e" * 40, pull_requests=[])
+        with self.assertRaisesRegex(ValueError, "身份冲突"):
+            gate.verify_task(event(), REPO, get=self.task_api(first=[run(102), conflict]))
 
     def test_newer_failed_run_is_not_replaced_by_an_older_success(self):
         rows = [run(101), dict(run(102), conclusion="failure")]
@@ -198,7 +276,7 @@ class MainReleaseGateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "超时"):
                 gate.verify(event(), "task", REPO, get=get, output=path, sleep=wait)
             self.assertEqual(now[0], 540)
-            self.assertRegex(path.read_text(), r"^timeout=wait-v1 102/1 [a-f0-9]{64}\n$")
+            self.assertRegex(path.read_text(), r"^timeout=wait-v2 102/1 [a-f0-9]{64}\n$")
         workflow = Path(".github/workflows/main-source-branch.yml").read_text()
         self.assertIn("Wait expired ${{ steps.source.outputs.timeout }}", workflow)
         self.assertIn("failure() && steps.source.outputs.timeout != ''", workflow)

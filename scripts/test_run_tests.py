@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from check_mysql_faults import LEGACY_SELF_TESTS, REQUIRED_SELF_TESTS
@@ -1461,6 +1461,36 @@ class StageTimingTests(unittest.TestCase):
         self.assertEqual(report["stages"][0]["status"], "fail")
         self.assertIn("finished_at", report["stages"][0])
 
+    def test_local_python_batches_obey_limits_and_duration(self):
+        selection = dict(python_tests=["a", "b", "c"], paths=[], framework_tests=[],
+                         node=False, go=False, needs_mysql=False, accept=False)
+        names = run_tests.evidence.stages("affected", selection)
+        points = ["before_selection", "after_acquire", *names[1:], "after_cleanup", "final"]
+        def stage(name, start, finish):
+            return dict(name=name, started_at=f"2026-01-01T00:00:{start:02d}.000Z",
+                        finished_at=f"2026-01-01T00:00:{finish:02d}.000Z", duration_seconds=finish-start,
+                        status="pass")
+        report = dict(mode="affected", planned_stages=names, not_run=[], seconds=30,
+                      started_at="2026-01-01T00:00:00.000Z", finished_at="2026-01-01T00:00:30.000Z",
+                      python_counts=dict.fromkeys(selection["python_tests"], 1), checked_scripts=[],
+                      commit="a" * 40, tree="b" * 40,
+                      checkpoints=[dict(point=p, policy="enforce", commit="a" * 40, tree="b" * 40,
+                                        worktree="clean") for p in points],
+                      stages=[stage("orchestrator", 0, 30), stage("preflight", 1, 2),
+                              stage("a", 2, 5), stage("b", 5, 8), stage("c", 8, 10)])
+        verify = run_tests.evidence.verify_stages
+        verify(report, selection, None)
+        report["stages"][3] = stage("b", 3, 8)
+        for options in ({}, dict(local_workers=1), dict(local_workers=5), dict(local_workers=2, local_worker_limit=1)):
+            with self.assertRaises(run_tests.evidence.Rejected):
+                verify(dict(report, **options), selection, None)
+        report["local_workers"] = 2
+        verify(report, selection, None)
+        for invalid in (stage("c", 7, 10), dict(stage("c", 8, 10), duration_seconds=9900)):
+            report["stages"][-1] = invalid
+            with self.assertRaises(run_tests.evidence.Rejected):
+                verify(report, selection, None)
+
     def test_delivery_accepts_only_overlapping_python_suite_stages(self):
         names = ["orchestrator", "preflight", "orchestrator_tests", "suite_a", "suite_b", "suite_c"]
         selection = {"python_tests": names[3:], "paths": []}
@@ -1558,6 +1588,12 @@ class ExecutionPolicyTests(unittest.TestCase):
         self.assertFalse(run_tests.ranking_scale_log("TestGroupRankingsMySQL", line))
         self.assertFalse(run_tests.ranking_scale_log("TestGroupRankingsScaleMySQL", "other output\n"))
 
+    def test_local_python_budget(self):
+        with patch.object(run_tests.os, "sched_getaffinity", return_value=set(range(16)), create=True):
+            self.assertEqual(run_tests.local_workers(4, 8 * 1024**3), 4)
+            self.assertEqual(run_tests.local_workers(4, 1024**3), 1)
+            self.assertEqual(run_tests.local_workers(1, 8 * 1024**3), 1)
+
     def test_delivery_python_suites_run_in_parallel_and_keep_ordered_evidence(self):
         lock = threading.Lock()
         active = 0
@@ -1641,6 +1677,44 @@ class ExecutionPolicyTests(unittest.TestCase):
                 self.assertEqual(report["python_counts"], {other: 1} if fault else {slow: len(names), other: 1})
                 self.assertEqual(report["process_cleanup"], "pass")
 
+    def test_local_python_drift_preserves_started_suites(self):
+        done = threading.Event()
+        report = {}
+        def checkpoint(_, suite):
+            if suite == "b":
+                self.assertTrue(done.wait(3))
+                raise RuntimeError("drift")
+        def start(*args, stdout, **kwargs):
+            stdout.write("suite_passed=1\n")
+            return Mock(pid=123, **{"wait.side_effect": lambda: done.set() or 0, "poll.return_value": 0})
+        with patch.object(run_tests.evidence, "checkpoint", checkpoint), patch.object(
+                run_tests.subprocess, "Popen", start), patch.object(os, "killpg"), self.assertRaisesRegex(RuntimeError, "drift"):
+            run_tests.run_delivery_python_suites(["a", "b"], {}, report, local_limit=2)
+        self.assertEqual(report["python_counts"], {"a": 1})
+        self.assertEqual([(s["name"], s["status"]) for s in report["stages"]], [("a", "pass")])
+
+    def test_local_python_priority_and_failure(self):
+        suites = [f"scripts/test_{name}.py" for name in ("security_hooks_repair", "security_hooks",
+                  "delivery_batch", "delivery_check", "preflight_check", "check_sensitive")]
+        selection = dict(python_tests=sorted([*suites, "other"]), paths=[], framework_tests=[], tooling=False,
+                         node=False, go=False, needs_mysql=False, accept=False)
+        self.assertEqual(run_tests.evidence.stages("affected", selection)[2:], selection["python_tests"])
+        self.assertEqual(run_tests.evidence.stages("affected", selection, local_workers=4)[2:], [*suites, "other"])
+        barrier = threading.Barrier(4, timeout=3)
+        def start(command, *, stdout, **kwargs):
+            def wait():
+                barrier.wait()
+                stdout.write("suite_passed=1\n")
+                return 7 if command[-1] == suites[0] else 0
+            return Mock(**{"wait.side_effect": wait})
+        report = dict(local_workers=4)
+        with patch.object(run_tests.evidence, "checkpoint"), patch.object(
+                run_tests.subprocess, "Popen", start), self.assertRaisesRegex(RuntimeError, "专项失败"):
+            run_tests.execute(SimpleNamespace(mode="affected"), selection, {}, report)
+        self.assertEqual(report["python_counts"], dict.fromkeys(suites[1:4], 1))
+        self.assertEqual([stage["name"] for stage in report["stages"]], suites[:4])
+        self.assertEqual(report["stages"][0]["diagnostics"], [dict(error="exit", exit_code=7)])
+
     def test_delivery_interrupt_terminates_active_process_groups(self):
         real_popen = subprocess.Popen
         children = []
@@ -1659,11 +1733,13 @@ class ExecutionPolicyTests(unittest.TestCase):
             with patch.object(run_tests.evidence, "checkpoint"), patch.object(
                     run_tests.subprocess, "Popen", side_effect=sleeping_popen):
                 with self.assertRaises(KeyboardInterrupt):
-                    run_tests.run_delivery_python_suites(["slow-a", "slow-b"], {}, {"checkpoints": []})
+                    report = {"checkpoints": []}
+                    run_tests.run_delivery_python_suites(["slow-a", "slow-b"], {}, report)
         finally:
             timer.cancel()
             signal.signal(signal.SIGTERM, previous)
         self.assertEqual(len(children), 2)
+        self.assertEqual([stage["status"] for stage in report["stages"]], ["interrupted"] * 2)
         self.assertTrue(all(process.poll() is not None for process in children))
 
     def test_trimmed_builds_keep_execution_policy(self):
@@ -3114,6 +3190,40 @@ if __name__ == "__main__": raise SystemExit(1)
                        dict(selection=dict(report["selection"], reasons=[])), dict(actual_dependencies={})):
             self.verify(dict(report, **change), "HEAD", *flags, "--historical", code=1)
 
+    def test_local_parallel_suites_coordinate_and_replay(self):
+        # 固定合成容量，使单核机器也能检查同一批次的调度和互斥。
+        runner = self.repo / "scripts/run_tests.py"
+        runner.write_text(runner.read_text().replace("return max(1, min(limit, cpus, (available or 0) // 1024**3))",
+                                                     "return limit"))
+        self.gitleaks("8.30.1")
+        base = self.commit()
+        (self.repo / "scripts/issue_check.py").write_text("pass\n")
+        commit = self.commit()
+        flags = ("affected", "--base", base, "--formal")
+        serial, one = self.reported(*flags, "--local-workers", "1")
+        self.assertEqual(serial.returncode, 0, serial.stdout)
+        self.assertEqual(one["coordination"]["status"], "not_required")
+        self.verify(one, commit)
+        import fcntl
+        with (self.repo / ".git/relaygauge-heavy.slot").open("w") as lock:
+            os.fchmod(lock.fileno(), 0o600)
+            fcntl.lockf(lock, fcntl.LOCK_EX, 1, 1)
+            blocked, busy = self.reported(*flags, "--local-workers", "2", "--wait-seconds", "1")
+            self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+            self.assertEqual(busy["coordination"]["status"], "timeout")
+            self.assertFalse(busy["stages"])
+        result, two = self.reported(*flags, "--local-workers", "2")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(two["coordination"]["experiments"], [])
+        self.assertEqual(two["python_counts"], one["python_counts"])
+        self.assertEqual(two["selection"], one["selection"])
+        self.assertEqual(two["local_workers"], 2)
+        self.verify(two, commit)
+        reuse = (*flags, "--reuse-report", self.tools / "report.json", "--no-new-risk")
+        self.assertNotEqual(self.command(*reuse, "--local-workers", "1").returncode, 0)
+        result = self.command(*reuse, "--local-workers", "2")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_git_checks_stop_formal_execution_between_suites(self):
         self.gitleaks("8.30.1")
         base = self.commit()
@@ -3122,7 +3232,7 @@ if __name__ == "__main__": raise SystemExit(1)
             stream.write('        import subprocess\n        subprocess.run(["git", "checkout", "-q", "--detach", "HEAD^"], check=True)\n')
         (self.repo / "scripts/issue_check.py").write_text("pass\n")
         self.commit()
-        result, report = self.reported("affected", "--base", base, "--formal")
+        result, report = self.reported("affected", "--base", base, "--formal", "--local-workers", "1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("executed scripts/test_delivery_check.py", result.stdout)
         self.assertNotIn("executed scripts/test_issue_check.py", result.stdout)
@@ -4281,6 +4391,8 @@ printf'''))
                 path.write_text("pass\n")
                 expected = {self.preflight} if source in (self.preflight, "scripts/preflight_check.py") else (
                     self.security - {"scripts/test_check_sensitive.py"})
+                if source == "scripts/security_hooks.py":
+                    expected.add("scripts/test_check_sensitive.py")
                 if source in ("scripts/preflight_check.py", "scripts/security_hooks.py"):
                     expected.add(self.overlap)
                 plan = self.preview()
@@ -5444,6 +5556,12 @@ def parallel_results(cases, workers):
 
 
 def run_selected(cases, *, ci):
+    limit = 2 if ci else 4
+    if not ci and cases[:1] == ["--local-workers"]:
+        limit = int(cases[1])
+        if not 1 <= limit <= 4:
+            sys.exit("本机并发上限无效")
+        cases = cases[2:]
     # 直接传类名、unittest 选项或重复筛选时，保留原有命令行语义。
     if not ci and cases and (len(set(cases)) != len(cases) or
                             any(len(case.split(".")) != 2 or case.startswith("-") for case in cases)):
@@ -5455,7 +5573,7 @@ def run_selected(cases, *, ci):
     if len(set(cases)) != len(cases):
         sys.exit("编排器自测收到重复用例")
     # CI 与其他专项同机执行。本机自测独占这一阶段，按可用 CPU 限流。
-    workers = min(2 if ci else 4, len(os.sched_getaffinity(0)), len(cases))
+    workers = min(limit, len(os.sched_getaffinity(0)), len(cases))
     result, passed = parallel_results(cases, workers) if workers > 1 else run_batch(cases)
     if passed and expected is not None and (result["started"] != expected or result["passed"] != expected):
         sys.exit("编排器自测实际结果与完整清单不符")

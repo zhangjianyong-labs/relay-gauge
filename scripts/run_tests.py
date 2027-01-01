@@ -1128,6 +1128,7 @@ def parse_args(argv=None):
     checkpoint = parser.add_mutually_exclusive_group()
     checkpoint.add_argument("--checkpoint", type=Path, help="逐窗写入新的流量断点目录")
     checkpoint.add_argument("--resume", type=Path, help="从已有流量断点目录继续同一排程")
+    parser.add_argument("--local-workers", type=int, choices=range(1, 5), help="本机 affected 独立专项并发上限，默认 4，1 为串行")
     parser.add_argument("--parallel", type=int, choices=[1, 2, 4, 8], default=8)
     parser.add_argument("--shuffle", action="store_true", help="随机运行 Go 用例，显示种子")
     parser.add_argument("--report", type=Path, help="保存阶段结果、计时和 Go 用例状态到新 JSON 文件")
@@ -1141,6 +1142,8 @@ def parse_args(argv=None):
     action.add_argument("--dry-run", action="store_true", help="只显示 affected 模式选择结果，不运行测试")
     action.add_argument("--preflight", action="store_true", help="只预检本轮依赖（full 指定 CLI 时含离线窄测），不启动数据库")
     args = parser.parse_args(argv)
+    if args.local_workers is not None and args.mode != "affected":
+        parser.error("--local-workers 只适用于 affected")
     if args.scenario and args.mode != "accept":
         parser.error("--scenario 只适用于 accept")
     if args.parallel_verification and (not args.report or args.formal or args.preflight or args.dry_run):
@@ -1250,6 +1253,11 @@ def announce_selection(selection):
 def prepare(args, report):
     evidence.checkpoint(report, "before_selection")
     selection = report["selection"] = select_tests(args, report)
+    if args.mode == "affected" and not args.preflight and not selection.get("documentation_only") and "ci" not in report:
+        # 入队前固定调度方案，使实验互斥和正式核验使用相同的并发条件。
+        import resource_capacity
+        report["local_worker_limit"] = args.local_workers or 4
+        report["local_workers"] = local_workers(report["local_worker_limit"], resource_capacity.probe()["memory_available_bytes"])
     plan = runner_preflight.scope(args.mode, selection)
     env = test_environment(os.environ, args.mode if plan['needs_mysql'] else 'quick')
     if args.mode == 'mysql-repeat':
@@ -1293,7 +1301,8 @@ def main():
         selection, plan, env = prepare(args, report)
         selected = plan['accept']
         report["browser"] = dict(selected=selected, status="not_run" if selected else "not_selected", scenarios=[])
-        report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight, ci=ci)
+        report["planned_stages"] = evidence.stages(args.mode, selection, args.preflight, ci=ci,
+                                                   local_workers=report.get("local_workers", 1))
         with runner_coordination.coordinate(args, report, select_tests), \
                 resource_manager.local_run(args, plan, env, report), child_scope(report):
             if args.mode == "affected":
@@ -1466,13 +1475,16 @@ def execute(args, selection, env, report):
         with measured_stage(report, "documentation_only"), child_scope(report):
             report["documentation_only"] = runner_docs.check(evidence.git, report, env)
         return
-    stages = evidence.stages(args.mode, selection, ci=report.get("ci"))
+    workers = report.get("local_workers", 1)
+    stages = evidence.stages(args.mode, selection, ci=report.get("ci"), local_workers=workers)
+    if "local_workers" in report:
+        print(f"本机隔离专项并发上限 {workers}")
     if "orchestrator_tests" in stages and not (args.mode == "delivery" and "python_cases" in selection):
         with measured_stage(report, "orchestrator_tests"), child_scope(report):
             if "ci" in report:
                 run_framework_tests(ci_report=report)
             else:
-                report["orchestrator_passed"] = run_framework_tests((selection or {}).get("framework_tests"))
+                report["orchestrator_passed"] = run_framework_tests((selection or {}).get("framework_tests"), workers=workers)
     if args.mode in ("affected", "delivery"):
         if selection.get("deploy_local"):
             with measured_stage(report, "deploy_local"), child_scope(report):
@@ -1485,8 +1497,13 @@ def execute(args, selection, env, report):
             with measured_stage(report, "script_checks"):
                 report["checked_scripts"] = check_changed_scripts(selection["paths"], env, getattr(args, "script_cache", None))
         # 正式 affected 在每组执行完成后复核工作树，发现漂移必须阻止下一组启动。
-        if args.mode == "delivery" or (report.get("formal") is False and len(selection["python_tests"]) > 1):
+        if args.mode == "delivery":
             run_delivery_python_suites(selection["python_tests"], env, report)
+        elif workers > 1 and len(selection["python_tests"]) > 1:
+            # 按批复核版本，下一批不能在上一批失败或版本漂移后启动。
+            suites = evidence.scheduled_suites(selection["python_tests"], workers)
+            for start in range(0, len(suites), workers):
+                run_delivery_python_suites(suites[start:start + workers], env, report, local_limit=workers)
         else:
             for suite in selection["python_tests"]:
                 with measured_stage(report, suite), child_scope(report):
@@ -1587,9 +1604,11 @@ def execute(args, selection, env, report):
         raise RuntimeError("affected 没有执行任何定向检查，不能判定通过")
 
 
-def run_framework_tests(cases=None, *, ci_report=None):
+def run_framework_tests(cases=None, *, ci_report=None, workers=1):
     """Test the test-selection and safety logic before invoking project tests."""
     options = ["--ci-results"] if ci_report is not None else cases or ()
+    if cases and sys.platform.startswith("linux"):
+        options = ["--local-workers", str(workers), *cases]
     result = captured([sys.executable, "-B", "scripts/test_run_tests.py", *options],
                       test_environment(os.environ, "quick"))
     if ci_report is None:
@@ -1612,8 +1631,13 @@ def run_framework_tests(cases=None, *, ci_report=None):
 DELIVERY_PYTHON_WORKERS = 6
 
 
-def run_delivery_python_suites(suites, env, report):
-    """Run independent Python suites concurrently and retain evidence in plan order."""
+def local_workers(limit, available):
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return max(1, min(limit, cpus, (available or 0) // 1024**3))
+
+
+def run_delivery_python_suites(suites, env, report, *, local_limit=None):
+    """Run independent Python delivery suites concurrently and retain their evidence."""
     selection = report.get("selection") or {}
     assigned = selection.get("python_cases")
     if report.get("ci", {}).get("executor") is not None and (
@@ -1632,9 +1656,7 @@ def run_delivery_python_suites(suites, env, report):
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
                 with process_lock:
                     if cancelled.is_set():
-                        return dict(suite=suite, started_at=started_at, started=started,
-                                    finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
-                                    status="interrupted")
+                        return None
                     if suite == framework:
                         command = [sys.executable, "-B", "scripts/test_run_tests.py", "--ci-results",
                                    *(name.split(".", 1)[1] for name in cases)]
@@ -1655,7 +1677,7 @@ def run_delivery_python_suites(suites, env, report):
                 if (not isinstance(names, list) or not names
                         or not all(isinstance(name, str) and name.startswith(Path(suite).stem + ".") for name in names)
                         or names != sorted(set(names))):
-                    return dict(suite=suite, started_at=started_at, started=started,
+                    return dict(suite=suite, exit_code=returncode, started_at=started_at, started=started,
                                 finished_at=timestamp(), finished=time.monotonic(), output=stdout,
                                 count=None, status="fail")
                 return dict(suite=suite, started_at=started_at, started=started, names=names, status="pass")
@@ -1667,78 +1689,102 @@ def run_delivery_python_suites(suites, env, report):
                 match = re.search(r"^suite_passed=([1-9]\d*)\n\Z", stdout, re.MULTILINE)
                 count = int(match[1]) if match else None
             status = "pass" if returncode == 0 and count else "fail"
-            return dict(suite=suite, started_at=started_at, started=started,
+            if returncode < 0 and cancelled.is_set():
+                status = "interrupted"
+            return dict(exit_code=returncode, suite=suite, started_at=started_at, started=started,
                         finished_at=timestamp(), finished=time.monotonic(), output=stdout,
                         count=count, status=status, record=record)
-        except Exception:
-            return dict(suite=suite, started_at=started_at, started=started,
+        except Exception as error:
+            return dict(error=type(error).__name__, suite=suite, started_at=started_at, started=started,
                         finished_at=timestamp(), finished=time.monotonic(), output="", count=None,
                         status="fail")
 
-    with child_scope(report):
-        workers = DELIVERY_PYTHON_WORKERS
-        if report.get("mode") == "affected":
-            workers = min(3, len(os.sched_getaffinity(0)))
-        if assigned is not None:
-            # 分片内编排器还有独立进程池，给它预留 CPU，避免嵌套 CLI 超时。
-            workers = min(workers, max(2, len(os.sched_getaffinity(0)) - 1))
-        # 两个交付专项会反复创建隔离 Git 仓库。按用例拆批，让空闲进程接手余下工作。
-        split = (report.get("mode") == "affected" and report.get("formal") is False and workers > 1)
-        discovery = {}
-        pool = ThreadPoolExecutor(max_workers=workers)
-        try:
-            futures = {stage: [] for stage in stages}
-            for suite in stages:
-                evidence.checkpoint(report, suite)
-                if suite == framework:
-                    futures[suite].append(pool.submit(run, suite, selection["framework_tests"]))
-                elif split and suite in ("scripts/test_delivery_batch.py", "scripts/test_delivery_check.py"):
-                    discovery[suite] = pool.submit(run, suite, ["--list-cases"])
-                elif assigned is None:
-                    futures[suite].append(pool.submit(run, suite, []))
-            for suite, future in discovery.items():
-                listing = future.result()
-                if listing["status"] != "pass":
-                    futures[suite].append(future)
-                    continue
-                names = listing["names"]
-                for offset in range(0, len(names), 4):
-                    futures[suite].append(pool.submit(run, suite, names[offset:offset + 4]))
+    discovery = {}
+    futures = {stage: [] for stage in stages}
+    try:
+        with child_scope(report):
+            workers = local_limit or DELIVERY_PYTHON_WORKERS
+            if report.get("mode") == "affected" and local_limit is None:
+                workers = min(3, len(os.sched_getaffinity(0)))
+            split = report.get("mode") == "affected" and report.get("formal") is False and workers > 1
             if assigned is not None:
-                from ci_delivery import execution_batches
-                for suite, cases in execution_batches(assigned):
-                    futures[suite].append(pool.submit(run, suite, cases))
-            results = {suite: [future.result() for future in batch] for suite, batch in futures.items()}
-        except BaseException:
-            cancelled.set()
-            with process_lock:
-                active = tuple(processes)
-            for process in active:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline and any(process.poll() is None for process in active):
-                time.sleep(0.02)
-            for process in active:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            pool.shutdown(wait=True, cancel_futures=True)
-            raise
-        else:
-            pool.shutdown(wait=True)
+                # 分片内编排器还有独立进程池，给它预留 CPU，避免嵌套 CLI 超时。
+                workers = min(workers, max(2, len(os.sched_getaffinity(0)) - 1))
+            pool = ThreadPoolExecutor(max_workers=min(workers, max(1, len(stages))))
+            try:
+                for suite in stages:
+                    evidence.checkpoint(report, suite)
+                    if suite == framework:
+                        futures[suite].append(pool.submit(run, suite, selection["framework_tests"]))
+                    elif split and suite in ("scripts/test_delivery_batch.py", "scripts/test_delivery_check.py"):
+                        discovery[suite] = pool.submit(run, suite, ["--list-cases"])
+                    elif assigned is None:
+                        futures[suite].append(pool.submit(run, suite, []))
+                for suite, future in discovery.items():
+                    listing = future.result()
+                    if listing["status"] != "pass":
+                        futures[suite].append(future)
+                        continue
+                    names = listing["names"]
+                    for offset in range(0, len(names), 4):
+                        futures[suite].append(pool.submit(run, suite, names[offset:offset + 4]))
+                if assigned is not None:
+                    from ci_delivery import execution_batches
+                    for suite, cases in execution_batches(assigned):
+                        futures[suite].append(pool.submit(run, suite, cases))
+                for batch in futures.values():
+                    for future in batch:
+                        future.result()
+            except BaseException:
+                with defer_interrupts():
+                    cancelled.set()
+                    with process_lock:
+                        active = tuple(processes)
+                    for process in active:
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGTERM)
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline and any(process.poll() is None for process in active):
+                        time.sleep(0.02)
+                    for process in active:
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+    finally:
+        # 版本检查、信号或清理报错也要保留已启动的专项，未启动的仍由 finalize 标成未执行。
+        failures = record_python_suites(report, futures, assigned, discovery)
+    if failures:
+        raise RuntimeError("Python 专项失败或缺少完成凭证：" + ", ".join(failures))
 
+
+def record_python_suites(report, futures, assigned, discovery):
     failures = []
-    for suite, batch in results.items():
+    for suite, pending in futures.items():
+        batch = [item for task in pending if not task.cancelled() and task.done() and (item := task.result())]
+        if not batch:
+            continue
         print(f"运行 Python 专项 {suite}", flush=True)
         for item in batch:
             print(item["output"], end="")
+        # 提交用例的前提是该专项已完成枚举。
         first = discovery[suite].result() if suite in discovery else min(batch, key=lambda item: item["started"])
         last = max(batch, key=lambda item: item["finished"])
         passed = all(item["status"] == "pass" for item in batch)
-        report.setdefault("stages", []).append(dict(
-            name=suite, started_at=first["started_at"], finished_at=last["finished_at"],
-            status="pass" if passed else "fail", duration_seconds=round(last["finished"] - first["started"], 3)))
-        if passed and suite == framework:
+        status = "pass" if passed else "fail"
+        if not passed and all(item["status"] != "fail" for item in batch):
+            status = "interrupted"
+        stage = dict(name=suite, started_at=first["started_at"], finished_at=last["finished_at"],
+                     status=status, duration_seconds=round(last["finished"] - first["started"], 3))
+        if not passed:
+            stage["diagnostics"] = [
+                dict(error=item.get("error") or ("exit" if item["exit_code"] else "missing_receipt"),
+                     exit_code=item.get("exit_code"))
+                for item in batch if item["status"] != "pass"]
+        report.setdefault("stages", []).append(stage)
+        if passed and suite == "orchestrator_tests":
             record = first["record"]
             report.update(orchestrator_started=record["started"], orchestrator_passed=record["passed"])
         elif passed:
@@ -1748,8 +1794,7 @@ def run_delivery_python_suites(suites, env, report):
                     key: [name for item in batch for name in item["record"][key]] for key in ("started", "passed")}
         else:
             failures.append(suite)
-    if failures:
-        raise RuntimeError("Python 专项失败或缺少完成凭证：" + ", ".join(failures))
+    return failures
 
 
 def check_changed_scripts(paths, env, cache=None):

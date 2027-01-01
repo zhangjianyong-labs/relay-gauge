@@ -1,7 +1,8 @@
-"""直接推送 reg 时检查目标、快进关系和实际推送范围，不依赖远端 CI。"""
+"""检查任务分支的待推送范围，直接更新 reg 另核实仓库、快进与审批。"""
 
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -28,12 +29,54 @@ def emergency(repo, base, head):
     return command == f"reg-emergency {repo} {base} {head}" and bool(reason.strip())
 
 
+def task_hooks_ready():
+    # Git 钩子有自己的运行环境。直接诊断当前树，保留提交预检对环境覆盖的独立约束。
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import security_hooks
+        report = security_hooks.diagnose()
+        if not report.healthy or report.config != security_hooks.inspect_config():
+            return False
+        grafts = security_hooks.git("rev-parse", "--git-path", "info/grafts")
+        return not os.path.lexists(grafts)
+    except Exception:
+        return False
+
+
+def scan_task(remote, head, base):
+    # 新分支只排除目标仓库已公布的主线历史，不依据本地可能过期的跟踪引用。
+    zero = "0" * 40
+    if not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in (head, base)):
+        raise ValueError
+    if head == zero:
+        return 0
+    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    if base == zero:
+        row = subprocess.check_output(
+            ["git", "ls-remote", "--exit-code", "--refs", "--", remote, "refs/heads/main"],
+            env=env, stderr=subprocess.DEVNULL, timeout=30, text=True)
+        match = re.fullmatch(r"([0-9a-f]{40})\trefs/heads/main\n", row)
+        if not match:
+            raise ValueError
+        base = match[1]
+    return subprocess.run(["./scripts/check-sensitive.sh", "range", base, head], env=env).returncode
+
+
 def main(remote, updates):
     target = None
+    diagnosed = False
     for line in updates:
         fields = line.split()
         if len(fields) != 4:
             raise ValueError
+        if fields[2].startswith("refs/heads/task/"):
+            if not diagnosed:
+                if not task_hooks_ready():
+                    print("任务推送预检未通过，请按 docs/deployment.md 核对当前树的安全钩子、规则和历史。", file=sys.stderr)
+                    return 1
+                diagnosed = True
+            if scan_task(remote, fields[1], fields[3]):
+                return 1
         if fields[2] == "refs/heads/reg":
             if target is not None:
                 raise ValueError
@@ -70,5 +113,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main(sys.argv[1], sys.stdin))
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        print("无法核实 reg 推送目标或提交范围。", file=sys.stderr)
+        print("无法核实推送目标或提交范围。", file=sys.stderr)
         raise SystemExit(2)

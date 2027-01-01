@@ -12,7 +12,7 @@ import task_ci
 import delivery_check
 from delivery_check import pages, positive, sha
 from issue_check import NetworkError, RequestDenied, read_api
-from check_pr_body import Blocked, check_remote, require
+from check_pr_body import Blocked, check_remote, refs, require
 from task_evidence import Identity, READ_ERRORS, matches_repositories, matches_side, verify_attempt
 
 
@@ -20,9 +20,20 @@ class Pending(Exception):
     """单次只读查询尚无终态。"""
 
 
-def timeout_marker(identity, body):
-    context = json.dumps([identity.repository, task_ci.marker(identity), body]).encode()
-    return f"wait-v1 {identity.run_id}/{identity.run_attempt} {sha256(context).hexdigest()}"
+def source_marker(identity, pr):
+    require(isinstance(pr.get("title"), str) and pr["title"].strip()
+            and isinstance(pr.get("body"), str), "缺少可核实的 PR 标题或正文")
+    declaration = json.dumps([pr["title"], pr["body"]]).encode()
+    return task_ci.marker(identity) + " " + sha256(declaration).hexdigest()
+
+
+def scope_marker(numbers):
+    return "scope-v1 " + sha256(json.dumps(sorted(numbers)).encode()).hexdigest()
+
+
+def timeout_marker(identity, pr):
+    context = json.dumps([identity.repository, source_marker(identity, pr)]).encode()
+    return f"wait-v2 {identity.run_id}/{identity.run_attempt} {sha256(context).hexdigest()}"
 
 
 class TaskWaitTimeout(Blocked):
@@ -115,6 +126,7 @@ class RunHistory:
         self.freeze_task = freeze_task
         self.latest = {}
         self.repository_id = None
+        self.run_heads = {}
 
     def observe_repositories(self, *repositories):
         for repo in repositories:
@@ -133,6 +145,8 @@ class RunHistory:
         require(previous is None or pair >= previous, f"{name}运行或轮次倒退")
         if self.freeze_task and name == "任务 CI":
             require(previous in (None, pair), "任务 CI 运行或轮次已变化，禁止补跑")
+        require(self.run_heads.setdefault((name, pair[0]), run["head_sha"]) == run["head_sha"],
+                f"{name}同一运行的提交身份已变化")
         self.latest[name] = pair
 
 
@@ -150,14 +164,14 @@ def latest_task_run(get, repository, number, pr, candidate):
     require(all(positive(row.get("id")) and positive(row.get("run_attempt")) for row in matches),
             "任务 CI 运行身份无效")
     latest = max(matches, key=lambda row: row["id"])
-    require(sum(row["id"] == latest["id"] for row in matches) == 1, "任务 CI 最新运行重复")
+    require(sum(row.get("id") == latest["id"] for row in rows) == 1, "任务 CI 最新运行重复或身份冲突")
     require(latest.get("path") == task_ci.WORKFLOW and latest["head_sha"] in (head["sha"], candidate)
             and same_pr_run(latest, number, repository, head["ref"], head["sha"], base["sha"]),
-            "最新任务 CI 工作流、PR 或合并候选不符")
+            "最新任务 CI 工作流、PR 或合并候选不符，请核实主线并更新任务分支完整重测")
     # 同一 head 和 base 转为待审后，等待新的正式候选，禁止回退到旧成功轮次。
     title = latest.get("display_title") or ""
     if re.fullmatch(r"Task CI pull_request [0-9a-f]{40} candidate", title):
-        require(title == f"Task CI pull_request {candidate} candidate", "任务 CI 合并候选不符")
+        require(title == f"Task CI pull_request {candidate} candidate", "任务 CI 合并候选不符，请更新任务分支并完整重测")
     else:
         return None
     return latest
@@ -168,7 +182,23 @@ def confirm_task(get, pr, identity, history):
     require(final is not None and (final["id"], final["run_attempt"]) == (identity.run_id, identity.run_attempt)
             and delivery_check.verified_outcome(final, "任务 CI") == "success",
             "复查时任务 CI 运行、轮次或结论已变化")
-    history.observe_repositories(final["repository"], final["head_repository"])
+    history.observe("任务 CI", final)
+
+
+def task_binding(identity, jobs, get, *, edited):
+    if not edited:
+        return task_ci.binding_from_jobs(jobs)
+    # 仅元数据编辑没有对应的新任务运行。沿用旧运行前，从可信基线核对其工作流。
+    path = f"repos/{identity.repository}/actions/runs/{identity.run_id}/attempts/{identity.run_attempt}"
+
+    def snapshot(endpoint, *options):
+        if endpoint == f"{path}/jobs?per_page=100":
+            return [dict(total_count=len(jobs), jobs=jobs)]
+        return get(endpoint, *options)
+
+    binding = task_ci.load_binding(identity.repository, identity.run_id, identity.run_attempt, get=snapshot)
+    require(binding, "编辑后无法核实可信任务工作流，请以最新声明更新任务分支并完整重测")
+    return binding
 
 
 def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 * 60, once=False, history=None):
@@ -176,14 +206,20 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
     pr = event["pull_request"]
     require(pr.get("draft") is False, "草稿 PR 不能作为正式合并候选")
     number, head, base = event["number"], pr["head"], pr["base"]
-    require(head["repo"]["full_name"] == repository and base["repo"]["full_name"] == repository
+    require(positive(number) and pr.get("number", number) == number
+            and all(sha(value) and value != "0" * 40 for value in (head["sha"], base["sha"]))
+            and head["sha"] != base["sha"]
+            and head["repo"]["full_name"] == repository and base["repo"]["full_name"] == repository
             and re.fullmatch(r"task/[1-9][0-9]*", head["ref"])
             and base["ref"] == "main", "任务 PR 来源或目标无效")
     root = f"repos/{repository}"
     deadline = time.monotonic() + timeout
     get = bounded_reader(get, deadline)
     history = history or RunHistory()
-    history.observe_repositories(head["repo"], base["repo"])
+    history.observe_repositories(event.get("repository", {}), head["repo"], base["repo"])
+    edited = event.get("action") == "edited"
+    require(not edited or "base" not in event.get("changes", {}),
+            "PR 目标分支变化，请更新任务分支并完整重测")
 
     def current_candidate():
         current = get(f"{root}/pulls/{number}")
@@ -193,15 +229,19 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                 and current["head"]["repo"]["full_name"] == current["base"]["repo"]["full_name"] == repository,
                 "等待期间任务 PR 或 main 基线已变化")
         history.observe_repositories(current["head"]["repo"], current["base"]["repo"])
-        check_remote(current, repository)
+        declared = check_remote(current, repository)
+        require(refs(current["body"]) == declared,
+                "正文与可见工单范围不符，请在正文开头逐行声明 Refs，更新任务分支并完整重测")
+        require(isinstance(current.get("title"), str) and current["title"].strip()
+                and current["title"] == pr.get("title"), "等待期间标题已变化或缺失")
         require(current["body"] == pr["body"], "等待期间任务 PR 正文已变化")
         candidate = current.get("merge_commit_sha")
         require(sha(candidate) and candidate not in ("0" * 40, head["sha"], base["sha"])
                 and current.get("mergeable") is not False, "当前任务合并候选无法核实")
-        return candidate
+        return candidate, scope_marker(declared)
 
     # 预期合成提交由平台 PR 独立给出，不能从待核验的 job 标记反推。
-    candidate = current_candidate()
+    candidate, scope = current_candidate()
     require(pr.get("merge_commit_sha") in (None, candidate), "任务事件与当前合并候选不符")
     first_task = None
     while True:
@@ -217,16 +257,26 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
                 path = f"{root}/actions/runs/{run_id}/attempts/{attempt}"
                 run = get(path)
                 jobs = pages(f"{path}/jobs?per_page=100", "jobs", get)
-                require(run.get("display_title") == latest["display_title"], "任务 CI 轮次与候选标记不符")
-                result = verify_attempt(identity, task_ci.candidate_jobs(), binding=task_ci.binding_from_jobs(jobs),
-                                        run=run, jobs=jobs)
-                require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过")
-                require(current_candidate() == candidate, "复查时任务合并候选已变化")
+                require(run.get("display_title") == latest["display_title"] and run.get("head_sha") == latest["head_sha"],
+                        "任务 CI 轮次与候选标记不符，请更新任务分支并完整重测")
+                binding = task_binding(identity, jobs, get, edited=edited)
+                result = verify_attempt(identity, task_ci.candidate_jobs(), binding=binding, run=run, jobs=jobs)
+                require(result.state == "passed", "当前任务候选的同轮 required jobs 未全部通过，请保留失败记录并排查后完整重测")
+                markers = [step for job in jobs if job["name"] == "Task identity"
+                           for step in job["steps"] if step["name"].startswith("scope-v1 ")]
+                require(len(markers) == 1 and delivery_check.verified_outcome(markers[0], "工单范围") == "success",
+                        "缺少唯一的工单范围凭证，请以最新主线创建新候选完整重测")
+                require(scope == markers[0]["name"],
+                        "工单范围变化或首段声明不完整，请核对验收要求，在正文开头逐行声明 Refs 并更新任务分支完整重测")
+                if not once:
+                    # 交付端在来源检查后另查主线。Actions 自身也须对照当前主线顶端。
+                    require(delivery_check.branch_tip("main", get) == base["sha"], "主线基线已变化，请同步主线并完整重测")
+                require(current_candidate() == (candidate, scope), "复查时任务合并候选或工单范围已变化")
                 history.observe_repositories(run["repository"], run["head_repository"])
                 confirm_task(get, pr, identity, history)
                 require(time.monotonic() < deadline, "等待当前任务 CI 超时")
                 return identity
-            require(state in ("waiting", "in_progress"), "当前任务候选的同轮 required jobs 未全部通过")
+            require(state in ("waiting", "in_progress"), "当前任务候选的同轮 required jobs 未全部通过，请保留失败记录并排查后完整重测")
         if once:
             raise Pending("任务 CI 尚未出现" if latest is None else "任务 CI 排队或运行中")
         remaining = deadline - time.monotonic()
@@ -237,7 +287,7 @@ def verify_task(event, repository, *, get=read_api, sleep=time.sleep, timeout=9 
             require(latest is not None and identity.valid(), "等待超时，缺少可核实的任务 CI")
             require(first_task == identity, "等待超时，任务 CI 运行或轮次已变化")
             raise TaskWaitTimeout(identity)
-        require(current_candidate() == candidate, "等待期间任务合并候选已变化")
+        require(current_candidate() == (candidate, scope), "等待期间任务合并候选或工单范围已变化")
 
 
 def verify(event, phase, repository, *, get=read_api, output=None, sleep=time.sleep):
@@ -255,11 +305,11 @@ def verify(event, phase, repository, *, get=read_api, output=None, sleep=time.sl
         except TaskWaitTimeout as error:
             if output:
                 with open(output, "a", encoding="utf-8") as stream:
-                    print("timeout=" + timeout_marker(error.identity, event["pull_request"]["body"]), file=stream)
+                    print("timeout=" + timeout_marker(error.identity, event["pull_request"]), file=stream)
             raise
         if output:
             with open(output, "a", encoding="utf-8") as stream:
-                print("binding=" + task_ci.marker(identity), file=stream)
+                print("binding=" + source_marker(identity, event["pull_request"]), file=stream)
     return "passed"
 
 

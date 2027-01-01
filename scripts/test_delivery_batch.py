@@ -125,6 +125,65 @@ atexit.register(event, 'end')
         self.init('--branch', 'main')
         return exact
 
+    def test_offline_and_status_are_read_only(self):
+        self.direct_plan()
+        self.run_check(0, self.prepare_gh({}), self.script, self.plan, "--offline", *DIRECT, "--json")
+        self.assertEqual(json.loads(self.stdout)["stats"]["actual"], 0)
+        self.assertFalse(self.requests())
+        self.data[ROOT + "/pulls/325/reviews?per_page=100"] = [[]]
+        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, "--status", *DIRECT, "--json")
+        status = json.loads(self.stdout)["delivery_status"]
+        self.assertEqual(status["remaining"], 6)
+        self.assertEqual(status["stage"], "已合入，核对交付进度")
+        self.assertEqual(status["head"], HEAD)
+        self.assertEqual(status["next"], [322, "comment"])
+        self.assertFalse(self.writes())
+
+    def test_task_status_without_plan(self):
+        self.direct_fixture()
+        key = ROOT + "/pulls?state=all&base=main&head=example:task/320&per_page=100"
+        self.data[key] = [[dict(number=325)]]
+        self.pr["head"]["ref"] = "task/320"
+        self.pr["base"]["sha"] = "c" * 40
+        self.pr.update(merged=False, merged_at=None, state="open", draft=True)
+        reviews = ROOT + "/pulls/325/reviews?per_page=100"
+        self.data[reviews] = [[dict(commit_id=HEAD, state="CHANGES_REQUESTED")]]
+        def query(code):
+            self.run_check(code, self.prepare_gh(self.data), self.script, "--status", "--task", "320", "--json")
+            self.assertFalse(self.writes())
+            self.assertFalse(self.plan.exists())
+            return json.loads(self.stdout)["delivery_status"]
+        result = query(0)
+        self.assertEqual(result["review"]["changes_requested"], 1)
+        self.assertEqual(result["stage"], "草稿")
+        self.assertEqual(len(result["issues"]), 2)
+        self.data[reviews] = ["denied"]
+        self.assertTrue(query(1)["blocked"])
+        self.data[key][0].append(dict(number=326))
+        self.assertTrue(query(1)["blocked"])
+
+    def test_offline_history_does_not_mask_remaining_problem(self):
+        self.direct_plan()
+        plan = json.loads(self.plan.read_text())
+        ticket = plan["tickets"]["322"]
+        ticket["history"] = "首次测试失败，已修复并复测通过。"
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(0, self.prepare_gh({}), self.script, self.plan, "--offline", *DIRECT)
+        self.assertIn("历史：", self.stdout)
+        self.assertIn("当前结论：通过", self.stdout)
+        self.preview(*DIRECT)
+        self.assertIn("历史：首次测试失败，已修复并复测通过。", self.stdout)
+        for detail in ("未部署", "待复核", "回归测试通过 2/3", "当前检查失败",
+                       "仍有 1 个失败用例", "仍有一项待修复"):
+            ticket["history"] = "首次测试失败，已修复并复测通过，" + detail
+            self.plan.write_text(json.dumps(plan))
+            self.run_check(1, self.prepare_gh({}), self.script, self.plan, "--offline", *DIRECT)
+            self.assertFalse(self.requests())
+        ticket["history"] = "首次测试失败，已修复并复测通过。更正：仍在等待部署。"
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(1, self.prepare_gh({}), self.script, self.plan, "--offline", *DIRECT)
+        self.assertFalse(self.requests())
+
     def test_direct_delivery_closes_parent_last_with_task_evidence(self):
         exact = self.direct_plan()
         self.preview(*DIRECT)

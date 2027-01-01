@@ -69,6 +69,12 @@ def draft(issue, data, merge, commits, history):
     links = [f'https://github.com/{issue.repository}/commit/{value}'
              for value in dict.fromkeys([merge, *data['commits']])]
     fields = [f'改动：{summary}', *links, history, f'验证：{verification}']
+    prior = data.get("history", "")
+    require(isinstance(prior, str) and (not prior or prior.isprintable()), "历史处理结果须为单行")
+    if prior:
+        require(not re.search(r"[<>`~]", prior), "历史处理结果须为可见纯文本")
+        require(re.search(r"已解决|已修复|复测通过|已恢复", prior), "请记录历史问题的处理结果")
+        fields.extend(["历史：" + prior, "当前结论：通过"])
     if manual:
         fields.append('人工验收：' + ('已' if manual.startswith('通过') else '') + manual)
     text = '\n\n'.join(filter(None, fields))
@@ -186,7 +192,7 @@ def snapshot(parent, number, previous, plan=None, *, branch='reg', deployed=None
     commits = audit.pr_commits(pr)
     head = pr['head']['sha']
     require(audit.sha(head) and head in commits, 'PR 源提交与提交列表不符')
-    scope = SimpleNamespace(repository=repo, parent=parent, pr=number, merge=merge, tip=tips[-1], previous=previous,
+    scope = SimpleNamespace(repository=repo, parent=parent, pr=number, pr_info=pr, merge=merge, tip=tips[-1], previous=previous,
                             history=history_note(previous, repo, merge), numbers=numbers,
                             commits=commits, commits_digest=digest([head, pr['merged_at'], sorted(commits)]),
                             ci=ci, branch=branch, required_commit=required_commit)
@@ -275,6 +281,9 @@ def check_target(scope, number, data, text):
                 declaration = declaration.replace(scope.required_commit, '')
                 visible = visible.replace(scope.required_commit, '')
             require(' '.join(declaration.split()) in ' '.join(visible.split()), '远端部署声明不可见或与预览不符')
+            if data.get("history"):
+                require("历史：" + data["history"] in visible and "当前结论：通过" in visible,
+                        "历史处理结果或当前结论不可见")
             visible = '\n'.join(line for line in visible.splitlines()
                                 if line.startswith(('改动：', '验证：', '人工验收：')))
             require_verification(next((line.removeprefix('验证：') for line in visible.splitlines()
@@ -440,6 +449,8 @@ def deployment_statement(args):
     reason, deployed = args.no_deploy_reason, args.verified_local_main
     require(args.verified_release_pr is None and (deployed is None) != (reason is None),
             '任务直发须声明已核实的部署版本或无需部署的理由')
+    if deployed is not None:
+        require(audit.sha(deployed), "部署版本须为完整提交")
     if deployed is None:
         require(reason.isprintable() and len(reason.strip()) >= 3 and not re.search(r'[<>`~\[\]]', reason),
                 '须用单行纯文本填写无需部署理由')
@@ -447,6 +458,13 @@ def deployment_statement(args):
     else:
         deployment = f'本地部署核验通过（main） {deployed}，健康检查通过'
     return deployment
+
+
+def task_history(number, repository, ci, deployment):
+    require(audit.positive(number) and re.fullmatch(r"actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*", ci),
+            "任务 PR 或 CI 轮次无效")
+    return (f'任务 PR #{number} 已合入 main，任务 CI 通过，{deployment}。\n\n'
+            f'https://github.com/{repository}/{ci}')
 
 
 def execute(scope, plan, args):
@@ -457,8 +475,7 @@ def execute(scope, plan, args):
     if scope.branch == 'main':
         require(str(scope.parent) in tickets, '任务计划缺少父单，请人工核实交付记录')
         scope.deployment = deployment_statement(args)
-        history = (f'任务 PR #{scope.pr} 已合入 main，任务 CI 通过，{scope.deployment}。\n\n'
-                   f'https://github.com/{scope.repository}/{scope.ci}')
+        history = task_history(scope.pr, scope.repository, scope.ci, scope.deployment)
         for ticket in tickets.values():
             require(all('<!--' not in ticket[key] for key in ('summary', 'verification', 'manual')),
                     '任务交付字段不能包含隐藏评论')
@@ -492,6 +509,18 @@ def execute(scope, plan, args):
     path = args.plan.with_name(f'delivery-progress-{digest(args.plan.name)}.json')
     notes = receipts(scope, done)
     confirmation = validate_checkpoint(path, token, approval, done, todo, notes)
+    if args.status:
+        state.delivery_status = dict(
+            parent=scope.parent, pr=scope.pr, branch=scope.branch, merge=scope.merge,
+            stage="已合入，核对交付进度", delivery="已核实合入和 CI",
+            comments="已核实本地草稿及远端进度",
+            ci=scope.ci, verified_steps=len(done), remaining=len(todo),
+            next="待定写入须先人工核实" if confirmation else todo[0] if todo else PARENT_NEXT if state.waiting_parent else "复核关单和清理",
+            pending_confirmation=bool(confirmation),
+            **local_status(scope, args),
+            issues={str(n): dict(state=item.state, unchecked=len(item.missing)) for n, item in scope.issues.items()})
+        print(json.dumps(state.delivery_status, ensure_ascii=False))
+        return
     if args.apply is None:
         targets = [scope.parent] if release_pr is not None else [n for n in drafts if n != state.waiting_parent]
         print(f'{scope.repository} PR #{scope.pr}，执行账号 {scope.actor}，交付顺序 {targets}')
@@ -572,8 +601,162 @@ def execute(scope, plan, args):
             print(f'子单复核通过；父单 #{state.waiting_parent} 保持开放，{PARENT_NEXT}')
 
 
+def worktree_status(scope, branch, head):
+    import resource_tasks
+    import resource_worktrees as trees
+
+    matches = [row for row in trees._records(Path.cwd()) if row.get("branch") == "refs/heads/" + branch]
+    if not matches:
+        return dict(worktree="未发现任务分支工作树", cleanup="须核实登记")
+    if len(matches) != 1 or matches[0].get("HEAD") != head:
+        return dict(worktree="任务版本或归属已变化", cleanup="保留")
+    root = Path(matches[0]["worktree"])
+    admin = trees._admin(trees._common(Path.cwd()), root)
+    result = dict(worktree="任务头一致，未核实本地改动", cleanup="保留，未确认交还")
+    if os.path.lexists(admin / "locked") or os.path.lexists(root / ".relay-gauge-keep"):
+        result["cleanup"] = "已标记保留"
+    elif os.path.lexists(admin / trees.RETURN_MARKER):
+        if scope.merge and resource_tasks.valid_return(
+                Path.cwd(), root, branch.split("/")[1], str(scope.parent), str(scope.pr), head, scope.merge):
+            result["cleanup"] = "已交还，原占用或权限限制待复核"
+        else:
+            result["cleanup"] = "交还记录未核实，保留"
+    return result
+
+
+def local_status(scope, args):
+    """状态只作线索。审批、版本和清理仍须分别通过原有检查。"""
+    pr = scope.pr_info
+    head = pr["head"]["sha"]
+    require(audit.sha(head), "PR 头提交无效")
+    status = dict(head=head, review="未核实", local_evidence="未提供正式报告",
+                  worktree="未核实", cleanup="未核实")
+    if args.report is not None:
+        import runner_evidence
+        from run_tests import selected_files
+        try:
+            report = json.loads(args.report.read_text(encoding="utf-8"), object_pairs_hook=runner_evidence.unique_fields)
+            runner_evidence.verify(report, selected_files)
+        except (runner_evidence.Rejected, *runner_evidence.INVALID):
+            raise VerificationError("正式报告未通过核验") from None
+        require(report["mode"] == "affected" and report["commit"] == head and
+                report["base"] == pr["base"]["sha"] and not report["coordination"].get("previous_cleanup_unverified"),
+                "正式报告与任务版本不符")
+        status.update(local_evidence="任务版本正式报告已核验", timing=report["timing"],
+                      coverage_gaps=len(report["selection"]["gaps"]))
+    branch = pr["head"].get("ref", "")
+    if re.fullmatch(r"task/[1-9][0-9]*", branch):
+        try:
+            status.update(worktree_status(scope, branch, head))
+        except (OSError, ValueError, ImportError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            status["cleanup"] = "无法核实，保留"
+    if scope.pr:
+        reviews = audit.list_rows(f"{audit.ROOT}/pulls/{scope.pr}/reviews?per_page=100", "审查")
+        status["review"] = dict(current_head_reviews=sum(r.get("commit_id") == head for r in reviews),
+                                changes_requested=sum(r.get("commit_id") == head and r.get("state") == "CHANGES_REQUESTED"
+                                                      for r in reviews))
+    return status
+
+
+def task_status(args):
+    """没有计划时按工单发现同仓任务。查询不生成审批摘要或进度文件。"""
+    parent = args.task
+    issues = check_issues(parent)
+    repo = issues[0].repository
+    require(all(item.repository == repo for item in issues), "跨仓库范围须人工处理")
+    branch = f"task/{parent}"
+    owner = repo.split("/")[0]
+    rows = audit.list_rows(f"{audit.ROOT}/pulls?state=all&base=main&head={owner}:{branch}&per_page=100", "任务 PR")
+    require(len(rows) <= 1, "同一任务存在多个 PR，请核对实际版本和计划")
+    state = dict(parent=parent, branch="main", pr=None, merge=None, ci="未核实", delivery="未核实",
+                 issues={str(item.number): dict(state=item.state, unchecked=len(item.missing)) for item in issues})
+    args.progress.delivery_status = state
+    if not rows:
+        head = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "--verify", "refs/heads/" + branch],
+                                       text=True, timeout=10, stderr=subprocess.DEVNULL).strip()
+        pr = dict(head=dict(sha=head, ref=branch), base=dict(sha=audit.branch_tip("main")))
+        state.update(stage="开发中", ci="未找到任务 PR", next="核对本机验证、审查和提交授权")
+    else:
+        number = rows[0]["number"]
+        require(audit.positive(number), "任务 PR 编号无效")
+        pr = read_api(f"{audit.ROOT}/pulls/{number}")
+        result = audit.AuditResult()
+        audit.check_target(pr, SimpleNamespace(pr=number, branch="main"), repo, result, strict=True)
+        require(not result.blockers and pr["head"]["ref"] == branch and pr["head"]["repo"]["full_name"] == repo
+                and audit.sha(pr["head"]["sha"]) and audit.sha(pr["base"]["sha"]), "任务来源或版本异常")
+        state.update(pr=number, stage="核对任务 PR", next="核对范围及候选，禁止依据摘要合入")
+        if pr["merged"]:
+            require(pr["state"] == "closed" and not pr["draft"] and audit.sha(pr["merge_commit_sha"]),
+                    "合并版本异常")
+            state.update(merge=pr["merge_commit_sha"], stage="已合入", next="核实主线 CI 和原交付计划")
+        elif pr["state"] == "closed":
+            state.update(stage="未合入已关闭", next="人工核对关闭原因")
+        elif pr["draft"]:
+            state.update(stage="草稿", next="完成验证和审查后核对转正式授权")
+    scope = SimpleNamespace(pr_info=pr, parent=parent, pr=state["pr"], merge=state["merge"])
+    state.update(local_status(scope, args), base=pr["base"]["sha"])
+    if state["merge"]:
+        result = audit.AuditResult()
+        audit.check_scope(pr, issues, result, quiet=True)
+        require(not result.blockers and not result.pending, "当前声明与工单范围不符")
+        state["ci"] = task_version(repo, pr, state["merge"])
+        state.update(delivery="主线 CI 通过，交付记录待核实", next="用原计划核对交付及清理状态")
+    elif state["pr"] and pr["state"] == "open" and not pr["draft"]:
+        import check_task_pr
+        from task_evidence import READ_ERRORS
+        inputs = SimpleNamespace(pr=state["pr"], issue=[item.number for item in issues],
+                                 head_sha=state["head"], base_sha=state["base"], timeout=60, wait=False)
+        try:
+            with redirect_stdout(None):
+                code = check_task_pr.check(inputs, pr["body"].replace("\r\n", "\n"))
+        except READ_ERRORS:
+            state.update(ci="无法核实", next="核对基线、声明与当前轮次，运行 check_task_pr.py")
+            raise VerificationError("任务候选或来源检查未通过，请复核当前轮次") from None
+        state.update(ci="运行中或待生成" if code else "任务候选与来源已核实",
+                     next="继续只读跟踪" if code else "核对本机证据、审查与合入授权")
+    print(json.dumps(state, ensure_ascii=False))
+
+
+def offline(plan, args):
+    """使用计划生成与在线流程相同的评论。离线结果不能用于授权写入。"""
+    require(plan["tickets"] and audit.sha(plan["merge"]), "缺少工单或提交")
+    require(re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", plan["repository"])
+            and plan.get("branch", "reg") in ("main", "reg"), "计划仓库或分支不符")
+    history = plan.get("history", "")
+    if plan.get("branch") == "main":
+        history = task_history(plan["pr"], plan["repository"], plan["ci"], deployment_statement(args))
+    else:
+        require(args.verified_local_main is None and args.verified_release_pr is None,
+                "发布续办需在线核实发布 PR 和版本")
+    drafts = {}
+    for key, data in plan["tickets"].items():
+        require(re.fullmatch("[1-9][0-9]{0,15}", key), "工单编号异常")
+        if key == str(plan["parent"]) and plan.get("branch", "reg") == "reg" and len(plan["dependencies"]) > 1 and not data["summary"]:
+            continue
+        lines = data["verified"]
+        require(isinstance(lines, list) and all(map(audit.positive, lines)) and lines == sorted(set(lines))
+                and lines == data["pending"], f"#{key} 清单尚未确认")
+        require(all(audit.sha(c) for c in data["commits"]), f"#{key} 提交格式无效")
+        issue = SimpleNamespace(number=int(key), repository=plan["repository"], body_html="")
+        text = draft(issue, data, plan["merge"], data["commits"], history)
+        problems = list(audit.comment_problems(text, manual_required=bool(data["manual"]), draft=True))
+        require(not problems, f"#{key} 评论需复核 " + "、".join(f"第{n}行 {reason}" for n, _, reason in problems))
+        drafts[key] = text
+    require(drafts, "没有待检查评论")
+    with tempfile.TemporaryDirectory() as folder:
+        for key, text in drafts.items():
+            Path(folder, key + ".md").write_text(text, encoding="utf-8")
+        subprocess.run(["./scripts/check-sensitive.sh", "snapshot", folder], check=True, capture_output=True)
+    for key, text in drafts.items():
+        print(f"#{key}\n{text}")
+    print("离线预检通过，未核实远端、提交归属、人工验收要求或写入授权")
+
+
 def run(args):
     os.umask(0o077)
+    if args.task is not None:
+        require(Path.cwd() == Path(__file__).resolve().parents[1], "须在仓库根目录执行")
+        return task_status(args)
     require(Path.cwd() == Path(__file__).resolve().parents[1] and not args.plan.resolve().is_relative_to(Path.cwd()),
             '在仓库根目录执行，使用仓库外私有计划文件')
     if args.init:
@@ -602,6 +785,8 @@ def run(args):
         branch = plan.get('branch', 'reg')
         require(args.branch is None or args.branch == branch, '目标分支与计划不符')
         require(branch == 'main' or args.no_deploy_reason is None, '仅任务直发可声明无需部署')
+        if args.offline:
+            return offline(plan, args)
         scope = snapshot(plan['parent'], plan['pr'], plan['previous'], plan, branch=branch,
                          deployed=args.verified_local_main, joint=args.apply is not None)
         # 原格式没有 CI 轮次、全体负责人和已闭单指纹。仅在内存补齐，摘要绑定新证据，
@@ -624,8 +809,11 @@ def save_pending(args):
 
 def main():
     parser = audit.DeliveryParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('plan', type=Path)
+    parser.add_argument('plan', type=Path, nargs='?')
+    parser.add_argument('--task', type=int, help='无计划时按父工单编号查询 main 任务')
     actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--offline', action='store_true', help='仅离线检查计划与评论')
+    actions.add_argument('--status', action='store_true', help='只读核实远端交付状态与下一步')
     actions.add_argument('--init', nargs=2, type=int, metavar=('PARENT', 'PR'))
     actions.add_argument('--apply', metavar='PREVIEW_DIGEST')
     parser.add_argument('--confirm-not-applied', metavar='DIGEST', help='仅限已人工核实待定步骤未生效后随 --apply 指定')
@@ -633,15 +821,27 @@ def main():
     parser.add_argument('--verified-local-main', metavar='SHA', help='声明本地部署成功，已核实 main 运行版本和健康检查')
     parser.add_argument('--branch', choices=('reg', 'main'), help='初始化默认 reg；任务直发指定 main，后续默认沿用计划')
     parser.add_argument('--no-deploy-reason', help='任务直发时声明本次无需部署的理由')
+    parser.add_argument('--report', type=Path, help='状态查询时核验任务头的正式 affected 报告')
     parser.add_argument('--previous-pr', type=int)
     parser.add_argument('--json', action='store_true', help='仅输出脱敏结果与请求统计')
     args = parser.parse_args()
+    if args.task is not None:
+        if not args.status or not audit.positive(args.task) or any(value is not None for value in (
+                args.plan, args.branch, args.previous_pr, args.verified_release_pr, args.verified_local_main,
+                args.no_deploy_reason)):
+            parser.invalid('--task 仅用于无计划的只读状态查询')
+    elif args.plan is None:
+        parser.invalid('须指定计划文件或用 --status --task 查询')
+    if args.report and not args.status:
+        parser.invalid('报告仅用于状态核验')
     if args.init and any(value is not None for value in
                          (args.no_deploy_reason, args.verified_local_main, args.verified_release_pr)):
         parser.invalid('部署声明仅用于预览和执行')
     if args.confirm_not_applied is not None and args.apply is None:
         parser.invalid('--confirm-not-applied 仅用于执行原计划')
     phase = 'init' if args.init else 'preview' if args.apply is None else 'apply'
+    if args.offline or args.status:
+        phase = 'offline' if args.offline else 'status'
     stats.reset(phase)
     args.progress = progress()
     error = reason = None
@@ -651,9 +851,16 @@ def main():
     except VerificationError as exc:
         error = str(exc)
         reason = 'denied' if isinstance(exc, RequestDenied) else 'verification_failed'
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, subprocess.SubprocessError):
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, ImportError, subprocess.SubprocessError):
         error = '计划、远端数据或敏感信息检查异常，已停止；请核实后重新预览'
         reason = 'invalid_data_or_scan'
+    if error and phase == "status":
+        status = getattr(args.progress, "delivery_status", {})
+        status.update(blocked=True, reason=reason)
+        status.setdefault("next", "停止操作，复核远端、权限和本机证据")
+        args.progress.delivery_status = status
+        if not args.json:
+            print(json.dumps(status, ensure_ascii=False))
     if args.progress.pending:
         reason = 'write_unverified'
         error = '写入结果无法核实，先核对远端，禁止盲目重试：' + error
@@ -669,6 +876,7 @@ def main():
                               resumed=args.progress.resumed, before_parent=args.progress.before_parent,
                               waiting_parent=args.progress.waiting_parent,
                               next_step=PARENT_NEXT if args.progress.waiting_parent and not error else None,
+                              delivery_status=getattr(args.progress, 'delivery_status', None),
                               stats=stats.snapshot())))
     else:
         print(stats.summary(), f"；响应不确定但回读确认 {args.progress.recovered} 次", file=sys.stderr)
