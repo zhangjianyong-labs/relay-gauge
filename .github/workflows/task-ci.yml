@@ -92,8 +92,11 @@ jobs:
                       and group["base_ref"] == "refs/heads/main")
               pr = int(match[1])
               pull = read(f"pulls/{pr}")
-              require(group["base_sha"] == pull["base"]["sha"])
-              base_sha = pull["base"]["sha"]
+              # The PR snapshot can lag behind the base of the rebuilt queue candidate.
+              base_sha = group["base_sha"]
+              main = read("git/ref/heads/main")
+              require(main["ref"] == group["base_ref"] and main["object"]["type"] == "commit"
+                      and main["object"]["sha"] == base_sha)
               candidate_sha = sha
 
           base, head = pull["base"], pull["head"]
