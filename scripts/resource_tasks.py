@@ -454,8 +454,9 @@ def _finish_local(repo, number, pr, parent, task, branch, origin, returned, proo
             return dict(status="retained", reason="task_changed", runs=runs)
         item = rows[0]
         retained["reason"] = item["reason"]
-        if "usage_detail" in item:
-            retained["usage_detail"] = item["usage_detail"]
+        for key in ("usage_detail", "usage_denied"):
+            if key in item:
+                retained[key] = item[key]
     if item["status"] == "eligible":
         retained = trees.cleanup(repo, delivery, rows)[0]
     return dict(retained, runs=runs)
