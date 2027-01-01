@@ -411,16 +411,23 @@ class WorktreeTests(unittest.TestCase):
         root = self.managed_task()
         with patch("sys.argv", ["resource_tasks.py", "finish", "321", "456"]), \
                 patch("resource_tasks._audit", return_value=self.receipt), patch.object(Path, "cwd", return_value=self.repo):
-            for target, reason in (("resource_tasks._fetch", "fetch_failed"),
-                                   ("resource_worktrees._admin", "cleanup_unverified"),
-                                   ("repair_security_hooks.publish", "return_unconfirmed")):
-                with self.subTest(target=target), (root / "source").open(), \
-                        patch(target, side_effect=PermissionError("private detail")), \
-                        patch("sys.stdout", new_callable=io.StringIO) as out:
-                    self.assertEqual(tasks.main(), 1)
-                    self.assertEqual(json.loads(out.getvalue()), dict(delivery="accepted_closed",
-                                                                     worktree=dict(status="failed", reason=reason)))
-                    self.assertTrue(root.exists())
+            with patch.dict(os.environ, GITHUB_ACTIONS="true"), patch.object(tasks, "finish") as finish, \
+                    patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as refused:
+                tasks.main()
+            self.assertEqual(refused.exception.code, 2)
+            finish.assert_not_called()
+            # 只有临时仓库的本机收尾场景使用本机环境。
+            with patch.dict(os.environ, GITHUB_ACTIONS="false"):
+                for target, reason in (("resource_tasks._fetch", "fetch_failed"),
+                                       ("resource_worktrees._admin", "cleanup_unverified"),
+                                       ("repair_security_hooks.publish", "return_unconfirmed")):
+                    with self.subTest(target=target), (root / "source").open(), \
+                            patch(target, side_effect=PermissionError("private detail")), \
+                            patch("sys.stdout", new_callable=io.StringIO) as out:
+                        self.assertEqual(tasks.main(), 1)
+                        self.assertEqual(json.loads(out.getvalue()), dict(delivery="accepted_closed",
+                                                                         worktree=dict(status="failed", reason=reason)))
+                        self.assertTrue(root.exists())
 
     def test_task_finish_retains_unverified_history_and_drift(self):
         root = self.managed_task()
