@@ -79,6 +79,34 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(binding, asdict(replace(PR, kind="main", event="push")))
         self.assertIsNone(task_ci.binding_from_jobs(jobs("reg")))
 
+    def test_previous_main_uses_its_own_workflow_only_for_verified_push(self):
+        version = b"previous workflow"
+        rows = jobs("main")
+
+        def get(path, *options):
+            if "/jobs?" in path:
+                return [dict(total_count=len(rows), jobs=rows)]
+            self.assertEqual(path, f"repos/{PR.repository}/contents/{WORKFLOW}?ref={CANDIDATE}")
+            return dict(type="file", path=WORKFLOW, encoding="base64", content=base64.b64encode(version).decode())
+
+        def load(commit):
+            return task_ci.load_binding(PR.repository, 101, 2, get=get, merged_sha=commit)
+
+        with patch.object(subprocess, "check_output", return_value=version) as read:
+            self.assertIsNone(load(None))
+            self.assertIsNone(load(HEAD))
+            self.assertEqual(load(CANDIDATE), asdict(replace(PR, kind="main", event="push")))
+            self.assertEqual(read.call_args.args[0][-1], f"{CANDIDATE}:{WORKFLOW}")
+            read.return_value = b"unrelated"
+            self.assertIsNone(load(CANDIDATE))
+            read.side_effect = subprocess.CalledProcessError(1, "git")
+            self.assertIsNone(load(CANDIDATE))
+            read.reset_mock()
+            for branch in (QUEUE, PR.head_ref):
+                rows = jobs(branch)
+                self.assertIsNone(load(CANDIDATE))
+            read.assert_not_called()
+
     def test_loader_checks_candidate_workflow_against_trusted_copy(self):
         data = (ROOT / WORKFLOW).read_bytes()
         rows = jobs()

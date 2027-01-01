@@ -64,7 +64,14 @@ def binding_from_jobs(jobs):
         return None
 
 
-def load_binding(repository, run_id, run_attempt, *, get=read_api):
+def workflow_bytes(repository, candidate, get):
+    file = get(f"repos/{repository}/contents/{WORKFLOW}?ref={candidate}")
+    if file["path"] != WORKFLOW or file["type"] != "file" or file["encoding"] != "base64":
+        raise ValueError("任务工作流内容无法核实")
+    return base64.b64decode("".join(file["content"].splitlines()), validate=True)
+
+
+def load_binding(repository, run_id, run_attempt, *, get=read_api, merged_sha=None):
     """从指定轮次读取身份；只接受与调用方受信副本一致的工作流。"""
     if not (isinstance(repository, str) and positive(run_id) and positive(run_attempt) and re.fullmatch(r"[A-Za-z0-9-]+/(?!\.\.?$)[A-Za-z0-9_.-]+", repository)):
         return None
@@ -75,10 +82,17 @@ def load_binding(repository, run_id, run_attempt, *, get=read_api):
         if not binding or any(binding[k] != v for k, v in (
                 ("repository", repository), ("run_id", run_id), ("run_attempt", run_attempt))):
             return None
-        file = get(f"{root}/contents/{WORKFLOW}?ref={binding['candidate_sha']}")
-        if (file["path"] == WORKFLOW and file["type"] == "file" and file["encoding"] == "base64"
-                and base64.b64decode("".join(file["content"].splitlines()), validate=True)
-                == (Path(__file__).resolve().parents[1] / WORKFLOW).read_bytes()):
+        candidate = binding["candidate_sha"]
+        if merged_sha is not None and (binding["event"] != "push" or candidate != merged_sha):
+            return None
+        data = workflow_bytes(repository, candidate, get)
+        if data == (Path(__file__).resolve().parents[1] / WORKFLOW).read_bytes():
+            return binding
+        # 升级工作树可能已是新版。仅对独立核实已在主线的 push 逐字节核对历史对象。
+        if merged_sha is not None and data == subprocess.check_output(
+                ["git", "--no-replace-objects", "cat-file", "blob", f"{merged_sha}:{WORKFLOW}"],
+                env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL=""),
+                stderr=subprocess.DEVNULL, timeout=10):
             return binding
     except READ_ERRORS + (AttributeError,):
         return None
