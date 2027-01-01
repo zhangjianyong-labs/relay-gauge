@@ -34,6 +34,7 @@ func startRejectionRoute(t *testing.T, s *store, groups ...int64) string {
 }
 
 func checkRouteResolutionCancellation(t *testing.T) {
+	parallelDatabaseTest(t)
 	s, meter := meteredRequestStore(t, newTestDatabase(t))
 	group := saveCodexFixtureGroup(t, s, "resolution", qualityModel)
 	key := startRejectionRoute(t, s, group)
@@ -90,6 +91,7 @@ func relayRejectionRequest(t *testing.T, s *store, key, model string, onSelectio
 }
 
 func checkRouteStaleCredential(t *testing.T) {
+	parallelDatabaseTest(t)
 	for _, phase := range []string{"selected", "resolution_failure"} {
 		t.Run(phase, func(t *testing.T) {
 			s, meter := meteredRequestStore(t, newTestDatabase(t))
@@ -127,6 +129,7 @@ func checkRouteStaleCredential(t *testing.T) {
 }
 
 func checkRouteReplacedDuringPreparation(t *testing.T) {
+	parallelDatabaseTest(t)
 	s, meter := meteredRequestStore(t, newTestDatabase(t))
 	a := saveCodexFixtureGroup(t, s, "original", qualityModel)
 	b := saveCodexFixtureGroup(t, s, "backup", qualityModel)
@@ -155,6 +158,7 @@ func checkRouteReplacedDuringPreparation(t *testing.T) {
 }
 
 func checkRouteClosureBeforeSend(t *testing.T) {
+	parallelDatabaseTest(t)
 	for _, phase := range []string{"preparing", "selected", "selected_with_backup"} {
 		t.Run(phase, func(t *testing.T) {
 			s, db := openRelayTestStore(t)
@@ -198,6 +202,7 @@ func checkRouteClosureBeforeSend(t *testing.T) {
 }
 
 func checkRouteRestoredDuringBackup(t *testing.T) {
+	parallelDatabaseTest(t)
 	s, db := openRelayTestStore(t)
 	first := saveCodexFixtureGroup(t, s, "first", qualityModel)
 	second := saveCodexFixtureGroup(t, s, "second", qualityModel)

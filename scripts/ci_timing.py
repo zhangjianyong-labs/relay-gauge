@@ -154,7 +154,7 @@ def measure(run, jobs, pair=None):
     result.update(queue_seconds=(first - queued).total_seconds(), execution_seconds=elapsed,
                   end_to_end_seconds=(finished - queued).total_seconds(), total_seconds=(finished - created).total_seconds())
     if not baseline and (pair is not None or not needs_pair):
-        result["within_budget"] = elapsed <= BUDGET_SECONDS
+        result["within_budget"] = result["end_to_end_seconds"] <= BUDGET_SECONDS
     return result
 
 

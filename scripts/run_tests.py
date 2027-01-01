@@ -621,6 +621,9 @@ def database(mode, env, report, fault_tests=False, *, deadline=None):
                 if fault_tests:
                     with measured_stage(report, "mysql_fault_tests"):
                         run_mysql_faults(report, env, data, pid, before)
+                # 只调整已核验的临时内存实例，保留重做日志及刷盘策略。
+                if mode in ("affected", "race") and report["mysql_storage"] == "tmpfs":
+                    mysql(env, "SET GLOBAL innodb_log_writer_threads=OFF")
                 yield inventory
             except (Exception, KeyboardInterrupt) as error:
                 # Finish verification and instance teardown even on a test failure.
@@ -730,16 +733,21 @@ def can_split_mysql(root):
 class GoProcesses:
     """在主线程接到中断时，取消已启动和尚在等待实例就绪的 Go 命令。"""
 
-    def __init__(self):
+    def __init__(self, binary):
+        self.binary = binary
         self.lock = threading.Lock()
         self.cancelled = False
         self.active = set()
 
     def start(self, command, **kwargs):
+        from ci_go import SHARD_BINARY
+
         with self.lock:
             if self.cancelled:
                 raise RuntimeError("分片已中断")
-            process = subprocess.Popen(command, **kwargs)
+            argv = [self.binary if arg == SHARD_BINARY else arg for arg in command]
+            kwargs["cwd"] = TRAFFIC_PACKAGE
+            process = subprocess.Popen(argv, **kwargs)
             self.active.add(process)
             return process
 
@@ -759,13 +767,20 @@ class GoProcesses:
 def run_full_instances(args, env, report, groups):
     import ci_go
 
-    processes = GoProcesses()
     started = time.monotonic()
+    # 主实例的私有可执行目录在所有工作线程退出后才会清理。
+    binary = Path(env["TMPDIR"]).resolve() / "shard.test"
+    report["go_build"] = ci_go.build_command()
+    try:
+        subprocess.run(ci_go.build_command(binary), env=env, check=True)
+    except subprocess.CalledProcessError:
+        raise RuntimeError("分片 Go 测试编译失败") from None
+    processes = GoProcesses(binary)
     parts = report["mysql_partitions"] = [{} for _ in groups]
 
     def run(index, names):
         part = parts[index]
-        command = ci_go.instance_command(report["ci"], index, names)
+        command = ci_go.instance_command(report["ci"], names)
         # 首组使用外层已完成身份核验的主实例。额外实例各自启动、复核和清理。
         child_env = test_environment(env, "full") if index else env.copy()
         if index:
@@ -1469,7 +1484,8 @@ def execute(args, selection, env, report):
         if args.mode == "affected" and selection["tooling"]:
             with measured_stage(report, "script_checks"):
                 report["checked_scripts"] = check_changed_scripts(selection["paths"], env, getattr(args, "script_cache", None))
-        if args.mode == "delivery":
+        # 正式 affected 在每组执行完成后复核工作树，发现漂移必须阻止下一组启动。
+        if args.mode == "delivery" or (report.get("formal") is False and len(selection["python_tests"]) > 1):
             run_delivery_python_suites(selection["python_tests"], env, report)
         else:
             for suite in selection["python_tests"]:
@@ -1597,7 +1613,7 @@ DELIVERY_PYTHON_WORKERS = 6
 
 
 def run_delivery_python_suites(suites, env, report):
-    """Run independent Python delivery suites concurrently and retain their evidence."""
+    """Run independent Python suites concurrently and retain evidence in plan order."""
     selection = report.get("selection") or {}
     assigned = selection.get("python_cases")
     if report.get("ci", {}).get("executor") is not None and (
@@ -1634,7 +1650,16 @@ def run_delivery_python_suites(suites, env, report):
                     with process_lock:
                         processes.discard(process)
             record = None
-            if assigned is not None and returncode == 0:
+            if cases == ["--list-cases"]:
+                names = json.loads(stdout) if returncode == 0 else None
+                if (not isinstance(names, list) or not names
+                        or not all(isinstance(name, str) and name.startswith(Path(suite).stem + ".") for name in names)
+                        or names != sorted(set(names))):
+                    return dict(suite=suite, started_at=started_at, started=started,
+                                finished_at=timestamp(), finished=time.monotonic(), output=stdout,
+                                count=None, status="fail")
+                return dict(suite=suite, started_at=started_at, started=started, names=names, status="pass")
+            if cases and returncode == 0:
                 import ci_delivery
                 record = ci_delivery.read_result(stdout, cases, framework=suite == framework)
                 count = len(cases)
@@ -1652,18 +1677,33 @@ def run_delivery_python_suites(suites, env, report):
 
     with child_scope(report):
         workers = DELIVERY_PYTHON_WORKERS
+        if report.get("mode") == "affected":
+            workers = min(3, len(os.sched_getaffinity(0)))
         if assigned is not None:
             # 分片内编排器还有独立进程池，给它预留 CPU，避免嵌套 CLI 超时。
             workers = min(workers, max(2, len(os.sched_getaffinity(0)) - 1))
-        pool = ThreadPoolExecutor(max_workers=min(workers, max(1, len(stages))))
+        # 两个交付专项会反复创建隔离 Git 仓库。按用例拆批，让空闲进程接手余下工作。
+        split = (report.get("mode") == "affected" and report.get("formal") is False and workers > 1)
+        discovery = {}
+        pool = ThreadPoolExecutor(max_workers=workers)
         try:
             futures = {stage: [] for stage in stages}
             for suite in stages:
                 evidence.checkpoint(report, suite)
                 if suite == framework:
                     futures[suite].append(pool.submit(run, suite, selection["framework_tests"]))
+                elif split and suite in ("scripts/test_delivery_batch.py", "scripts/test_delivery_check.py"):
+                    discovery[suite] = pool.submit(run, suite, ["--list-cases"])
                 elif assigned is None:
                     futures[suite].append(pool.submit(run, suite, []))
+            for suite, future in discovery.items():
+                listing = future.result()
+                if listing["status"] != "pass":
+                    futures[suite].append(future)
+                    continue
+                names = listing["names"]
+                for offset in range(0, len(names), 4):
+                    futures[suite].append(pool.submit(run, suite, names[offset:offset + 4]))
             if assigned is not None:
                 from ci_delivery import execution_batches
                 for suite, cases in execution_batches(assigned):
@@ -1692,7 +1732,7 @@ def run_delivery_python_suites(suites, env, report):
         print(f"运行 Python 专项 {suite}", flush=True)
         for item in batch:
             print(item["output"], end="")
-        first = min(batch, key=lambda item: item["started"])
+        first = discovery[suite].result() if suite in discovery else min(batch, key=lambda item: item["started"])
         last = max(batch, key=lambda item: item["finished"])
         passed = all(item["status"] == "pass" for item in batch)
         report.setdefault("stages", []).append(dict(

@@ -11,6 +11,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_delivery_check import ROOT, REPO, EXACT, JOBS, HEAD, MERGE, comment, issue, runs
+from gh_fixture import fixed_reads
 from test_delivery_transport import DeliveryFixture
 
 
@@ -33,6 +34,16 @@ class BatchCLITests(DeliveryFixture):
         super().setUp()
         self.prepare_batch()
         self.data['writes'] = dict.fromkeys(STEPS, 'ok')
+
+    def prepare_gh(self, data):
+        env = super().prepare_gh(data)
+        # 模拟写入只会更新工单、评论及其关系。其余只读对象可在每次 CLI 启动前
+        # 重新序列化。观测并发时所有请求都必须经过带事件记录的 gh。
+        if "writes" in data and "graph_changes" not in data and not getattr(self, "observing", False):
+            prefixes = tuple(ROOT + path for path in ("/branches/", "/pulls/", "/actions/", "/contents/"))
+            readonly = {key: value for key, value in data.items() if key == ROOT or key.startswith(prefixes)}
+            env["PATH"] = fixed_reads(self.root, readonly)
+        return env
 
     def group(self, children=(322,)):
         parent = self.data[PARENT]
@@ -66,6 +77,7 @@ class BatchCLITests(DeliveryFixture):
         return (self.root / 'write-order').read_text().splitlines()
 
     def observe_concurrency(self):
+        self.observing = True
         # 必须在模拟 gh 锁定夹具文件前记录开始，否则并发请求也会看似串行。
         gh = self.root / 'gh'
         shebang, body = gh.read_text().split('\n', 1)

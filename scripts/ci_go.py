@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from runner_evidence import Snapshot, go_declarations, require
-from test_manifest import CI_SHARD_COUNT, TRAFFIC_PACKAGE, go_command, go_packages, test_owner
+from test_manifest import CI_SHARD_COUNT, TRAFFIC_GO_PACKAGE, TRAFFIC_PACKAGE, go_command, go_packages, test_owner
 
 
 # 根据同一轮各片的顶层耗时粗分档。普通用例按 1 计，full-0 额外承担三次故障注入。
@@ -85,7 +85,11 @@ def partition(plan, executor):
         selected = [name for name in names if owners[prefix + name] == executor]
         if selected:
             owned[package] = selected
-    return dict(plan, executor=executor, test_filters=owned)
+    shard = dict(plan, executor=executor, test_filters=owned)
+    # Quick 在同一轮编译并核对 ./...。单包数据库分片只需编译自己执行的包。
+    if instance_groups(shard):
+        shard["go_packages"] = {TRAFFIC_GO_PACKAGE: plan["go_packages"][TRAFFIC_GO_PACKAGE]}
+    return shard
 
 
 def assign(plan):
@@ -116,7 +120,8 @@ def commands(ci):
         if not names:
             raise RuntimeError("CI 测试归属没有选中任何 Go 用例")
         pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
-        return [base + ["-run", pattern] + go_packages(ci["mode"], None)]
+        packages = [TRAFFIC_PACKAGE] if instance_groups(ci) else go_packages(ci["mode"], None)
+        return [base + ["-run", pattern] + packages]
     return [base + go_packages(ci["mode"], None)]
 
 
@@ -141,12 +146,19 @@ def instance_groups(ci):
     return [sorted(group) for group in groups]
 
 
-def instance_command(ci, index, names):
-    command, = commands(dict(ci, test_filters={TRAFFIC_PACKAGE: names}))
-    # 主实例仍编译完整范围，其他实例只编译实际执行的包。
-    if index:
-        command[-1] = TRAFFIC_PACKAGE
-    return command
+# 只在实际启动时展开，报告和控制台中不保留临时路径。
+SHARD_BINARY = "<shard.test>"
+
+
+def build_command(binary=SHARD_BINARY):
+    return ["go", "test", "-trimpath", "-c", "-o", binary, TRAFFIC_PACKAGE]
+
+
+def instance_command(ci, names):
+    pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
+    return ["go", "tool", "test2json", "-t", "-p", TRAFFIC_GO_PACKAGE, SHARD_BINARY,
+            "-test.v=test2json", "-test.timeout=40m", f"-test.parallel={ci['parallel']}",
+            "-test.count=1", "-test.run", pattern]
 
 
 def merge_instances(parts):
@@ -172,13 +184,14 @@ def verify_instances(report, ci, expected):
 
     groups, parts = instance_groups(ci), report["mysql_partitions"]
     require(groups and isinstance(parts, list) and len(parts) == len(groups), "数据库实例分组不符")
+    require(report.get("go_build") == build_command()
+            and ci["go_packages"] == {TRAFFIC_GO_PACKAGE: "pass"}, "分片测试编译命令或包不符")
     go_stage, = [stage for stage in report["stages"] if stage["name"] == "go_tests"]
     start, end = evidence.span(go_stage, "duration_seconds")
     for index, (part, names) in enumerate(zip(parts, groups)):
-        require(part["go_commands"] == [instance_command(ci, index, names)] and part["go_cached"] == [],
+        require(part["go_commands"] == [instance_command(ci, names)] and part["go_cached"] == [],
                 "数据库实例命令或缓存状态不符")
-        packages = {evidence.GO_PREFIX.rstrip("/"): "pass"} if index else ci["go_packages"]
-        require(part["go_packages"] == packages, "数据库实例编译包不符")
+        require(part["go_packages"] == ci["go_packages"], "数据库实例编译包不符")
         require(not {"mysql_faults", "mysql_fault_cleanup", "mysql_fault_evidence"}.intersection(part),
                 "额外的故障注入凭证")
         if index:
@@ -205,6 +218,7 @@ def verify_execution(report, ci, expected):
     if "mysql_partitions" in report:
         verify_instances(report, ci, expected)
         return expected
+    require("go_build" not in report, "普通 Go 命令包含额外编译凭证")
     require(report.get("go_cached") == [], "普通 Go 缓存结果不能作为本轮实跑")
     require(report.get("go_commands") == commands(ci), "普通 Go 执行参数不符")
     for package, status in ci["go_packages"].items():

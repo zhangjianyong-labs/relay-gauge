@@ -19,7 +19,7 @@ import (
 
 // This fixture exposes only synthetic observer events on two disposable HTTPS
 // servers. The sessions, shared store, EventSource and page are the real ones.
-func checkServiceNodeBrowser(t *testing.T) {
+func checkServiceNodeBrowser(t *testing.T, output io.Writer) {
 	db := newTestDatabase(t)
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -83,8 +83,6 @@ func checkServiceNodeBrowser(t *testing.T) {
 		cmd.Env = append(cmd.Env, "RELAYGAUGE_TEST_SSE_TIMINGS=1")
 	}
 	cmd.Stdin = strings.NewReader(password)
-	cmd.Stdout = os.Stdout // only sanitized summaries; never forward browser diagnostics
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("service node browser: %v", err)
-	}
+	cmd.Stdout = output
+	runBrowserCommand(t, cmd, "accept-service-nodes.py")
 }

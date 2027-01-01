@@ -1,6 +1,7 @@
 package relaygauge
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -224,6 +225,7 @@ func (relay *parityRelay) duringScore(t *testing.T, owner, peer *store, work, id
 func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 	for _, mode := range []string{"disabled", "healthy", "hang", "cancel", "crash", "nonzero", "overflow", "broken", "memory", "wrong-package", "missing", "duplicate"} {
 		t.Run(mode, func(t *testing.T) {
+			parallelDatabaseTest(t)
 			owner, peer, db := testNodePair(t)
 			const prices = `{"version":"synthetic","active":{"input":"1","cached":"0.5","output":"5"}}`
 			if _, err := db.ExecContext(t.Context(), `REPLACE INTO official_model_prices(model,data) VALUES ('gpt-5-mini',?),(?,?)`, prices, parityModel, prices); err != nil {
@@ -232,7 +234,15 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			if err := owner.syncConfig(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			autoSettingsAPI(t, owner, combinedPelicanFields)
+			// Saving workspace settings also evicts other cases' loopback
+			// transports from the process-wide proxy cache. Set only this
+			// database's auto-generation policy through its config writer.
+			if err := owner.configTransaction(t.Context(), configSettings, func(ctx context.Context, tx *sql.Tx) error {
+				return saveAutoPelican(ctx, tx, autoPelicanSettings{Enabled: true, enabledSet: true, RequestThreshold: 200})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			owner.wakeScheduler()
 			relay := newParityRelay(t, owner, db)
 			upstream := &fingerprintUpstream{steps: make(chan fingerprintReply, 3)}
 			samples := httptest.NewServer(upstream.serve(t))
@@ -247,16 +257,14 @@ func TestGenerationFingerprintRelayParityMySQL(t *testing.T) {
 			if err := owner.saveDetectionJudgment(work, "fail"); err != nil {
 				t.Fatal(err)
 			}
-			pkg := releaseFixtureWithCalibration(t, "parity", false)
-			for _, entry := range []*store{owner, peer} {
-				if mode != "disabled" {
-					if err := entry.verifyFingerprintBuiltin(pkg); err != nil {
-						t.Fatal(err)
-					}
-				}
+			var dir string
+			if mode != "disabled" {
+				pkg := releaseFixtureWithCalibration(t, "parity", false)
+				verifyBuiltinFixture(t, owner, pkg)
+				verifyBuiltinFixture(t, peer, pkg)
+				dir = pkg.Directory
 			}
 			queueParitySamples(upstream)
-			dir := pkg.Directory
 			fault := mode != "disabled" && mode != "healthy"
 			if fault {
 				if err := os.WriteFile(dir+".fault", []byte(mode), 0600); err != nil {

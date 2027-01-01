@@ -251,6 +251,7 @@ func TestFingerprintReleaseConfigUnavailable(t *testing.T) {
 }
 
 func TestFingerprintReleaseIndependentNodesMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	owner, peer, db := testNodePair(t)
 	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
 	// Legacy membership cannot block a new or upgraded node.
@@ -284,6 +285,7 @@ func TestFingerprintReleaseIndependentNodesMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseScoringMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	db := newTestDatabase(t)
 	key := bytes.Repeat([]byte{73}, 32)
 	target := enrollTestDatabase(t, db, key)
@@ -380,6 +382,7 @@ func TestFingerprintReleaseScoringMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	owner, peer, _ := testNodePair(t)
 	first, second := releaseFixture(t, "v1"), releaseFixture(t, "v2")
 	for _, pkg := range []fingerprintPackage{first, second} {
@@ -415,6 +418,7 @@ func TestFingerprintReleaseRevokeAndRecheckMySQL(t *testing.T) {
 }
 
 func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	owner, peer, db := testNodePair(t)
 	pkg := releaseFixture(t, "cancel")
 	var calls atomic.Int32
@@ -454,9 +458,10 @@ func TestFingerprintCancelAfterPreflightMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseFrozenQueueAndMidSampleMySQL(t *testing.T) {
+	t.Setenv("RELAYGAUGE_FINGERPRINT_CONCURRENCY", "1")
 	for _, event := range []string{"disable", "revoke", "tamper", "switch", "unavailable", "rotate", "missing"} {
 		t.Run(event, func(t *testing.T) {
-			t.Setenv("RELAYGAUGE_FINGERPRINT_CONCURRENCY", "1")
+			parallelDatabaseTest(t)
 			owner, peer, db := testNodePair(t)
 			first, second := releaseFixture(t, "first"), releaseFixture(t, "second")
 			for _, entry := range []*store{owner, peer} {
@@ -617,6 +622,7 @@ func TestFingerprintReleaseStopDuringScoreMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseDisableAcrossEntriesMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	owner, peer, db := testNodePair(t)
 	first := releaseFixture(t, "v1")
 	alias := first
@@ -680,6 +686,7 @@ func TestFingerprintReleaseDisableAcrossEntriesMySQL(t *testing.T) {
 }
 
 func TestFingerprintReleaseVersionEvidenceMySQL(t *testing.T) {
+	parallelDatabaseTest(t)
 	one, two, db, target := fingerprintAutoFixture(t, func(context.Context, fingerprintTask) (fingerprintResult, error) {
 		return syntheticFingerprint(false), nil
 	})
