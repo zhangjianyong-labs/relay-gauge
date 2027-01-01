@@ -21,6 +21,15 @@
 
 切换前保存保护快照并核实无在途合并。保留 GitHub Actions 绑定的 Main release gate 和管理员保护，精确匹配 main，使用 merge、构建并发 1、每批最少和最多各 1、全部成功、超时 30 分钟。核对队列候选的两个工作流和实际主线提交的独立 CI。队列异常时先暂停入队，核实是否已合入，撤出未完成项，恢复原严格检查并回读，再撤销本次队列规则。更新任务工作流本身时，候选副本与可信版本不同会阻断，须另行评审并授权受控切换，禁止跳过证据。
 
+核实队列时先看实际生效的规则，再查本次候选的运行。将 `QUEUE_SHA` 设为 GitHub 队列事件的完整提交号。
+
+```bash
+gh api 'repos/{owner}/{repo}/rules/branches/main' --jq '.[] | select(.type=="merge_queue") | .parameters'
+gh run list --event merge_group --commit "$QUEUE_SHA" --json workflowName,headSha,databaseId,attempt,status,conclusion
+```
+
+确认 Task CI 和 Main source branch policy 都属于该候选。进入 Task identity 检查工单分支、任务头与基线，在 Main release gate 的 Verified 步骤核对引用的任务运行编号及轮次。等待 PR 的实际合入结果，再执行本节的合入后检查。队列引用可能随合入或出队消失，保留运行链接。仅看到空队列不能证明已经合入。
+
 ### 生成和复核任务 PR 正文
 
 在仓库根目录用 Bash 运行。先核实当前 `main` 和任务头的完整 SHA，分别记为 `BASE` 和 `TARGET`。把 `OUT` 设为仓库外私有目录，用编辑器在其中的 `notes.md` 写明变更、验证命令及结果、未覆盖项和风险。不要重复写工单声明或使用自动关单指令。下例由 `task/42` 交付，额外关联的工单用另一个 `--issue` 追加。
