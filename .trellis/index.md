@@ -13,8 +13,7 @@
 - docs/deployment.md — 安全钩子、部署脚本、撤权与共库升级。
 - docs/issue-check.md — 发布基线、合并后 CI 和关单核验。
 - docs/adr/0005-task-ci-upgrade.md — 任务工作流升级为何需要独立授权和切换。
-- .trellis/spec/guides/delivery-assurance.md — 交付优化和验收边界。
-
+- .trellis/spec/guides/delivery-assurance.md — 核对历史验收、CI 补跑授权、交付恢复与工作树回收条件。
 - docs/adr/0006-historical-acceptance.md — 逐项核对历史要求与后续正式决策。
 - docs/delivery-benchmark.md — 复跑批量交付和历史联合检查的请求与耗时对照。
 
