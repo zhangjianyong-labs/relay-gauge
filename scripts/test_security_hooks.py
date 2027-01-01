@@ -28,6 +28,8 @@ class HookFixture(unittest.TestCase):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.git('init', '-q', '-b', 'main')
+        # 临时仓库提交后，后台维护可能在两次只读快照之间移除自己的锁。
+        self.git('config', '--local', 'maintenance.auto', 'false')
         self.git('config', 'user.name', 'Fixture')
         self.git('config', 'user.email', 'fixture@example.com')
         self.metadata = self.repo / '.git'
