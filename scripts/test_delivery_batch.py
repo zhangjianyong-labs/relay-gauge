@@ -35,6 +35,7 @@ class BatchCLITests(DeliveryFixture):
     def setUp(self):
         super().setUp()
         self.prepare_batch()
+        self.pr['head'].update(ref='integration/320', repo=dict(full_name=REPO))
         self.data['writes'] = dict.fromkeys(STEPS, 'ok')
 
     def prepare_gh(self, data):
@@ -110,6 +111,188 @@ atexit.register(event, 'end')
         self.data[key].update(issue(number), body='- [x] 验收')
         self.data[key + COMMENTS] = [[dict(comment(number), user=self.data['user'], updated_at='time')]]
 
+    def review_source(self, number=322, text=None):
+        key = f'{ROOT}/issues/{number}'
+        text = text or ('交付：作品终态补读失败会清除缓存，刷新后可恢复。\n\n'
+                        '验证：\x60affected\x60 通过，隔离回归测试通过。')
+        html = ''.join(f'<p>{s}</p>' for s in text.splitlines() if s).replace(
+            '\x60affected\x60', '<code>affected</code>')
+        note = dict(comment(number), user=self.data['user'], updated_at='before', body=text, body_html=html)
+        self.data[key]['comments'] = 1
+        self.data[key + COMMENTS] = [[note]]
+        return note['id']
+
+    def test_review_requires_each_result_and_keeps_original_after_lost_receipts(self):
+        ident = self.review_source(320)
+        old = self.data[PARENT + COMMENTS][0][0]
+        link = 'https://github.com/example/project/actions/runs/123/attempts/1'
+        old['body'] += '运行：' + link + '。'
+        old['body_html'] = old['body_html'].removesuffix('</p>') + f'运行：<a href="{link}%E3%80%82">{link}。</a></p>'
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', '--json')
+        problem = json.loads(self.stdout)['diagnostics'][0]
+        self.assertEqual((problem['issue'], problem['comment_id'], problem['line']), (320, ident, 1))
+        self.assertIn('--review-comment', problem['next_step'])
+        self.assertNotIn('作品终态', self.stdout)
+        self.init('--review-comment', '320', str(ident), '--single', '320')
+        plan = json.loads(self.plan.read_text())
+        review = plan['tickets']['320']['review']
+        self.assertEqual(review['items'], [dict(original='验收', verification='')])
+        for result in ('', '通过', '预计缓存测试通过', '任务 CI 通过', '改动：处理缓存', '缓存测试通过，但仍有待办'):
+            with self.subTest(result=result):
+                review['items'][0]['verification'] = result
+                self.plan.write_text(json.dumps(plan))
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--offline', '--json')
+                self.assertFalse(self.requests())
+                self.assertEqual(json.loads(self.stdout)['diagnostics'][0]['comment_id'], ident)
+        review['items'][0]['verification'] = '终态补读缓存保护回归测试通过'
+        self.plan.write_text(json.dumps(plan))
+        self.preview('--single', '320')
+        self.assertIn('历史复核：工单 #320，评论 420', self.stdout)
+        self.data['writes'] = dict.fromkeys(STEPS, 'lost')
+        self.apply()
+        self.assertEqual(self.report['recovered'], 3)
+        self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        prior, new = self.data[PARENT + COMMENTS][0]
+        self.assertEqual(prior, old)
+        self.assertIn('复核清单第 1 项：终态补读缓存保护回归测试通过', new['body'])
+        self.assertEqual(self.historical_joint_audit(0)['decision'], 'accepted_closed')
+        self.data[PARENT]['comments'] += 1
+        for text in ('异议：登录数据没有保存。', '我对交付结果持异议。', '反对关闭，登录仍异常。',
+                     '更正：登录功能仍然无法使用。', '更正：登录数据有问题。'):
+            self.data[PARENT + COMMENTS][0].append(dict(prior, id=999, body=text, body_html=f'<p>{text}</p>'))
+            self.assertEqual(self.historical_joint_audit(1)['diagnostics'][0]['comment_id'], 999)
+            self.data[PARENT + COMMENTS][0].pop()
+        self.data[PARENT]['comments'] -= 1
+        prior['updated_at'] = 'changed'
+        self.assertEqual(self.historical_joint_audit(1)['diagnostics'][0]['comment_id'], new['id'])
+        self.apply(1)
+        self.assertFalse(self.writes())
+
+    def test_review_requires_pr_scope_and_is_invalidated_by_source_or_correction(self):
+        self.group()
+        ident = self.review_source(text='实现已提交，PR #301 当前开放待验收。')
+        original = self.data[CHILD + COMMENTS][0][0]
+        endpoint = ROOT + '/pulls/301'
+        self.data[endpoint] = dict(self.pr, number=301, merged=False, merged_at=None, merge_commit_sha=None)
+        args = ('--review-comment', '322', str(ident))
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--init', '320', '325', *args)
+        self.assertIn('原 PR', self.stderr)
+        self.data[endpoint].update(body_html='<p>Refs #322</p>', merged=True, merged_at='2026-01-02T00:00:00Z',
+                                   merge_commit_sha=RELEASED)
+        self.init(*args)
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--json')
+        self.assertFalse(self.writes())
+        plan = json.loads(self.plan.read_text())
+        review = plan['tickets']['322']['review']
+        review['items'][0]['verification'] = '相关测试通过'
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--offline')
+        review['items'][0]['verification'] = '异步刷新和筛选回归测试通过'
+        self.plan.write_text(json.dumps(plan))
+        self.preview()
+        self.assertIn('原 PR #301', self.stdout)
+        correction = dict(original, id=423, body='撤回结论', body_html='<p>撤回结论</p>')
+        for change in ({CHILD + COMMENTS: [[dict(original, updated_at='edited')]]},
+                       {CHILD + COMMENTS: [[original, correction]], CHILD: {'comments': 2}},
+                       {CHILD: {'body': '- [ ] 不同范围'}},
+                       {CHILD + COMMENTS: [[dict(original, body_html='<p>更新</p>')]]}):
+            with self.subTest(change=change):
+                self.data['graph_changes'] = [{}, change]
+                self.apply(1)
+                self.assertFalse(self.writes())
+        del self.data['graph_changes']
+        self.data[endpoint]['state'] = 'open'
+        self.apply(1)
+        self.assertFalse(self.writes())
+        self.data[endpoint]['state'] = 'closed'
+        self.apply()
+        self.assertEqual(self.writes(), [f'{step} 322' for step in STEPS])
+
+    def test_review_normal_entry_cannot_erase_unresolved_comments(self):
+        self.data[PARENT]['comments'] = 2
+        success = dict(comment(320), user=self.data['user'], updated_at='after')
+        for text in ('更正：登录测试失败，问题未解决。', '仍有待办。', '异议：登录数据没有保存。'):
+            with self.subTest(text=text):
+                prior = dict(success, id=419, body=text, body_html=f'<p>{text}</p>')
+                self.data[PARENT + COMMENTS] = [[prior, success]]
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan,
+                               '--init', '320', '325', '--json')
+                self.assertEqual(json.loads(self.stdout)['diagnostics'][0]['comment_id'], 419)
+                self.assertFalse(self.writes())
+
+    def test_review_needs_distinct_objects_in_scope_and_manual_evidence(self):
+        self.review_source(320, '历史：首轮测试失败。人工验收。')
+        labels = ('验收登录功能', '验收刷新功能')
+        self.data[PARENT].update(body='\n'.join('- [ ] ' + label for label in labels),
+                                 body_html=''.join(f'<li><input type="checkbox">{label}</li>' for label in labels))
+        self.init('--review-comment', '320', '420')
+        plan = json.loads(self.plan.read_text())
+        ticket = plan['tickets']['320']
+        ticket['verified'] = [1, 2]
+        first, second = ticket['review']['items']
+        first['verification'] = '登录功能已修复并复测通过'
+        for subject, manual, code in (('', True, 1), ('登录', True, 1), ('导入', True, 1),
+                                      ('刷新', False, 1), ('刷新', True, 0)):
+            with self.subTest(subject=subject, manual=manual):
+                second['verification'] = subject + '已修复并复测通过' if subject else ''
+                ticket['manual'] = '通过：逐项核实' if manual else ''
+                self.plan.write_text(json.dumps(plan))
+                self.run_check(code, self.prepare_gh(self.data), self.script, self.plan)
+                self.assertFalse(self.writes())
+
+    def test_review_rejects_other_trusted_unresolved_comments(self):
+        self.review_source(320)
+        note = self.data[PARENT + COMMENTS][0][0]
+        self.data[PARENT]['comments'] = 2
+        for text in ('验证：登录测试失败。', '仍有待办。', '不同意关闭。'):
+            with self.subTest(text=text):
+                prior = dict(note, id=419, body=text, body_html=f'<p>{text}</p>')
+                self.data[PARENT + COMMENTS] = [[prior, note]]
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan,
+                               '--init', '320', '325', '--review-comment', '320', '420')
+                self.assertFalse(self.plan.exists())
+                self.assertFalse(self.writes())
+
+    def test_review_historical_failure_requires_explicit_retest(self):
+        self.review_source(320, '历史：首轮测试失败。')
+        self.init('--review-comment', '320', '420')
+        plan = json.loads(self.plan.read_text())
+        item = plan['tickets']['320']['review']['items'][0]
+        for text in ('相关测试通过', '登录流程回归测试通过', '登录流程已修复并复测通过'):
+            item['verification'] = text
+            self.plan.write_text(json.dumps(plan))
+            if '已修复' in text:
+                self.preview()
+            else:
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--offline')
+
+    def test_review_does_not_hide_nearby_objections_or_weak_results(self):
+        for text in (
+                '反对关单，当前结果存疑。\n交付：作品终态补读失败会清除缓存。',
+                '验收：测试失败。\n交付：作品终态补读失败会清除缓存。',
+                '交付：作品终态补读失败会清除缓存。\n更正：仍有待办。'):
+            with self.subTest(text=text):
+                self.review_source(320, text)
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan,
+                               '--init', '320', '325', '--review-comment', '320', '420', '--single', '320')
+                self.assertIn('否定', self.stderr)
+        self.review_source(320)
+        self.init('--review-comment', '320', '420', '--single', '320')
+        plan = json.loads(self.plan.read_text())
+        ticket = plan['tickets']['320']
+        for text in ('希望缓存测试通过', '要求缓存测试通过', '改动：缓存测试通过',
+                     '期望终态补读缓存测试通过', '预估缓存测试通过', '假定缓存测试通过',
+                     '缓存测试通过但还需测试通过', '原PR已关闭，全部验收通过', '缓存测试通过，但仍有缺陷'):
+            with self.subTest(text=text):
+                ticket['review']['items'][0]['verification'] = text
+                self.plan.write_text(json.dumps(plan))
+                self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, '--offline', '--json')
+                self.assertEqual(json.loads(self.stdout)['diagnostics'][0]['comment_id'], 420)
+        ticket['review']['items'][0]['verification'] = '终态补读缓存保护回归测试通过'
+        self.plan.write_text(json.dumps(plan))
+        self.run_check(0, self.prepare_gh(self.data), self.script, self.plan, '--offline', '--json')
+
     def direct_fixture(self, children=(322,)):
         self.group(children)
         exact = self.task_push()
@@ -142,6 +325,8 @@ atexit.register(event, 'end')
         contents = f'repos/{REPO}/contents/.github/workflows/task-ci.yml?ref='
         self.data[contents + RELEASED] = self.data[contents + MERGE]
         self.data[exact.replace(MERGE, RELEASED)] = runs(dict(self.run_info, id=82, head_sha=RELEASED))
+        self.data[ROOT + '/actions/runs/82/attempts/1'] = dict(
+            self.run_info, id=82, head_sha=RELEASED, run_attempt=1, conclusion='cancelled')
         original = [dict(job, run_id=82, head_sha=RELEASED) for job in self.jobs]
         original[0]['steps'] = [dict(name=f"task-v1 326 task/322 {DEPLOYED} {'c' * 40} {RELEASED} 82 2",
                                      status='completed', conclusion='success')]
@@ -153,6 +338,7 @@ atexit.register(event, 'end')
 
     def test_cross_pr_status_and_reopened_child_before_parent_close(self):
         self.independent_child()
+        self.pr['base']['sha'] = 'c' * 40
         self.data[ROOT + '/pulls/325/reviews?per_page=100'] = [[]]
         child = ('--child-pr', '322', '326')
         status = self.query_task(0, '--pr', '325', *child)
@@ -203,6 +389,30 @@ atexit.register(event, 'end')
         self.assertEqual(status["next"], [322, "comment"])
         self.assertFalse(self.writes())
 
+    def test_write_rechecks_pull_identity_after_scan(self):
+        self.direct_fixture()
+        self.init('--branch', 'main')
+        self.preview(*DIRECT)
+        for change in (dict(head=dict(self.pr['head'], sha=DEPLOYED)), dict(merged=False),
+                       dict(head=dict(self.pr['head'], ref='task/320')),
+                       dict(base=dict(self.pr['base'], sha=DEPLOYED)), dict(merge_commit_sha=DEPLOYED)):
+            with self.subTest(change=change):
+                self.data['graph_changes'] = [{}, {ROOT + '/pulls/325': change}]
+                self.apply(1, *DIRECT)
+                self.assertIn('批量 PR 身份', self.report['diagnostics'][0]['reason'])
+                self.assertFalse(self.writes())
+
+    def test_snapshot_blocks_foreign_pr_source_before_preview(self):
+        self.group()
+        self.pr.update(changed_files=1)
+        self.pr["head"].update(ref="feature/delivery", repo=dict(full_name="example/other"))
+        self.data[ROOT + "/pulls/325/files?per_page=100"] = [[
+            dict(filename="scripts/test_delivery_batch.py", status="modified")]]
+        self.run_check(1, self.prepare_gh(self.data), self.script, self.plan, "--init", "320", "325", "--json")
+        self.assertFalse(self.plan.exists())
+        self.assertFalse(self.writes())
+        self.assertIn("PR 来源仓库或分支不符", json.loads(self.stdout)["diagnostics"][0]["reason"])
+
     def test_task_status_without_plan(self):
         self.direct_fixture()
         key = ROOT + "/pulls?state=all&base=main&head=example:task/320&per_page=100"
@@ -212,19 +422,105 @@ atexit.register(event, 'end')
         self.pr.update(merged=False, merged_at=None, state="open", draft=True)
         reviews = ROOT + "/pulls/325/reviews?per_page=100"
         self.data[reviews] = [[dict(commit_id=HEAD, state="CHANGES_REQUESTED")]]
-        def query(code):
-            self.run_check(code, self.prepare_gh(self.data), self.script, "--status", "--task", "320", "--json")
-            self.assertFalse(self.writes())
-            self.assertFalse(self.plan.exists())
-            return json.loads(self.stdout)["delivery_status"]
-        result = query(0)
+        result = self.query_task(0)
         self.assertEqual(result["review"]["changes_requested"], 1)
         self.assertEqual(result["stage"], "草稿")
         self.assertEqual(len(result["issues"]), 2)
         self.data[reviews] = ["denied"]
-        self.assertTrue(query(1)["blocked"])
+        self.assertTrue(self.query_task(1)["blocked"])
+        self.data[reviews] = [[]]
         self.data[key][0].append(dict(number=326))
-        self.assertTrue(query(1)["blocked"])
+        self.data[ROOT + "/pulls/326"] = dict(self.pr, number=326, state="closed", draft=False)
+        ambiguous = self.query_task(1)
+        self.assertTrue(ambiguous["blocked"])
+        self.assertIsNone(ambiguous["pr"])
+        self.assertIn("--pr", ambiguous["gap"])
+        self.assertEqual([row["state"] for row in ambiguous["candidates"]], ["open", "closed"])
+        selected = self.query_task(0, "--pr", "325")
+        self.assertEqual(selected["pr"], 325)
+        self.assertIn("显式", selected["candidates"][0]["selection"])
+        self.data[key][0][0].update(head=dict(sha=DEPLOYED))
+        changed = self.query_task(1, "--pr", "325")
+        self.assertIsNone(changed["pr"])
+        self.assertIn("查询期间", changed["gap"])
+
+    def test_task_status_no_local_branch_or_pr(self):
+        self.direct_fixture()
+        git = self.root / "git"
+        git.write_text('#!/bin/bash\n[[ "$*" == "--no-replace-objects rev-parse --verify --quiet '
+                       'refs/heads/task/320" ]] || exit 2\nexit 1\n')
+        state = self.query_task(0)
+        self.assertFalse(state["candidates"])
+        self.assertEqual(state["base"], MERGE)
+        self.assertIsNone(state["head"])
+        self.assertIsNone(state["pr"])
+        self.assertIn("尚无", state["stage"])
+        git.write_text(f'#!/bin/bash\necho {HEAD}\n')
+        state = self.query_task(0)
+        self.assertEqual((state["stage"], state["head"], state["base"]), ("开发中", HEAD, MERGE))
+
+    def test_task_status_partial_integration_and_follow_up(self):
+        # 同组两个子单，原集成明确排除其中一项，补修仍开放。
+        self.tooling()
+        root = ROOT + '/issues/570'
+        self.data[root] = dict(self.data[PARENT], number=570, sub_issues_summary=dict(total=2))
+        self.data[root + SUB] = [[issue(571), dict(self.data[PARENT], number=573)]]
+        timeline = '/timeline?per_page=100'
+        def link(number):
+            return dict(event='cross-referenced', source=dict(issue=dict(
+                number=number, repository_url=f'https://api.github.com/repos/{REPO}', pull_request={})))
+        self.data[root + timeline] = [[link(582)], [link(600)]]
+        self.data[ROOT + '/issues/573' + timeline] = [[link(600), link(591)]]
+        self.data[ROOT + '/pulls/582'] = dict(
+            self.pr, number=582, body_html='<p>Refs #570</p><p>Refs #571</p><p>Refs #573 (另行处理)</p>')
+        follow = dict(self.pr, number=600, state='open', merged=False, merged_at=None,
+                      created_at='2026-01-02T00:00:00Z', body_html='<p>Refs #570</p><p>Refs #573</p>')
+        self.data[ROOT + '/pulls/600'] = follow
+        self.data[ROOT + '/pulls/591'] = dict(follow, number=591, state='closed')
+        status = self.query_task(1, parent=570)
+        self.assertIsNone(status['pr'])
+        self.assertEqual(status['issues']['571'], dict(checked=1, unchecked=0, state='closed'))
+        self.assertEqual(status['issues']['573'], dict(checked=0, unchecked=1, state='open'))
+        history, closed, opened = status['candidates']
+        self.assertEqual((history['number'], history['state'], history['branch']), (582, 'merged', 'reg'))
+        self.assertEqual(history['uncovered'], [573])
+        self.assertEqual(history['declared'], [570, 571])
+        self.assertIn('#571 清单完成', history['evidence']['verified'])
+        self.assertIn('#573 声明', history['evidence']['missing'])
+        self.assertIn('原合并提交 CI', history['evidence']['unverified'])
+        self.assertEqual((closed['number'], closed['state']), (591, 'closed'))
+        self.assertEqual((opened['number'], opened['state']), (600, 'open'))
+        self.assertEqual(opened['linked_issues'], [570, 573])
+        self.assertEqual(opened['follow_up_of'], [582])
+        self.assertEqual(opened['uncovered'], [571])
+        self.assertIn("GET " + root + timeline + "&page=2", self.requests())
+        self.assertEqual(self.requests().count("GET " + ROOT + "/pulls/600"), 1)
+        self.assertTrue(all(line.startswith("GET ") for line in self.requests()))
+        self.assertIsNone(self.query_task(1, '--pr', '582', parent=570)['pr'])
+
+    def test_task_status_explicit_pr_does_not_bypass_identity_or_pagination(self):
+        self.direct_fixture()
+        self.pr["base"]["sha"] = "c" * 40
+        self.pr["head"]["ref"] = "task/320"
+        self.pr.update(merged=False, merged_at=None, state="open", draft=True)
+        for change in (dict(head=dict(self.pr["head"], ref="task/322")),
+                       dict(base=dict(self.pr["base"], repo=dict(full_name="example/other"))),
+                       dict(head=dict(self.pr["head"], repo=dict(full_name="example/other"))),
+                       dict(head=dict(self.pr["head"], sha="bad")),
+                       dict(base=dict(self.pr["base"], sha="bad")), dict(body_html="<p>Refs #320</p>")):
+            with self.subTest(change=change):
+                self.data[ROOT + "/pulls/325"] = dict(self.pr, **change)
+                state = self.query_task(1, "--pr", "325")
+                self.assertIsNone(state["pr"])
+                self.assertTrue(state["candidates"][0]["diagnostics"])
+        self.data[ROOT + "/pulls/325"] = self.pr
+        for failure in ([], "denied", "truncated"):
+            with self.subTest(failure=failure):
+                self.data[CHILD + "/timeline?per_page=100"] = [[dict(event="closed")], failure]
+                state = self.query_task(1, "--pr", "325")
+                self.assertTrue(state["blocked"])
+                self.assertIsNone(state["pr"])
+                self.assertNotIn("GET " + ROOT + "/pulls/325", self.requests())
 
     def decision_plan(self):
         self.group()
@@ -637,6 +933,7 @@ atexit.register(event, 'end')
 
     def tooling(self):
         self.pr.update(changed_files=2)
+        self.pr['base']['sha'] = 'c' * 40
         self.pr['head'].update(ref='feat/delivery-320', repo=dict(full_name=REPO))
         self.data[ROOT + '/pulls/325/files?per_page=100'] = [
             [dict(filename='scripts/delivery_check.py', status='modified')],
@@ -680,9 +977,17 @@ atexit.register(event, 'end')
                 self.apply(1, *release)
                 self.assertFalse(self.writes())
 
-    def query_task(self, expected, *options):
-        self.run_check(expected, self.prepare_gh(self.data), self.script, '--status', '--task', '320',
+    def query_task(self, expected, *options, parent=320):
+        self.data.setdefault(f'{ROOT}/pulls?state=all&base=main&head=example:task/{parent}&per_page=100', [[]])
+        root = f'{ROOT}/issues/{parent}'
+        self.data.setdefault(root + '/timeline?per_page=100', [[]])
+        for page in self.data[root + SUB]:
+            for child in page:
+                self.data.setdefault(f"{ROOT}/issues/{child['number']}/timeline?per_page=100", [[]])
+        self.run_check(expected, self.prepare_gh(self.data), self.script, '--status', '--task', str(parent),
                        *options, '--json')
+        self.assertTrue(all(line.startswith("GET ") or line == "POST graphql" for line in self.requests()))
+        self.assertNotIn('digest', self.stdout)
         self.assertFalse(self.writes())
         self.assertFalse(self.plan.exists())
         self.assertNotIn('reviewer', self.stdout)
@@ -720,6 +1025,9 @@ atexit.register(event, 'end')
         self.data[ROOT + '/pulls/325/reviews?per_page=100'] = [[]]
         state = self.query_task(0)
         self.assertEqual(state['branch'], 'reg')
+        verified = state['candidates'][0]['evidence']['verified']
+        self.assertIn('原合并提交 CI', verified)
+        self.assertIn('#322 交付记录', verified)
         self.assertEqual(state['release'], dict(pr=340, merge=RELEASED))
         self.assertTrue(state['in_main'])
         self.assertFalse(state['deployment']['requires_deployment'])
@@ -1105,6 +1413,32 @@ for _ in range(500):
         self.apply(1)
         self.assertFalse(self.writes())
 
+    def test_reg_approval_binds_source_branch_and_base_revision(self):
+        self.approved()
+        for side, change in (('head', dict(ref='integration/other')), ('base', dict(sha=DEPLOYED))):
+            with self.subTest(side=side):
+                self.data[ROOT + '/pulls/325'] = dict(self.pr, **{side: dict(self.pr[side], **change)})
+                self.apply(1)
+                self.assertFalse(self.writes())
+
+    def test_main_approval_binds_each_task_base_revision(self):
+        self.independent_child()
+        self.init('--branch', 'main', '--child-pr', '322', '326')
+        self.preview(*DIRECT)
+        for number in (325, 326):
+            with self.subTest(pr=number):
+                key = ROOT + f'/pulls/{number}'
+                original = self.data[key]
+                changed = dict(base=dict(original['base'], sha=DEPLOYED))
+                self.data[key] = dict(original, **changed)
+                self.apply(1, *DIRECT)
+                self.assertFalse(self.writes())
+                self.data[key] = original
+                self.data['graph_changes'] = [{}, {key: changed}]
+                self.apply(1, *DIRECT)
+                self.assertFalse(self.writes())
+                del self.data['graph_changes']
+
     def test_ci_drift_stops_writes(self):
         self.approved()
         for change in (dict(run_attempt=3), dict(conclusion='failure'), dict(id=82), None):
@@ -1319,6 +1653,44 @@ for _ in range(500):
         self.apply()
         self.assertEqual(self.writes()[-1], 'close 322')
 
+    def test_legacy_pr_identity_requires_new_approval_and_preserves_inflight_request(self):
+        import delivery_batch as batch
+
+        self.group()
+        self.init()
+        plan = json.loads(self.plan.read_text())
+        del plan['pr_identity']
+        self.plan.write_text(json.dumps(plan))
+        drafts = {int(n): batch.draft(batch.parse_issue(self.data[ROOT + '/issues/' + n]),
+                                      ticket, MERGE, {HEAD, MERGE}, plan['history'])
+                  for n, ticket in plan['tickets'].items()}
+        old = batch.digest([plan, drafts, batch.digest(plan)])
+        self.approval = old
+        self.apply(1)
+        self.assertFalse(self.writes())
+        self.preview()
+        self.assertNotEqual(old, self.approval)
+        self.pr['base']['sha'] = DEPLOYED
+        self.apply(1)
+        self.assertFalse(self.writes())
+        self.pr['base']['sha'] = 'c' * 40
+        # 评论回读中断，模拟旧版共享登记。复制计划后本机只剩共同 Git 目录中的登记。
+        late = self.interrupt(1)
+        shared = self.root / '.git/relay-delivery' / ('issue-' + batch.digest([REPO, 322]))
+        saved = json.loads(shared.read_text())
+        saved['binding'] = batch.digest(old)
+        saved['pending']['acknowledged'] = False
+        shared.write_text(json.dumps(saved))
+        del self.data['graphql']
+        self.fresh_plan(same_remote=True)
+        self.preview()
+        self.assertIn('未生效确认摘要', self.stdout)
+        self.apply(1)
+        self.assertFalse(self.writes())
+        self.data = late
+        self.apply()
+        self.assertEqual(self.writes(), ['checklist 322', 'close 322'])
+
     def test_graph_pages_share_two_retries_for_one_group_read(self):
         self.group((322, 323))
         self.data[PARENT + SUB] = [[ticket] for ticket in self.data[PARENT + SUB][0]]
@@ -1363,6 +1735,66 @@ for _ in range(500):
         self.assertEqual(self.writes(), [f'{step} 320' for step in STEPS])
         self.assertIn('final', stats['phases'])
         self.assertEqual(self.requests()[-1], 'GET ' + EXACT)
+
+    def test_task_status_retry_review_and_close_as_one_group(self):
+        from test_delivery_transport import RetryCITests
+
+        # 两个 CLI 共用同一批远端事实。首轮绿色但跳过，不得直接进入关单。
+        self.direct_fixture()
+        ident = self.review_source()
+        session = RetryCITests()
+        self.addCleanup(session.doCleanups)
+        session.setUp()
+        session.identity_only()
+        session.pr.update(self.pr)
+        session.pr['base']['sha'] = 'c' * 40
+        session.data['user'].update(self.data['user'])
+        session.data['post'] = 'lost'
+        session.data = self.data = {**self.data, **session.data}
+        self.data[ROOT + '/pulls/325/reviews?per_page=100'] = [[]]
+        self.assertTrue(self.query_task(1, '--pr', '325')['blocked'])
+        self.assertIn('GET ' + JOBS.replace('attempts/2', 'attempts/1'), self.requests())
+
+        preview = session.retry(1)
+        self.assertEqual(preview['reason'], 'identity_only')
+        session.data['post'] = 'lost'
+        pending = dict(session.run_info, status='in_progress', conclusion=None)
+        session.data['after'] = dict(sequence=[runs(session.first), runs(pending), runs(session.run_info)])
+        session.complete_identity_attempt()
+        result = session.retry(0, '--authorized-exclusive', '--apply', preview['digest'])
+        self.assertEqual((result['receipt'], result['run_attempt']), ('unknown', 2))
+        self.assertEqual(sum(row.startswith('POST ') for row in session.requests()), 1)
+        self.data = json.loads((session.root / 'fixtures.json').read_text())
+        shutil.copy(Path(__file__).with_name('test_manifest.py'), self.root / 'scripts')
+        state = self.query_task(0, '--pr', '325')
+        self.assertEqual(state['ci'], 'actions/runs/81/attempts/2')
+
+        self.init('--branch', 'main', '--review-comment', '322', str(ident))
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual(plan['ci'], state['ci'])
+        evidence = '终态补读缓存保护回归测试通过'
+        plan['tickets']['322']['review']['items'][0]['verification'] = evidence
+        self.plan.write_text(json.dumps(plan))
+        self.preview(*DIRECT)
+        complete = self.data[JOBS]
+        rows = [job for job in complete[0]['jobs'] if not job['name'].startswith('Task regression shard (full-')]
+        self.data[JOBS] = [dict(total_count=len(rows), jobs=rows)]
+        self.apply(1, *DIRECT)
+        self.assertFalse(self.writes())
+        self.data[JOBS] = complete
+        self.data['writes']['comment'] = 'lost'
+        self.apply(0, *DIRECT)
+        self.assertEqual(self.writes(), [f'{step} {n}' for n in (322, 320) for step in STEPS])
+        self.assertEqual(self.report['recovered'], 2)
+        self.data = json.loads((self.root / 'fixtures.json').read_text())
+        old, new = self.data[CHILD + COMMENTS][0]
+        self.assertEqual(old['id'], ident)
+        self.assertIn(evidence, new['body'])
+        self.assertIn(state['ci'], new['body'])
+        self.run_check(0, self.prepare_gh(self.data), self.script.with_name('delivery_check.py'),
+                       '320', '325', '--branch', 'main', '--phase', 'after', '--json')
+        self.assertEqual(json.loads(self.stdout)['decision'], 'accepted_closed')
+        self.assertFalse(self.writes())
 
     def retry_historical_ci(self):
         from test_delivery_transport import RetryCITests
@@ -1487,6 +1919,10 @@ for _ in range(500):
 
 
 class WriteGuardTests(DeliveryFixture):
+    def setUp(self):
+        super().setUp()
+        self.pr['head'].update(ref='task/320', repo=dict(full_name=REPO))
+
     def prepare_single(self):
         self.prepare_batch()
         self.data['writes'] = dict.fromkeys(STEPS, 'ok')

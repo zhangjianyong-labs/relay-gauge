@@ -1062,9 +1062,48 @@ def inspect_merge(repository, report, api, task_pr):
     return inspect_run(repository, report, api, task_pr=task_pr)
 
 
-def task_merge_jobs(repository, pr, run, path, jobs, api):
+class IncompleteMatrix(VerificationError):
+    """补跑快照无法证明分片全部成功。"""
+
+
+PUSH_SELECTORS = ("task_ci.py", "test_manifest.py", "run_tests.py", "runner_evidence.py",
+                  "runner_docs.py", "runner_frontend.py")
+
+
+def verify_retry_matrix(expected, jobs):
     import task_ci
-    from task_evidence import Identity, verify_attempt
+    from test_manifest import DELIVERY_SHARD_COUNT
+
+    # 任务工作流的完整矩阵包含所有可能的角色。精简的 push 必须按冻结版本重建，
+    # 不能从已返回的名称猜测整组分片是否可以免测。
+    all_names = set(task_ci.candidate_jobs()) | {"Task affected"}
+    found = {job["name"] for job in jobs}
+    required = {*task_ci.REQUIRED_JOBS, "Task affected", "Task regression shard (quick)"}
+    required.update(f"Python delivery shard ({i})" for i in range(DELIVERY_SHARD_COUNT))
+    if (not required <= found <= all_names or len(found) != len(jobs)
+            or any(outcome(job) != ("skipped" if job["name"] == "Task affected" else "success")
+                   for job in jobs)):
+        raise IncompleteMatrix("补跑轮次缺少必需任务、分片或任务结论不符")
+    if found != all_names:
+        try:
+            from runner_evidence import git
+
+            # 只读比较合并提交中的策略，绝不加载历史版本的代码。
+            if (git("rev-parse", "--verify", expected.candidate_sha + "^1") != expected.base_sha
+                    or any(git("cat-file", "blob", f"{expected.candidate_sha}:scripts/{name}", strip=False)
+                           != Path(__file__).with_name(name).read_text() for name in PUSH_SELECTORS)):
+                raise IncompleteMatrix("精简分片的选测规则或基线不符，须按原合并版本核对")
+            plan = task_ci.plan(expected, matrix_only=True)
+        except (OSError, ImportError, RuntimeError, LookupError, TypeError, ValueError, subprocess.SubprocessError):
+            raise IncompleteMatrix("无法复核精简分片，请在具备原合并提交、基线及对应选测脚本的工作树核对") from None
+        required.update(f"Task regression shard ({unit['key']})" for unit in plan["units"])
+        if found != required:
+            raise IncompleteMatrix("补跑轮次与冻结提交的分片计划不符")
+
+
+def task_merge_jobs(repository, pr, run, path, jobs, api, *, original=None):
+    import task_ci
+    from task_evidence import Identity, matches_repositories, verify_attempt
 
     selected = select_jobs(run, jobs, task_ci.REQUIRED_JOBS, strict=True)
     # 排队及执行中的身份步骤可能尚未产生绑定；此时只观察任务，不据此放行。
@@ -1089,6 +1128,29 @@ def task_merge_jobs(repository, pr, run, path, jobs, api):
     evidence = verify_attempt(expected, task_ci.REQUIRED_JOBS, binding=binding, run=run, jobs=jobs)
     if evidence.state != "passed":
         raise VerificationError("任务合并提交身份或同轮任务证据未通过")
+    if run["run_attempt"] > 1:
+        # 独立与批量检查不能依赖某个工作树里的补跑登记。只用首轮结论选择核验规则。
+        if original is None:
+            first = api(f"{ROOT}/{attempt_path(run['id'], 1)}")
+            try:
+                datetime.strptime(first.get("created_at"), "%Y-%m-%dT%H:%M:%SZ")
+            except (AttributeError, TypeError, ValueError):
+                raise VerificationError("无法核实首轮运行身份") from None
+            run_path(first, repository, "main", run["head_sha"], workflow_path=task_ci.WORKFLOW)
+            if (first["id"] != run["id"] or first["run_attempt"] != 1
+                    or not matches_repositories(first, repository)
+                    or first["repository"].get("id") != run["repository"].get("id")
+                    or not positive(first.get("workflow_id")) or not positive(run.get("workflow_id"))
+                    or first["workflow_id"] != run["workflow_id"]
+                    or first["created_at"] != run.get("created_at")):
+                raise VerificationError("无法核实首轮运行身份")
+            original = verified_outcome(first, "首轮任务 CI")
+        if original == "success":
+            if run["run_attempt"] != 2:
+                raise IncompleteMatrix("首轮绿色运行仅接受一次完整补跑")
+            verify_retry_matrix(expected, jobs)
+        elif original not in ("failure", "cancelled", "timed_out"):
+            raise VerificationError("无法核实首轮任务 CI 结论")
     return selected
 
 
@@ -1128,7 +1190,8 @@ UNRESOLVED = re.compile(
     r"(?:未|没(?:有)?|不)(?:全部|能|完全|能全部|实际)?(?:通过|完成|成功|覆盖|验证|验收|测试|运行|执行|跑|结束|成立|属实)"
     r"|(?:仅|只)(?:有|通过|完成|执行)?了?(?:一|少|大)?部分|部分(?:用例|测试|检查|验证|回归)?(?:通过|成功)"
     r"|(?:尚未|还未|未|没有)部署|待(?:修复|部署|跑|确认|验收|验证|测试|复核|人工|上线|办|执行|补充|处理)|仍需|尚需|未解决|阻塞|撤销|撤回|作废|否定"
-    r"|不认可|(?:结论|结果|验收|记录|证据)(?:已)?(?:无效|有误|错误|失效|不正确)"
+    r"|不认可|不同意|反对(?:关单|关闭|结案|验收)|(?:提出|仍有|存在|有|持|保留)异议|异议(?:[：:]|(?:尚|仍)?未)"
+    r"|(?:结论|结果|验收|记录|证据)(?:已)?(?:无效|有误|错误|失效|不正确)|仍(?:然)?(?:无法|不能|不可)使用"
     r"|(?:[1-9]\d*|[一二两三四五六七八九十百千万]+)\s*(?:个|项|条|例)?\s*失败用例"
     r"|失败用例(?:数)?\s*(?:为|[：:])?\s*(?:0*[1-9]|[一二两三四五六七八九十百千万])"
     r"|(?:仍有|还有|存在|发现|出现)\s*失败用例|(?:验收|测试|回归|检查|CI)\s*(?:取消|跳过)、(?!跳过和)"
@@ -1259,6 +1322,8 @@ def legacy_problems(lines):
             summary_line = number
         if re.match(r"(?:验证|测试|回归|实测|验收|CI)", line):
             verification_line = number
+        if line.startswith(("历史复核：", "复核清单第")):
+            continue
         if VERIFIED.search(line) and not CHANGE.match(line):
             if not re.match(r"(?:历史|人工验收|手动验收|最终验收结论)", line) and verified_result(line):
                 verified = True
@@ -1349,11 +1414,12 @@ def check_explanation(issue, text, result, *, comment_id=None):
 class RenderedComment(HTMLParser):
     """保留每个可见链接的位置、标题和实际目标。代码示例不能作证，GitHub 自动链接内部的代码样式除外。"""
 
-    def __init__(self, html, repository):
+    def __init__(self, html, repository, *, historical=False):
         super().__init__()
         if not isinstance(html, str):
             raise VerificationError("缺少渲染正文")
         self.root = f"https://github.com/{repository}/"
+        self.historical = historical
         self.links = []
         self.parts = []
         self.excluded = []
@@ -1368,13 +1434,16 @@ class RenderedComment(HTMLParser):
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
         if (tag in ("pre", "blockquote", "del", "s", "strike", "details", "script", "style", "template")
-                or tag == "code" and self.anchor is None or "hidden" in attributes
+                or tag == "code" and self.anchor is None and not self.historical or "hidden" in attributes
                 or attributes.get("aria-hidden") == "true" or "style" in attributes):
             self.excluded.append(tag)
         if self.excluded:
             return
         if tag == "a":
             self.anchor = (attributes.get("href") or "", [])
+        elif tag == "code" and self.anchor is None:
+            # 旧进度中的行内代码只供比对原文，不提供提交或验收证据。
+            self.parts.append("\x60")
         elif tag in ("p", "li", "div", "br"):
             self.parts.append("\n")
 
@@ -1388,6 +1457,8 @@ class RenderedComment(HTMLParser):
             self.anchor = None
             self.parts.append(f"\0{len(self.links)}\0")
             self.links.append((href, "".join(title).strip()))
+        elif tag == "code" and self.anchor is None:
+            self.parts.append("\x60")
         elif tag in ("p", "li", "div"):
             self.parts.append("\n")
 
@@ -1401,6 +1472,10 @@ class RenderedComment(HTMLParser):
 
     def reference(self, href, title, raw, commits):
         """只还原目标和原文都能证明的简写。短号本身不能充当提交证据。"""
+        if self.historical and title.startswith("https://github.com/") and raw.startswith(title):
+            # GitHub 有时把尾随句号并入旧运行链接。只比对原文，不认作本次提交证据。
+            if href == title or title.endswith("。") and href == title[:-1] + "%E3%80%82":
+                return title
         if not title or not href.startswith(self.root):
             return None
         path = href[len(self.root):]
@@ -1466,10 +1541,11 @@ class RenderedComment(HTMLParser):
         return None
 
 
-def review_comments(issue, comments, commits=()):
+def review_comments(issue, comments, commits=(), *, reviewing=None):
     repository, number = issue.repository, issue.number
     seen = set()
-    record = correction = None
+    record = last_trusted = None
+    pending = []
     for comment in comments:
         if (not isinstance(comment, dict) or not positive(comment.get("id")) or comment["id"] in seen
                 or comment.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{number}"):
@@ -1477,19 +1553,25 @@ def review_comments(issue, comments, commits=()):
         seen.add(comment["id"])
         if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
             continue
+        last_trusted = comment["id"]
         raw = comment.get("body")
         body = RenderedComment(comment.get("body_html"), repository)
+        if (has_unresolved(body.text) or isinstance(raw, str) and has_unresolved(raw)
+                or re.search(r"(?:^|\n)\s*更正[：:]", body.text)):
+            pending.append(comment["id"])
         template = TEMPLATE_RECORD.search(body.text) or (isinstance(raw, str) and TEMPLATE_RECORD.search(raw))
         if template or any(href.startswith(body.root + "commit/") for href, _ in body.links) or re.search(
                 r"(?:交付|改动|变更|提交|验证|测试|验收)[：:]", body.text):
             body.render_difference = body.compare(raw, commits, template)
             record = comment["id"], body
-            correction = None
-        elif has_unresolved(body.text):
-            correction = comment["id"]
     if type(issue.comment_count) is not int or issue.comment_count != len(seen):
         raise VerificationError(f"#{number} 评论数量不符")
-    return record, correction
+    if reviewing is not None:
+        import delivery_review as review
+        if reviewing != last_trusted or pending != [reviewing]:
+            raise review.failure(number, reviewing, "须指定最后一条可信评论，且无其他否定或待办")
+    # 当前交付记录由正文检查定位到具体字段。更早的否定或后续异议不能被新记录冲掉。
+    return record, next((ident for ident in reversed(pending) if not record or ident != record[0]), None)
 
 
 def render_problem(number, record_id, body):
@@ -1499,21 +1581,22 @@ def render_problem(number, record_id, body):
                 line=int(location[1]) if location else None, comment_id=record_id)
 
 
-def check_record(issue, commits, result, *, comments=None):
+def check_record(issue, commits, result, *, comments=None, merge=None):
+    import delivery_review as review
+
     repository, number = issue.repository, issue.number
     endpoint = f"{ROOT}/issues/{number}/comments?per_page=100"
     if comments is None:
         comments = list_rows(endpoint, f"#{number} 评论")
     record, correction = review_comments(issue, comments, commits or ())
     if not record:
+        if correction:
+            result.add("pending", **review.problem(issue, comments, correction, correction=True))
         result.add("pending", "comment", f"#{number} 缺少可信交付记录", issue=number)
         return
     record_id, body = record
     permalink = f"https://github.com/{repository}/issues/{number}#issuecomment-"
     print(f"交付评论：{permalink}{record_id}")
-    if correction:
-        result.add("pending", "comment", f"#{number} 交付后有否定或待办（评论 {correction}）",
-                   issue=number, comment_id=correction)
     if commits is None:
         result.add("skipped", "comment", f"#{number} 提交列表无法核实，无法检查链接归属和渲染简写",
                    issue=number, field="提交证据", comment_id=record_id, next_step=AUDIT_STEPS["commits"])
@@ -1526,6 +1609,10 @@ def check_record(issue, commits, result, *, comments=None):
     for commit in sorted(links):
         print(f"  https://github.com/{repository}/commit/{commit}")
     check_explanation(issue, body.text, result, comment_id=record_id)
+    try:
+        review.check_history(issue, comments, record, correction, merge, links, commits or (), joint=True)
+    except review.CommentError as error:
+        result.add("pending", **error.problem)
 
 
 def check_supplement(args, repository, merge, scope, result):
@@ -1567,7 +1654,7 @@ def check_supplement(args, repository, merge, scope, result):
     print("补充验收通过，原 CI 仍为取消")
 
 
-def audit_records(repository, issues, scope, commits, child_number, child_commits, result):
+def audit_records(repository, issues, scope, commits, child_number, child_commits, result, merge, child_merge):
     from delivery_graph import read_comments
     remaining = {issue.number: issue for issue in issues
                  if issue.repository == repository and issue.number in scope}
@@ -1579,7 +1666,8 @@ def audit_records(repository, issues, scope, commits, child_number, child_commit
                 continue
             try:
                 allowed = child_commits if issue.number == child_number else commits
-                check_record(issue, allowed, result, comments=comments)
+                check_record(issue, allowed, result, comments=comments,
+                             merge=child_merge if issue.number == child_number else merge)
             except VerificationError as error:
                 result.add("unverified", "comment", f"交付评论 #{issue.number}：{error}", issue=issue.number)
     except VerificationError as error:
@@ -1669,7 +1757,7 @@ def audit(args, result, *, accepted=None, evidence=None):
     if stats.stopped.is_set():
         result.skip("comment")
         return
-    audit_records(repository, issues, scope, commits, child_number, child_commits, result)
+    audit_records(repository, issues, scope, commits, child_number, child_commits, result, merge, child.get("merge"))
     if (not result.code and args.phase == "after" and task_pr and accepted is not None
             and task_pr["head"]["ref"] in {f"task/{number}" for number in declared}):
         accepted.update(repository=repository, parent=args.parent, pr=args.pr,

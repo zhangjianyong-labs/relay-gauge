@@ -343,26 +343,41 @@ def available_memory():
     return available
 
 
+PLAYWRIGHT_HINT = ("请激活本树兼容环境。仅当 .venv 不存在且已有 uv 缓存时可离线创建："
+                   "test ! -e .venv && test ! -L .venv && uv venv --offline .venv && "
+                   "uv pip install --offline --python .venv/bin/python -r requirements.txt。"
+                   "重跑原预检，见 docs/test-environment.md#当前-python-无法加载-playwright")
+CHROMIUM_HINT = ("请核对配套 Chromium 缓存和系统库。仅在允许联网且缺少浏览器时，"
+                 "在已激活的本树环境运行 python3 -m playwright install --no-shell chromium。"
+                 "重跑原预检，见 docs/test-environment.md#浏览器自动验收")
+MANAGED_HINT = ("请维护者运行 python3 -I -B scripts/resource_dependencies.py path，"
+                "再将 path 改为 browser-path，按 docs/resource-management.md#共享工具 "
+                "核对受控版本和配套 Chromium 后重跑原预检")
+
+
 def chromium(root):
     from importlib.metadata import version
-    from resource_dependencies import validate_browser
+    from resource_dependencies import DependencyError, validate_browser
 
-    validate_browser()
+    try:
+        validate_browser()
+    except DependencyError as error:
+        return dict(reason=str(error), hint=MANAGED_HINT)
 
     if available_memory() < 1024**3:
         return dict(reason="浏览器和临时数据库可用内存不足 1 GiB，请延后本任务或减少并发")
     pin = re.search(r"^playwright==(\d+\.\d+\.\d+)$", Path("requirements.txt").read_text(), re.MULTILINE)
     try:
         if not pin or version("playwright") != pin[1]:
-            return dict(reason="Playwright 版本与 requirements.txt 不符")
+            return dict(reason="Playwright 版本与 requirements.txt 不符", hint=PLAYWRIGHT_HINT)
         from playwright.sync_api import sync_playwright
-    except ImportError:
-        return dict(reason="当前 Python 无法加载 Playwright")
+    except Exception:
+        return dict(reason="当前 Python 无法加载 Playwright", hint=PLAYWRIGHT_HINT)
     os.environ["TMPDIR"] = tempfile.tempdir = root
     try:
         return launch_chromium(sync_playwright, root, pin[1])
     except Exception:
-        return dict(reason="Chromium 启动、空白页检查或关闭失败", playwright_version=pin[1])
+        return dict(reason="Chromium 不可用，启动、空白页检查或关闭失败", playwright_version=pin[1])
 
 
 def launch_chromium(sync_playwright, root, version):
@@ -435,7 +450,7 @@ def probes(args, selection, env, *, ci=None, source=None):
         yield "codex", partial(codex_version, env["RELAYGAUGE_TEST_CODEX"]), hint
     yield from upgrade_probes(env)
     if plan["accept"]:
-        yield "chromium", chromium, "请在当前 Python 环境准备 requirements.txt 固定的 Playwright、配套 Chromium 和系统库"
+        yield "chromium", chromium, CHROMIUM_HINT
 
 
 def check(args, selection, env, report, cli_smoke):
@@ -444,6 +459,10 @@ def check(args, selection, env, report, cli_smoke):
 
 
 def run_probes(args, selection, env, report, cli_smoke):
+    from resource_dependencies import FILTERED, environment_kind
+
+    kind = environment_kind()
+    label = {"managed": "受控环境", "worktree": "工作树内虚拟环境", "system": "系统环境", "external": "外部虚拟环境"}[kind]
     results = report["preflight"] = {}
     for name, probe, hint in probes(args, selection, env, ci=report.get("ci")):
         started = time.monotonic()
@@ -468,9 +487,21 @@ def run_probes(args, selection, env, report, cli_smoke):
                     details.update(smoke="fail", reason=str(error))
         status = "fail" if "reason" in details else "pass"
         reason = details.pop("reason", "可用")
+        hint = details.pop("hint", hint)
+        if name == "python":
+            details["environment"] = kind
+        if name in ("python", "chromium") and status == "fail":
+            if not (kind == "managed" and reason.startswith("受控")):
+                reason = f"{label}，{reason}"
+            if os.environ.get(FILTERED) == "1":
+                reason += "，已按隔离规则过滤工作树外的虚拟环境"
+            if name == "chromium" and kind == "managed":
+                hint = MANAGED_HINT
         duration = round(time.monotonic() - started, 3)
         results[name] = dict(status=status, reason=reason, hint=hint, duration_seconds=duration, **details)
         message = f"预检 {name}: {status} ({duration:.3f}s) {reason}"
+        if name == "python" and status == "pass":
+            message += f"（{label}）"
         if name == "mysql_config_editor":
             message += f" exit_code={results[name].setdefault('exit_code', 'unknown')}"
         if name == "mysql_upgrade":

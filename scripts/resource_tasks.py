@@ -47,7 +47,7 @@ COORDINATOR_STEPS = {
     "task finish 占用诊断与回收": ("scripts/resource_tasks.py", "scripts/resource_worktrees.py",
                                     "scripts/resource_inventory.py", "scripts/resource_cleanup.py"),
     "交付复核": ("scripts/delivery_check.py", "scripts/issue_check.py", "scripts/delivery_stats.py",
-                 "scripts/delivery_graph.py", "scripts/task_evidence.py", "scripts/task_ci.py"),
+                 "scripts/delivery_graph.py", "scripts/delivery_review.py", "scripts/task_evidence.py", "scripts/task_ci.py"),
     "批量交付": ("scripts/delivery_batch.py", "scripts/delivery_decisions.py", "scripts/delivery_history.py",
                  *EVIDENCE_FILES),
     "任务 PR 与队列跟踪": (*EVIDENCE_FILES,

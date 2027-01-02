@@ -12,11 +12,18 @@ import re
 import subprocess
 
 import delivery_check as ci
+import task_ci
 from delivery_stats import stats
 from issue_check import RequestDenied, VerificationError, rejected
 from reg_push import repository
 from resource_worktrees import _git, _owned
 from task_evidence import matches_repositories
+
+
+# 仅对已审查的完整工作流开放空绑定例外。升级时须重新核对跳过条件与任务清单。
+IDENTITY_POLICY = "5bc40cf781a059c86f0c7848bdfd69122d21892730eada32fd391e75f51543c6"
+RETRY_CAUSES = {"cancelled": "原运行已取消", "hosted_runner": "托管执行器未能分配",
+                "identity_only": "首轮冻结时未匹配到唯一任务，当前已核实唯一合入 PR"}
 
 
 class Blocked(Exception):
@@ -164,6 +171,56 @@ def check_concurrency(url, api):
                 "concurrent", "同一分支有并发运行，待其结束后重新预览")
 
 
+def identity_only_evidence(identity, task, run, jobs, api):
+    # 绑定步骤没有输出名称时 Actions 记录为 run。只接受完整的空绑定路径，
+    # 单凭缺失 task-v1 或事后查到一个 PR 均不能推断首轮进入了此分支。
+    # 在 eligible=false 时矩阵不会展开，两个模板名必须各有一条显式跳过记录。
+    names = {*task_ci.REQUIRED_JOBS, "Task affected", "Python delivery shard (${{ matrix.executor }})",
+             "Task regression shard (${{ matrix.key }})"}
+    selected = ci.select_jobs(run, jobs, names, strict=True)
+    frozen = selected["Task identity"]
+    require(all(job["name"] in names for job in jobs) and jobs,
+            "skip_unverified", "首轮任务清单为空或存在计划外任务")
+    require(ci.outcome(frozen) == "success"
+            and all(ci.outcome(selected[name]) == "skipped" for name in names if name != "Task identity"),
+            "incomplete", "首轮身份未成功或其他任务及分片没有全部明确跳过")
+    expected = (("Set up job", "success"), ("Freeze candidate", "success"), ("run", "success"),
+                ("scope-v1 ", "skipped"), ("Complete job", "success"))
+    steps = frozen.get("steps")
+    require(isinstance(steps, list) and len(steps) == len(expected)
+            and all(ci.positive(step.get("number")) and step["number"] == i
+                    and (step.get("name"), ci.outcome(step)) == expected[i - 1]
+                    for i, step in enumerate(steps, 1))
+            and all(job.get("url") == f"https://api.github.com/repos/{identity.name}/actions/jobs/{job['id']}"
+                    and (job is frozen or (ci.outcome(job) == "skipped" and job.get("steps") == []))
+                    for job in jobs),
+            "skip_unverified", "核对首轮冻结步骤、空绑定及全部跳过记录，不能推定平台故障")
+    data = task_ci.workflow_bytes(identity.name, identity.merge, api.once)
+    require(data == (Path(__file__).resolve().parents[1] / task_ci.WORKFLOW).read_bytes()
+            and sha256(data).hexdigest() == IDENTITY_POLICY,
+            "skip_unverified", "核对合并提交的可信任务工作流及跳过条件")
+
+    check_association(identity, task, api)
+    return digest(jobs, sha256(data).hexdigest(), task["merged_at"])
+
+
+def check_association(identity, task, api):
+    pages = api.once(f"repos/{identity.name}/commits/{identity.merge}/pulls?per_page=100", "--paginate", "--slurp")
+    advice = "核实原合并提交只关联目标同仓任务 PR，无法确认时不补跑"
+    require(isinstance(pages, list) and len(pages) == 1 and isinstance(pages[0], list)
+            and len(pages[0]) == 1, "association", advice)
+    row = pages[0][0]
+    require(isinstance(row, dict) and ci.positive(row.get("number")) and row["number"] == identity.pr
+            and row["state"] == "closed" and row["draft"] is False and row.get("merged", True) is True
+            and row["merged_at"] == task["merged_at"] and isinstance(row["merged_at"], str)
+            and row["merge_commit_sha"] == identity.merge and row["base"]["ref"] == "main"
+            and row["head"]["ref"] == identity.ref and row["head"]["sha"] == identity.head != "0" * 40
+            and all(side["repo"]["full_name"] == identity.name and side["repo"].get("id", identity.rid) == identity.rid
+                    for pull in (task, row) for side in (pull["base"], pull["head"])),
+            "association", advice)
+    datetime.strptime(row["merged_at"], "%Y-%m-%dT%H:%M:%SZ")
+
+
 def execute(args, repo, folder, api, output):
     identity, tip, task, report = target(args, repo, api)
     name, rid = identity.name, identity.rid
@@ -180,34 +237,51 @@ def execute(args, repo, folder, api, output):
                 and original["workflow_id"] == run["workflow_id"] and original["created_at"] == run["created_at"]
                 and matches_repositories(original, name)
                 and original["repository"]["id"] == rid
-                and ci.verified_outcome(original, "原运行") == record["original"] in ("cancelled", "failure"))
+                and ci.verified_outcome(original, "原运行") == record["original"])
+        if record["original"] == "success":
+            require(task and record["cause"] == "identity_only")
+            output["original_reason"] = record["cause"]
+        else:
+            require(record["original"] in ("cancelled", "failure"))
         output["original"] = record["original"]
         return track(args, repo, api, identity, task, report, run, output, wait=args.wait)
     if run["conclusion"] == "success":
-        return verify(args, repo, api, identity, task, report, run, output)
-    require(run["status"] == "completed", "pending", "已有在途运行，继续跟踪原提交")
-    require(run["run_attempt"] == 1, "exhausted", "已有补跑轮次，只读核对最新完整轮次")
-    require(run["conclusion"] in ("cancelled", "failure"), "unknown", "核对失败步骤及平台事件，代码失败须先做最小复现")
+        jobs = verify(args, repo, api, identity, task, report, run, output)
+        if jobs is None:
+            return
+    else:
+        require(run["status"] == "completed", "pending", "已有在途运行，继续跟踪原提交")
+        require(run["run_attempt"] == 1, "exhausted", "已有补跑轮次，只读核对最新完整轮次")
+        require(run["conclusion"] in ("cancelled", "failure"), "unknown", "核对失败步骤及平台事件，代码失败须先做最小复现")
     created = datetime.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     require(timedelta(0) <= datetime.now(timezone.utc) - created < timedelta(days=30),
             "expired", "核实 GitHub 补跑时限，保留原结论")
-    jobs = ci.pages(f"{ci.ROOT}/{path}/jobs?per_page=100", "jobs", api.once)
-    cause = classify(name, run, jobs, api)
+    if run["conclusion"] == "success":
+        evidence = identity_only_evidence(identity, task, run, jobs, api)
+        cause = "identity_only"
+        output["original_reason"] = cause
+    else:
+        evidence = ci.pages(f"{ci.ROOT}/{path}/jobs?per_page=100", "jobs", api.once)
+        cause = classify(name, run, evidence, api)
     url = ci.workflow(args.branch, Path(run["path"]).name)
     check_concurrency(url, api)
-    approval = digest(binding, tip, run["conclusion"], cause, jobs)
+    approval = digest(binding, tip, run["conclusion"], cause, evidence)
     output["original"] = run["conclusion"]
     if args.apply is None:
         output["digest"] = approval
-        reason = "原运行已取消" if cause == "cancelled" else "托管执行器未能分配"
-        raise Blocked(cause, reason + "，补跑可能取消并发任务，核实交付授权、专项限制及独占条件后使用本次摘要")
+        raise Blocked(cause, RETRY_CAUSES[cause] + "，补跑可能取消并发任务，核实交付授权、专项限制及独占条件后使用本次摘要")
     require(args.apply == approval)
-    require(target(args, repo, api)[:2] == (identity, tip))
+    confirmed, current_tip, current_task, _ = target(args, repo, api)
+    require((confirmed, current_tip) == (identity, tip))
+    if cause == "identity_only":
+        rows = ci.pages(f"{ci.ROOT}/{path}/jobs?per_page=100", "jobs", api.once)
+        require(identity_only_evidence(identity, current_task, run, rows, api) == evidence)
     latest, _ = observe(identity, report, api.once, task, output)
     require(latest["created_at"] == run["created_at"] and latest["run_attempt"] == 1
             and latest["status"] == "completed" and latest["conclusion"] == run["conclusion"])
     check_concurrency(url, api)
-    reserve(ledger, dict(binding=binding, original=run["conclusion"]))
+    reserve(ledger, dict(binding=binding, original=run["conclusion"], cause=cause))
+    output.pop("jobs", None)
     send(name, run, api, output)
     with stats.phase("readback"):
         current, _ = observe(identity, report, api, task, output)
@@ -227,17 +301,25 @@ def track(args, repo, api, identity, task, report, run, output, *, wait):
 
 
 def verify(args, repo, api, identity, task, report, run, output):
+    """核验绿色运行及合并 push 的完整任务与动态分片集合。"""
     name = identity.name
     # 与独立验收共用冻结工作流、同轮步骤及任务身份校验。末次回读还须核对工作流数字 ID。
     path = ci.attempt_path(run["id"], run["run_attempt"])
     if task:
         rows = ci.pages(f"{ci.ROOT}/{path}/jobs?per_page=100", "jobs", api)
-        jobs = ci.task_merge_jobs(name, task, run, path, rows, api)
+        try:
+            jobs = ci.task_merge_jobs(name, task, run, path, rows, api, original=output.get("original"))
+        except ci.IncompleteMatrix as error:
+            raise Blocked("incomplete", str(error)) from None
     else:
         jobs = ci.required_jobs(run, path, api, strict=True)
     output["jobs"] = {label: ci.verified_outcome(job, label) if job else "missing" for label, job in jobs.items()}
+    if task and run["run_attempt"] == 1 and set(output["jobs"].values()) != {"success"}:
+        return rows
     require(all(state == "success" for state in output["jobs"].values()),
             "incomplete", "核对本轮必需任务、身份及整体结论，不能拼接轮次")
+    if output.get("original_reason") == "identity_only":
+        output["jobs"] = {row["name"]: ci.outcome(row) for row in rows}
     require(target(args, repo, api)[0] == identity)
     expected = report.run
     observe(identity, report, api, task, output)
@@ -280,6 +362,8 @@ def retry_ci(args, folder, repo, exclusive):
                   "当前轮次", output["run_attempt"], output["conclusion"] or "等待中")
         if "receipt" in output:
             print("补跑回执", output["receipt"])
+        if "original_reason" in output:
+            print("首轮原因", output["original_reason"])
         for label, state in output.get("jobs", {}).items():
             print(label, state)
         if "digest" in output:

@@ -7,10 +7,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_delivery_check import DeliveryBase, ROOT, REPO, MERGE, HEAD, RUNS, EXACT, JOBS, SINCE_MERGE, runs
+
+
+FIRST_JOBS = JOBS.replace('attempts/2', 'attempts/1')
+ASSOCIATED = f'repos/{REPO}/commits/{MERGE}/pulls?per_page=100'
 
 
 class DeliveryFixture(DeliveryBase):
@@ -225,6 +230,7 @@ class RetryCITests(DeliveryBase):
         for name in ('delivery_session', 'delivery_retry', 'resource_worktrees', 'reg_push', 'task_ci', 'task_evidence'):
             source = Path(__file__).with_name(name + '.py')
             shutil.copy(source, self.script.parent)
+        shutil.copy(Path(__file__).with_name('test_manifest.py'), self.script.parent)
         subprocess.run(['git', 'remote', 'add', 'origin', f'https://github.com/{REPO}'], cwd=self.root, check=True)
         git = self.root / 'git'
         git.unlink()
@@ -252,6 +258,10 @@ if args == ["api", "-X", "POST", "repos/example/project/actions/runs/81/rerun"]:
     if data["post"] == "interrupt":
         os.kill(os.getppid(), 9)
         sys.exit(0)
+    if data["post"] == "hold":
+        import time
+        while not os.path.exists(os.path.join(folder, "release")):
+            time.sleep(0.02)
     data[data["exact"]] = data["after"]
     save()
     if data["post"] == "lost":
@@ -300,16 +310,255 @@ options = []''', 1))
         self.assertEqual(log[-1], 'GET ' + EXACT)
         self.assertNotIn(approval, self.stdout)
 
-    def test_hosted_runner_acquisition_failure_can_rerun_task_main(self):
+    def main_run(self, conclusion):
         exact = self.task_push()
         task = self.root / '.github/workflows/task-ci.yml'
         task.parent.mkdir(parents=True)
         shutil.copy(Path(__file__).resolve().parents[1] / task.relative_to(self.root), task)
-        self.first.update(path=self.run_info['path'], head_branch='main', conclusion='failure')
+        self.first.update(path=self.run_info['path'], head_branch='main', conclusion=conclusion)
+        self.data[ROOT + '/actions/runs/81/attempts/1'] = self.first
         self.data[exact] = dict(sequence=[runs(self.first)])
         self.data['exact'] = exact
         self.data.update({key.replace('ci.yml', 'task-ci.yml').replace('branch=reg', 'branch=main'): runs()
                           for key in self.data if '&status=' in key})
+        self.branch = 'main'
+        return exact
+
+    def identity_only(self, ref='task/322'):
+        exact = self.main_run('success')
+        self.pr['head']['ref'] = ref
+        step = self.jobs[0]['steps'][0]
+        step['name'] = step['name'].replace('task/322', ref)
+        self.data[ASSOCIATED] = [[self.pr]]
+        names = [job['name'] for job in self.jobs] + [
+            'Task affected', 'Python delivery shard (${{ matrix.executor }})', 'Task regression shard (${{ matrix.key }})']
+        jobs = [dict(self.jobs[0], id=i, name=name, run_attempt=1, conclusion='skipped', steps=[],
+                     url=f'https://api.github.com/repos/{REPO}/actions/jobs/{i}')
+                for i, name in enumerate(names, 11)]
+        steps = ('Set up job', 'Freeze candidate', 'run', 'scope-v1 ', 'Complete job')
+        jobs[0].update(conclusion='success', steps=[
+            dict(number=i, name=name, status='completed', conclusion='skipped' if i == 4 else 'success')
+            for i, name in enumerate(steps, 1)])
+        self.data[FIRST_JOBS] = [dict(total_count=len(jobs), jobs=jobs)]
+        return exact
+
+    def complete_identity_attempt(self, conclusion='success'):
+        names = ['Task identity', 'Task security', 'Task delivery', 'Task regression', 'Task affected']
+        names.extend(f'Python delivery shard ({index})' for index in range(12))
+        names.extend(f'Task regression shard ({key})' for key in
+                     ('quick', 'accept', 'traffic', *(f'{role}-{index}' for role in ('full', 'race') for index in range(5))))
+        rows = [dict(self.jobs[0], id=i, name=name, run_attempt=2, conclusion='skipped' if name == 'Task affected' else conclusion,
+                     steps=[], url=f'https://api.github.com/repos/{REPO}/actions/jobs/{i}')
+                for i, name in enumerate(names, 101)]
+        rows[0]['steps'] = [dict(name=f"task-v1 325 {self.pr['head']['ref']} {HEAD} {'c' * 40} {MERGE} 81 2",
+                                 status='completed', conclusion='success')]
+        self.jobs = rows
+        self.data[JOBS] = [dict(total_count=len(rows), jobs=rows)]
+
+    def test_identity_only_still_blocks_ci_and_lost_receipt_tracks_complete_second_attempt(self):
+        self.identity_only()
+        self.run_check(1, self.prepare_gh(self.data), self.script.with_name('delivery_check.py'),
+                       '--ci-only', '--pr', '325', '--branch', 'main', '--json')
+        self.assertEqual(json.loads(self.stdout)['jobs']['Task security'], 'skipped')
+        preview = self.retry(1)
+        self.assertEqual((preview['reason'], preview['run_attempt']), ('identity_only', 1))
+        self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+        self.assertFalse(list((self.root / '.git/relay-delivery').glob('ci-retry-*')))
+        self.data['post'] = 'lost'
+        pending = dict(self.run_info, status='in_progress', conclusion=None)
+        self.data['after'] = dict(sequence=[runs(self.first), runs(pending), runs(self.run_info)])
+        self.complete_identity_attempt()
+        result = self.retry(0, '--authorized-exclusive', '--apply', preview['digest'])
+        self.assertEqual((result['receipt'], result['original'], result['original_reason'], result['run_attempt']),
+                         ('unknown', 'success', 'identity_only', 2))
+        self.assertEqual(result['stats']['wait_seconds'], 60)
+        self.assertEqual(result['jobs']['Task affected'], 'skipped')
+        self.assertTrue(all(state == 'success' for key, state in result['jobs'].items() if key != 'Task affected'))
+        log = self.requests()
+        self.assertEqual([line for line in log if line.startswith('POST ')],
+                         [f'POST repos/{REPO}/actions/runs/81/rerun'])
+        self.assertEqual(log.count('GET ' + ASSOCIATED), 2)
+        self.assertEqual(log.count('GET ' + FIRST_JOBS), 2)
+
+    def test_identity_only_requires_explicit_skips_and_matching_freeze_steps(self):
+        self.identity_only()
+        initial = self.data[FIRST_JOBS][0]['jobs']
+        freeze, security, *others = initial
+        for reason, jobs in (
+                ('incomplete', [freeze, *others]),
+                ('incomplete', initial[:-1]),
+                ('incomplete', initial[:-2] + initial[-1:]),
+                ('incomplete', [freeze, dict(security, conclusion='success'), *others]),
+                ('incomplete', [freeze, dict(security, conclusion='failure'), *others]),
+                ('incomplete', [dict(freeze, conclusion='skipped'), security, *others]),
+                ('skip_unverified', [dict(freeze, steps=[]), security, *others]),
+                ('skip_unverified', [dict(freeze, url=''), security, *others]),
+                ('skip_unverified', [dict(freeze, steps=self.jobs[0]['steps']), security, *others]),
+                ('skip_unverified', [freeze, dict(security, steps=[dict(conclusion='failure')]), *others]),
+                ('skip_unverified', [freeze, security, *others, dict(security, id=99, name='extra', conclusion='failure')]),
+                ('unverified', [freeze, dict(security, run_attempt=2), *others])):
+            with self.subTest(reason=reason):
+                self.data[FIRST_JOBS] = [dict(total_count=len(jobs), jobs=jobs)]
+                result = self.retry(2 if reason == 'unverified' else 1)
+                self.assertEqual(result['reason'], reason)
+                self.assertNotIn('digest', result)
+                self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+
+    def test_identity_only_requires_current_unique_direct_merge_and_trusted_workflow(self):
+        exact = self.identity_only()
+        workflow = f"repos/{REPO}/contents/{self.run_info['path']}?ref={MERGE}"
+        changed = dict(self.data[workflow], content=base64.b64encode(b'other').decode())
+        for endpoint, value, reason in (
+                (ASSOCIATED, [[]], 'association'),
+                (ASSOCIATED, [[self.pr], [dict(self.pr, number=326)]], 'association'),
+                (ASSOCIATED, [[dict(self.pr, number=326)]], 'association'),
+                (ASSOCIATED, [[dict(self.pr, head=dict(self.pr['head'], ref='reg'))]], 'association'),
+                (ASSOCIATED, [[dict(self.pr, merge_commit_sha=HEAD)]], 'association'),
+                (ASSOCIATED, [[dict(self.pr, merged_at=None)]], 'association'),
+                (workflow, changed, 'skip_unverified'),
+                (exact, runs(dict(self.first, event='merge_group')), 'unverified'),
+                (exact, runs(dict(self.first, run_attempt=2)), 'incomplete')):
+            with self.subTest(endpoint=endpoint, reason=reason):
+                old = self.data[endpoint]
+                self.data[endpoint] = value
+                result = self.retry(2 if reason == 'unverified' else 1)
+                self.assertEqual(result['reason'], reason)
+                self.assertNotIn('digest', result)
+                self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+                self.data[endpoint] = old
+
+    def test_identity_only_rechecks_before_writing(self):
+        exact = self.identity_only()
+        apply = ('--authorized-exclusive', '--apply', self.retry(1)['digest'])
+        incomplete = [dict(total_count=0, jobs=[])]
+        for endpoint, changed, reason in (
+                (ASSOCIATED, [[]], 'association'),
+                (FIRST_JOBS, incomplete, 'skip_unverified'),
+                (ROOT, dict(self.data[ROOT], permissions=dict(push=False)), 'authorization'),
+                (exact, runs(self.run_info), 'drift'),
+                (exact.replace(f'head_sha={MERGE}', 'status=pending'), runs(self.first), 'concurrent')):
+            with self.subTest(endpoint=endpoint):
+                old = self.data[endpoint]
+                self.data[endpoint] = dict(sequence=[runs(self.first) if endpoint == exact else old, changed])
+                self.assertEqual(self.retry(1, *apply)['reason'], reason)
+                self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+                self.data[endpoint] = old
+
+    def test_identity_only_interrupted_receipt_survives_restart_and_incomplete_second_attempt(self):
+        exact = self.identity_only()
+        self.data['post'] = 'interrupt'
+        apply = ('--authorized-exclusive', '--apply', self.retry(1)['digest'])
+        self.run_check(-9, self.prepare_gh(self.data), self.script, 'retry-ci', '--branch', 'main',
+                       '--pr', '325', '--merge-sha', MERGE, *apply)
+        self.assertEqual(sum(line.startswith('POST ') for line in self.requests()), 1)
+        self.assertEqual(self.retry(1, *apply)['reason'], 'reserved')
+        self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+        self.complete_identity_attempt()
+        for conclusion, state, reason in (('failure', 'success', 'exhausted'), ('success', 'skipped', 'incomplete'),
+                                          ('success', 'success', 'verified')):
+            self.data[exact] = runs(dict(self.run_info, conclusion=conclusion))
+            self.jobs[1]['conclusion'] = state
+            if reason == 'verified':
+                for job in self.jobs:
+                    job['conclusion'] = 'success'
+                next(job for job in self.jobs if job['name'] == 'Task affected')['conclusion'] = 'skipped'
+            report = self.retry(0 if reason == 'verified' else 1, *apply)
+            self.assertEqual((report['reason'], report['original'], report['original_reason'], report['run_attempt']),
+                             (reason, 'success', 'identity_only', 2))
+            self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+
+    def test_identity_only_second_attempt_requires_every_python_shard(self):
+        exact = self.identity_only()
+        self.data['post'] = 'interrupt'
+        apply = ('--authorized-exclusive', '--apply', self.retry(1)['digest'])
+        self.run_check(-9, self.prepare_gh(self.data), self.script, 'retry-ci', '--branch', 'main',
+                       '--pr', '325', '--merge-sha', MERGE, *apply)
+        self.complete_identity_attempt()
+        for mutation in ('failure', 'skipped', 'in_progress', 'missing'):
+            with self.subTest(mutation=mutation):
+                rows = self.data[JOBS][0]['jobs']
+                shard = next(row for row in rows if row['name'] == 'Python delivery shard (3)')
+                if mutation == 'missing':
+                    rows.remove(shard)
+                    self.data[JOBS][0]['total_count'] -= 1
+                else:
+                    shard['conclusion'] = mutation
+                    if mutation == 'in_progress':
+                        shard['status'] = 'in_progress'
+                        shard['conclusion'] = None
+                self.data[exact] = runs(dict(self.run_info, conclusion='success'))
+                self.assertEqual(self.retry(1, *apply)['reason'], 'incomplete')
+                self.assertTrue(all(line.startswith('GET ') for line in self.requests()))
+                if mutation == 'missing':
+                    rows.append(shard)
+                    self.data[JOBS][0]['total_count'] += 1
+                else:
+                    shard.update(status='completed', conclusion='success')
+
+    def test_rerun_rejects_different_repository_id_without_local_reservation(self):
+        exact = self.identity_only()
+        self.complete_identity_attempt()
+        self.data[exact] = runs(self.run_info)
+        other = dict(full_name=REPO, id=43)
+        self.first.update(repository=other, head_repository=other)
+        self.assertEqual(self.retry(2)['reason'], 'unverified')
+        self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_green_retry_is_checked_without_any_local_reservation(self):
+        exact = self.identity_only()
+        self.complete_identity_attempt()
+        self.data[exact] = runs(self.run_info)
+        for prefix in ('Task regression shard (race-', 'Python delivery shard (', 'Task regression shard ('):
+            with self.subTest(prefix=prefix):
+                rows = [job for job in self.jobs if not job['name'].startswith(prefix)]
+                self.data[JOBS] = [dict(total_count=len(rows), jobs=rows)]
+                result = self.retry(1)
+                self.assertEqual(result['reason'], 'incomplete')
+                self.assertNotIn('digest', result)
+                self.run_check(2, self.prepare_gh(self.data), self.script.with_name('delivery_check.py'),
+                               '--ci-only', '--pr', '325', '--branch', 'main', '--json')
+                self.assertIn('分片', json.loads(self.stdout)['reasons'][0])
+                self.assertTrue(all(row.startswith('GET ') for row in self.requests()))
+
+    def test_identity_only_linked_worktrees_share_lock_and_reservation(self):
+        self.identity_only()
+        self.complete_identity_attempt()
+        apply = ('--authorized-exclusive', '--apply', self.retry(1)['digest'])
+        other = self.root / 'linked'
+        subprocess.run(['git', 'worktree', 'add', '-q', '--orphan', '-b', 'linked', other],
+                       cwd=self.root, check=True)
+        for folder in ('scripts', '.github'):
+            shutil.copytree(self.root / folder, other / folder)
+        self.data['post'] = 'hold'
+        env = self.prepare_gh(self.data)
+        args = ('retry-ci', '--pr', '325', '--branch', 'main', '--merge-sha', MERGE, '--json', *apply)
+        script = other / 'scripts' / self.script.name
+        with subprocess.Popen([sys.executable, '-I', '-B', self.script, *args], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+            try:
+                deadline = time.monotonic() + 10
+                while not any(line.startswith('POST ') for line in self.requests()):
+                    self.assertIsNone(first.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                second = subprocess.run([sys.executable, '-I', '-B', script, *args], cwd=other, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(second.returncode, 1)
+                self.assertEqual(json.loads(second.stdout)['reason'], 'concurrent')
+            finally:
+                (self.root / 'release').touch()
+            report, _ = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, report)
+        # 另一棵树仍只看到首轮时，也必须识别原登记，不能再次发送。
+        (self.root / 'fixtures.json').write_text(json.dumps(self.data))
+        second = subprocess.run([sys.executable, '-I', '-B', script, *args], cwd=other, env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(second.returncode, 1)
+        self.assertEqual(json.loads(second.stdout)['reason'], 'reserved')
+        self.assertEqual(sum(line.startswith('POST ') for line in self.requests()), 1)
+
+    def test_hosted_runner_acquisition_failure_can_rerun_task_main(self):
+        self.main_run('failure')
         check = f'repos/{REPO}/check-runs/17'
         job = dict(self.jobs[0], conclusion='failure', run_attempt=1, steps=[], runner_id=0, runner_name='',
                    check_run_url=f'https://api.github.com/{check}', labels=['ubuntu-24.04'])
@@ -319,7 +568,6 @@ options = []''', 1))
         self.data[check + '/annotations?per_page=100'] = [[dict(
             path='.github', annotation_level='failure',
             message='The job was not acquired by Runner of type hosted even after multiple attempts')]]
-        self.branch = 'main'
         approval = self.retry(1)
         self.assertEqual(approval['reason'], 'hosted_runner')
         result = self.retry(0, '--apply', approval['digest'], '--authorized-exclusive')
