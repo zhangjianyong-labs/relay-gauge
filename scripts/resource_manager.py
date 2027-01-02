@@ -1,4 +1,4 @@
-"""本机开发资源入口；历史缓存和工作树必须单独显式选择。"""
+"""本机开发资源入口；历史缓存必须单独显式选择。"""
 
 import argparse
 from contextlib import contextmanager, ExitStack
@@ -86,19 +86,13 @@ def _emit(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("list", "preview", "apply"))
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--legacy-root", type=Path)
-    group.add_argument("--worktrees", metavar="BASE")
+    parser.add_argument("--legacy-root", type=Path)
     parser.add_argument("--confirm", help="当前 preview 的 digest")
     args = parser.parse_args()
     repo = Path.cwd()
     if args.legacy_root is not None:
         import resource_legacy as handler
         scope, query = "legacy", (repo, args.legacy_root)
-        rows = handler.preview(*query)
-    elif args.worktrees is not None:
-        import resource_worktrees as handler
-        scope, query = "worktrees", (repo, args.worktrees)
         rows = handler.preview(*query)
     else:
         handler = resource_cleanup

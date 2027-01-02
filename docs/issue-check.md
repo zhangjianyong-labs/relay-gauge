@@ -11,7 +11,20 @@
 3. 需要部署时，从干净且已核实的主线用[现有部署脚本](deployment.md#本机部署确认)部署指定 SHA，核对运行版本、健康检查和安全回滚副本。失败、回滚或无法确认版本均保留阻塞；不改写主线。仅文档等无需部署的变更须说明原因。
 4. 按[联合检查](#prci-与交付联合检查)执行关单前后复核。分多次交付时各自保留 PR、提交、运行与轮次，整合复核另记覆盖关系，不把组合作为单任务的通过依据。
 
-整组关单后从树外用[任务收尾命令](resource-management.md#任务工作树自动收尾)完成联合复核。`task start` 创建的受管树按条件回收。[`task adopt` 接管的外部树](resource-management.md#复用已有独立工作树)保留，报告 `retained / external_worktree`。单独运行 `delivery_check.py` 仍然只读。关单后 `--branch main --json` 联合检查通过且任务分支编号在声明范围内时，结果附带 `task`，包含仓库、父单、PR、任务分支、头提交和合并提交。收尾命令自行执行检查，不读取用户传入的报告。
+### 关单后核验任务
+
+在已核实的同仓工作树运行 `./scripts/test.sh task verify "$ISSUE" "$PR"`。它在线执行主线关单后联合检查，核对仓库、工单、PR、任务分支和提交证据。核验只读，原任务工作树和本地任务分支已移除时仍可运行。`ISSUE` 是 `task/<编号>` 的编号，`PR` 是该分支合入 `main` 的任务 PR。子单分支覆盖整组时追加 `--parent "$PARENT"` 指定父单。
+
+子单与整组分别由不同 PR 交付时，保留各自的实际合并提交和 CI 证据，按当前阶段选择命令。
+
+```sh
+# 父单仍开放，子单已独立验收关闭。父单仍需整组验收
+./scripts/test.sh task verify "$CHILD" "$ORIGINAL_PR" --parent "$PARENT" --independent
+# 整组关单后，同时复核原任务 PR 和整组 PR
+./scripts/test.sh task verify "$CHILD" "$ORIGINAL_PR" --parent "$PARENT" --group-pr "$GROUP_PR"
+```
+
+独立子单通过时返回 `delivery=child_accepted_closed`，整组通过时返回 `delivery=accepted_closed`。直接查看整组证据可用 `python3 -I -B scripts/delivery_check.py "$PARENT" "$GROUP_PR" --branch main --phase after --json`。跨 PR 核验时追加 `--child-pr "$CHILD" "$ORIGINAL_PR"`。联合检查通过且任务分支编号在声明范围内时，结果附带 `task`，包含仓库、父单、PR、任务分支、头提交和合并提交。
 
 ### 本机验收与回执核对
 
@@ -145,7 +158,7 @@ retry=(python3 -I -B scripts/delivery_session.py retry-ci --pr "$PR" --branch re
 
 在仓库根目录对私有计划运行 `python3 -I -B scripts/delivery_batch.py "$PLAN" --offline`。任务直发与在线预览使用相同的部署声明。逐单填写摘要、实测结果、提交和已核对行，可在工单条目追加单行 `history` 写明历史问题与处理结果。保留当前待办和真实失败。离线模式从计划生成中文评论，执行本地规则与敏感信息检查，远端请求为零。它无法证明提交归属、人工验收要求、远端结论或授权，仍需在线预览和发布后回读。
 
-已合入且备好计划后，将上述参数换成 `--status --json`，沿用原部署声明。命令只读核对当前账号、版本、依赖、CI、评论、清单与关单顺序，返回已核实步数、剩余步骤和下一步。可追加 `--report` 指向任务头对应的正式选测报告。审查统计仅含该版本的远端记录，工作树和交还信息只作线索。未核实的清理、审查和报告须单独核对。中断后按原计划预览并核实授权，待定写入先核实远端结果，禁止盲目重发。
+已合入且备好计划后，将上述参数换成 `--status --json`，沿用原部署声明。命令只读核对当前账号、版本、依赖、CI、评论、清单与关单顺序，返回已核实步数、剩余步骤和下一步。可追加 `--report` 指向任务头对应的正式选测报告。审查统计仅含该版本的远端记录。`worktree` 只提示本地分支和版本，`cleanup` 说明工作树由 Codex 管理。测试环境的清理结果仍按[正式报告](test-environment.md#正式验收与只读核验)核验。中断后按原计划预览并核实授权，待定写入先核实远端结果，禁止盲目重发。
 
 ## 任务 PR 声明变化
 

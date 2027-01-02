@@ -120,7 +120,7 @@ def managed_run(repo=Path("."), task_id=None, run_id=None, kind="scratch", *, re
             if kind not in KINDS or not IDENTIFIER.fullmatch(run):
                 raise ValueError
             root = Path(repo).resolve()
-            # 与工作树移除共用目录锁，允许并行测试，收尾期间拒绝新租约。
+            # 核对任务目录身份并持有共享锁，允许同一目录并行测试。
             guard = _open(stack, root, DIRECTORY)
             fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
             if not os.path.samestat(os.fstat(guard), root.lstat()):
@@ -408,14 +408,6 @@ def inventory(repo=Path(".")):
                     if row["run_id"] not in ref["run_ids"]:
                         ref["run_ids"].append(row["run_id"])
     return rows + list(references.values())
-
-
-def task_items(repo, task):
-    """返回本任务的独占登记。无法排除遗漏时返回 None，区别于确认没有登记。"""
-    rows = inventory(repo)
-    if any(row["status"] == "unknown" and row.get("task_id") is None for row in rows):
-        return None
-    return [row for row in rows if row.get("task_id") == task]
 
 
 if __name__ == "__main__":

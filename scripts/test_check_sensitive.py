@@ -25,7 +25,7 @@ class SensitiveTests(unittest.TestCase):
         self.env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / 'config'),
                         GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                         PATH=os.environ['PATH'] + ':' + str(Path.home() / '.local/bin'))
-        for name in ('.gitleaks.toml', '.gitignore', SCAN, INSTALL, 'scripts/check_sensitive.py',
+        for name in ('.gitleaks.toml', '.gitignore', SCAN, INSTALL, 'scripts/check_sensitive.py', 'scripts/security_hooks.py',
                      'scripts/reviewed-lines.json', '.githooks/pre-commit', '.githooks/commit-msg', '.githooks/pre-push'):
             (self.repo / name).parent.mkdir(exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
@@ -53,8 +53,7 @@ class SensitiveTests(unittest.TestCase):
         return self.cmd('git', 'rev-parse', 'HEAD')
 
     def task_upstream(self):
-        for script in ("reg_push.py", "security_hooks.py"):
-            shutil.copy2(ROOT / "scripts" / script, self.repo / "scripts")
+        shutil.copy2(ROOT / "scripts/reg_push.py", self.repo / "scripts")
         remote = self.home / "upstream"
         self.cmd("git", "init", "--bare", "-q", str(remote))
         self.cmd("git", "remote", "add", "origin", str(remote))

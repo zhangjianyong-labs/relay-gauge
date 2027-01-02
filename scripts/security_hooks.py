@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -122,9 +123,20 @@ def inspect_config(root=None):
     if directory.resolve() != root / '.githooks':
         return Configuration('custom', 'overridden')
     local = Path(git('rev-parse', '--git-common-dir', cwd=root)) / 'config'
+    source = local
+    if refs[0][0] != f'file:{local}':
+        # 任务树可把条件引用留在自己的 Git 配置中。旧配置迁移只识别共享配置。
+        source = gitdir / 'config.worktree'
+        if (old or gitdir.parent != local.parent / 'worktrees' or refs[0][0] != f'file:{source}'
+                or git('config', '--local', '--bool', '--default=false', 'extensions.worktreeConfig', cwd=root) != 'true'):
+            return Configuration('unknown', 'unverified')
+    info = source.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+            or info.st_mode & 0o002):
+        return Configuration('unknown', 'unverified')
     origin = f'file:{settings}'
     info = settings.lstat()
-    if (refs[0][0] != f'file:{local}' or settings.is_symlink() or not settings.is_file() or
+    if (settings.is_symlink() or not settings.is_file() or
             info.st_uid != os.getuid() or info.st_mode & 0o022 or info.st_nlink != 1 or
             os.path.lexists(current if old else legacy) or hooks != [(origin, '.githooks')]):
         return Configuration('unknown', 'unverified')

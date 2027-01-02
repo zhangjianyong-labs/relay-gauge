@@ -1,8 +1,7 @@
-"""检查和复用已有工作树，或创建可在交付后回收的独占工作树。"""
+"""检查已有工作树、建立任务分支并复核交付证据。"""
 
 import argparse
 from contextlib import ExitStack
-from dataclasses import replace
 import fcntl
 import json
 import os
@@ -18,8 +17,6 @@ if __name__ == "__main__":
 
 import reg_push
 import repair_security_hooks as hooks
-import resource_capacity
-import resource_cleanup
 import resource_inventory
 import resource_worktrees as trees
 import security_hooks
@@ -41,19 +38,18 @@ EVIDENCE_FILES = tuple(f"scripts/{name}.py" for name in (
     "runner_node", "runner_legacy", "runner_coordination", "check_mysql_faults", "exec_test_mysql", "mysql_repeat",
     "check_db_traffic", "db_traffic", "db_traffic_pools", "db_traffic_reads", "resource_dependencies",
     "resource_go", "resource_go_baseline", "resource_manager", "resource_admission", "resource_legacy",
+    "resource_capacity", "resource_inventory", "resource_cleanup",
     "ci_delivery", "ci_evidence", "ci_go", "ci_quick", "run_python_suite",
 ))
 COORDINATOR_STEPS = {
     "安全钩子与提交预检": HOOK_FILES,
-    "task start 创建与登记": ("scripts/test.sh", "scripts/resource_tasks.py", "scripts/resource_capacity.py",
-                              "scripts/repair_security_hooks.py"),
-    "task finish 占用诊断与回收": ("scripts/resource_tasks.py", "scripts/resource_worktrees.py",
-                                    "scripts/resource_inventory.py", "scripts/resource_cleanup.py"),
+    "任务分支与安全预检": ("scripts/test.sh", "scripts/resource_tasks.py", "scripts/resource_worktrees.py",
+                             "scripts/resource_inventory.py", "scripts/repair_security_hooks.py"),
     "交付复核": ("scripts/delivery_check.py", "scripts/issue_check.py", "scripts/delivery_stats.py",
                  "scripts/delivery_graph.py", "scripts/delivery_review.py", "scripts/task_evidence.py", "scripts/task_ci.py"),
-    "批量交付": ("scripts/delivery_batch.py", "scripts/delivery_decisions.py", "scripts/delivery_history.py",
+    "批量交付": ("scripts/resource_worktrees.py", "scripts/delivery_batch.py", "scripts/delivery_decisions.py", "scripts/delivery_history.py",
                  *EVIDENCE_FILES),
-    "任务 PR 与队列跟踪": (*EVIDENCE_FILES,
+    "任务 PR 与队列跟踪": (*EVIDENCE_FILES, "scripts/resource_worktrees.py",
                            "scripts/check_task_pr.py", "scripts/check_pr_body.py", "scripts/main_release_gate.py",
                            "scripts/delivery_session.py", "scripts/delivery_queue.py", "scripts/delivery_retry.py"),
     "任务 CI 与来源门禁": (".github/workflows/task-ci.yml", ".github/workflows/main-source-branch.yml", UPGRADE),
@@ -165,7 +161,7 @@ def _occupied(root, common, records, number):
             or trees._git(root, "for-each-ref", "--format=%(refname)", ref, f"refs/remotes/origin/task/{number}")):
         return True
     try:
-        location = _location(common, number)
+        location = _legacy_location(common, number)
     except FileNotFoundError:
         return False
     return os.path.lexists(location) or any(r["worktree"] == str(location) for r in records)
@@ -234,43 +230,19 @@ def _remote_environment():
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k == "GIT_ALLOW_PROTOCOL"}
 
 
-def _fetch(repo):
-    # 只更新远端跟踪引用，不切换当前分支，不改写并行任务的 FETCH_HEAD。
-    _check_main_ref(repo)
-    subprocess.run(["git", "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
-                    "--refmap=", "--no-write-fetch-head", "--no-auto-maintenance", "origin", "refs/heads/main:" + MAIN],
-                   cwd=repo, env=_remote_environment(), check=True, capture_output=True, timeout=60)
-    return trees._git(repo, "show-ref", "--verify", "--hash", MAIN).strip().decode()
-
-
-def _location(common, number, create=False):
+def _legacy_location(common, number):
+    # 只读识别旧任务目录，避免为未完成登记的历史任务另建同名分支。
     parent = Path.home() / ".relay-gauge-tasks"
-    if create:
-        parent.mkdir(mode=0o700, exist_ok=True)
     if stat.S_IMODE(trees._owned(parent, directory=True).st_mode) != 0o700:
         raise ValueError
     return parent / f"{trees._id(common)[:16]}-{number}"
-
-
-def _hook_mode(repo):
-    config = security_hooks.inspect_config(repo)
-    if config.state == "not-installed":
-        print("协调树未配置安全钩子，仅创建开发工作树。提交前请核对 docs/deployment.md。", file=sys.stderr)
-        return None
-    if (repo != security_hooks.ROOT or Path.cwd() != repo or config.owner != "managed"
-            or config.state != "active"):
-        raise RuntimeError("请先按 docs/deployment.md 核对协调树的安全钩子配置。")
-    diagnosis = security_hooks.diagnose()
-    if diagnosis.config != config or not diagnosis.healthy:
-        raise RuntimeError("无法核实协调树的标准钩子及规则，请先核对 docs/deployment.md。")
-    return config.mode
 
 
 def _attach_hooks(repo, root, mode):
     admin = trees._admin(trees._common(repo), root)
     settings = admin / "relaygauge-security.config"
     with ExitStack() as stack:
-        verify, check, apply = trees._hook_update(repo, settings, stack, installing=True)
+        verify, apply = trees._hook_update(repo, settings, stack)
         if security_hooks.inspect_config(root).state != "not-installed":
             raise ValueError
         verify()
@@ -278,7 +250,6 @@ def _attach_hooks(repo, root, mode):
         info = hooks.publish(settings, data, 0o600)
         if not hooks.unchanged(settings, info, data):
             raise ValueError
-        check()
         apply()
     if trees._task_settings(root, admin) != settings:
         raise ValueError
@@ -333,7 +304,7 @@ def _attach_branch(root, admin, ref, head, *, preview=False):
                     raise ValueError
             if (admin / "HEAD").read_bytes() != head.encode() + b"\n":
                 raise AdoptionBlocked("当前分支已发生变化，已取消创建任务分支。")
-            # 同名引用已锁定，才可登记外部目录。提交回执不明时保留保护标记。
+            # 同名引用已锁定，才可绑定任务分支。提交回执不明时保留保护标记。
             if not _external(root, admin):
                 hooks.publish(admin / trees.EXTERNAL_MARKER, _external_binding(root, admin, ref), 0o600)
             if _external(root, admin) != ref:
@@ -373,7 +344,7 @@ def _adoption_mode(repo, root, report):
 
 
 def adopt(repo, root, number, reviewed):
-    """由可信协调树执行，不把已有目录登记为项目可回收资源。"""
+    """由可信协调树核实修改并在原地建立任务分支。"""
     _check_environment()
     common = trees._common(repo)
     admin = trees._admin(common, root)
@@ -436,40 +407,6 @@ def _adopt_from_current(number, reviewed):
     os.execv(sys.executable, [sys.executable, "-I", "-B", "scripts/resource_tasks.py", *args])
 
 
-def start(repo, number):
-    common = trees._common(repo)
-    origin = _origin(repo)
-    root = _location(common, number, create=True)
-    branch = f"task/{number}"
-    if os.path.lexists(root) or trees._git(repo, "branch", "--list", branch):
-        if root.is_dir() and not root.is_symlink():
-            admin = trees._admin(common, root)
-            if not os.path.lexists(admin / trees.TASK_MARKER):
-                raise RuntimeError("工作树登记未完成，请保留现场并核对 Git 记录")
-        raise RuntimeError("任务目录或分支已存在，请核对原工作树后继续")
-    mode = _hook_mode(repo)
-    capacity = resource_capacity.probe(heavy=True, paths=dict(workspace=root.parent, python_cache=common))
-    if not capacity["ok"]:
-        notify_retained(repo, number, False)
-        raise RuntimeError(capacity["reason"])
-    head = _fetch(repo)
-    # 独占创建，失败时保留现场，不把已存在的空目录登记为本轮资产。
-    root.mkdir(mode=0o700)
-    trees._git(repo, "worktree", "add", "--no-track", "-b", branch, root, head)
-    admin = trees._admin(common, root)
-    marker = admin / trees.TASK_MARKER
-    with os.fdopen(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
-        stream.write(trees.task_binding(resource_inventory.worktree_id(root), admin, branch, origin))
-    if mode:
-        try:
-            _install_hooks(repo, root, mode)
-        except (ValueError, OSError, subprocess.SubprocessError):
-            raise RuntimeError("任务树已登记并保留，安全钩子未确认。用 git worktree list 核对并按 docs/deployment.md 诊断。") from None
-    recheck_returns(repo, number)
-    notify_retained(repo, number)
-    return root
-
-
 def _audit(repo, parent, pr, *extra):
     result = subprocess.run([sys.executable, "-I", "-B", "scripts/delivery_check.py", parent, pr,
                              "--phase", "after", "--branch", "main", "--json", *extra],
@@ -480,162 +417,6 @@ def _audit(repo, parent, pr, *extra):
             or not isinstance(report.get("task"), dict)):
         raise ValueError
     return report["task"]
-
-
-def _expected_return(admin, delivery, number, parent, pr, item=None):
-    root = delivery.root
-    binding = trees.task_binding(resource_inventory.worktree_id(root), admin, delivery.branch, delivery.origin)
-    marker = admin / trees.TASK_MARKER
-    info = trees._owned(marker)
-    if (info.st_size != len(binding) or stat.S_IMODE(info.st_mode) != 0o600
-            or marker.read_bytes() != binding.encode()):
-        raise ValueError
-    ref = "refs/heads/" + delivery.branch
-    resource = trees.resource_id(root, admin, delivery.head, ref)
-    if item is not None and resource != item["resource_id"]:
-        raise ValueError
-    return json.dumps(dict(number=number, parent=parent, pr=pr, binding=binding, resource=resource,
-                           head=delivery.head, merge=delivery.merge,
-                           **({"proof": delivery.proof} if delivery.proof else {})), sort_keys=True)
-
-
-def valid_return(repo, root, number, parent, pr, head, merge):
-    """只核对当前受管工作树的交还记录，交付证据与闲置情况须另行复核。"""
-    try:
-        if (not all(re.fullmatch("[1-9][0-9]{0,15}", n) for n in (number, parent, pr))
-                or not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in (head, merge))):
-            return False
-        common = trees._common(repo)
-        if root != _location(common, number):
-            return False
-        admin = trees._admin(common, root)
-        proof = json.loads(trees.return_record(admin)).get("proof", "")
-        if proof and proof != "independent" and not re.fullmatch("[1-9][0-9]{0,15}", proof):
-            return False
-        delivery = trees.TaskDelivery(root, f"task/{number}", _origin(repo), head, merge, proof=proof)
-        return (trees._git(root, "symbolic-ref", "--no-recurse", "HEAD") == f"refs/heads/task/{number}\n".encode()
-                and trees._git(root, "rev-parse", "--verify", "HEAD") == head.encode() + b"\n"
-                and trees.return_record(admin) == _expected_return(admin, delivery, number, parent, pr))
-    except LOCAL_ERRORS:
-        return False
-
-
-def retention_notice(rows, capacity_ok):
-    from collections import Counter
-    total = sum(row[2] or 0 for row in rows)
-    triggers = []
-    if any(row[3] > 7 * 86400 for row in rows):
-        triggers.append("age")
-    if total > 5_000_000_000:
-        triggers.append("size")
-    if not capacity_ok:
-        triggers.append("capacity")
-    if triggers:
-        return dict(count=len(rows), bytes=total, unknown=sum(row[2] is None for row in rows),
-                    reasons=dict(Counter(row[1] for row in rows)), triggers=triggers)
-
-
-def notify_retained(repo, exclude, capacity_ok=True):
-    """只做盘点。按工作树管理目录身份记录首次观察时间，交还以回执时间为准。"""
-    import time
-    import tempfile
-    try:
-        common = trees._common(repo)
-        folder = _location(common, "0", create=True).parent
-        state = folder / (trees._id(common) + ".inventory")
-        with os.fdopen(os.open(str(state) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            previous = {}
-            if os.path.lexists(state):
-                trees._owned(state)
-                previous = json.loads(state.read_text())
-            now = time.time()
-            seen, rows = {}, []
-            for record in trees._records(repo):
-                branch = record.get("branch", "")
-                if not re.fullmatch("refs/heads/task/[0-9]+", branch) or branch == "refs/heads/task/" + exclude:
-                    continue
-                root = Path(record["worktree"])
-                if root == repo or not root.is_dir() or root.is_symlink():
-                    continue
-                try:
-                    admin = trees._admin(common, root)
-                    if _external(root, admin):
-                        continue
-                    info = admin.lstat()
-                    receipt = admin / trees.RETURN_MARKER
-                    reason = "unregistered"
-                    if os.path.lexists(admin / trees.TASK_MARKER):
-                        reason = "returned" if os.path.lexists(receipt) else "not_returned"
-                    key = trees._id(root, info.st_dev, info.st_ino, reason)
-                    since = previous.get("seen", {}).get(key, now)
-                    if reason == "returned":
-                        since = trees._owned(receipt).st_mtime
-                        reason = trees._usage(root, admin)
-                        if reason == "idle":
-                            reason = "retained"
-                    seen[key] = since
-                except LOCAL_ERRORS:
-                    rows.append((trees._id(root), "unverified", None, 0))
-                    continue
-                try:
-                    size = int(subprocess.check_output(["du", "-sx", "-B1", "--", str(root)],
-                                                      stderr=subprocess.DEVNULL, timeout=5).split()[0])
-                except LOCAL_ERRORS:
-                    size = None
-                rows.append((key, reason, size, now - since))
-            notice = retention_notice(rows, capacity_ok)
-            fingerprint = (trees._id(sorted((k, r) for k, r, _, _ in rows), notice["triggers"])
-                           if notice else None)
-            with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as stream:
-                json.dump(dict(seen=seen, last=fingerprint), stream)
-            os.replace(stream.name, state)
-            if notice and previous.get("last") != fingerprint:
-                print("工作树保留汇总（仅供复查，不授权删除）", json.dumps(notice), file=sys.stderr)
-    except LOCAL_ERRORS:
-        print("工作树盘点未完成，保留现有资源。", file=sys.stderr)
-
-
-def recheck_returns(repo, exclude):
-    # 仅使用本仓库的受管登记。每次最多移除一棵，避免拖慢新的开工。
-    try:
-        common = trees._common(repo)
-        admins = common / "worktrees"
-        trees._owned(admins, directory=True)
-        entries = sorted(admins.iterdir())
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return
-    for admin in entries:
-        if not os.path.lexists(admin / trees.RETURN_MARKER):
-            continue
-        try:
-            trees._owned(admin, directory=True)
-            record = trees.return_record(admin)
-            details = json.loads(record)
-            number, pr, parent = (details[key] for key in ("number", "pr", "parent"))
-            if number == exclude:
-                continue
-            if not all(isinstance(n, str) and re.fullmatch("[1-9][0-9]{0,15}", n) for n in (number, pr, parent)):
-                raise ValueError
-            root = _location(common, number)
-            if (trees._admin(common, root) != admin
-                    or not valid_return(repo, root, number, parent, pr, details["head"], details["merge"])):
-                raise ValueError
-            if os.path.lexists(root / ".relay-gauge-keep") or os.path.lexists(admin / "locked"):
-                continue
-            usage = trees._usage(root, admin)
-            if usage == "process_changed":
-                usage = trees._usage(root, admin)
-            if usage != "idle":
-                continue
-            proof = details.get("proof")
-            result = finish(repo, number, pr, parent, returned=record, independent=proof == "independent",
-                            group_pr=None if proof == "independent" else proof)
-            if result["status"] != "retained":
-                print("已交还任务复查", number, result["status"], result["reason"], file=sys.stderr)
-                break
-        except LOCAL_ERRORS:
-            continue
 
 
 def child_proof(repo, number, pr, parent, group_pr):
@@ -653,8 +434,8 @@ def child_proof(repo, number, pr, parent, group_pr):
         raise ValueError
     if group_pr:
         group = _audit(repo, parent, group_pr, "--child-pr", number, pr)
-        if (group["parent"] != int(parent) or group["pr"] != int(group_pr)
-                or group["repository"].lower() != _origin(repo)):
+        if (not isinstance(group.get("child"), dict) or group["parent"] != int(parent) or group["pr"] != int(group_pr)
+                or str(group.get("repository")).lower() != _origin(repo)):
             raise ValueError
         task = group["child"]
     else:
@@ -666,142 +447,22 @@ def child_proof(repo, number, pr, parent, group_pr):
     return dict(task, parent=int(parent))
 
 
-def finish(repo, number, pr, parent, *, returned=None, independent=False, group_pr=None):
+def verify(repo, number, pr, parent, *, independent=False, group_pr=None):
+    """只核验交付，不依赖任务工作树或本地任务分支仍然存在。"""
     try:
         if independent or group_pr:
             task = child_proof(repo, number, pr, parent, group_pr)
         else:
             task = _audit(repo, parent, pr)
     except LOCAL_ERRORS:
-        raise RuntimeError("关单后联合检查未通过或缺少任务证据，已保留资源。可单独复核："
-                           f"python3 -I -B scripts/delivery_check.py {parent} {pr} --phase after --branch main") from None
-    branch = f"task/{number}"
-    origin = _origin(repo)
+        raise RuntimeError("关单后联合检查未通过或缺少任务证据，请核对工单、PR 和主线 CI。") from None
     if (type(task.get("parent")) is not int or type(task.get("pr")) is not int
-            or task["parent"] != int(parent) or task["pr"] != int(pr) or task.get("branch") != branch
-            or str(task.get("repository")).lower() != origin
+            or task["parent"] != int(parent) or task["pr"] != int(pr) or task.get("branch") != f"task/{number}"
+            or str(task.get("repository")).lower() != _origin(repo)
             or not all(isinstance(task.get(k), str) and re.fullmatch("[0-9a-f]{40}", task[k])
                        for k in ("merge", "head"))):
-        raise RuntimeError("交付证据与仓库、任务或 PR 不匹配，已保留资源。")
-    try:
-        return _finish_local(repo, number, pr, parent, task, branch, origin, returned,
-                             group_pr or ("independent" if independent else ""))
-    except LOCAL_ERRORS:
-        return dict(status="failed", reason="cleanup_unverified")
-
-
-def _finish_local(repo, number, pr, parent, task, branch, origin, returned, proof=""):
-    common = trees._common(repo)
-    for record in trees._records(repo):
-        if record.get("branch") != "refs/heads/" + branch:
-            continue
-        candidate = Path(record["worktree"])
-        try:
-            external = candidate != common.parent and _external(candidate, trees._admin(common, candidate))
-        except FileNotFoundError:
-            return dict(status="retained", reason="registration_remaining")
-        if external:
-            matched = external == record["branch"] and record["HEAD"] == task["head"]
-            reason = "external_worktree" if matched else "task_changed"
-            return dict(status="retained", reason=reason)
-    root = _location(common, number)
-    try:
-        root.lstat()
-    except FileNotFoundError:
-        # gitdir 丢失时 Git 会跳过残缺登记。无法一一对应时不能报告已清空。
-        records = list(trees._records(repo))
-        try:
-            entries = os.listdir(common / "worktrees")
-        except FileNotFoundError:
-            entries = []
-        if len(entries) != len(records) - 1 or any(
-                Path(r["worktree"]) == root or r.get("branch") == "refs/heads/" + branch
-                for r in records):
-            return dict(status="retained", reason="registration_remaining")
-        # Git 在管理目录名冲突时可能追加数字。只报告缺失的同名前缀配置，不自动改写。
-        prefix = common / "worktrees" / root.name
-        for entry in trees._git(repo, "config", "--local", "-z", "--list").split(b"\0"):
-            key, _, value = os.fsdecode(entry).partition("\n")
-            if not key.startswith("includeif.") or not value.endswith("/relaygauge-security.config"):
-                continue
-            admin = Path(value).parent
-            if (re.fullmatch(re.escape(str(prefix)) + r"[0-9]*", str(admin))
-                    and not os.path.lexists(admin)):
-                return dict(status="failed", reason="hook_reference_remaining")
-        return dict(status="absent", reason="no_task_directory")
-    try:
-        _fetch(repo)
-    except LOCAL_ERRORS:
-        return dict(status="failed", reason="fetch_failed")
-    admin = trees._admin(common, root)
-    marker = admin / trees.TASK_MARKER
-    receipt = admin / trees.RETURN_MARKER
-    if returned is not None and not os.path.lexists(marker):
-        return dict(status="retained", reason="unregistered")
-    delivery = trees.TaskDelivery(root, branch, origin, task["head"], task["merge"], proof=proof)
-    if returned is not None or os.path.lexists(receipt):
-        try:
-            expected = _expected_return(admin, delivery, number, parent, pr)
-            actual = trees.return_record(admin)
-            if returned is None and proof.isdecimal() and actual != expected:
-                # 整组复核通过后可沿用同一副本的独立交还，更新前核对原回执。
-                original = _expected_return(admin, replace(delivery, proof="independent"), number, parent, pr)
-                if actual != original:
-                    raise ValueError
-                from repair_security_hooks import publish
-                publish(receipt, expected.encode(), 0o600, replace=(trees._owned(receipt), original.encode()))
-                actual = trees.return_record(admin)
-            if (returned is not None and returned != expected) or actual != expected:
-                raise ValueError
-        except LOCAL_ERRORS:
-            return dict(status="retained", reason="return_changed")
-        delivery = replace(delivery, returned=expected)
-    rows = trees.preview(repo, delivery)
-    if len(rows) != 1:
-        return dict(status="retained", reason="unregistered")
-    item = rows[0]
-    retained = dict(status="retained", reason=item["reason"])
-    if returned is not None and item["status"] != "eligible":
-        return retained
-    if item["reason"] in ("active", "usage_unverified") and not delivery.returned:
-        try:
-            expected = _expected_return(admin, delivery, number, parent, pr, item)
-        except LOCAL_ERRORS:
-            return dict(status="retained", reason="task_changed")
-        try:
-            from repair_security_hooks import publish
-            publish(receipt, expected.encode(), 0o600)
-            if trees.return_record(admin) != expected:
-                raise ValueError
-        except LOCAL_ERRORS:
-            return dict(status="failed", reason="return_unconfirmed")
-        delivery = replace(delivery, returned=expected)
-    # 仅在任务身份和合入证据都已核对时收尾。进程不可见时仍可按独立租约回收临时缓存。
-    if item["status"] != "eligible" and item["reason"] != "usage_unverified":
-        return retained
-    if resource_inventory.worktree_id(root) != item["task_id"]:
-        return dict(status="retained", reason="task_changed")
-    items = resource_inventory.task_items(repo, item["task_id"])
-    if items is None:
-        return dict(status="retained", reason="inventory_unverified")
-    runs = resource_cleanup.cleanup(repo, items)
-    if any(row["status"] in ("partial", "failed") for row in runs):
-        return dict(status="failed", reason="cleanup_incomplete", runs=runs)
-    if any(row["status"] != "removed" for row in runs):
-        return dict(status="retained", reason="runs_retained", runs=runs)
-    if item["reason"] == "usage_unverified":
-        # 进程退出或权限变化可能只是瞬时现象。清理独占租约后，用原身份完整复查一次。
-        rows = trees.preview(repo, delivery)
-        if len(rows) != 1 or rows[0]["resource_id"] != item["resource_id"]:
-            return dict(status="retained", reason="task_changed", runs=runs)
-        item = rows[0]
-        retained["reason"] = item["reason"]
-        for key in ("usage_detail", "usage_denied"):
-            if key in item:
-                retained[key] = item[key]
-    if item["status"] == "eligible":
-        retained = trees.cleanup(repo, delivery, rows)[0]
-    return dict(retained, runs=runs)
+        raise RuntimeError("交付证据与仓库、任务或 PR 不匹配。")
+    return dict(delivery="child_accepted_closed" if independent else "accepted_closed")
 
 
 def main():
@@ -815,13 +476,12 @@ def main():
     attach.add_argument("issue")
     attach.add_argument("--worktree", type=Path, help="从可信协调树指定已有工作树")
     attach.add_argument("--reviewed", help="已逐项核实的本地修改摘要")
-    commands.add_parser("start").add_argument("issue")
-    end = commands.add_parser("finish", allow_abbrev=False)
+    end = commands.add_parser("verify", allow_abbrev=False, help="只读复核关单后的交付证据")
     end.add_argument("issue")
     end.add_argument("pr")
     end.add_argument("--parent")
     mode = end.add_mutually_exclusive_group()
-    mode.add_argument("--independent", action="store_true", help="父单开放，已独立验收并明确交还该子任务")
+    mode.add_argument("--independent", action="store_true", help="父单开放，单独复核已验收关闭的子任务")
     mode.add_argument("--group-pr", help="另行核实整组交付的任务 PR")
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -833,7 +493,7 @@ def main():
             report = dict(status="unverified", next_step="核对同仓工作树登记、origin 与本地 origin/main 快照，保留原树和配置。")
         print(json.dumps(report, ensure_ascii=False))
         return {"compatible": 0, "incompatible": 1, "unverified": 2}[report["status"]]
-    if args.command == "finish" and (args.independent or args.group_pr is not None) and not args.parent:
+    if args.command == "verify" and (args.independent or args.group_pr is not None) and not args.parent:
         parser.error("独立子任务必须指定 --parent")
     numbers = (getattr(args, key, None) for key in ("issue", "pr", "parent", "group_pr"))
     if any(not re.fullmatch(r"[1-9][0-9]{0,15}", value) for value in numbers if value is not None):
@@ -859,15 +519,9 @@ def main():
             report = dict(status="unverified", next_step="核对工作树登记、文件、索引、钩子与本地主线。")
         print(json.dumps(report, ensure_ascii=False))
         return 2 if report["status"] == "unverified" else 0
-    if args.command == "finish":
-        result = finish(Path.cwd(), args.issue, args.pr, args.parent or args.issue,
-                        independent=args.independent, group_pr=args.group_pr)
-        if result["status"] != "failed":
-            recheck_returns(Path.cwd(), args.issue)
-        notify_retained(Path.cwd(), "")
-        print(json.dumps(dict(delivery="child_accepted_closed" if args.independent else "accepted_closed", worktree=result), ensure_ascii=False))
-        return int(result["status"] == "failed")
-    print(start(Path.cwd(), args.issue))
+    result = verify(Path.cwd(), args.issue, args.pr, args.parent or args.issue,
+                    independent=args.independent, group_pr=args.group_pr)
+    print(json.dumps(result))
     return 0
 
 
@@ -877,4 +531,4 @@ if __name__ == "__main__":
     except RuntimeError as error:
         sys.exit(str(error))
     except (ValueError, OSError, subprocess.SubprocessError):
-        sys.exit("无法核实任务，请检查 origin、工作树登记、权限与可用空间。")
+        sys.exit("无法核实任务，请检查 origin、Git 登记与权限。")
