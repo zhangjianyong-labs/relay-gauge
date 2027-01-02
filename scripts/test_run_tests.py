@@ -5357,11 +5357,16 @@ class AffectedSelectionTests(unittest.TestCase):
         ])
 
     def test_browser_coverage_and_full_package_are_not_lost(self):
+        map_inputs = {
+            "web/model-fingerprint.js", "scripts/accept-desktop.py",
+            "scripts/accept-route.py", "scripts/accept-service-nodes.py",
+        }
         for path, scenario in (
                 ("browser-extension/worker.js", "workspace"),
                 ("browser-extension/embed.go", "workspace"),
                 ("browser-extension/request-control.js", "workspace"),
                 ("browser-extension/desktop.html", "desktop"),
+                ("scripts/accept-desktop.py", "desktop"),
                 ("scripts/accept-route.py", "route"),
                 ("internal/relaygauge/site_egress.go", "route"),
                 ("web/review-reminders.js", "review"),
@@ -5378,7 +5383,7 @@ class AffectedSelectionTests(unittest.TestCase):
                 self.assertTrue(selected["accept"])
                 self.assertEqual(selected["browser_scenarios"], [scenario])
                 self.assertEqual(selected["python_tests"],
-                                 ["scripts/test_feature_map.py"] if path == "web/model-fingerprint.js" else [])
+                                 ["scripts/test_feature_map.py"] if path in map_inputs else [])
                 self.assertTrue(any(path in reason and scenario in reason for reason in selected["reasons"]))
                 self.assertEqual(self.select("internal/relaygauge/unknown.go", path)["go_regex"], [])
         for auth in ("browser-extension/authorize.html", "browser-extension/authorize.js"):
