@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import venv
+from unittest.mock import patch
 
 
 ENTRY = [sys.executable, "-I", "-S", "-B", str(Path(__file__).with_name("resource_dependencies.py").resolve())]
@@ -60,6 +61,23 @@ sys.exit(int(sys.argv[1]))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("受控", result.stderr)
         self.assertNotIn(str(self.root), result.stderr)
+
+    def test_optional_managed_environment_permission_error_does_not_fall_back(self):
+        from resource_dependencies import locations
+
+        with patch("resource_dependencies.Path.lstat", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                locations(optional=True)
+
+    def test_path_query_ignores_broken_optional_managed_environment(self):
+        managed = self.location()
+        managed.parent.mkdir(mode=0o700, parents=True)
+        managed.symlink_to(self.root / "missing")
+        self.assertEqual(managed, self.location())
+        command = self.command("auto", "--", "python3", "-c", "print('system')")
+        self.assertNotEqual(command.returncode, 0)
+        self.assertFalse(command.stdout)
+        self.assertIn("受控", command.stderr)
 
     def prepare(self):
         self.venv = self.location()
@@ -125,11 +143,11 @@ with tempfile.TemporaryDirectory() as run:
                 if first.poll() is None:
                     first.kill()
 
-    def assert_rejected(self):
+    def assert_rejected(self, reason="受控"):
         result = self.command("exec", "--", "python3", "-c", "print('unexpected')")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
-        self.assertIn("受控", result.stderr)
+        self.assertIn(reason.lower(), result.stderr.lower())
         self.assertNotIn(str(self.root), result.stderr)
 
     def test_incompatible_installed_packages_or_browser_are_not_repaired_in_place(self):
@@ -138,11 +156,11 @@ with tempfile.TemporaryDirectory() as run:
             metadata = next(self.site.glob(f"{package}-*.dist-info/METADATA"))
             original = metadata.read_text()
             metadata.write_text(f"Name: {package}\nVersion: {version}\n")
-            self.assert_rejected()
+            self.assert_rejected(package)
             metadata.write_text(original)
         wrong = self.browsers / "chromium-9999"
         (self.browsers / "chromium-1234").rename(wrong)
-        self.assert_rejected()
+        self.assert_rejected("配套 Chromium")
         self.assertTrue(wrong.is_dir())
 
     def test_link_to_private_environment_is_not_used(self):
@@ -177,6 +195,15 @@ print('system')
             self.assertEqual(result.stdout.strip(), "system")
         local = self.repo / ".venv"
         venv.EnvBuilder(with_pip=False, symlinks=True).create(local)
+        result = self.command("auto", "--", "python3", "-c", """import os, sys
+from pathlib import Path
+assert Path(sys.prefix) == Path.cwd() / '.venv'
+assert sys.prefix == os.environ['VIRTUAL_ENV']
+assert not any(k in os.environ for k in ('PYTHONPATH', 'PLAYWRIGHT_BROWSERS_PATH'))
+assert 'second' not in os.environ['PATH']
+print('automatic')
+""")
+        self.assertEqual(result.stdout.strip(), "automatic", result.stderr)
         self.env.update(VIRTUAL_ENV=str(local), PYTHONPATH=str(self.repo / "helpers"),
                         PLAYWRIGHT_BROWSERS_PATH=str(local / "browser"),
                         PATH=str(local / "bin") + os.pathsep + self.env["PATH"])
@@ -188,6 +215,49 @@ assert 'second' not in os.environ['PATH']
 print('local')
 """)
         self.assertEqual(result.stdout.strip(), "local")
+
+    def test_active_venv_must_isolate_system_packages(self):
+        active = self.repo / "active"
+        venv.EnvBuilder(with_pip=False, symlinks=True, system_site_packages=True).create(active)
+        self.env.update(PATH=str(active / "bin") + os.pathsep + os.defpath, VIRTUAL_ENV=str(active))
+        result = self.command("auto", "--", "python3", "-c", "print('unexpected')")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
+        self.assertIn("已激活", result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+
+    def test_active_worktree_environment_precedes_default_but_never_managed(self):
+        default = self.repo / ".venv"
+        active = self.repo / "active"
+        for folder in (default, active):
+            venv.EnvBuilder(with_pip=False, symlinks=True).create(folder)
+        self.env.update(PATH=str(active / "bin") + os.pathsep + os.defpath, VIRTUAL_ENV=str(active))
+        probe = ("auto", "--", "python3", "-B", "-c", "import sys; print(sys.prefix)")
+        self.assertEqual(self.command(*probe).stdout.strip(), str(active))
+        self.prepare()
+        self.env["VIRTUAL_ENV"] = str(active)
+        self.assertEqual(self.command(*probe).stdout.strip(), str(self.venv))
+        (self.venv / "pyvenv.cfg").unlink()
+        result = self.command(*probe)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
+        self.assertIn("受控", result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+
+    def test_unusable_managed_interpreter_never_runs_tests_or_falls_back(self):
+        self.prepare()
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(self.repo / ".venv")
+        python = self.venv / "bin/python3"
+        python.unlink()
+        python.write_text("#!/bin/sh\necho private-marker\n")
+        python.chmod(0o700)
+        result = self.command("auto", "--", "python3", "-c", "print('unexpected')")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
+        self.assertIn("解释器", result.stderr)
+        self.assertIn("受控", result.stderr)
+        self.assertNotIn("private-marker", result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
 
     def test_damaged_managed_browser_blocks_only_selected_browser_probe(self):
         self.prepare()
@@ -211,6 +281,30 @@ print('ran')
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("ran", result.stdout)
         self.assert_rejected()
+
+    def test_managed_preflight_reports_version_and_browser_failures_without_fallback(self):
+        self.prepare()
+        venv.EnvBuilder(with_pip=False, symlinks=True).create(self.repo / ".venv")
+        probe = """import sys
+sys.path.insert(0, sys.argv[1])
+import runner_preflight
+from resource_dependencies import environment_kind
+assert environment_kind() == 'managed'
+result = runner_preflight.chromium(None)
+sys.exit(result['reason'] + ' ' + result['hint'])
+"""
+        metadata = next(self.site.glob("playwright-*.dist-info/METADATA"))
+        correct = metadata.read_text()
+        metadata.write_text(correct.replace("1.66.1", "1.66.2"))
+        for failure in ("Playwright 版本", "配套 Chromium"):
+            result = self.command("auto", "--", "python3", "-B", "-c", probe, str(Path(ENTRY[-1]).parent))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(failure, result.stderr)
+            self.assertIn("docs/resource-management.md", result.stderr)
+            self.assertNotIn(str(self.root), result.stderr)
+            if failure == "Playwright 版本":
+                metadata.write_text(correct)
+                self.browsers.rename(self.root / "broken")
 
     def test_worktree_alias_does_not_make_foreign_venv_local(self):
         outside = self.root / "other/.venv"

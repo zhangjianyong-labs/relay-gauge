@@ -242,6 +242,7 @@ class WorkflowTests(unittest.TestCase):
     def test_delivery_check_tracks_the_actual_main_merge_sha_with_task_push_evidence(self):
         repo = dict(full_name=PR.repository)
         run = dict(id=101, run_attempt=2, path=WORKFLOW, repository=repo, head_repository=repo,
+                   workflow_id=32, created_at="2026-01-01T00:00:00Z",
                    event="push", head_branch="main", head_sha=CANDIDATE, **SUCCESS)
         pr = dict(number=42, head=dict(ref=PR.head_ref, sha=HEAD, repo=repo), base=dict(ref="main", repo=repo),
                   merged=True, state="closed", draft=False, merge_commit_sha=CANDIDATE)
@@ -250,6 +251,7 @@ class WorkflowTests(unittest.TestCase):
         exact = f"{root}/actions/workflows/task-ci.yml/runs?branch=main&event=push&head_sha={CANDIDATE}&per_page=100"
         data = {root: repo, root + "/pulls/42": pr, root + "/branches/main": dict(name="main", commit=dict(sha=CANDIDATE)),
                 exact: [dict(total_count=1, workflow_runs=[run])],
+                root + "/actions/runs/101/attempts/1": dict(run, run_attempt=1, conclusion="cancelled"),
                 root + "/actions/runs/101/attempts/2/jobs?per_page=100": [dict(total_count=4, jobs=jobs("main"))],
                 f"repos/{PR.repository}/contents/{WORKFLOW}?ref={CANDIDATE}": dict(
                     path=WORKFLOW, type="file", encoding="base64",
@@ -547,6 +549,38 @@ class ScopeTests(unittest.TestCase):
             self.env[field] = old
         (self.root / "README.md").write_text("dirty")
         self.cli("plan", code=1)
+
+    def test_retry_matrix_uses_frozen_push_without_actions_env_or_current_head(self):
+        from test_manifest import python_suites_for
+
+        (self.root / "scripts").mkdir()
+        for name in delivery_check.PUSH_SELECTORS:
+            self.assertIn("scripts/test_task_ci.py", python_suites_for(f"scripts/{name}"), name)
+            shutil.copy(ROOT / "scripts" / name, self.root / "scripts")
+        self.base = self.snapshot()
+        self.git("branch", "-f", "base", self.base)
+        self.prepare({"README.md": "new\n"})
+        docs = replace(self.identity, event="push", kind="main")
+        (self.root / "internal/relaygauge/store.go").write_text("package relaygauge\n")
+        changed = replace(docs, base_sha=docs.candidate_sha, candidate_sha=self.snapshot())
+        env = dict(PATH=self.env["PATH"], HOME=self.env["HOME"], GIT_CONFIG_NOSYSTEM="1",
+                   GIT_DIR=str(self.root / ".git"), GIT_WORK_TREE=str(self.root))
+        minimal = [dict(name=name, **SUCCESS) for name in task_ci.candidate_jobs()
+                   if not name.startswith("Task regression shard") or name.endswith("(quick)")]
+        minimal.append(dict(name="Task affected", status="completed", conclusion="skipped"))
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(task_ci.plan(docs, matrix_only=True)["roles"], ["quick"])
+            delivery_check.verify_retry_matrix(docs, minimal)
+            with self.assertRaisesRegex(delivery_check.IncompleteMatrix, "选测规则或基线不符"):
+                delivery_check.verify_retry_matrix(replace(docs, base_sha=HEAD), minimal)
+            units = task_ci.plan(changed, matrix_only=True)["roles"]
+            self.assertIn("traffic", units)
+            self.assertIn("race-0", units)
+            # 即使其余分片都在，整组缺失也不能解释成精简计划。
+            others = [dict(name=f"Task regression shard ({key})", **SUCCESS)
+                      for key in units if key != "quick" and not key.startswith("race-")]
+            with self.assertRaisesRegex(delivery_check.IncompleteMatrix, "分片计划不符"):
+                delivery_check.verify_retry_matrix(changed, minimal + others)
 
     def test_unknown_scope_keeps_full_database_and_browser_checks(self):
         self.prepare({"unknown.input": "data"})

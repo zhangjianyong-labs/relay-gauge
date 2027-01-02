@@ -272,6 +272,11 @@ FRAMEWORK_CASES = {
                          "DeliverySelectionTests.test_reuse_binds_go_settings_and_rejects_active_workspaces",
                          "DeliverySelectionTests.test_affected_limits_race_to_concurrent_changes",
                          "DeliverySelectionTests.test_accept_one_browser_scenario",
+                         "DeliverySelectionTests.test_browser_preflight_uses_worktree_venv_after_filtering_foreign_venv",
+                         "DeliverySelectionTests.test_browser_low_memory_delays_only_browser_tasks",
+                         "DeliverySelectionTests.test_browser_launch_fails_before_business_tests_or_mysql",
+                         "DeliverySelectionTests.test_interrupt_during_browser_preflight_cleans_profile_and_process",
+                         "DeliverySelectionTests.test_affected_preflight_follows_runner_and_playwright_inputs",
                          "DeliverySelectionTests.test_quick_probes_tools_before_tests_but_not_for_docs",
                          "DeliverySelectionTests.test_preflight_only_is_not_a_test_or_reusable_pass"),
     "runner_evidence": ("StageTimingTests.test_local_python_batches_obey_limits_and_duration",
@@ -341,6 +346,8 @@ FRAMEWORK_CASES = {
 
 
 def framework_cases(path):
+    if path == "scripts/resource_dependencies.py":
+        return {"DeliverySelectionTests.test_browser_preflight_uses_worktree_venv_after_filtering_foreign_venv"}
     if path in {"scripts/db_traffic_routes.py", "scripts/db_traffic_527.py", "testdata/db_traffic_527_check.py"}:
         return {"CoordinationTests.test_standalone_sampling_wait_and_read_only_verification"}
     if path not in FULL_RUNNER_PATHS and not (path.startswith("scripts/runner_") and path.endswith(".py")):
@@ -364,7 +371,7 @@ TRAFFIC_PATHS = (
 
 GITHUB_INPUTS = {"scripts/issue_check.py", "scripts/gh_fixture.py", "scripts/delivery_stats.py"}
 DELIVERY_INPUTS = GITHUB_INPUTS | {"scripts/delivery_check.py", "scripts/delivery_batch.py", "scripts/delivery_graph.py",
-                                  "scripts/delivery_decisions.py", "scripts/delivery_history.py"}
+                                  "scripts/delivery_decisions.py", "scripts/delivery_history.py", "scripts/delivery_review.py"}
 NON_DELIVERY_SCRIPTS = {
     "scripts/codex-catalog.py", "scripts/seed-codex-overview-fixture.py",
     "scripts/accept-browser.py", "scripts/accept-route.py",
@@ -449,6 +456,8 @@ PYTHON_SUITES = {
         "scripts/ci_timing.py", "scripts/check_task_pr.py", "scripts/test_manifest.py", ".github/workflows/ci.yml"},
     "scripts/test_task_evidence.py": EVIDENCE_INPUTS,
     "scripts/test_task_ci.py": TASK_CI_INPUTS | {
+        "scripts/test_manifest.py", "scripts/run_tests.py", "scripts/runner_evidence.py",
+        "scripts/runner_docs.py", "scripts/runner_frontend.py",
         "scripts/ci_quick.py", ".github/workflows/ci.yml", ".github/workflows/integration-ci.yml"},
     "scripts/test_integration_ci.py": INTEGRATION_CI_INPUTS | {"docs/test-framework.md", ".github/actions/browser/action.yml"},
     "scripts/test_main_release_gate.py": MAIN_RELEASE_INPUTS,
@@ -480,7 +489,8 @@ PYTHON_SUITES = {
         "scripts/resource_worktrees.py", "scripts/reg_push.py",
     },
     "scripts/test_delivery_batch.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
-        "scripts/test_delivery_check.py", "scripts/test_delivery_transport.py",
+        "scripts/test_delivery_check.py", "scripts/test_delivery_transport.py", "scripts/delivery_session.py",
+        "scripts/delivery_retry.py", "scripts/resource_worktrees.py", "scripts/reg_push.py",
     },
     **GITLEAKS_SUITES,
 }
@@ -601,16 +611,16 @@ def ci_plan(role, executor=None):
     return plan
 
 
-def traffic_scope(base="refs/remotes/origin/main"):
+def traffic_scope(base="refs/remotes/origin/main", candidate="HEAD"):
     try:
-        comparison = subprocess.run(["git", "diff", "--quiet", base + "...HEAD", "--", *TRAFFIC_PATHS],
+        comparison = subprocess.run(["git", "diff", "--quiet", base + "..." + candidate, "--", *TRAFFIC_PATHS],
                                     stderr=subprocess.DEVNULL)
         return "true" if comparison.returncode else "false"
     except OSError:
         return "true"
 
 
-def race_scope(base="refs/remotes/origin/main"):
+def race_scope(base="refs/remotes/origin/main", candidate="HEAD"):
     """仅普通文档和页面样式可以免测，未知范围也执行完整竞态专项。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from runner_docs import DOCUMENTS
@@ -619,7 +629,7 @@ def race_scope(base="refs/remotes/origin/main"):
         # 使用共同祖先以来的净改动。拆开重命名，防止仅看到新文件名。
         diff = subprocess.check_output([
             'git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
-            '--ignore-submodules=none', '--merge-base', base, 'HEAD', '--',
+            '--ignore-submodules=none', '--merge-base', base, candidate, '--',
         ], stderr=subprocess.DEVNULL).decode()
     except (OSError, subprocess.CalledProcessError, UnicodeError):
         return 'unknown'

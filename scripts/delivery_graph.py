@@ -66,7 +66,10 @@ class Group:
         query = f'''query({params}) {{
           viewer {{ login }}
           repository(owner:$owner, name:$name) {{ nameWithOwner
-            pullRequest(number:{self.pr}) {{ number bodyHTML }}
+            pullRequest(number:{self.pr}) {{
+              number bodyHTML merged mergedAt isDraft state mergeCommit {{ oid }}
+              headRepository {{ nameWithOwner }} headRefName headRefOid baseRefName baseRefOid
+            }}
             ref(qualifiedName:"refs/heads/{self.branch}") {{ name target {{ oid }} }}
             {tickets}
           }}
@@ -82,6 +85,14 @@ class Group:
         pr = repo['pullRequest']
         require(type(pr['number']) is int and pr['number'] == self.pr and isinstance(pr['bodyHTML'], str),
                 '批量 PR 编号或正文不符')
+        expected = self.expected_pr
+        require(pr['merged'] is True and pr['state'] == 'MERGED' and pr['isDraft'] is False
+                and pr['mergedAt'] == expected['merged_at']
+                and pr['mergeCommit']['oid'] == expected['merge_commit_sha']
+                and pr['headRepository']['nameWithOwner'] == self.repository
+                and pr['headRefName'] == expected['head']['ref'] and pr['headRefOid'] == expected['head']['sha']
+                and pr['baseRefName'] == self.branch and pr['baseRefOid'] == expected['base']['sha'],
+                '批量 PR 身份、版本或合并状态已变化')
         require(self.body is None or self.body == pr['bodyHTML'], '分页期间 PR 正文已变化')
         self.body = pr['bodyHTML']
         ref = repo['ref']
@@ -154,7 +165,7 @@ def comment(node, repository, number):
                 issue_url=f'https://api.github.com/repos/{repository}/issues/{number}')
 
 
-def read_group(repository, parent, numbers, pr, branch='reg'):
+def read_group(repository, parent, numbers, pr, branch, *, expected_pr):
     """返回操作账号、PR 渲染正文、各页观察到的目标分支顶端及 {工单号: (工单, 评论, 直接阻塞项)}；不接受部分数据。"""
     require(isinstance(repository, str) and re.fullmatch(r'[\w.-]+/[\w.-]+', repository), '批量仓库无效')
     require(type(pr) is int and pr > 0, '批量 PR 编号无效')
@@ -165,6 +176,7 @@ def read_group(repository, parent, numbers, pr, branch='reg'):
     rows = {}
     try:
         group = Group(repository, parent, pr, branch)
+        group.expected_pr = expected_pr
         for number, node in group.tickets(numbers):
             raw = status(node, repository)
             require(raw['number'] == number, f'#{number} 返回编号不符')
@@ -230,6 +242,7 @@ class CommentWindow(Group):
                     and re.fullmatch('[1-9][0-9]*', ident) and isinstance(item['authorAssociation'], str)
                     and item['authorAssociation'], f'#{number} 评论来源或编号异常')
             notes.append(dict(id=int(ident), author_association=item['authorAssociation'],
+                              user=item.get('author'), updated_at=item.get('updatedAt'),
                               body=item['body'], body_html=item['bodyHTML'],
                               issue_url=f'https://api.github.com/repos/{self.repository}/issues/{number}'))
         return notes

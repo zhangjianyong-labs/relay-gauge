@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import venv
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
@@ -4856,6 +4857,44 @@ class sync_playwright:
         for mode, scenario in (("accept", "unknown"), ("quick", "route"), ("affected", "route")):
             self.assertEqual(self.command(mode, "--scenario", scenario, "--preflight").returncode, 2)
 
+    def test_browser_preflight_uses_worktree_venv_after_filtering_foreign_venv(self):
+        self.assertIn("DeliverySelectionTests." + self._testMethodName,
+                      run_tests.framework_cases("scripts/resource_dependencies.py"))
+        self.browser_fixture()
+        self.env.pop("GITHUB_ACTIONS", None)
+        with tempfile.TemporaryDirectory() as home:
+            foreign = Path(home) / "private-marker"
+            venv.EnvBuilder(with_pip=False, symlinks=True).create(foreign)
+            self.env.update(HOME=home, PATH=str(foreign / "bin") + os.pathsep + self.env["PATH"],
+                            VIRTUAL_ENV=str(foreign), PLAYWRIGHT_BROWSERS_PATH=str(foreign))
+            api = self.tools / "playwright/sync_api.py"
+            valid = api.read_text()
+            api.write_text('raise ImportError("private-marker")')
+            command = ("accept", "--scenario", "review", "--preflight")
+            for kind in ("system", "worktree"):
+                if kind == "worktree":
+                    venv.EnvBuilder(with_pip=False, symlinks=True).create(self.repo / ".venv")
+                result, report = self.reported(*command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(report["preflight"]["python"]["environment"], kind)
+                failure = report["preflight"]["chromium"]
+                self.assertIn("无法加载 Playwright", failure["reason"])
+                self.assertIn("工作树外", failure["reason"])
+                self.assertIn("uv venv --offline", failure["hint"])
+                self.assertIn("docs/test-environment.md", failure["hint"])
+                for marker in (home, str(self.repo), "private-marker"):
+                    self.assertNotIn(marker, result.stdout + json.dumps(report))
+            api.write_text("""import os, sys
+from pathlib import Path
+assert Path(sys.prefix) == Path.cwd() / '.venv'
+assert sys.prefix == os.environ['VIRTUAL_ENV']
+assert 'PLAYWRIGHT_BROWSERS_PATH' not in os.environ
+assert 'private-marker' not in os.environ['PATH']
+""" + valid)
+            result, report = self.reported(*command)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(report["preflight"]["chromium"]["status"], "pass")
+
     def test_browser_low_memory_delays_only_browser_tasks(self):
         self.browser_fixture()
         with (self.repo / "scripts/runner_preflight.py").open("a") as stream:
@@ -4882,6 +4921,8 @@ class sync_playwright:
             self.assertNotIn("orchestrator_passed", report)
             self.assertEqual(report["preflight"]["chromium"]["status"], "fail")
             self.assertIn("启动", report["preflight"]["chromium"]["reason"])
+            self.assertIn("配套 Chromium", report["preflight"]["chromium"]["hint"])
+            self.assertIn("docs/test-environment.md", report["preflight"]["chromium"]["hint"])
             self.assertEqual(report["preflight_only"], bool(flags))
             self.assertFalse(Path(profile.read_text()).exists())
             self.assertFalse((self.repo / ".git/started").exists())
@@ -4993,7 +5034,7 @@ class sync_playwright:
         self.assertFalse(plan["full"] or plan["accept"])
         self.assertEqual(plan["python_tests"], ["scripts/test_ci_delivery.py", "scripts/test_ci_timing.py",
                                                 "scripts/test_feature_map.py", "scripts/test_main_release_gate.py",
-                                                "scripts/test_task_pr.py"])
+                                                "scripts/test_task_ci.py", "scripts/test_task_pr.py"])
         self.assertIn("DeliverySelectionTests.test_ordinary_affected_runs_selected_check_without_framework",
                       plan["framework_tests"])
         # 这两次入口还会在多层临时仓库内启动真实选测，单独留出嵌套自测的开销。
@@ -5065,7 +5106,8 @@ class AffectedSelectionTests(unittest.TestCase):
             "delivery_check": ("scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
             "delivery_transport": ("scripts/delivery_session.py", "scripts/delivery_retry.py",
                                    "scripts/resource_worktrees.py", "scripts/reg_push.py"),
-            "delivery_batch": ("scripts/delivery_history.py", "scripts/delivery_decisions.py",
+            "delivery_batch": ("scripts/delivery_history.py", "scripts/delivery_decisions.py", "scripts/delivery_review.py",
+                               "scripts/delivery_session.py", "scripts/delivery_retry.py",
                                "scripts/task_ci.py", "scripts/task_evidence.py", ".github/workflows/task-ci.yml"),
             "task_evidence": (
                 "scripts/task_evidence.py", "scripts/delivery_check.py", "scripts/issue_check.py",
@@ -5516,6 +5558,9 @@ class AffectedSelectionTests(unittest.TestCase):
                     expected.add("scripts/test_feature_map.py")
                 if path in {"scripts/runner_evidence.py", "scripts/run_tests.py", "scripts/test_manifest.py"}:
                     expected.add("scripts/test_task_pr.py")
+                if path in {"scripts/runner_docs.py", "scripts/runner_evidence.py", "scripts/run_tests.py",
+                            "scripts/test_manifest.py"}:
+                    expected.add("scripts/test_task_ci.py")
                 expected.update(suite for suite in ("scripts/test_ci_delivery.py", "scripts/test_ci_timing.py",
                                                      "scripts/test_main_release_gate.py")
                                 if path in test_manifest.PYTHON_SUITES[suite])

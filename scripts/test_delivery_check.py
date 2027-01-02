@@ -128,9 +128,12 @@ printf '%s\\n' "$(<frozen-ci.yml)"
         self.pr["base"]["ref"] = "main"
         self.pr["head"].update(ref="task/322", repo=dict(full_name=REPO))
         self.data[ROOT + "/branches/main"] = dict(name="main", commit=dict(sha=MERGE))
-        self.run_info.update(path=path, head_branch="main", head_repository=dict(full_name=REPO))
+        self.run_info.update(path=path, head_branch="main", head_repository=dict(self.run_info["repository"]))
+        self.run_info.setdefault("workflow_id", 32)
+        self.run_info.setdefault("created_at", "2026-01-01T00:00:00Z")
         exact = EXACT.replace("ci.yml", "task-ci.yml").replace("branch=reg", "branch=main")
         self.data[exact] = runs(self.run_info)
+        self.data[ROOT + "/actions/runs/81/attempts/1"] = dict(self.run_info, run_attempt=1, conclusion="cancelled")
         names = ("Task identity", "Task security", "Task delivery", "Task regression")
         for job, name in zip(self.jobs, names):
             job.update(head_branch="main", name=name)
@@ -146,7 +149,8 @@ printf '%s\\n' "$(<frozen-ci.yml)"
         scripts = self.root / 'scripts'
         scripts.mkdir()
         subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
-        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_decisions', 'delivery_history', 'delivery_batch'):
+        for name in ('issue_check', 'delivery_stats', 'delivery_check', 'delivery_graph', 'delivery_decisions',
+                     'delivery_history', 'delivery_review', 'delivery_batch'):
             shutil.copy(Path(__file__).with_name(name + '.py'), scripts)
         scanner = scripts / 'check-sensitive.sh'
         scanner.write_text(f'#!{sys.executable} -I\nimport sys\nassert sys.argv[1] == "snapshot"\nprint("private-scan")\n')
@@ -155,6 +159,8 @@ printf '%s\\n' "$(<frozen-ci.yml)"
         self.addCleanup(folder.cleanup)
         self.plan = Path(folder.name) / 'plan.json'
         self.script = scripts / 'delivery_batch.py'
+        self.pr["base"]["sha"] = "c" * 40
+        self.pr["head"].update(ref="task/320", repo=dict(full_name=REPO))
 
 
 class DeliveryTests(DeliveryBase):
@@ -747,6 +753,21 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
                                      status="completed", conclusion="success")]
         self.assertEqual(self.pre_merge(0)["result"], "passed")
 
+    def test_task_push_requires_matching_first_attempt_before_accepting_rerun(self):
+        self.task_push()
+        first = self.data[ROOT + "/actions/runs/81/attempts/1"]
+        for change in (dict(head_repository=dict(full_name="example/other")), dict(workflow_id=99),
+                       dict(created_at="2026-01-02T00:00:00Z")):
+            with self.subTest(change=change), patch.dict(first, change):
+                self.assertIn("首轮运行身份", self.ci(2, "--branch", "main", "--json")["reasons"][0])
+        for key in ("workflow_id", "created_at"):
+            with self.subTest(key=key), patch.dict(self.run_info), patch.dict(first):
+                del self.run_info[key], first[key]
+                self.assertIn("首轮运行身份", self.ci(2, "--branch", "main", "--json")["reasons"][0])
+        for invalid in (dict(workflow_id=True), dict(created_at="unknown")):
+            with self.subTest(invalid=invalid), patch.dict(self.run_info, invalid), patch.dict(first, invalid):
+                self.assertIn("首轮运行身份", self.ci(2, "--branch", "main", "--json")["reasons"][0])
+
     def test_task_push_waits_for_binding_and_rechecks_attempt(self):
         exact = self.task_push()
         active = runs(dict(self.run_info, status="in_progress", conclusion=None))
@@ -779,6 +800,8 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         key = f"repos/{REPO}/contents/.github/workflows/task-ci.yml?ref="
         self.data[key + original] = self.data[key + MERGE]
         self.data[exact.replace(MERGE, original)] = runs(dict(self.run_info, id=82, head_sha=original))
+        self.data[ROOT + "/actions/runs/82/attempts/1"] = dict(
+            self.run_info, id=82, head_sha=original, run_attempt=1, conclusion="cancelled")
         jobs = [dict(job, run_id=82, head_sha=original) for job in self.jobs]
         jobs[0]["steps"] = [dict(name=f"task-v1 326 task/322 {tip} {'c' * 40} {original} 82 2",
                                  status="completed", conclusion="success")]
@@ -1021,7 +1044,7 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
         options = ("--branch", "main", "--wait", "--json")
         report = self.ci(0, *options)
         self.assertEqual(report["query_count"], 1)
-        endpoints = (branch, exact, JOBS, workflow, branch, exact)
+        endpoints = (branch, exact, JOBS, workflow, ROOT + "/actions/runs/81/attempts/1", branch, exact)
         self.assertEqual(self.requests()[2:], ["GET " + endpoint for endpoint in endpoints])
 
         self.data[branch] = {"sequence": [self.data[branch], dict(name="main", commit=dict(sha=HEAD))]}
@@ -1967,6 +1990,13 @@ sys.exit(0 if sys.argv[1:] == ["race", str(report)] and report.read_text() == "f
                      "请求取消功能测试通过，才允许合并。", "失败恢复流程验证通过，才可合并。",
                      "若满足以下条件：\n取消保存功能测试通过。", "测试通过，取消保存", "验证：通过", "验证通过", "验收取消保存功能测试通过"):
             self.assertTrue(check(note), note)
+
+    def test_unresolved_comment_survives_later_success(self):
+        for message in ("更正：登录测试失败，问题未解决。", "仍有待办。", "异议：登录数据没有保存。"):
+            with self.subTest(message=message):
+                self.set_verification_comments("登录测试通过。", message)
+                self.data[ROOT + "/issues/320/comments?per_page=100"][0].reverse()
+                self.assertIn("#320 交付后有否定或待办", self.check(1))
 
     def test_correction_after_success_blocks_delivery(self):
         ticket = batch.parse_issue(dict(issue(322), comments=2))

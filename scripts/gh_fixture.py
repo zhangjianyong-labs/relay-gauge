@@ -155,7 +155,13 @@ def graph_response(request):
 
     if match := re.search(r'pullRequest\(number:(\d+)\)', query):
         pr = data['repos/{owner}/{repo}/pulls/' + match[1]]
-        repo['pullRequest'] = dict(number=pr['number'], bodyHTML=pr.get('body_html'))
+        repo['pullRequest'] = dict(number=pr['number'], bodyHTML=pr.get('body_html'),
+                                   merged=pr['merged'], mergedAt=pr['merged_at'], isDraft=pr['draft'],
+                                   state='MERGED' if pr['merged'] and pr['state'] == 'closed' else pr['state'].upper(),
+                                   mergeCommit=dict(oid=pr['merge_commit_sha']),
+                                   headRepository=dict(nameWithOwner=pr['head']['repo']['full_name']),
+                                   headRefName=pr['head']['ref'], headRefOid=pr['head']['sha'],
+                                   baseRefName=pr['base']['ref'], baseRefOid=pr['base']['sha'])
 
     if match := re.search(r'ref\(qualifiedName:"refs/heads/(reg|main)"\)', query):
         branch = data['repos/{owner}/{repo}/branches/' + match[1]]

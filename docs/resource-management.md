@@ -127,7 +127,7 @@ task_dir=$(./scripts/test.sh task start "$ISSUE") || exit 1
 
 ## 共享工具
 
-Go 编译缓存按下节共享，模块仍使用用户配置。受控 Python 环境按解释器和 `requirements.txt` 区分，浏览器程序按 Playwright 版本匹配。用 `python3 -I -B scripts/resource_dependencies.py path` 或将末尾参数改为 `browser-path` 查看本机位置。首次准备见 [依赖入口说明](../scripts/resource_dependencies.py)，仅在没有使用者时操作，不覆盖现有目录。未配置受控环境时只使用系统环境或当前工作树的虚拟环境；受控环境不匹配时先核对依赖和 Chromium，不绕过预检。共享工具不等于复用测试结果。
+Go 编译缓存按下节共享，模块仍使用用户配置。受控 Python 环境按解释器和 `requirements.txt` 区分，浏览器程序按 Playwright 版本匹配。用 `python3 -I -B scripts/resource_dependencies.py path` 或将末尾参数改为 `browser-path` 查看本机位置。首次准备见 [依赖入口说明](../scripts/resource_dependencies.py)，仅在没有使用者时操作，不覆盖现有目录。未配置受控环境时，依次选用当前工作树已激活的隔离环境、本树已有的兼容 `.venv`、系统 Python；受控环境不匹配时先核对依赖和 Chromium，不绕过预检。共享工具不等于复用测试结果。
 
 ## Go 编译缓存
 

@@ -150,13 +150,15 @@ def plan(identity, *, matrix_only=False, key_only=None):
         roles.append("full")
     if broad:
         roles.append("accept")
-    if complete or traffic_scope(identity.base_sha) != "false" or WORKFLOW in paths:
+    if complete or traffic_scope(identity.base_sha, identity.candidate_sha) != "false" or WORKFLOW in paths:
         roles.append("traffic")
-    if complete or race_scope(identity.base_sha) != "exempt":
+    if complete or race_scope(identity.base_sha, identity.candidate_sha) != "exempt":
         roles.append("race")
     if complete:
         selection["deploy_local"] = "deploy/test-deploy-local.sh"
-    ctx = candidate_context(identity)
+    # 本地复核 push 分片只依赖冻结提交，不要求 Actions 的运行环境。
+    if not matrix_only:
+        ctx = candidate_context(identity)
     units = []
     for role in roles:
         inventory = None
