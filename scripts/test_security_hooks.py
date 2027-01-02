@@ -343,7 +343,7 @@ class HookTests(HookFixture):
         self.git('config', self.key, str(self.home / 'marker.invalid/relaygauge-security.config'))
         self.diagnose('owner=unknown', 'config=broken-reference')
 
-    def coordinator_pair(self):
+    def coordinator_pair(self, *, bare_candidate=False, private=False):
         # 主线与候选副本共用 Git 仓库，测试只使用本地快照。
         for source in (ROOT / 'scripts').glob('*.py'):
             if not source.name.startswith('test_') or source.name == 'test_manifest.py':
@@ -356,11 +356,180 @@ class HookTests(HookFixture):
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         linked = self.home / 'candidate'
         self.git('worktree', 'add', '-q', '--detach', linked)
-        self.install()
+        if private:
+            rules = self.home / '.config/relaygauge/sensitive-patterns.json'
+            rules.parent.mkdir(parents=True)
+            rules.write_text('["marker.invalid"]')
+            rules.chmod(0o600)
+            self.install('--private')
+        else:
+            self.install()
+        if bare_candidate:
+            self.git('config', 'url.' + self.repo.as_uri() + '.insteadOf', 'https://github.com/example/project.git')
+            self.env['GIT_ALLOW_PROTOCOL'] = 'file'
+            return linked
         primary, self.repo = self.repo, linked
         self.install()
         self.repo = primary
         return linked
+
+    def task(self, cwd, *args, status=0):
+        result = subprocess.run(['./scripts/test.sh', 'task', *args], cwd=cwd, env=self.env,
+                                capture_output=True, text=True, timeout=45)
+        self.assertNotIn(str(self.home), result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_task_inspect_is_local_and_read_only(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        sample = linked / 'example.md'
+        sample.write_text('staged')
+        self.git('-C', linked, 'add', 'example.md')
+        sample.write_text('edited')
+        (linked / 'another.md').write_text('new')
+        before = self.snapshot()
+        report = self.task(linked, 'inspect', '123')
+        self.assertEqual(report['status'], 'review_changes')
+        self.assertEqual(report['changes'], dict(staged=1, unstaged=1, untracked=1))
+        self.assertRegex(report['digest'], '^[0-9a-f]{64}$')
+        self.assertEqual(report['hooks'], 'not-installed')
+        self.assertEqual(self.task(self.repo, 'inspect')['status'], 'primary')
+        self.assertEqual(before, self.snapshot())
+        self.git('switch', '-c', 'task/125')
+        self.assertEqual(self.task(self.repo, 'inspect', '125')['status'], 'existing_task')
+        sample.write_text('further edits')
+        self.assertNotEqual(self.task(linked, 'inspect', '123')['digest'], report['digest'])
+
+    def test_task_adopt_preserves_edits_and_allows_commit_in_place(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        sample = linked / 'example.md'
+        sample.write_text('staged')
+        self.git('-C', linked, 'add', 'example.md')
+        sample.write_text('edited')
+        (linked / 'another.md').write_text('new')
+        digest = self.task(linked, 'inspect', '123')['digest']
+        result = self.task(linked, 'adopt', '123', '--reviewed', digest)
+        self.assertEqual(result['status'], 'adopted')
+        self.assertEqual(result['ownership'], 'external')
+        self.assertFalse((self.home / '.relay-gauge-tasks').exists())
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'resume')
+        self.assertEqual(self.task(linked, 'adopt', '123')['status'], 'resume')
+        self.repo = linked
+        self.preflight('mode=public', status=0)
+        self.git('commit', '-qm', '保留原暂存内容')
+        self.assertEqual(subprocess.check_output(['git', 'show', 'HEAD:example.md'],
+                                                cwd=linked, env=self.env), b'staged')
+        self.assertEqual(sample.read_text(), 'edited')
+        self.assertEqual((linked / 'another.md').read_text(), 'new')
+        self.assertEqual(self.task(linked, 'inspect', '123')['ownership'], 'external')
+
+    def test_adopt_rejects_primary_unsafe_index_stale_head_and_hook_conflicts(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        self.task(self.repo, 'adopt', '123', status=1)
+        self.git('-C', linked, 'update-index', '--assume-unchanged', 'scripts/test.sh')
+        self.assertEqual(self.task(linked, 'inspect', '123', status=2)['status'], 'unverified')
+        self.task(linked, 'adopt', '123', status=1)
+        self.git('-C', linked, 'update-index', '--no-assume-unchanged', 'scripts/test.sh')
+        self.git('-C', linked, 'commit', '--allow-empty', '-qm', 'local work')
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'stale')
+        self.task(linked, 'adopt', '123', status=1)
+        self.git('-C', linked, 'switch', '--detach', 'main')
+        custom = self.metadata / 'hooks' / 'custom'
+        custom.write_text('keep')
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'hook_conflict')
+        self.task(linked, 'adopt', '123', status=1)
+        self.assertEqual(custom.read_text(), 'keep')
+        custom.unlink()
+        parent = self.home / '.relay-gauge-tasks'
+        parent.mkdir(mode=0o700)
+        self.git('worktree', 'move', linked, parent / 'partial')
+        self.assertEqual(self.task(parent / 'partial', 'inspect', '123')['status'], 'reserved')
+
+    def test_adopt_rejects_unreviewed_or_changed_files_before_writing(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        sample = linked / 'sample'
+        sample.write_text('before')
+        digest = self.task(linked, 'inspect', '123')['digest']
+        sample.write_text('after')
+        before = self.snapshot()
+        for args in ((), ('--reviewed', digest)):
+            self.assertEqual(self.task(linked, 'adopt', '123', *args, status=1)['status'], 'blocked')
+        self.assertTrue(before == self.snapshot())
+        (linked / 'scripts/check_sensitive.py').write_text('changed')
+        digest = self.task(linked, 'inspect', '123')['digest']
+        self.task(linked, 'adopt', '123', '--reviewed', digest, status=1)
+        self.assertEqual(self.task(linked, 'inspect', '123')['hooks'], 'not-installed')
+
+    def test_adopt_rejects_existing_unregistered_task_and_busy_tree(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        self.git('worktree', 'lock', linked)
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'busy')
+        self.task(linked, 'adopt', '123', status=1)
+        self.git('worktree', 'unlock', linked)
+        self.git('-C', linked, 'switch', '-c', 'task/123')
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'resume')
+        self.task(linked, 'adopt', '123', status=1)
+        self.assertEqual(self.task(self.repo, 'inspect', '123')['status'], 'existing_task')
+        self.git('-C', linked, 'switch', '--detach')
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'existing_task')
+        self.task(linked, 'adopt', '123', status=1)
+        self.assertEqual(self.task(linked, 'inspect', '123')['hooks'], 'not-installed')
+
+    def test_adopt_checks_remote_task_even_without_tracking_ref(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        bare = self.home / 'remote'
+        self.git('clone', '-q', '--bare', self.repo, bare)
+        self.git('config', '--unset', 'url.' + self.repo.as_uri() + '.insteadOf')
+        self.git('config', 'url.' + bare.as_uri() + '.insteadOf', 'https://github.com/example/project.git')
+        self.git('-C', bare, 'branch', 'task/123')
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'ready')
+        self.task(linked, 'adopt', '123', status=1)
+        self.assertEqual(self.task(linked, 'inspect', '123')['hooks'], 'not-installed')
+        self.git('-C', bare, 'branch', '-D', 'task/123')
+        self.git('-C', bare, 'update-ref', '-d', 'refs/heads/main')
+        self.task(linked, 'adopt', '123', status=1)
+        self.assertEqual(self.task(linked, 'inspect', '123')['status'], 'ready')
+
+    def test_adopt_private_scan_failure_preserves_files_and_can_retry(self):
+        linked = self.coordinator_pair(bare_candidate=True, private=True)
+        sample = linked / 'sample'
+        sample.write_text('marker.invalid')
+        digest = self.task(linked, 'inspect', '123')['digest']
+        self.task(linked, 'adopt', '123', '--reviewed', digest, status=1)
+        report = self.task(linked, 'inspect', '123')
+        self.assertEqual(report['status'], 'review_changes')
+        self.assertEqual(report['mode'], 'private')
+        self.assertEqual(sample.read_text(), 'marker.invalid')
+        sample.write_text('fixed')
+        digest = self.task(linked, 'inspect', '123')['digest']
+        self.assertEqual(self.task(linked, 'adopt', '123', '--reviewed', digest)['mode'], 'private')
+        self.repo = linked
+        self.preflight('mode=private', status=0)
+        self.install('--uninstall')
+        self.task(linked, 'adopt', '123', status=1)
+
+    def test_adopt_rejects_public_configuration_under_private_coordinator(self):
+        linked = self.coordinator_pair(bare_candidate=True, private=True)
+        primary, self.repo = self.repo, linked
+        self.install()
+        before = self.snapshot()
+        self.task(primary, 'adopt', '123', '--worktree', linked, status=1)
+        self.assertTrue(before == self.snapshot())
+        self.preflight('mode=public', status=0)
+
+    def test_adopted_tree_is_retained_after_delivery(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        self.assertEqual(self.task(self.repo, 'adopt', '123', '--worktree', linked)['status'], 'adopted')
+        head = self.task(linked, 'inspect', '123')['head']
+        report = dict(decision='accepted_closed', phase='after', result='passed',
+                      task=dict(repository='example/project', parent=123, pr=456,
+                                branch='task/123', head=head, merge=head))
+        (self.repo / 'scripts/delivery_check.py').write_text('print(' + repr(json.dumps(report)) + ')')
+        result = self.task(self.repo, 'finish', '123', '456')
+        self.assertEqual(result['delivery'], 'accepted_closed')
+        self.assertEqual(result['worktree'], dict(status='retained', reason='external_worktree'))
+        self.repo = linked
+        self.preflight('mode=public', status=0)
 
     def coordinator_check(self, linked, status):
         before = self.snapshot()

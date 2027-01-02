@@ -18,13 +18,17 @@ from pathlib import Path
 import subprocess
 
 
-def _git(repo, *args):
+def _git_command(repo, *args):
     env = dict(PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1",
                GIT_ALLOW_PROTOCOL="")
-    return subprocess.check_output(
-        ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args],
-        cwd=repo, env=env, timeout=15, stderr=subprocess.DEVNULL)
+    command = ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args]
+    return command, dict(cwd=repo, env=env, stderr=subprocess.DEVNULL)
+
+
+def _git(repo, *args, stdin=None):
+    command, options = _git_command(repo, *args)
+    return subprocess.check_output(command, **options, timeout=15, input=stdin)
 
 
 def _id(*parts):
@@ -44,6 +48,7 @@ def _inventory(repo):
 _RELEASE = "relay-gauge-release.json"
 RETURN_MARKER = "relay-gauge-return.json"
 TASK_MARKER = "relay-gauge-task.json"
+EXTERNAL_MARKER = "relay-gauge-external.json"
 MAIN = "refs/remotes/origin/main"
 
 
@@ -329,15 +334,59 @@ def _admin_safe(admin, marker):
 
 def _saved(path, info, oid):
     # 直接核对 Git 原始 blob，不能让 clean 过滤器或索引时间戳隐藏未保存内容。
-    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+    try:
+        return _blob(path, info, len(oid)) == oid
+    except ValueError:
+        return False
+
+
+def _blob(path, info, length):
+    digest = hashlib.new("sha1" if length == 40 else "sha256", usedforsecurity=False)
     digest.update(b"blob %d\0" % info.st_size)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
         if not os.path.samestat(info, os.fstat(file.fileno())):
-            return False
+            raise ValueError
         for chunk in iter(lambda: file.read(131072), b""):
             digest.update(chunk)
-        return (digest.hexdigest().encode() == oid
-                and os.fstat(file.fileno()).st_ctime_ns == info.st_ctime_ns)
+        if os.fstat(file.fileno()).st_ctime_ns != info.st_ctime_ns:
+            raise ValueError
+        return digest.hexdigest().encode()
+
+
+def change_snapshot(root, head):
+    """直接比对 HEAD、索引和文件字节。不调用过滤器，也不刷新索引。"""
+    base, index, work = {}, {}, {}
+    for entry in _git(root, "ls-tree", "-rz", head).split(b"\0")[:-1]:
+        metadata, name = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError
+        base[name] = mode, oid
+    for entry in _git(root, "ls-files", "-v", "--stage", "-z").split(b"\0")[:-1]:
+        metadata, name = entry.split(b"\t", 1)
+        flag, mode, oid, stage = metadata.split()
+        if flag != b"H" or stage != b"0" or mode not in (b"100644", b"100755"):
+            raise ValueError
+        index[name] = mode, oid
+    others = _git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")[:-1]
+    for name in sorted(index.keys() | set(others)):
+        path = root / os.fsdecode(name)
+        try:
+            info = _owned(path)
+        except FileNotFoundError:
+            if name not in index:
+                raise
+            continue
+        mode = b"100755" if info.st_mode & stat.S_IXUSR else b"100644"
+        work[name] = mode, _blob(path, info, len(head))
+    staged = {k for k in base.keys() | index.keys() if base.get(k) != index.get(k)}
+    # ls-files 会把意向添加显示为空 blob，不能与已暂存空文件共用核对结果。
+    cached = _git(root, "diff-index", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames",
+                  "--name-only", "-z", "--ita-invisible-in-index", head, "--")
+    if staged != set(cached.split(b"\0")[:-1]):
+        raise ValueError
+    unstaged = sum(work.get(k) != index[k] for k in index)
+    return dict(staged=len(staged), unstaged=unstaged, untracked=len(others)), _id(index, work)
 
 
 def _mount_safe(root, admin):
@@ -429,6 +478,8 @@ def _inspect(repo, common, record, base, selected):
         return dict(item, status="protected", reason="user_keep")
     if root == repo.resolve() or root in repo.resolve().parents:
         return dict(item, status="protected", reason="current")
+    if os.path.lexists(admin / EXTERNAL_MARKER):
+        return dict(item, status="protected", reason="external_worktree")
     if not integration and not re.fullmatch(r"refs/heads/task/[0-9]+", branch):
         return dict(item, reason="unknown_role", role="unknown")
     if "locked" in record or any(os.path.lexists(admin / name) for name in (
