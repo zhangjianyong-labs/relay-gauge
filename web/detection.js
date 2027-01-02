@@ -51,6 +51,17 @@
     return run.status === "timeout" ? "超时" : "检测失败";
   }
 
+  async function readFingerprintHistory(read, { signal, isCurrent, onRead, onError }) {
+    try {
+      const value = await read();
+      if (signal.aborted || !isCurrent()) return;
+      onRead(value);
+    } catch (error) {
+      if (signal.aborted || !isCurrent()) return;
+      onError(error);
+    }
+  }
+
   function fingerprintElapsed(run) {
     const started = Date.parse(run.started_at || run.created_at);
     const finished = Date.parse(run.finished_at || new Date().toISOString());
@@ -361,28 +372,31 @@
     const { signal } = fingerprintRequest;
     try {
       const query = "?work_id=" + encodeURIComponent(workID);
-      const [history, status] = await Promise.all([
+      await readFingerprintHistory(() => Promise.all([
         request("/api/model-fingerprint/runs" + query, undefined, { method: "GET", signal }),
         historyOnly ? null : request("/api/model-fingerprint/status" + query, undefined, { method: "GET", signal }).catch(() => null),
-      ]);
-      if (signal.aborted || currentReview !== review) return;
-      if (!historyOnly) {
-        review.library = status?.package;
-        review.route = status?.current_route;
-        review.enabled = Boolean(status?.enabled && review.route);
-      }
-      review.history = (history || []).filter(item => item.work_id === workID);
-      const latest = review.history.at(-1);
-      const selected = review.history.find(item => item.id === review.selected) || latest;
-      if (!review.busy && !review.submission) setFingerprintMessage(!review.route ? "当前采样路线不可用，仍可查看历史。" : review.enabled ? "" : "特征库未就绪或旁证已停用，仍可查看历史。");
-      renderFingerprint(selected);
-      progress(workbenchSnapshot?.fingerprints ?? [], false);
-    } catch (error) {
-      if (currentReview === review && !signal.aborted) {
-        review.history = undefined;
-        renderFingerprint();
-        setFingerprintMessage(error.message, true);
-      }
+      ]), {
+        signal,
+        isCurrent: () => currentReview === review,
+        onRead: ([history, status]) => {
+          if (!historyOnly) {
+            review.library = status?.package;
+            review.route = status?.current_route;
+            review.enabled = Boolean(status?.enabled && review.route);
+          }
+          review.history = (history || []).filter(item => item.work_id === workID);
+          const latest = review.history.at(-1);
+          const selected = review.history.find(item => item.id === review.selected) || latest;
+          if (!review.busy && !review.submission) setFingerprintMessage(!review.route ? "当前采样路线不可用，仍可查看历史。" : review.enabled ? "" : "特征库未就绪或旁证已停用，仍可查看历史。");
+          renderFingerprint(selected);
+          progress(workbenchSnapshot?.fingerprints ?? [], false);
+        },
+        onError: error => {
+          review.history = undefined;
+          renderFingerprint();
+          setFingerprintMessage(error.message, true);
+        },
+      });
     } finally {
       if (fingerprintRequest?.signal === signal && !signal.aborted) fingerprintRequest = undefined;
     }
@@ -603,6 +617,7 @@
   detectionView = {
     progress, withFingerprintProgress, render: renderReview,
     submissionID, fingerprintResultData, fingerprintElapsed, fingerprintCost, renderFingerprintResult,
+    readFingerprintHistory,
     fingerprintSources, fingerprintSourceLabel, fingerprintVerdict, fingerprintPlan, calibratedRanking, formatFingerprintProbability, fingerprintProbabilityReason, renderFingerprintEvidence,
     showReview,
     refresh: refreshReview,
