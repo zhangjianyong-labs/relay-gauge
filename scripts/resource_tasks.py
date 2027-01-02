@@ -238,7 +238,7 @@ def _legacy_location(common, number):
     return parent / f"{trees._id(common)[:16]}-{number}"
 
 
-def _attach_hooks(repo, root, mode):
+def _attach_hooks(repo, root, mode, *, guard=None):
     admin = trees._admin(trees._common(repo), root)
     settings = admin / "relaygauge-security.config"
     with ExitStack() as stack:
@@ -247,10 +247,24 @@ def _attach_hooks(repo, root, mode):
             raise ValueError
         verify()
         data = trees._settings_bytes(mode)
+        if guard:
+            guard()
         info = hooks.publish(settings, data, 0o600)
-        if not hooks.unchanged(settings, info, data):
-            raise ValueError
-        apply()
+        try:
+            if guard:
+                guard()
+            if not hooks.unchanged(settings, info, data):
+                raise ValueError
+            apply()
+        except Exception:
+            # 只有共享配置仍可核实且文件仍归本次创建时才撤销。
+            try:
+                verify()
+                if trees._admin(trees._common(repo), root) == admin and hooks.unchanged(settings, info, data):
+                    settings.unlink()
+            except (OSError, ValueError):
+                pass
+            raise
     if trees._task_settings(root, admin) != settings:
         raise ValueError
 

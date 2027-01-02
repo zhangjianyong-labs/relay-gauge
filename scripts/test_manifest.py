@@ -387,6 +387,9 @@ TASK_HOOK_INPUTS = {
     "scripts/resource_cleanup.py", "scripts/reg_push.py", "scripts/repair_security_hooks.py",
 }
 GITLEAKS_SUITES = {
+    "scripts/test_setup_worktree.py": HOOK_INPUTS | TASK_HOOK_INPUTS | {
+        "scripts/setup-worktree.py", ".codex/environments/environment.toml", ".codex/hooks.json",
+        "scripts/test_security_hooks.py", "scripts/resource_capacity.py"},
     "scripts/test_check_sensitive.py": SCANNER_INPUTS | {".gitignore", "scripts/reg_push.py", "scripts/security_hooks.py"},
     "scripts/test_security_hooks.py": HOOK_INPUTS | TASK_HOOK_INPUTS,
     "scripts/test_security_hooks_repair.py": HOOK_INPUTS | {

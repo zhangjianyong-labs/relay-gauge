@@ -2,6 +2,14 @@
 
 从可信的完整克隆和已核实的提交开始。在仓库根目录阅读 [AGENTS.md](../../AGENTS.md)，按任务查[协作、Git 与工单流程](issue-tracker.md)、[本机验证](../test-environment.md)、[交付检查](../issue-check.md)和[知识索引](../../.trellis/index.md)。无需原设备的个人技能、历史会话或私有工作流。
 
+## Codex 工作树初始化
+
+完整克隆会带上项目配置。先核实来源并审阅主克隆中的[初始化脚本](../../scripts/setup-worktree.py)和两个入口。克隆本身不会执行脚本，也不会复制旧电脑的 Git 配置、信任记录或私有规则。需要私有检查时，先按[安装说明](../deployment.md#安装安全钩子)准备本机规则。
+
+- 桌面端创建 Worktree 时选择项目的 [RelayGauge 本地环境](../../.codex/environments/environment.toml)。创建时运行 Setup Script。若客户端未选择环境，不能假定这一步已运行。
+- CLI 启用项目钩子，信任项目并在 `/hooks` 审阅 [SessionStart](../../.codex/hooks.json) 的工作树检查项。新装或定义变更后可能需要重新审阅。启动或恢复会话时自动检查，已有健康配置无需重装。可从工作树子目录启动。清空或压缩上下文不触发初始化。
+- 在普通关联工作树根目录运行 `python3 -I scripts/commit_preflight.py` 确认生效。若未触发、被跳过或返回 `blocked`，参见[自动初始化与恢复](../deployment.md#codex-普通工作树自动初始化)。主克隆和受管任务树继续用各自的安装流程。
+
 ## 先复验仓库能力
 
 以下命令在 Linux 普通用户环境运行。需要 Git、Python 3.9+，以及允许创建可执行文件和符号链接的私有临时空间。复验提交预检还需要 Bash、dirname、rm 和 **Gitleaks 8.30.1** 在 PATH 中。缺少扫描工具时仍会完成独立检查并返回非零。需要安装时查[安全钩子说明](../deployment.md#安装安全钩子)，离线演练本身不下载工具。

@@ -285,9 +285,10 @@ Issue #281 的最终实测：`./scripts/test.sh affected --parallel 4 --report <
 
 `affected`（含预览）和 `delivery` 在选测前独立枚举 `scripts/`、`.agents/skills/` 和 `.codex/hooks/` 下的 `test_*.py`，排除明确归类的编排器自测、清单、生命周期脚本和非交付辅助模块。将其余文件与 [`scripts/test_manifest.py`](../scripts/test_manifest.py) 的 `PYTHON_SUITES` 双向核对；未登记、删除或改名后登记失效都会列出文件并阻塞。新增专项要登记测试路径、源文件、共享夹具和间接依赖；需要 Gitleaks 的专项写入 `GITLEAKS_SUITES`，由总清单统一收录。
 
-- 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如钩子诊断测试提供的夹具也供修复测试和[开工预检](agents/issue-tracker.md#代理开工与交付预检)测试使用。
+- 本机按改动取并集，每个专项只执行一次。改名同时考虑旧、新路径。改测试会选中自身以及依赖它的专项，例如钩子诊断测试提供的夹具也供修复、工作树初始化和[开工预检](agents/issue-tracker.md#代理开工与交付预检)测试使用。
 - 审查范围脚本选中同目录的 `test_scope.py`。会话启动脚本、`.codex/hooks.json` 或 `.trellis/scripts/common/` 下的 Python 代码选中 `test_session_start.py`。技能定义、调用策略、[技能表](agents/skills.md)或其检查脚本选中 `scripts/test_agent_skills.py`，离线核对清单、策略与引用，不启动客户端或请求模型。技能目录中的其他文件或被引用的 `AGENTS.md`、`docs/agents/setup.md` 删除时也检查引用。删除或改名普通文档时，纯文档检查会核对技能定义中的入链，混合改动会选中技能专项核对引用，仍保留文档的行为验证缺口。
-- 工单读取、请求统计和共享 `gh` 夹具影响工单、部署来源核验、交付检查、批量恢复、传输统计、PR 重叠检查和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`pre-push` 和 `scripts/reg_push.py` 也由联合交付专项覆盖。`scripts/test_task_pr.py` 同时覆盖来源补跑和仓库识别逻辑。CI 工作流选中交付检查专项。任务工作流、任务 CI 与证据脚本同时选中联合检查和批量交付专项。未登记的脚本尝试同名或同模块专项，未确认的行为列为缺口，不自动追加全部专项。
+- `.codex/environments/environment.toml`、`.codex/hooks.json`、初始化脚本及依赖的安全和工作树模块选中 `scripts/test_setup_worktree.py`。该专项在临时克隆中运行桌面设置命令和会话命令，验证重复启动、模式继承、配置冲突、并发、异常中断及真实 Git 提交和推送拦截。工具下载使用离线样本，客户端发现与信任另按[换机说明](agents/setup.md#codex-工作树初始化)复验。
+- 工单读取、请求统计和共享 `gh` 夹具影响工单、部署来源核验、交付检查、批量恢复、传输统计、PR 重叠检查和开工预检；扫描器、公共规则、例外清单和三个 Git 钩子影响扫描、诊断、修复和开工预检。`test_check_sensitive.py` 用临时仓库验证任务、集成分支和混合推送的实际扫描范围。联合交付专项覆盖 `reg` 直推。`test_task_pr.py` 覆盖任务推送登记、PR 标题与正文检查、回执恢复、来源补跑和仓库识别。CI 工作流选中交付检查专项。任务工作流、任务 CI 与证据脚本同时选中联合检查和批量交付专项。未登记的脚本尝试同名或同模块专项，未确认的行为列为缺口，不自动追加全部专项。
 
 [功能地图](agents/feature-map.md)的静态引用和[任务 PR](issue-check.md#生成和复核任务-pr-正文)的离线正反例分别登记在 `test_feature_map.py` 和 `test_task_pr.py`，随 `delivery` 运行。地图、入口、场景或链接目标变更时由 `affected` 选测。仅普通文档改动沿用轻量检查，核对地图指向改动文档的链接和锚点。新增地图链接时在 `test_manifest.py` 登记目标。动态 UI 行为仍由浏览器场景验证。
 
