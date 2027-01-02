@@ -27,6 +27,7 @@ from issue_check import (RequestDenied, VerificationError, check_issues, parse_i
 
 
 PARENT_NEXT = '待发布：合入 main 并完成本地部署'
+WORKTREE_CLEANUP = '工作树由 Codex 管理'
 
 
 def require(condition, reason):
@@ -742,7 +743,7 @@ def execute(scope, plan, args, targets):
             stage="已合入，核对交付进度", delivery="已核实合入和 CI",
             comments="已核实本地草稿及远端进度",
             ci=scope.ci, verified_steps=len(done), remaining=len(todo),
-            next="暂缓重发，保留计划，须核实未生效并排除延迟生效" if confirmation else todo[0] if todo else PARENT_NEXT if state.waiting_parent else "复核关单和清理",
+            next="暂缓重发，保留计划，须核实未生效并排除延迟生效" if confirmation else todo[0] if todo else PARENT_NEXT if state.waiting_parent else "复核关单结果",
             pending_confirmation=bool(confirmation),
             **local_status(scope, args),
             in_main=scope.branch == 'main' or release_pr is not None,
@@ -851,36 +852,24 @@ def execute(scope, plan, args, targets):
             print(f'子单复核通过；父单 #{state.waiting_parent} 保持开放，{PARENT_NEXT}')
 
 
-def worktree_status(scope, branch, head):
-    import resource_tasks
+def worktree_status(branch, head):
     import resource_worktrees as trees
 
     matches = [row for row in trees._records(Path.cwd()) if row.get("branch") == "refs/heads/" + branch]
     if not matches:
-        return dict(worktree="未发现任务分支工作树", cleanup="须核实登记")
+        return "未发现任务分支工作树"
     if len(matches) != 1 or matches[0].get("HEAD") != head:
-        return dict(worktree="任务版本或归属已变化", cleanup="保留")
-    root = Path(matches[0]["worktree"])
-    admin = trees._admin(trees._common(Path.cwd()), root)
-    result = dict(worktree="任务头一致，未核实本地改动", cleanup="保留，未确认交还")
-    if os.path.lexists(admin / "locked") or os.path.lexists(root / ".relay-gauge-keep"):
-        result["cleanup"] = "已标记保留"
-    elif os.path.lexists(admin / trees.RETURN_MARKER):
-        if scope.merge and resource_tasks.valid_return(
-                Path.cwd(), root, branch.split("/")[1], str(scope.parent), str(scope.pr), head, scope.merge):
-            result["cleanup"] = "已交还，原占用或权限限制待复核"
-        else:
-            result["cleanup"] = "交还记录未核实，保留"
-    return result
+        return "任务版本或归属已变化"
+    return "任务头一致，未核实本地改动"
 
 
 def local_status(scope, args):
-    """状态只作线索。审批、版本和清理仍须分别通过原有检查。"""
+    """状态只作线索。审批和版本仍须分别通过原有检查。"""
     pr = scope.pr_info
     head = pr["head"]["sha"]
     require(audit.sha(head), "PR 头提交无效")
     status = dict(head=head, review="未核实", local_evidence="未提供正式报告",
-                  worktree="未核实", cleanup="未核实")
+                  worktree="未核实", cleanup=WORKTREE_CLEANUP)
     if args.report is not None:
         import runner_evidence
         from run_tests import selected_files
@@ -897,9 +886,9 @@ def local_status(scope, args):
     branch = pr["head"].get("ref", "")
     if re.fullmatch(r"task/[1-9][0-9]*", branch):
         try:
-            status.update(worktree_status(scope, branch, head))
+            status["worktree"] = worktree_status(branch, head)
         except (OSError, ValueError, ImportError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-            status["cleanup"] = "无法核实，保留"
+            status["worktree"] = "无法核实"
     if scope.pr:
         reviews = audit.list_rows(f"{audit.ROOT}/pulls/{scope.pr}/reviews?per_page=100", "审查")
         status["review"] = dict(current_head_reviews=sum(r.get("commit_id") == head for r in reviews),
@@ -931,7 +920,7 @@ def merged_status(args, state, issues, pr):
         require(deployed is not None, '整组涉及运行版本或范围不明，缺少部署证据')
     status = local_status(scope, args)
     state.update(status, base=pr['base'].get('sha') if audit.sha(pr['base'].get('sha')) else None,
-                 delivery='已核实合入 main 及独立 CI', next='用原计划核对交付和清理状态')
+                 delivery='已核实合入 main 及独立 CI', next='用原计划核对交付状态')
     if not deployed and args.no_deploy_reason is None:
         state['next'] = '核对整组范围并填写无需部署的理由'
     unresolved = [int(key) for key, row in state['issues'].items()
@@ -964,7 +953,7 @@ def task_status(args):
         base = audit.branch_tip("main")
         if local.returncode == 1:
             state.update(stage="本地尚无任务分支", head=None, base=base, ci="未找到任务 PR",
-                         next="核对任务归属及本机工作树")
+                         worktree="未核实", cleanup=WORKTREE_CLEANUP, next="核对任务归属及本机工作树")
             require(args.report is None, "无本地任务分支，无法核验正式报告")
             print(json.dumps(state, ensure_ascii=False))
             return
@@ -991,7 +980,7 @@ def task_status(args):
             state.update(stage="未合入已关闭", next="人工核对关闭原因")
         elif pr["draft"]:
             state.update(stage="草稿", next="完成验证和审查后核对转正式授权")
-    scope = SimpleNamespace(pr_info=pr, parent=parent, pr=state["pr"], merge=state["merge"])
+    scope = SimpleNamespace(pr_info=pr, pr=state["pr"])
     state.update(local_status(scope, args), base=pr["base"]["sha"])
     if state["pr"] and pr["state"] == "open" and not pr["draft"]:
         import check_task_pr

@@ -70,54 +70,44 @@ with managed_run() as lease:
                                       cwd=self.repo, env=self.env, text=True, timeout=10).strip()
         return self.repo / ".git" / "relay-gauge-runs" / key
 
-    def task_origin(self):
-        # 原始 origin 是合成仓库，实际传输只允许本地文件。
-        url = "https://github.com/example/project.git"
-        self.git("remote", "add", "origin", url)
-        self.git("config", "url." + self.repo.as_uri() + ".insteadOf", url)
-        self.env["GIT_ALLOW_PROTOCOL"] = "file"
-        # 可用空间不取决于测试机，独立的容量专项覆盖真实探针。
-        (self.repo / "scripts/resource_capacity.py").write_text(
-            'def probe(heavy, paths):\n    return {"ok": heavy and bool(paths)}\n')
-
-    def test_task_start_rejects_redirected_tracking_ref_and_ci(self):
-        self.task_origin()
-        self.env["GITHUB_ACTIONS"] = "true"
-        self.cli("task", "start", "123", success=False)
-        del self.env["GITHUB_ACTIONS"]
-        self.git("symbolic-ref", "refs/remotes/origin/main", "refs/heads/other")
-        self.cli("task", "start", "123", success=False)
-        self.assertFalse((self.repo / ".git/refs/heads/other").exists())
-
-    def test_task_start_uses_main_without_replacing_existing_work(self):
-        self.task_origin()
-        self.git("switch", "-qc", "other")
-        self.git("rm", "-q", "scripts/test_resource_manager.py")
-        self.git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "other")
-        tree = Path(self.cli("task", "start", "123").strip())
-        self.assertTrue((tree / "scripts/test_resource_manager.py").exists())
-        self.assertEqual(tree.parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(subprocess.check_output(["git", "branch", "--show-current"], cwd=tree,
-                                                  env=self.env, text=True).strip(), "task/123")
+    def test_resource_commands_reject_worktree_cleanup(self):
+        tree = self.root / "candidate"
+        self.git("worktree", "add", "-qd", tree)
         (tree / "notes").write_text("keep")
-        self.cli("task", "start", "123", success=False)
-        self.assertEqual((tree / "notes").read_text(), "keep")
-        self.assertFalse((self.repo / "scripts/test_resource_manager.py").exists())
+        run = self.leftover()
+        digest = self.resources("preview")["digest"]
+        for action in ("list", "preview", "apply"):
+            self.cli("resources", action, "--worktrees", "main", "--confirm", digest, success=False)
+            self.assertEqual((tree / "notes").read_text(), "keep")
+            self.assertEqual((run / "scratch").read_text(), "original")
 
-    def test_finish_checks_real_command_and_rejects_mismatched_or_missing_evidence(self):
-        self.task_origin()
-        tree = Path(self.cli("task", "start", "123").strip())
+    def test_task_inspect_rejects_redirected_tracking_ref_and_ci(self):
+        self.env["GITHUB_ACTIONS"] = "true"
+        self.cli("task", "inspect", "123", success=False)
+        del self.env["GITHUB_ACTIONS"]
+        self.git("symbolic-ref", "refs/remotes/origin/main", "refs/heads/main")
+        tree = self.root / "candidate"
+        self.git("worktree", "add", "-qd", tree)
+        self.repo = tree
+        self.assertEqual(json.loads(self.cli("task", "inspect", "123", success=False))["status"], "unverified")
+
+    def test_verify_requires_matching_evidence_and_leaves_task_and_runs_untouched(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        tree = self.root / "candidate"
+        self.git("worktree", "add", "-qb", "task/123", tree)
+        run = self.leftover()
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tree, env=self.env, text=True).strip()
         receipt = dict(repository="example/project", parent=120, pr=234, branch="task/123",
                        head=head, merge=head)
         checker = self.repo / "scripts/delivery_check.py"
         args = ["120", "234", "--phase", "after", "--branch", "main", "--json"]
-        command = ["task", "finish", "123", "234", "--parent", "120"]
+        command = ["task", "verify", "123", "234", "--parent", "120"]
         prefix = "import sys\nassert sys.argv[1:] == " + repr(args) + "\n"
         valid = dict(decision="accepted_closed", phase="after", result="passed", task=receipt)
         for report in ({}, dict(valid, decision="ci_accepted"), dict(valid, task=None),
                        *(dict(valid, task=dict(receipt, **change)) for change in (
-                           dict(pr=999), dict(parent=999), dict(branch="task/999"), dict(repository="other/repo")))):
+                           dict(pr=999), dict(parent=999), dict(head=""), dict(merge=None),
+                           dict(branch="task/999"), dict(repository="other/repo")))):
             checker.write_text(prefix + "print(" + repr(json.dumps(report)) + ")")
             self.cli(*command, success=False)
             self.assertTrue(tree.exists())
@@ -128,12 +118,19 @@ with managed_run() as lease:
         self.assertIn("关单后联合检查", blocked.stderr)
         self.assertNotIn("private-error", blocked.stderr)
         self.assertTrue(tree.exists())
-        (tree / ".relay-gauge-keep").touch()
+        (tree / "notes").write_text("keep")
+        admin = self.repo / ".git/worktrees/candidate"
+        (admin / "relay-gauge-task.json").write_text("legacy")
+        before = {item.name: item.read_bytes() for item in admin.iterdir() if item.is_file()}
         checker.write_text(prefix + "print(" + repr(json.dumps(valid)) + ")")
         output = self.cli(*command)
         self.assertNotIn(str(self.root), output)
-        self.assertEqual(json.loads(output)["worktree"]["reason"], "user_keep")
-        self.assertEqual(json.loads(output)["delivery"], "accepted_closed")
+        self.assertEqual(json.loads(output), dict(delivery="accepted_closed"))
+        self.assertEqual((tree / "notes").read_text(), "keep")
+        self.assertEqual((run / "scratch").read_text(), "original")
+        self.assertEqual(before, {item.name: item.read_bytes() for item in admin.iterdir() if item.is_file()})
+        for flags in (["--independent"], ["--group-pr", "456"], ["--parent", "120", "--independent", "--group-pr", "456"]):
+            self.cli(*command[:4], *flags, success=False)
 
     def test_apply_requires_current_preview_and_respects_new_protection(self):
         self.assertEqual(self.resources("list")["items"], [])

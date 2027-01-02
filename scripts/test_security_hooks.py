@@ -445,6 +445,20 @@ class HookTests(HookFixture):
         self.git('worktree', 'move', linked, parent / 'partial')
         self.assertEqual(self.task(parent / 'partial', 'inspect', '123')['status'], 'reserved')
 
+    def test_task_preserves_legacy_markers_and_refuses_adoption(self):
+        linked = self.coordinator_pair(bare_candidate=True)
+        admin = Path(subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'],
+                                             cwd=linked, env=self.env, text=True).strip())
+        for kind in ('task', 'release', 'return'):
+            with self.subTest(kind=kind):
+                marker = admin / f'relay-gauge-{kind}.json'
+                marker.write_text('{}')
+                before = self.snapshot()
+                self.assertIn(self.task(linked, 'inspect', '123')['status'], ('reserved', 'busy'))
+                self.task(linked, 'adopt', '123', status=1)
+                self.assertTrue(before == self.snapshot(), '历史登记和工作树必须保留原状')
+                marker.unlink()
+
     def test_adopt_rejects_unreviewed_or_changed_files_before_writing(self):
         linked = self.coordinator_pair(bare_candidate=True)
         sample = linked / 'sample'
@@ -517,19 +531,68 @@ class HookTests(HookFixture):
         self.assertTrue(before == self.snapshot())
         self.preflight('mode=public', status=0)
 
-    def test_adopted_tree_is_retained_after_delivery(self):
+    def test_task_reuses_existing_worktree_without_creation_or_removal_commands(self):
         linked = self.coordinator_pair(bare_candidate=True)
+
+        def worktrees():
+            return subprocess.check_output(['git', 'worktree', 'list', '--porcelain', '-z'],
+                                           cwd=self.repo, env=self.env)
+
+        registered = worktrees()
         self.assertEqual(self.task(self.repo, 'adopt', '123', '--worktree', linked)['status'], 'adopted')
-        head = self.task(linked, 'inspect', '123')['head']
-        report = dict(decision='accepted_closed', phase='after', result='passed',
-                      task=dict(repository='example/project', parent=123, pr=456,
-                                branch='task/123', head=head, merge=head))
-        (self.repo / 'scripts/delivery_check.py').write_text('print(' + repr(json.dumps(report)) + ')')
-        result = self.task(self.repo, 'finish', '123', '456')
-        self.assertEqual(result['delivery'], 'accepted_closed')
-        self.assertEqual(result['worktree'], dict(status='retained', reason='external_worktree'))
+        self.assertTrue(worktrees() == registered.replace(b'detached\0', b'branch refs/heads/task/123\0'),
+                        '接入任务只应改变原工作树的分支')
+        before = self.snapshot()
+        for args in (('start', '124'), ('finish', '123', '456')):
+            with self.subTest(command=args[0]):
+                result = subprocess.run(['./scripts/test.sh', 'task', *args], cwd=self.repo,
+                                        env=self.env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertTrue(before == self.snapshot(), '已移除的命令不应改写仓库或工作树')
         self.repo = linked
         self.preflight('mode=public', status=0)
+
+    def test_adopt_scopes_hooks_to_worktree_and_allows_external_recreation(self):
+        linked = self.coordinator_pair(bare_candidate=True, private=True)
+        self.git('config', '--local', 'extensions.worktreeConfig', 'true')
+        shared = self.metadata / 'config'
+        original = shared.read_bytes()
+        self.assertEqual(self.task(linked, 'adopt', '123')['mode'], 'private')
+        self.assertTrue(shared.read_bytes() == original)
+
+        # 模拟外部工具回收后在另一目录重建同名工作树，Git 会复用相同的管理目录。
+        self.git('worktree', 'remove', linked)
+        replacement = self.home / 'next' / linked.name
+        self.git('worktree', 'add', '-q', '--detach', replacement)
+        self.assertEqual(self.task(replacement, 'inspect', '124')['status'], 'ready')
+        self.git('-C', replacement, 'config', '--worktree', 'fixture.keep', 'yes')
+        self.assertEqual(self.task(replacement, 'adopt', '124')['mode'], 'private')
+        self.repo = replacement
+        self.preflight('mode=private', status=0)
+        admin = Path(subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'],
+                                             cwd=replacement, env=self.env, text=True).strip())
+        config = admin / 'config.worktree'
+        outside = self.home / 'external.config'
+        config.rename(outside)
+        config.symlink_to(outside)
+        before = self.snapshot()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install('--uninstall')
+        self.assertTrue(config.is_symlink() and before == self.snapshot(), '配置重定向时不应改写外部文件或钩子')
+        config.unlink()
+        outside.rename(config)
+        key = f'includeIf.gitdir:{admin}.path'
+        self.git('config', '--local', '--add', key, admin / 'relaygauge-security.config')
+        before = self.snapshot()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.install('--uninstall')
+        self.assertTrue(before == self.snapshot(), '重复引用时不应卸载')
+        self.git('config', '--local', '--unset', key)
+        self.install('--uninstall')
+        self.diagnose('owner=none', 'config=not-installed')
+        self.assertTrue(shared.read_bytes() == original)
+        self.assertEqual(subprocess.check_output(['git', 'config', '--worktree', '--get', 'fixture.keep'],
+                                                 cwd=replacement, env=self.env), b'yes\n')
 
     def coordinator_check(self, linked, status):
         before = self.snapshot()
@@ -544,11 +607,11 @@ class HookTests(HookFixture):
         linked = self.coordinator_pair()
         (linked / 'notes').write_text('unsaved')
         self.assertEqual(self.coordinator_check(linked, 0)['status'], 'compatible')
-        (linked / 'scripts/resource_worktrees.py').write_text('open("executed", "w").close()')
+        (linked / 'scripts/resource_tasks.py').write_text('open("executed", "w").close()')
         (linked / 'scripts/delivery_check.py').unlink()
         (linked / '.github/workflows/task-ci.yml').write_text('old')
         report = self.coordinator_check(linked, 1)
-        self.assertIn('scripts/resource_worktrees.py', report['issues']['task finish 占用诊断与回收'])
+        self.assertIn('scripts/resource_tasks.py', report['issues']['任务分支与安全预检'])
         self.assertIn('scripts/delivery_check.py', report['issues']['交付复核'])
         self.assertIn('.github/workflows/task-ci.yml', report['issues']['任务 CI 与来源门禁'])
         self.assertIn('可信协调树', report['next_step'])
@@ -600,37 +663,20 @@ class HookTests(HookFixture):
         self.assertEqual(self.coordinator_check(linked, 2)['status'], 'unverified')
         self.git('symbolic-ref', '--delete', 'refs/remotes/origin/main')
         self.assertEqual(self.coordinator_check(linked, 2)['status'], 'unverified')
-        # 旧树和本地跟踪快照一致，但都缺少新版入口要求的占用诊断。
+        # 旧树和本地跟踪快照一致，但任务脚本与检查入口不匹配。
         self.git('-C', linked, 'checkout', '-qb', 'old')
-        (linked / 'scripts/resource_worktrees.py').write_text('# old')
+        (linked / 'scripts/resource_tasks.py').write_text('# old')
         self.git('-C', linked, 'commit', '-qam', 'old release')
         self.git('update-ref', 'refs/remotes/origin/main', 'refs/heads/old')
         report = self.coordinator_check(linked, 1)
-        self.assertIn('scripts/resource_worktrees.py', report['issues']['检查入口 task finish 占用诊断与回收'])
+        self.assertIn('scripts/resource_tasks.py', report['issues']['检查入口 任务分支与安全预检'])
 
-    def test_task_start_inherits_private_hooks_and_supports_a_real_commit(self):
-        private = self.home / '.config/relaygauge/sensitive-patterns.json'
-        private.parent.mkdir(parents=True)
-        private.write_text('["marker.invalid"]')
-        private.chmod(0o600)
-        self.git('add', '.')
-        shutil.copy2(ROOT / 'scripts/reg_push.py', self.repo / 'scripts')
-        self.git('add', 'scripts/reg_push.py')
-        self.git('commit', '-qm', 'fixture')
-        self.install('--private')
-        for name in ('resource_tasks', 'resource_inventory', 'resource_worktrees', 'resource_cleanup', 'repair_security_hooks'):
-            shutil.copy2(ROOT / f'scripts/{name}.py', self.repo / 'scripts')
-        (self.repo / 'scripts/resource_capacity.py').write_text(
-            'def probe(heavy, paths): return {"ok": True}\n')
+    def test_task_adopt_inherits_private_hooks_and_supports_a_real_commit(self):
+        linked = self.coordinator_pair(bare_candidate=True, private=True)
+        result = self.task(self.repo, 'adopt', '123', '--worktree', linked)
+        self.assertEqual(result['status'], 'adopted')
+        coordinator, self.repo = self.repo, linked
         url = 'https://github.com/example/project.git'
-        self.git('remote', 'add', 'origin', url)
-        self.git('config', 'url.' + self.repo.as_uri() + '.insteadOf', url)
-        self.env['GIT_ALLOW_PROTOCOL'] = 'file'
-        command = [sys.executable, '-I', '-B', 'scripts/resource_tasks.py', 'start', '123']
-        result = subprocess.run(command, cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=40)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        coordinator = self.repo
-        self.repo = Path(result.stdout.strip())
         self.preflight('mode=private', status=0)
         subprocess.run(['.githooks/pre-push', 'origin', url], cwd=self.repo, env=self.env,
                        input=b'', capture_output=True, timeout=10, check=True)

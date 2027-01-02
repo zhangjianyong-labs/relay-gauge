@@ -44,14 +44,28 @@ gitdir=$(git rev-parse --absolute-git-dir)
 key="includeIf.gitdir:$gitdir.path"
 settings="$gitdir/relaygauge-security.config"
 if [[ $mode == --uninstall ]]; then
-  [[ $(git config --local --get-all "$key") == "$settings" ]] || fail '未找到独立的本项目 Hooks 配置，拒绝更改。'
-  git config --local --fixed-value --unset-all "$key" "$settings"
+  # 先核实生效来源。仅比较引用值无法识别指向其他文件的配置链接。
+  python3 -I -B -c '
+import sys
+sys.path.insert(0, "scripts")
+from security_hooks import inspect_config
+config = inspect_config()
+sys.exit(config.owner != "managed" or config.state != "active")
+' 2>/dev/null || fail '无法核实当前工作树的钩子配置，拒绝卸载。'
+  scope=--local
+  if [[ $(git config --local --bool --default=false extensions.worktreeConfig) == true &&
+        $(git config --worktree --get-all "$key") == "$settings" ]]; then
+    scope=--worktree
+  fi
+  [[ $(git config --get-all "$key") == "$settings" && $(git config "$scope" --get-all "$key") == "$settings" ]] ||
+    fail '未找到独立的本项目 Hooks 配置，拒绝更改。'
+  git config "$scope" --fixed-value --unset-all "$key" "$settings"
   rm -f -- "$settings"
   echo '已移除当前工作树的安全钩子，保留用户工具和私有规则。'
   exit 0
 fi
 if git config --get core.hooksPath >/dev/null || git config --get relaygauge.sensitivePatterns >/dev/null ||
-    [[ -e $settings || -L $settings ]] || git config --local --get-all "$key" >/dev/null; then
+    [[ -e $settings || -L $settings ]] || git config --get-all "$key" >/dev/null; then
   fail '已配置 Hooks 或私有规则，请先核对；不会覆盖现有设置。'
 fi
 for hook in "$(git rev-parse --git-path hooks)"/*; do

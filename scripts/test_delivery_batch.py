@@ -455,9 +455,32 @@ atexit.register(event, 'end')
         self.assertIsNone(state["head"])
         self.assertIsNone(state["pr"])
         self.assertIn("尚无", state["stage"])
+        self.assertEqual(state["worktree"], "未核实")
+        self.assertEqual(state["cleanup"], "工作树由 Codex 管理")
         git.write_text(f'#!/bin/bash\necho {HEAD}\n')
         state = self.query_task(0)
         self.assertEqual((state["stage"], state["head"], state["base"]), ("开发中", HEAD, MERGE))
+
+    def test_task_status_only_reads_git_worktree_versions(self):
+        self.direct_fixture()
+        shutil.copy(Path(__file__).with_name("resource_worktrees.py"), self.script.parent)
+        self.pr["head"]["ref"] = "task/320"
+        self.pr.update(merged=False, merged_at=None, state="open", draft=True)
+        self.data[ROOT + "/pulls/325/reviews?per_page=100"] = [[]]
+        git = self.root / "git"
+        for branch, head, expected in (("task/320", HEAD, "任务头一致，未核实本地改动"),
+                                       ("task/320", MERGE, "任务版本或归属已变化"),
+                                       ("task/322", HEAD, "未发现任务分支工作树"),
+                                       (None, None, "无法核实")):
+            with self.subTest(branch=branch, head=head):
+                git.write_text('#!/bin/bash\n[[ "$*" == *"worktree list --porcelain -z" ]] || exit 2\n'
+                               + (f"printf 'worktree private-path\\0HEAD {head}\\0branch refs/heads/{branch}\\0locked\\0\\0'\n"
+                                  if branch else "exit 1\n"))
+                state = self.query_task(0, "--pr", "325")
+                self.assertEqual(state["worktree"], expected)
+                self.assertEqual(state["cleanup"], "工作树由 Codex 管理")
+                self.assertEqual(state["head"], HEAD)
+                self.assertEqual(state["review"]["current_head_reviews"], 0)
 
     def test_task_status_partial_integration_and_follow_up(self):
         # 同组两个子单，原集成明确排除其中一项，补修仍开放。
