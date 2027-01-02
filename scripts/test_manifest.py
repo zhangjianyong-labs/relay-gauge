@@ -430,6 +430,7 @@ RESOURCE_SUITES = {
 FEATURE_MAP_DOCUMENTS = {
     "docs/browser-extension-import-acceptance.md", "docs/codex-cli.md", "docs/relay-stations.md",
     "docs/test-environment.md", "docs/test-upstream.md",
+    "docs/deployment.md", "docs/history-pages.md", "docs/request-billing.md",
 }
 SESSION_SUITE = ".codex/hooks/test_session_start.py"
 SKILL_SUITE = "scripts/test_agent_skills.py"
@@ -463,7 +464,11 @@ PYTHON_SUITES = {
         "scripts/accept-review.py", "internal/relaygauge/local_workspace_test.go",
         "internal/relaygauge/quality_closure_test.go", "internal/relaygauge/workbench_test.go",
         "web/app.js", "web/detection.js", "web/model-fingerprint.js", "web/browser_relay_ui.test.cjs",
-        "web/codex_routes_ui.test.cjs", "web/generation_ui.test.cjs"},
+        "web/codex_routes_ui.test.cjs", "web/generation_ui.test.cjs",
+        "scripts/accept-desktop.py", "scripts/accept-route.py", "scripts/accept-service-nodes.py",
+        "web/relay-overview.js", "web/relay-quotes.js", "web/workspace-settings.js",
+        "web/official_prices_ui.test.cjs", "web/proxy_management_ui.test.cjs",
+        "web/relay_overview_ui.test.cjs", "web/station_endpoints_ui.test.cjs"},
     "scripts/test_release_source.py": RELEASE_SOURCE_INPUTS,
     "scripts/test_issue_check.py": GITHUB_INPUTS,
     "scripts/test_delivery_check.py": DELIVERY_INPUTS | TASK_CI_INPUTS | {
