@@ -681,6 +681,49 @@ class WorktreeTests(unittest.TestCase):
         marker.chmod(0o600)
         return admin
 
+    def test_snapshot_rejects_intent_to_add_even_for_empty_file(self):
+        import resource_worktrees as trees
+        head = self.git("rev-parse", "HEAD")
+        (self.tree / "empty").touch()
+        self.git("add", "-N", "empty", cwd=self.tree)
+        with self.assertRaises(ValueError):
+            trees.change_snapshot(self.tree, head)
+        self.git("add", "empty", cwd=self.tree)
+        changes, _ = trees.change_snapshot(self.tree, head)
+        self.assertEqual(changes, dict(staged=1, unstaged=0, untracked=0))
+
+    def test_adoption_transaction_rejects_switch_to_branch_at_same_commit(self):
+        import resource_tasks as tasks
+        ref = "refs/heads/task/321"
+        admin = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.tree))
+        head = self.git("rev-parse", "HEAD")
+        self.git("update-ref", tasks.MAIN, head)
+        self.git("switch", "--detach", cwd=self.tree)
+        tasks._attach_branch(self.tree, admin, ref, head, preview=True)
+        self.assertEqual((admin / "HEAD").read_text(), head + "\n")
+        self.assertFalse(self.git("branch", "--list", "task/321"))
+        self.git("switch", "task/123", cwd=self.tree)
+        with self.assertRaises(tasks.AdoptionBlocked):
+            tasks._attach_branch(self.tree, admin, ref, head)
+        self.assertEqual(self.git("symbolic-ref", "HEAD", cwd=self.tree), "refs/heads/task/123")
+        self.assertFalse(self.git("branch", "--list", "task/321"))
+        self.assertFalse((admin / "HEAD.lock").exists())
+        self.assertFalse((admin / tasks.trees.EXTERNAL_MARKER).exists())
+        self.git("switch", "--detach", cwd=self.tree)
+        self.git("branch", "task/321")
+        with self.assertRaises(ValueError):
+            tasks._attach_branch(self.tree, admin, ref, head)
+        self.assertFalse((admin / tasks.trees.EXTERNAL_MARKER).exists())
+
+    def test_external_tree_cannot_be_released_even_with_manual_marker(self):
+        import resource_worktrees as trees
+        admin = self.release()
+        (admin / trees.EXTERNAL_MARKER).write_text("unverified")
+        item = self.candidate()
+        self.assertEqual(item["reason"], "external_worktree")
+        self.assertEqual(cleanup(self.repo, "main", [item])[0]["status"], "retained")
+        self.assertTrue(self.tree.is_dir())
+
     def test_only_explicitly_released_merged_copy_is_removed_once(self):
         self.git("commit", "--allow-empty", "-qm", "work", cwd=self.tree)
         self.git("merge", "--ff-only", "task/123")
