@@ -459,7 +459,7 @@ PYTHON_SUITES = {
         "scripts/run_tests.py", "scripts/test_manifest.py", "scripts/check-sensitive.sh", "scripts/check_sensitive.py"},
     "scripts/test_feature_map.py": {
         "scripts/check_feature_map.py", "scripts/runner_docs.py", "scripts/runner_frontend.py",
-        "scripts/test_manifest.py", "docs/agents/feature-map.md", "web/index.html",
+        "scripts/test_manifest.py", "docs/agents/feature-map.md", "docs/web-verification.md", "web/index.html",
         "scripts/accept-browser.py", "scripts/accept-fingerprint.py", "scripts/accept-quality-override.py",
         "scripts/accept-review.py", "internal/relaygauge/local_workspace_test.go",
         "internal/relaygauge/quality_closure_test.go", "internal/relaygauge/workbench_test.go",
