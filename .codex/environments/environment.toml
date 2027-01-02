@@ -1,0 +1,12 @@
+version = 1
+name = "RelayGauge"
+
+[setup]
+script = '''
+test -z "${GIT_DIR+x}${GIT_COMMON_DIR+x}${GIT_WORK_TREE+x}${GIT_CONFIG+x}${GIT_CONFIG_PARAMETERS+x}${GIT_CONFIG_COUNT+x}${GIT_INDEX_FILE+x}" &&
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
+test "${common##*/}" = .git && test ! -L "$common" &&
+entry="${common%/.git}/scripts/setup-worktree.py" &&
+test -f "$entry" && test ! -L "$entry" && test ! -L "${entry%/*}" &&
+python3 -I -B "$entry" 2>/dev/null || { echo 'blocked：无法从主克隆启动安全检查。暂停提交和推送，请核对 docs/deployment.md。' >&2; exit 1; }
+'''

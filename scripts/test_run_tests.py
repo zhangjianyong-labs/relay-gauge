@@ -2077,7 +2077,7 @@ class DeliverySelectionTests(RepeatScenarios, unittest.TestCase):
     }
     release_source = {"scripts/test_release_source.py"}
     github = {"scripts/test_issue_check.py", "scripts/test_delivery_check.py", transport, batch, preflight, overlap} | task_suites
-    security = {"scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
+    security = {"scripts/test_setup_worktree.py", "scripts/test_check_sensitive.py", "scripts/test_security_hooks.py",
                 "scripts/test_security_hooks_repair.py", preflight}
 
     def setUp(self):
@@ -4418,7 +4418,7 @@ printf'''))
         self.git("mv", "scripts/issue_check.py", "moved.py")
         (self.repo / "scripts/test_security_hooks.py").write_text("pass\n")
         self.assert_sample_selection(self.preview(), self.github | {
-            "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py"})
+            "scripts/test_security_hooks.py", "scripts/test_security_hooks_repair.py", "scripts/test_setup_worktree.py"})
 
     def test_mixed_selector_keeps_required_go_and_node_checks(self):
         go = self.repo / "internal/relaygauge"
@@ -4464,10 +4464,12 @@ printf'''))
             (self.repo / name).touch()
         commit = self.commit()
         plan = self.preview()
-        self.assertCountEqual(plan["python_tests"], self.agent_suites)
+        expected = self.agent_suites | {"scripts/test_setup_worktree.py"}
+        self.assertCountEqual(plan["python_tests"], expected)
+        self.gitleaks("8.30.1")
         result, report = self.reported("affected", "--base", self.base, "--formal")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(report["python_counts"], dict.fromkeys(self.agent_suites, 1))
+        self.assertEqual(report["python_counts"], dict.fromkeys(expected, 1))
         self.verify(report, commit)
         del report["python_counts"][".codex/hooks/test_session_start.py"]
         self.verify(report, commit, code=1)
@@ -5059,8 +5061,9 @@ class AffectedSelectionTests(unittest.TestCase):
         inputs = {
             ".agents/skills/code-review/scripts/test_scope.py": (".agents/skills/code-review/scripts/scope.py",),
             ".codex/hooks/test_session_start.py": (
-                ".codex/hooks/session-start.py", ".codex/hooks.json", ".trellis/scripts/common/context.py",
+                ".codex/hooks/session-start.py", ".trellis/scripts/common/context.py",
             ),
+            "scripts/test_setup_worktree.py": ("scripts/setup-worktree.py", ".codex/environments/environment.toml"),
             "scripts/test_agent_skills.py": (
                 "docs/agents/check-skills.py", "docs/agents/skills.md", ".agents/skills/removed/SKILL.md",
                 ".agents/skills/added/agents/openai.yaml",
@@ -5080,11 +5083,11 @@ class AffectedSelectionTests(unittest.TestCase):
         mixed = ["CODING_STANDARDS.md", ".codex/hooks.json"]
         for present in (True, False):
             files = set(mixed if present else mixed[1:])
-            expected = [".codex/hooks/test_session_start.py"]
+            expected = [".codex/hooks/test_session_start.py", "scripts/test_setup_worktree.py"]
             if not present:
                 expected.append("scripts/test_agent_skills.py")
             plan = run_tests.selected_files(mixed, source=files)
-            self.assertEqual(plan["python_tests"], expected)
+            self.assertCountEqual(plan["python_tests"], expected)
             self.assertTrue(plan["gaps"])  # 检查引用不代表文档内容经过行为验证。
         for path in (".trellis/index.md", "docs/agents/check-setup.py"):
             self.assertTrue(self.select(path)["gaps"])

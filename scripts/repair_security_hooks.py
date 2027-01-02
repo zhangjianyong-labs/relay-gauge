@@ -242,6 +242,19 @@ def unchanged(path, info, data, links=1):
             now.st_mtime_ns == info.st_mtime_ns and path.read_bytes() == data)
 
 
+def has_extra_metadata(path):
+    if sys.platform != 'darwin':
+        return bool(os.listxattr(path))
+    # macOS 的 Python 可能没有 listxattr，且 ACL 需要单独检查。
+    def read(*args):
+        return subprocess.check_output([*args, str(path)], env={'LC_ALL': 'C'},
+                                       stderr=subprocess.DEVNULL, timeout=10)
+    if read('/usr/bin/xattr'):
+        return True
+    listing = read('/bin/ls', '-lde')
+    return not re.match(rb'^[-d][rwxStTs-]{9} ', listing) or len(listing.splitlines()) != 1
+
+
 def publish(path, data, permissions, replace=None, *, preserve_group=False):
     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temporary = Path(stream.name)
@@ -255,7 +268,7 @@ def publish(path, data, permissions, replace=None, *, preserve_group=False):
             os.fsync(stream.fileno())
             info = os.fstat(stream.fileno())
         if preserve_group and (info.st_gid != replace[0].st_gid or stat.S_IMODE(info.st_mode) != permissions
-                               or os.listxattr(temporary)):
+                               or has_extra_metadata(temporary)):
             raise OSError
         if not unchanged(temporary, info, data):
             raise OSError

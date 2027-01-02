@@ -82,6 +82,44 @@ class SensitiveTests(unittest.TestCase):
             output = self.cmd("git", "push", "-q", "origin", "HEAD:" + target, status=1)
             self.assertIn("private-1", output)
 
+    def test_integration_push_uses_remote_reg_then_previous_tip(self):
+        self.task_upstream()
+        remote = self.home / "upstream"
+        push = ("git", "push", "-q", "origin", "HEAD:refs/heads/integration/batch")
+        self.cmd("git", "branch", "reg", "main")
+        self.assertIn("无法核实推送目标", self.cmd(*push, status=1))
+        self.cmd("git", "-C", remote, "update-ref", "refs/heads/reg", "refs/heads/main")
+        self.cmd(*push)
+        self.cmd("git", "-C", remote, "update-ref", "-d", "refs/heads/reg")
+        self.fixture.write_text("second")
+        head = self.commit()
+        self.cmd(*push)
+        self.cmd(INSTALL, "--uninstall")
+        self.fixture.write_text("third")
+        self.commit(self.secret)
+        self.fixture.write_text("fourth")
+        self.commit()
+        self.cmd(INSTALL, "--private")
+        self.assertIn("private-1", self.cmd(*push, status=1))
+        self.assertEqual(self.cmd("git", "ls-remote", "origin", "refs/heads/integration/batch").split()[0], head)
+        self.cmd("git", "push", "-q", "origin", ":refs/heads/integration/batch")
+
+    def test_mixed_push_scans_each_destination_against_its_own_base(self):
+        self.task_upstream()
+        remote = self.home / "upstream"
+        self.cmd("git", "-C", remote, "update-ref", "refs/heads/reg", "refs/heads/main")
+        self.cmd(INSTALL, "--uninstall")
+        self.fixture.write_text(self.secret)
+        self.commit()
+        self.fixture.write_text("clean")
+        self.commit()
+        # 目标 main 已有这段历史，reg 还没有。仅扫描任务分支会漏掉中间版本。
+        self.cmd("git", "push", "-q", "origin", "HEAD:main")
+        self.cmd(INSTALL, "--private")
+        push = ("git", "push", "-q", "origin", "HEAD:task/321", "HEAD:integration/batch")
+        self.assertIn("private-1", self.cmd(*push, status=1))
+        self.assertFalse(self.cmd("git", "ls-remote", "origin", "refs/heads/task/*", "refs/heads/integration/*"))
+
     def test_task_push_rejects_conflicting_config_and_broken_diagnosis(self):
         self.task_upstream()
         self.cmd("git", "config", "--add", "core.hooksPath", ".githooks")
@@ -92,10 +130,11 @@ class SensitiveTests(unittest.TestCase):
         self.assertIn("任务推送预检未通过", self.cmd(*args, status=1))
         self.private.chmod(0o600)
         doctor = self.repo / "scripts/security_hooks.py"
-        doctor.write_text('raise RuntimeError(' + repr(self.secret) + ')')
-        output = self.cmd(*args, status=1)
-        self.assertNotIn("Traceback", output)
-        self.assertIn("任务推送预检未通过", output)
+        for error in ("RuntimeError(" + repr(self.secret) + ")", "SystemExit(0)"):
+            doctor.write_text("raise " + error)
+            output = self.cmd(*args, status=1)
+            self.assertNotIn("Traceback", output)
+            self.assertIn("任务推送预检未通过", output)
         self.assertFalse(self.cmd("git", "ls-remote", "origin", "refs/heads/task/*"))
 
     def test_task_push_rejects_unknown_base_and_incomplete_history(self):

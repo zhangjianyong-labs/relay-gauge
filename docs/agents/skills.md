@@ -21,11 +21,11 @@
 | `to-spec` | 显式 | 将已有讨论整理成规格，可供 `to-tickets` 使用 | 改造，区分整理与发布 |
 | `to-tickets` | 显式 | 拆出可独立验收的任务和依赖，供 `implement-spec` 使用 | 改造，保留草稿和发布核对 |
 | `triage` | 显式 | 分类和完善外部需求，可用 `diagnosing-bugs` | 改造，分流无需默认访谈 |
-| `implement` | 显式 | 单项实施，按需用 `tdd`、`diagnosing-bugs`、`code-review` | 改造，按风险选测并保护工作树 |
+| `implement` | 显式 | 单项实施，按需用 `tdd`、`diagnosing-bugs`、`code-review` | 改造，小改动直接定向验证，高风险保留独立审查 |
 | `implement-spec` | 显式 | 依赖图协作，参考 `implement`、`handoff`、`code-review` | 改造，按冲突和接口安排协作 |
 | `tdd` | 按需 | 逐行为红绿重构，可参考 `codebase-design` | 改造，保留专门实践 |
 | `code-review` | 按需 | 按规范和需求复核实现或指定版本 | 改造，覆盖提交前工作树与缺口 |
-| `issue-delivery` | 按需 | 用户明确委托时按[默认范围](issue-tracker.md#issue-delivery)交付，参考 `implement`、`implement-spec`、`code-review`、`pr` | 改造，按授权和证据分阶段交付，含[批量核验与恢复](../issue-check.md#批量交付) |
+| `issue-delivery` | 按需 | 用户明确委托时按[默认范围](issue-tracker.md#issue-delivery)交付，参考 `implement`、`implement-spec`、`code-review`、`pr` | 改造，按授权和证据推进，使用[交付登记与恢复](../issue-check.md#本机验收与回执核对)和[批量核验](../issue-check.md#批量交付) |
 | `pr` | 按需 | 准备可审核的 PR 正文 | 保留，撰写和发布权限独立 |
 | `codebase-design` | 按需 | 比较模块接口、依赖和可测性 | 改造，替代方案无需固定代理数 |
 | `improve-codebase-architecture` | 显式 | 架构勘查与可视报告，结合 `codebase-design`、`grilling`、`domain-modeling` | 改造，报告可离线，遵守写入偏好 |

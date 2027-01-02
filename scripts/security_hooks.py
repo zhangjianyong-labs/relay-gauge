@@ -122,8 +122,10 @@ def inspect_config(root=None):
         return Configuration('unknown', 'missing-hookspath')
     if directory.resolve() != root / '.githooks':
         return Configuration('custom', 'overridden')
-    local = Path(git('rev-parse', '--git-common-dir', cwd=root)) / 'config'
-    source = local
+    common = Path(git('rev-parse', '--git-common-dir', cwd=root))
+    local = common / 'config'
+    local_path = local if local.is_absolute() else root / local
+    source = local_path
     if refs[0][0] != f'file:{local}':
         # 任务树可把条件引用留在自己的 Git 配置中。旧配置迁移只识别共享配置。
         source = gitdir / 'config.worktree'

@@ -87,7 +87,9 @@ def scan(body):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "body.md"
         path.write_text(body, encoding="utf-8")
+        # 扫描器会另建内容副本。即使超时被终止，也由本进程统一清理。
         result = subprocess.run(["./scripts/check-sensitive.sh", "message", str(path)],
+                                env=dict(os.environ, TMPDIR=str(path.parent.resolve())),
                                 capture_output=True, timeout=60)
         require(result.returncode == 0, "正文敏感信息检查未通过，请单独核实 message 检查")
 
