@@ -69,6 +69,23 @@ class DraftTests(unittest.TestCase):
                 draft.scan(self.body)
             self.assertEqual(scanner.call_args.args[0][:2], ["./scripts/check-sensitive.sh", "message"])
 
+    def test_timeout_cleans_scanner_copies(self):
+        copies = []
+
+        def timeout(command, *, env, **kwargs):
+            folder = Path(env["TMPDIR"])
+            self.assertEqual(folder, Path(command[-1]).parent.resolve())
+            copy = folder / "sensitive-copy"
+            copy.mkdir()
+            (copy / "0.txt").write_text(self.body)
+            copies.append(copy)
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(draft.subprocess, "run", side_effect=timeout):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                draft.scan(self.body)
+        self.assertFalse(copies[0].exists())
+
     def test_visible_scope_and_generated_versions(self):
         pr = dict(current_pr(), body=self.body, body_html="<p>Refs #42</p><p>Refs #43</p>")
         self.assertEqual(draft.check_remote(pr, REPO), {42, 43})
@@ -862,6 +879,23 @@ class QueueTrackingTests(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_registration_scans_one_snapshot_and_stops_on_timeout(self):
+        import delivery_session as session
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            body = folder / "body"
+            args = SimpleNamespace(command="prepare", operation="create", title="标题", body_file=body,
+                                   plan=folder / "plan", pr=None)
+            body.write_text("初稿\r\n")
+            with patch.object(draft, "scan", side_effect=lambda _: body.write_text("另一次修改")) as scan:
+                self.assertEqual(session.prepare_inputs(args), dict(title="标题", body="初稿"))
+                self.assertEqual([c.args[0] for c in scan.call_args_list], ["标题", "初稿"])
+            timeout = subprocess.TimeoutExpired("private-command", 60)
+            with patch.object(draft, "scan", side_effect=[None, timeout]):
+                with self.assertRaisesRegex(session.RegistrationBlocked, "^PR 正文敏感信息检查超时，未登记。$"):
+                    session.recover(args, folder, folder / "repo")
+            self.assertEqual(list(folder.iterdir()), [body])
+
     def test_remote_postconditions(self):
         from delivery_session import reconcile
         plan = dict(repository=REPO, head=HEAD, base=BASE, branch="task/123",
@@ -958,7 +992,8 @@ class RecoveryTests(unittest.TestCase):
             repo = root / "repo"
             scripts = repo / "scripts"
             scripts.mkdir(parents=True)
-            for name in ("delivery_session", "delivery_check", "delivery_stats", "issue_check", "resource_worktrees"):
+            for name in ("delivery_session", "delivery_check", "delivery_stats", "issue_check", "resource_worktrees",
+                         "reg_push", "check_pr_body"):
                 shutil.copy(Path(__file__).with_name(name + ".py"), scripts)
             gh = root / "gh"
             gh.write_text(f"#!{sys.executable} -IS\n" + FAKE_GH)
@@ -987,9 +1022,40 @@ class RecoveryTests(unittest.TestCase):
                 (root / "fixtures.json").write_text(json.dumps(data))
                 proc = subprocess.run([sys.executable, "-I", "-B", "scripts/delivery_session.py", *args],
                                       cwd=repo, env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotIn("private-", proc.stdout + proc.stderr)
                 self.assertEqual(proc.returncode, expected, proc.stderr)
                 self.assertFalse((root / "unexpected").exists())
-                return proc.stdout
+                return proc.stderr if expected else proc.stdout
+
+            def blocked(reason, *args):
+                self.assertIn(reason, call(1, "prepare", *args))
+                self.assertFalse((root / "blocked").exists())
+                self.assertFalse(list((repo / ".git/relay-delivery").glob("pending-*")))
+
+            doctor = scripts / "security_hooks.py"
+            blocked("推送预检", "push", root / "blocked")
+            for error in ("RuntimeError('private-error')", "SystemExit(0)", "SystemExit('private-error')"):
+                doctor.write_text("raise " + error)
+                blocked("推送预检", "push", root / "blocked")
+            doctor.write_text("from types import SimpleNamespace\n"
+                              "def diagnose(): return SimpleNamespace(healthy=True, config='active')\n"
+                              "def inspect_config(): return 'active'\n"
+                              "def git(*args): return '.git/info/grafts'\n")
+            scanner = scripts / "check-sensitive.sh"
+            scanner.write_text("#!/bin/sh\n[ \"$1\" = message ] || exit 2\ncat \"$2\" >&2\n"
+                               "grep -q private- \"$2\" && exit 1\nexit 0\n")
+            scanner.chmod(0o700)
+            for op in ("create", "update"):
+                args = [op, root / "blocked", "--body-file", body]
+                if op == "update":
+                    args += ["--pr", "123"]
+                blocked("标题", *args, "--title", "private-title")
+                body.write_text("private-body")
+                blocked("正文", *args, "--title", "test")
+                body.write_text(pr["body"])
+            scanner.chmod(0o600)
+            blocked("标题", "create", root / "blocked", "--body-file", body, "--title", "test")
+            scanner.chmod(0o700)
             for op in ("push", "create", "update", "merge"):
                 plan = root / op
                 opts = [] if op == "push" else ["--body-file", body, "--title", "test"]
@@ -1004,6 +1070,7 @@ class RecoveryTests(unittest.TestCase):
                     with patch.dict(pr, title="edited"):
                         call(1, "recover", plan)
                 elif op == "push":
+                    doctor.unlink()  # 已有登记的回读不能依赖钩子仍然可用。
                     with patch.dict(ref, sha=BASE):
                         call(1, "recover", plan)
                 else:

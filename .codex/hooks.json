@@ -12,6 +12,17 @@
             "additionalContextLimit": 2500
           }
         ]
+      },
+      {
+        "matcher": "^(startup|resume)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test -z \"${GIT_DIR+x}${GIT_COMMON_DIR+x}${GIT_WORK_TREE+x}${GIT_CONFIG+x}${GIT_CONFIG_PARAMETERS+x}${GIT_CONFIG_COUNT+x}${GIT_INDEX_FILE+x}\" &&\ncommon=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&\ntest \"${common##*/}\" = .git && test ! -L \"$common\" &&\nentry=\"${common%/.git}/scripts/setup-worktree.py\" &&\ntest -f \"$entry\" && test ! -L \"$entry\" && test ! -L \"${entry%/*}\" &&\npython3 -I -B \"$entry\" --session 2>/dev/null || printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"blocked：无法从主克隆启动安全检查。暂停提交和推送，请核对 docs/deployment.md。\"}}'",
+            "timeout": 420,
+            "statusMessage": "Checking RelayGauge worktree hooks"
+          }
+        ]
       }
     ]
   }

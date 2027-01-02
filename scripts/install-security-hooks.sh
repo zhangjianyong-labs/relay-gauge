@@ -26,7 +26,21 @@ install_tool() {
   tar -xzf "$tmp/release" -C "$tmp" gitleaks
   mkdir -p "$HOME/.local/bin"
   [[ ! -e $HOME/.local/bin/gitleaks && ! -L $HOME/.local/bin/gitleaks ]] || fail '拒绝覆盖已有工具。'
-  install -m 755 "$tmp/gitleaks" "$HOME/.local/bin/gitleaks"
+  # 并行安装时，只发布完整工具。目标出现后不覆盖，也不跟随符号链接。
+  python3 -I - "$tmp/gitleaks" "$HOME/.local/bin/gitleaks" <<'PY'
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+source, target = map(Path, sys.argv[1:])
+with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+    staged = Path(directory) / "gitleaks"
+    shutil.copyfile(source, staged)
+    staged.chmod(0o755)
+    os.link(staged, target)
+PY
   [[ $(gitleaks version) == "$version" ]] || fail 'Gitleaks 版本不符。'
 }
 

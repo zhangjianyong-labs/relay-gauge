@@ -138,12 +138,48 @@ def finish_intent(folder, plan, result):
         intent.unlink()
 
 
+class RegistrationBlocked(Exception):
+    """只向调用者报告固定的本地检查类别。"""
+
+
+def prepare_inputs(args):
+    if args.operation == "push":
+        try:
+            from reg_push import push_hooks_ready
+            ready = push_hooks_ready()
+        except (Exception, SystemExit):
+            ready = False
+        if not ready:
+            raise RegistrationBlocked("推送预检未通过，未登记。请按 docs/deployment.md 核对当前树的安全钩子、规则和历史。")
+        return {}
+
+    require(args.title and args.body_file and (args.operation == "create" or positive(args.pr)),
+            "缺少目标标题、正文或 PR")
+    try:
+        body = args.body_file.read_text(encoding="utf-8").rstrip("\n")
+    except (OSError, UnicodeError):
+        raise RegistrationBlocked("无法读取 PR 正文，未登记。请核对文件及 UTF-8 编码。") from None
+    if args.operation in ("create", "update"):
+        for field, value in (("标题", args.title), ("正文", body)):
+            try:
+                from check_pr_body import scan
+                scan(value)
+            except subprocess.TimeoutExpired:
+                raise RegistrationBlocked(f"PR {field}敏感信息检查超时，未登记。") from None
+            except (Exception, SystemExit):
+                raise RegistrationBlocked(f"PR {field}敏感信息检查未通过，未登记。请核实 message 检查。") from None
+    return dict(title=args.title, body=body)
+
+
 def recover(args, folder, repo):
     path = args.plan.absolute()
     require(not path.is_symlink() and not path.resolve().is_relative_to(repo)
             and path.parent.stat().st_uid == os.getuid() and not path.parent.stat().st_mode & 0o077,
             "须使用仓库外私有目录")
-    if args.command != "prepare":
+    if args.command == "prepare":
+        # 本地检查不占用同仓操作锁。登记直接使用已读入的内容，不重读可能变化的正文。
+        inputs = prepare_inputs(args) if args.operation != "merge" else {}
+    else:
         require(not _owned(path).st_mode & 0o077, "进度文件必须私有")
         plan = json.loads(path.read_bytes())
         if args.command == "recover" and args.wait:
@@ -162,18 +198,15 @@ def recover(args, folder, repo):
                         repository=read_api(ROOT)["full_name"],
                         head=_git(repo, "rev-parse", "HEAD").decode().strip(),
                         base=read_api(ROOT + "/branches/main")["commit"]["sha"],
-                        actor=read_api("user")["login"], pr=args.pr)
+                        actor=read_api("user")["login"], pr=args.pr, **inputs)
             intent = intent_path(folder, plan)
             branch_intent = intent_path(folder, dict(plan, operation="push"))
             require(not branch_intent.exists(), "本分支有待核实操作")
             merge = folder / "merge-pending"
             if merge.exists():
                 require(json.loads(merge.read_bytes())["branch"] != branch, "本分支合并待核实")
-            if args.operation != "push":
-                require(args.title and args.body_file and (args.operation == "create" or positive(args.pr)),
-                        "缺少目标标题、正文或 PR")
-                plan.update(title=args.title, body=args.body_file.read_text().rstrip("\n"))
             if args.operation == "merge":
+                plan.update(prepare_inputs(args))
                 verify_previous(repo, folder, plan["base"])
                 plan["prepared_at"] = int(time.time())
                 require(not intent.exists(), "有合并结果待核实")
@@ -425,6 +458,8 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except RegistrationBlocked as error:
+        sys.exit(str(error))
     except (VerificationError, ValueError, TypeError, KeyError, IndexError, OSError,
             AttributeError, RuntimeError, subprocess.SubprocessError):
         sys.exit("无法确认交付条件。暂停相关操作，保留记录，核实远端、权限及版本。禁止因超时或同意继续而重发。")

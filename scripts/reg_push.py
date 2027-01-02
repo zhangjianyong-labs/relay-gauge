@@ -1,4 +1,4 @@
-"""检查任务分支的待推送范围，直接更新 reg 另核实仓库、快进与审批。"""
+"""检查任务和集成分支的待推送范围，直接更新 reg 另核实仓库、快进与审批。"""
 
 import json
 import os
@@ -29,7 +29,7 @@ def emergency(repo, base, head):
     return command == f"reg-emergency {repo} {base} {head}" and bool(reason.strip())
 
 
-def task_hooks_ready():
+def push_hooks_ready():
     # Git 钩子有自己的运行环境。直接诊断当前树，保留提交预检对环境覆盖的独立约束。
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,12 +39,13 @@ def task_hooks_ready():
             return False
         grafts = security_hooks.git("rev-parse", "--git-path", "info/grafts")
         return not os.path.lexists(grafts)
-    except Exception:
+    except (Exception, SystemExit):
+        # 诊断模块即使提前以 0 退出，也没有完成预检。
         return False
 
 
-def scan_task(remote, head, base):
-    # 新分支只排除目标仓库已公布的主线历史，不依据本地可能过期的跟踪引用。
+def scan_branch(remote, head, base, baseline):
+    # 新分支只排除目标仓库已公布的基线历史，不依据本地可能过期的跟踪引用。
     zero = "0" * 40
     if not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in (head, base)):
         raise ValueError
@@ -52,11 +53,12 @@ def scan_task(remote, head, base):
         return 0
     env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     if base == zero:
+        ref = f"refs/heads/{baseline}"
         row = subprocess.check_output(
-            ["git", "ls-remote", "--exit-code", "--refs", "--", remote, "refs/heads/main"],
+            ["git", "ls-remote", "--exit-code", "--refs", "--", remote, ref],
             env=env, stderr=subprocess.DEVNULL, timeout=30, text=True)
-        match = re.fullmatch(r"([0-9a-f]{40})\trefs/heads/main\n", row)
-        if not match:
+        match = re.fullmatch(r"([0-9a-f]{40})\t" + re.escape(ref) + r"\n", row)
+        if not match or match[1] == zero:
             raise ValueError
         base = match[1]
     return subprocess.run(["./scripts/check-sensitive.sh", "range", base, head], env=env).returncode
@@ -69,13 +71,15 @@ def main(remote, updates):
         fields = line.split()
         if len(fields) != 4:
             raise ValueError
-        if fields[2].startswith("refs/heads/task/"):
+        if fields[2].startswith(("refs/heads/task/", "refs/heads/integration/")):
+            task = fields[2].startswith("refs/heads/task/")
             if not diagnosed:
-                if not task_hooks_ready():
-                    print("任务推送预检未通过，请按 docs/deployment.md 核对当前树的安全钩子、规则和历史。", file=sys.stderr)
+                if not push_hooks_ready():
+                    kind = "任务" if task else "集成"
+                    print(f"{kind}推送预检未通过，请按 docs/deployment.md 核对当前树的安全钩子、规则和历史。", file=sys.stderr)
                     return 1
                 diagnosed = True
-            if scan_task(remote, fields[1], fields[3]):
+            if scan_branch(remote, fields[1], fields[3], "main" if task else "reg"):
                 return 1
         if fields[2] == "refs/heads/reg":
             if target is not None:
